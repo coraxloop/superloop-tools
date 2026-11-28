@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Make `install --pilot LOOP --move-proxy` distinguish a loop with no pilot installation from a completed installation whose generation lock file is absent: since 0.14.0, where the loop's configuration directory exists, it answered both with `install-generation-lock: complete generation has no lock file` and named no way on. The first now refuses as `install-generation: no completed pilot installation for LOOP; install it before moving its proxy` before any service, run or target probe; a dry run of the second previews without creating a file, and its digest-bound apply creates and holds the owner-private lock file before changing the proxy path. Compatibility: replace the host lane program before using the move; existing generation records and units need no rewrite.
+
 ## [0.14.1] - 2026-11-28
 
 ### Fixed

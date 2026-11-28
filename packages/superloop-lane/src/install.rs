@@ -1958,6 +1958,27 @@ fn run_proxy_move_with(
 ) -> Result<Value, LaneError> {
     let started = Instant::now();
     let config = owner_home.join(".config/loops").join(&request.loop_name);
+    let no_installation = || {
+        LaneError::input(
+            "install-generation",
+            format!(
+                "no completed pilot installation for {}; install it before moving its proxy",
+                request.loop_name
+            ),
+        )
+    };
+    if fs::symlink_metadata(&config)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err(no_installation());
+    }
+    let require_generation = || -> Result<(), LaneError> {
+        match fs::symlink_metadata(config.join("install-generation.json")) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(no_installation()),
+            Err(error) => Err(LaneError::input("install-generation", error.to_string())),
+        }
+    };
     let blocked_preview = |detail: String| json!({"schema":1,"command":"install","move_proxy":true,"dry_run":true,"blocked":true,"busy":[detail],"actions":[],"wall_seconds":started.elapsed().as_secs_f64()});
     let (config_hold, generation_hold) = if request.dry_run {
         // These probes do not create a lock file or reserve a future apply.
@@ -1968,47 +1989,40 @@ fn run_proxy_move_with(
             }
             Err(error) => return Err(error),
         };
+        require_generation()?;
         let exclusive_generation = match lock_generation(&config, true, false) {
             Err(error) if error.kind == "install-busy" => {
                 return Ok(blocked_preview(error.detail));
             }
             other => other?,
-        }
-        .ok_or_else(|| {
-            LaneError::input(
-                "install-generation-lock",
-                "complete generation has no lock file",
-            )
-        })?;
-        drop(exclusive_generation);
-        drop(exclusive);
-        let shared = match lock_loop_config(&config, true) {
-            Err(error) if error.kind == "install-busy" => {
-                return Ok(blocked_preview(error.detail));
-            }
-            other => other?,
         };
-        let generation = match lock_generation(&config, false, false) {
-            Err(error) if error.kind == "install-busy" => {
-                return Ok(blocked_preview(error.detail));
-            }
-            other => other?,
+        if exclusive_generation.is_none() {
+            // Every creator first holds this configuration directory. Keep its
+            // exclusive hold while previewing without creating a sidecar.
+            (exclusive, None)
+        } else {
+            drop(exclusive_generation);
+            drop(exclusive);
+            let shared = match lock_loop_config(&config, true) {
+                Err(error) if error.kind == "install-busy" => {
+                    return Ok(blocked_preview(error.detail));
+                }
+                other => other?,
+            };
+            let generation = match lock_generation(&config, false, false) {
+                Err(error) if error.kind == "install-busy" => {
+                    return Ok(blocked_preview(error.detail));
+                }
+                other => other?,
+            };
+            (shared, generation)
         }
-        .ok_or_else(|| {
-            LaneError::input(
-                "install-generation-lock",
-                "complete generation has no lock file",
-            )
-        })?;
-        (shared, generation)
     } else {
         let exclusive = lock_loop_config(&config, false)?;
-        let generation = lock_generation(&config, true, false)?.ok_or_else(|| {
-            LaneError::input(
-                "install-generation-lock",
-                "complete generation has no lock file",
-            )
-        })?;
+        require_generation()?;
+        // The installer and launch preparation open this same persistent path.
+        // Creating it under the configuration hold cannot split their inode.
+        let generation = lock_generation(&config, true, true)?;
         (exclusive, generation)
     };
     let plan = proxy_move_plan(owner_home, request, manager, inventory, version)?;
@@ -3254,13 +3268,13 @@ mod tests {
     /// ´test:unit:proxy-move-preview-preserves-installed-files-and-absent-lock´
     #[test]
     fn proxy_move_preview_preserves_installed_files_and_absent_lock() {
-        let (fixture, request, unit) = move_fixture();
+        let (fixture, request, unit) = move_fixture_with_lock(false);
         let home = fixture.path();
         let generation = home.join(".config/loops/alpha/install-generation.json");
         let lock = home.join(".config/loops/alpha/.install-generation.lock");
         let before_unit = fs::read(&unit).expect("unit bytes");
         let before_generation = fs::read(&generation).expect("generation bytes");
-        let before_lock = fs::metadata(&lock).expect("installed lock");
+        assert!(!lock.exists());
         let mut manager = |action: &str| -> Result<String, crate::error::LaneError> {
             assert_eq!(action, "show");
             Ok(manager_answer(&unit, false, "", "", false))
@@ -3281,12 +3295,56 @@ mod tests {
             fs::read(&generation).expect("generation unchanged"),
             before_generation
         );
-        assert_eq!(
-            fs::metadata(&lock).expect("lock unchanged").ino(),
-            before_lock.ino()
-        );
-        fs::remove_file(&lock).expect("remove fixture's installed lock");
+        assert!(!lock.exists());
+    }
+
+    /// ´test:unit:proxy-move-names-an-absent-pilot-installation´
+    #[test]
+    fn proxy_move_names_an_absent_pilot_installation() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let home = fixture.path();
+        let request = super::ProxyMoveRequest {
+            loop_name: "alpha".into(),
+            proxy_bin: None,
+            dry_run: true,
+            expect_digest: None,
+        };
         let error = super::run_proxy_move_with(
+            home,
+            &request,
+            &mut |_| panic!("no manager without installation"),
+            &mut || panic!("no inventory without installation"),
+            &mut |_| panic!("no target without installation"),
+            &mut |_| panic!("no mutation without installation"),
+        )
+        .expect_err("a missing installation refuses before lock checks");
+        assert_eq!(error.status, 2);
+        assert_eq!(
+            error.line(),
+            "install-generation: no completed pilot installation for alpha; install it before moving its proxy"
+        );
+        assert!(!home.join(".config/loops/alpha").exists());
+    }
+
+    /// ´test:unit:proxy-move-creates-and-holds-a-missing-generation-lock-only-on-apply´
+    #[test]
+    fn proxy_move_creates_and_holds_a_missing_generation_lock_only_on_apply() {
+        let (fixture, mut request, unit) = move_fixture_with_lock(false);
+        let home = fixture.path();
+        let config = home.join(".config/loops/alpha");
+        let lock = config.join(".install-generation.lock");
+        let generation_path = config.join("install-generation.json");
+        let before = fs::read(&generation_path).expect("installer generation");
+        let mut manager = |action: &str| -> Result<String, crate::error::LaneError> {
+            match action {
+                "show" => Ok(manager_answer(&unit, false, "", "", false)),
+                "reload" => Ok(String::new()),
+                _ => panic!("inactive service must not restart"),
+            }
+        };
+        let mut inventory = || Ok(Vec::new());
+        let mut version = |_: &Path| Ok(());
+        let preview = super::run_proxy_move_with(
             home,
             &request,
             &mut manager,
@@ -3294,9 +3352,54 @@ mod tests {
             &mut version,
             &mut |_| Ok(()),
         )
-        .expect_err("missing generation lock refuses without creating one");
-        assert_eq!(error.kind, "install-generation-lock");
-        assert!(!lock.exists());
+        .expect("preview without lock file");
+        assert_eq!(preview["blocked"], false);
+        assert_eq!(
+            preview["actions"],
+            serde_json::json!(["replace vendor unit", "daemon-reload", "publish generation"])
+        );
+        assert_eq!(
+            fs::read(&generation_path).expect("unchanged generation"),
+            before
+        );
+        assert!(!lock.exists(), "preview must not create a lock file");
+
+        request.dry_run = false;
+        request.expect_digest = preview["preview_sha256"].as_str().map(str::to_owned);
+        let applied = super::run_proxy_move_with(
+            home,
+            &request,
+            &mut manager,
+            &mut inventory,
+            &mut version,
+            &mut |stage| {
+                if stage == "unit" {
+                    match super::lock_generation(&config, true, false) {
+                        Err(error) => assert_eq!(error.kind, "install-busy"),
+                        Ok(_) => panic!("generation lock must stay held during replacement"),
+                    }
+                }
+                Ok(())
+            },
+        )
+        .expect("apply creates and holds the generation lock");
+        assert_eq!(applied["blocked"], false);
+        assert_eq!(applied["unit_activation_performed"], false);
+        let metadata = fs::symlink_metadata(&lock).expect("created lock file");
+        assert!(metadata.is_file());
+        assert_eq!(metadata.mode() & 0o7777, 0o600);
+        assert_eq!(metadata.nlink(), 1);
+        let opened = super::lock_generation(&config, false, false)
+            .expect("open existing lock")
+            .expect("lock file exists");
+        assert_eq!(
+            opened.metadata().expect("opened lock metadata").ino(),
+            metadata.ino()
+        );
+        let generation = super::read_generation(&generation_path)
+            .expect("generation read")
+            .expect("moved generation");
+        assert_eq!(generation["proxy_bin"], applied["proxy_bin"]);
     }
 
     /// ´test:unit:repair-allows-safe-unit-drift-without-erasing-proxy-path-evidence´
@@ -3327,6 +3430,16 @@ mod tests {
     }
 
     fn move_fixture() -> (
+        tempfile::TempDir,
+        super::ProxyMoveRequest,
+        std::path::PathBuf,
+    ) {
+        move_fixture_with_lock(true)
+    }
+
+    fn move_fixture_with_lock(
+        with_lock: bool,
+    ) -> (
         tempfile::TempDir,
         super::ProxyMoveRequest,
         std::path::PathBuf,
@@ -3407,12 +3520,14 @@ mod tests {
             &mut |_, directory| directory.sync_all(),
         )
         .expect("completed installer generation");
-        fs::write(config.join(".install-generation.lock"), b"").expect("generation lock");
-        fs::set_permissions(
-            config.join(".install-generation.lock"),
-            fs::Permissions::from_mode(0o600),
-        )
-        .expect("lock mode");
+        if with_lock {
+            fs::write(config.join(".install-generation.lock"), b"").expect("generation lock");
+            fs::set_permissions(
+                config.join(".install-generation.lock"),
+                fs::Permissions::from_mode(0o600),
+            )
+            .expect("lock mode");
+        }
         let request = super::ProxyMoveRequest {
             loop_name: "alpha".into(),
             proxy_bin: Some(target),
