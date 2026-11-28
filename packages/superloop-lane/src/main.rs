@@ -328,17 +328,13 @@ fn run(args: &[String]) -> Result<i32, LaneError> {
     if matches!(args.first().map(String::as_str), Some("launch" | "rotate"))
         && !args.iter().any(|word| word == "--dry-run")
     {
-        let recovering = if args.first().is_some_and(|word| word == "launch")
+        let recovering = args.first().is_some_and(|word| word == "launch")
             && std::env::var_os("SUPERLOOP_RUN_SCOPE_UNIT").is_none()
-        {
-            launch::reaping::scope_preflight_with(
+            && launch::reaping::scope_preflight_with(
                 &caller_home()?,
                 args,
                 launch::reaping::systemctl_show,
-            )?
-        } else {
-            false
-        };
+            )?;
         if recovering {
             launch::reaping::permit_interrupted_only();
         } else if std::env::var_os("SUPERLOOP_RUN_SCOPE_UNIT").is_some() {

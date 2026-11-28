@@ -556,6 +556,35 @@ mod tests {
     /// ´test:unit:interpreter-execution-retains-measured-inode´
     #[test]
     fn interpreter_execution_retains_measured_inode() {
+        const CHILD: &str = "CUSTODY_INODE_FIXTURE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // A child forked by another test thread while `fs::copy` below holds the copy's
+            // writer keeps that writer until its own exec, and starting the copy then fails
+            // as busy. Make and execute the copy in a process that runs this test alone;
+            // this spawn is itself a fork that can hold another test's open writer.
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "process::tests::interpreter_execution_retains_measured_inode",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1");
+            loop_home::CommandDescriptors::default()
+                .configure(&mut command)
+                .unwrap();
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"));
+            return;
+        }
+        assert_eq!(test_threads(), Some(1));
         // Exercise the real descriptor-execution boundary with native stand-ins:
         // replacing the host's fixed Python path would need host root. No CLI
         // override or production test hook is added to make that swap possible.

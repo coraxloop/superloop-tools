@@ -1810,7 +1810,7 @@ fn handover_context(root: &Path, directory: &Path, loop_uid: u32) -> Result<Valu
         loop_uid,
     )?);
     let context = super::follow::open_regular_at(&pinned, "context.jsonl", "rotate-context", true)?
-        .map_or_else(|| Ok(None), |file| {
+        .map_or(Ok(None), |file| {
             let bytes = super::follow::read_regular(file, "rotate-context")?;
             let last = bytes.split(|byte| *byte == b'\n').rfind(|line| !line.is_empty());
             last.map_or(Ok(None), |line| serde_json::from_slice::<Value>(line)

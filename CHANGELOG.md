@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-11-28
+
+### Changed
+
+- Track the floating nightly channel with rustfmt and clippy (``dec:contributing:toolchain-tracks-nightly``): the toolchain file names no dated toolchain, a check that a channel move turns red is mended in the tree, and the first build after a move is a full rebuild. Compatibility: a rustup build selects the current nightly with the rustfmt and clippy components, where earlier releases named a dated toolchain, and the gate's formatter and lint checks run on it; a packaged compiler that ignores the toolchain file, as in a host build toolbox, still builds the tree when it meets the workspace's `rust-version` of 1.88. A registered compute home must carry that nightly before a round builds this tree: a round does not refuse a toolchain download, so rustup may install the nightly into a home its account can write.
+
+### Fixed
+
+- Make `install --pilot LOOP --move-proxy` distinguish a loop with no pilot installation from a completed installation whose generation lock file is absent: since 0.14.0, where the loop's configuration directory exists, it answered both with `install-generation-lock: complete generation has no lock file` and named no way on. The first now refuses as `install-generation: no completed pilot installation for LOOP; install it before moving its proxy` before any service, run or target probe; a dry run of the second previews without creating a file, and its digest-bound apply creates and holds the owner-private lock file before changing the proxy path. Compatibility: replace the host lane program before using the move; existing generation records and units need no rewrite. Install in this order: on the host, replace `superloop-lane` with its entry `superloop` and the other programs of this release together, since launch and resume refuse as `entry-version` unless the entry reports the lane's exact version; an installation whose generation records the proxy file the host install replaces, as one does after a move, refuses a fresh boxed launch as `proxy-program` until `install --pilot LOOP --refresh-proxy --proxy-bin RECORDED_PATH` records that file's new digest, while one recorded on a file the install leaves alone meets nothing; and for each loop that runs a door, at an idle boundary, run `superloop-lane install-door LOOP --dry-run` and, where it reports changed door bytes, the door step of (``alg:superlooplane:door-rollout-sequence``), which this rebuild owes although the door's behaviour does not change (``rule:superlooplane:door-rebuild-rollout``). The node entry's behaviour does not change, so reinstalling it only aligns its version.
+
 ## [0.14.1] - 2026-11-28
 
 ### Fixed
@@ -1291,7 +1301,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.14.1...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.14.2...HEAD
+[0.14.2]: https://github.com/coraxloop/superloop-tools/compare/v0.14.1...v0.14.2
 [0.14.1]: https://github.com/coraxloop/superloop-tools/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/coraxloop/superloop-tools/compare/v0.13.3...v0.14.0
 [0.13.3]: https://github.com/coraxloop/superloop-tools/compare/v0.13.2...v0.13.3

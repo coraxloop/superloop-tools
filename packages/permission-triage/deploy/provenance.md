@@ -1,6 +1,6 @@
 # Permission tool provenance
 
-Build the reviewed source on the deployment host through the native Meson workspace producer. The source root selects the pinned Rust toolchain. Set the installation prefix and private paths before building; the adapter and its permission helper must agree on the configured helper path. Assembly queries `PERMISSION_TRIAGE_HOOK_BIN` for the general-rubric digest and renders `PERMISSION_TRIAGE_ADAPTER_BIN` into the registration. Both settings are absolute paths.
+Build the reviewed source on the deployment host through the native Meson workspace producer. The compiler is the one the build's Cargo selects: a rustup proxy reads the source root's `rust-toolchain.toml` and selects the floating nightly, while a distribution's packaged Cargo, as in a host build toolbox, ignores that file and builds with its own compiler; the build records below name the compiler either way. Set the installation prefix and private paths before building; the adapter and its permission helper must agree on the configured helper path. Assembly queries `PERMISSION_TRIAGE_HOOK_BIN` for the general-rubric digest and renders `PERMISSION_TRIAGE_ADAPTER_BIN` into the registration. Both settings are absolute paths.
 
 ```sh
 meson setup --reconfigure -Ddomain=server --prefix "$TRIAGE_PREFIX" "$TRIAGE_BUILD" "$TRIAGE_TOOLS"

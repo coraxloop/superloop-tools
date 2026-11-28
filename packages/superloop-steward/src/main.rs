@@ -90,7 +90,7 @@ fn send(args: Send) -> io::Result<u8> {
     let start = Instant::now();
     let (transport, alias) = args.connection.open()?;
     let discovery = std::env::var("STEWARD_SEND_DISCOVERY_TIMEOUT_SECONDS")
-        .map_or_else(|_| Ok(10), |s| s.parse::<u64>().map_err(io::Error::other))?;
+        .map_or(Ok(10), |s| s.parse::<u64>().map_err(io::Error::other))?;
     if discovery == 0 {
         return Err(io::Error::other("discovery timeout must be positive"));
     }
@@ -151,10 +151,8 @@ fn send(args: Send) -> io::Result<u8> {
 }
 
 fn number(variable: &str, default: u64) -> io::Result<u64> {
-    let value = std::env::var(variable).map_or_else(
-        |_| Ok(default),
-        |text| text.parse().map_err(io::Error::other),
-    )?;
+    let value = std::env::var(variable)
+        .map_or(Ok(default), |text| text.parse().map_err(io::Error::other))?;
     if value == 0 {
         return Err(io::Error::other("read size must be positive"));
     }
