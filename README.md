@@ -10,7 +10,7 @@ Slice workers start with the contributing guide (`guide:contributing:superloop-t
 
 ## Build · `sec:publictools:build`
 
-Build the Rust workspace with its pinned toolchain:
+Build the Rust workspace with its selected nightly toolchain:
 
 ```sh
 cargo build

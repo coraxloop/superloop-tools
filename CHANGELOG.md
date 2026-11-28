@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Track the floating nightly channel with rustfmt and clippy (``dec:contributing:toolchain-tracks-nightly``): the toolchain file names no dated toolchain, a check that a channel move turns red is mended in the tree, and the first build after a move is a full rebuild. Compatibility: build with a current nightly that carries the rustfmt and clippy components, where earlier releases named a dated toolchain. A registered compute home must carry that nightly before a round builds this tree: a round does not refuse a toolchain download, so rustup may install the nightly into a home its account can write.
+
 ### Fixed
 
 - Make `install --pilot LOOP --move-proxy` distinguish a loop with no pilot installation from a completed installation whose generation lock file is absent: since 0.14.0, where the loop's configuration directory exists, it answered both with `install-generation-lock: complete generation has no lock file` and named no way on. The first now refuses as `install-generation: no completed pilot installation for LOOP; install it before moving its proxy` before any service, run or target probe; a dry run of the second previews without creating a file, and its digest-bound apply creates and holds the owner-private lock file before changing the proxy path. Compatibility: replace the host lane program before using the move; existing generation records and units need no rewrite.
