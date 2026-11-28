@@ -588,32 +588,31 @@ pub(super) fn checked_presence_with_observer(
                     "helper" => {
                         if unstarted_preparation {
                             true
-                        } else if record["pre_driver_failure"].is_string() {
-                            if record["helper_spawn_state"] == "not-started"
-                                && record["helper_end"]["state"] == "not-started"
-                            {
-                                true
-                            } else if let Some((pid, start)) = helper_parent_identity(record)? {
-                                match presence(pid, start) {
-                                    crate::container_helper::ProcessPresence::Absent => true,
-                                    crate::container_helper::ProcessPresence::Present => {
-                                        return Err(LaneError::input(
-                                            "retire-busy",
-                                            "helper parent is still present",
-                                        ));
-                                    }
-                                    crate::container_helper::ProcessPresence::Unknown => {
-                                        return Err(LaneError::input(
-                                            "retire-uncertain",
-                                            "helper parent presence is unreadable",
-                                        ));
-                                    }
-                                }
-                            } else {
-                                false
-                            }
                         } else {
-                            false
+                            record["pre_driver_failure"].is_string()
+                                && if record["helper_spawn_state"] == "not-started"
+                                    && record["helper_end"]["state"] == "not-started"
+                                {
+                                    true
+                                } else if let Some((pid, start)) = helper_parent_identity(record)? {
+                                    match presence(pid, start) {
+                                        crate::container_helper::ProcessPresence::Absent => true,
+                                        crate::container_helper::ProcessPresence::Present => {
+                                            return Err(LaneError::input(
+                                                "retire-busy",
+                                                "helper parent is still present",
+                                            ));
+                                        }
+                                        crate::container_helper::ProcessPresence::Unknown => {
+                                            return Err(LaneError::input(
+                                                "retire-uncertain",
+                                                "helper parent presence is unreadable",
+                                            ));
+                                        }
+                                    }
+                                } else {
+                                    false
+                                }
                         }
                     }
                     "observer" => absent_unrecorded_observer(

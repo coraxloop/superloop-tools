@@ -179,17 +179,14 @@ fn documents(
 ) -> Result<()> {
     for document in documents {
         let document = document.as_str();
-        let public = if root.join("public-set.toml").exists() {
-            superloop_cli_common::public_set::Manifest::parse(
+        let public = root.join("public-set.toml").exists()
+            && superloop_cli_common::public_set::Manifest::parse(
                 &fs::read_to_string(root.join("public-set.toml"))
                     .map_err(|error| error.to_string())?,
             )?
             .select(&[document.to_owned()])
             .included
-            .contains(&document.to_owned())
-        } else {
-            false
-        };
+            .contains(&document.to_owned());
         if !installed.iter().any(|row| {
             row["route"] == "map"
                 && row["target"]["kind"] == "copy"

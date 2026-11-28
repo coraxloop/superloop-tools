@@ -25,7 +25,7 @@ pub fn execute() -> u8 {
     } else {
         None
     };
-    let hook_input = input_error.map_or_else(|| Ok(input.as_slice()), Err);
+    let hook_input = input_error.map_or(Ok(input.as_slice()), Err);
     let output = if reads_hook_input {
         let nesting_token = env::var_os("PERMISSION_TRIAGE_NESTED");
         let mut journal = crate::journal::RoutedJournal::from_environment();
