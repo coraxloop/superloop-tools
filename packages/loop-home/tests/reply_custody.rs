@@ -6,7 +6,7 @@ use loop_home::anchor::{
     Transport,
 };
 use loop_home::mail::{
-    Address,
+    Address, HostAddressDomain,
     birth::Identity,
     instant::Instant,
     journal,
@@ -832,7 +832,8 @@ fn delivery_for_name(
         )
         .expect("accept");
     publication::publish(&mut journal, &sender, &recipient, &record.delivery).expect("publish");
-    publication::cleanup_source(
+    publication::cleanup_source_in(
+        &HostAddressDomain,
         &sender,
         &recipient,
         &journal.record(&record.delivery).expect("published record"),

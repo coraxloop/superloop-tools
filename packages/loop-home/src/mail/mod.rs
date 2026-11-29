@@ -10,7 +10,9 @@ mod preparation_index;
 pub mod publication;
 mod store;
 
-pub use names::{Address, NameError, Outgoing, valid_identity_name};
+pub use names::{
+    Address, AddressDomain, HostAddressDomain, NameError, Outgoing, Submission, valid_identity_name,
+};
 
 pub mod acl;
 mod activity;

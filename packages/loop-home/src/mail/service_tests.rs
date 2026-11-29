@@ -1,4 +1,5 @@
 use super::*;
+use crate::mail::HostAddressDomain;
 use crate::mail::configuration::Configuration;
 use std::fs::{self, File};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -70,7 +71,7 @@ impl Fixture {
             refusal::Projection {
                 sender: "alpha",
                 name,
-                group: nix::unistd::getegid().as_raw(),
+                custody: &self.actor.endpoint,
                 observation: Some((4, digest(b"body"))),
                 code: "invalid-name",
                 reason: "outgoing name is invalid",
@@ -96,17 +97,17 @@ fn mail_core_orders_a_finite_scan_by_slug_and_sender_rounds() {
         OsString::from("a.02.letter"),
         OsString::from("b.00.letter"),
     ];
-    alpha.sort_by_cached_key(|name| sort_key(name));
+    alpha.sort_by_cached_key(|name| sort_key(&HostAddressDomain, name));
     let queues = BTreeMap::from([
-        (Address::parse("alpha").expect("address"), alpha.into()),
+        ("alpha".to_owned(), alpha.into()),
         (
-            Address::parse("beta").expect("address"),
+            "beta".to_owned(),
             VecDeque::from([OsString::from("a.00.letter")]),
         ),
     ]);
     let actual = schedule(queues)
         .into_iter()
-        .map(|(sender, name)| (sender.to_string(), name.into_string().expect("ASCII")))
+        .map(|(sender, name)| (sender, name.into_string().expect("ASCII")))
         .collect::<Vec<_>>();
     assert_eq!(
         actual,
@@ -189,7 +190,8 @@ fn mail_refusal_restarts_each_publication_boundary_with_source_intact() {
         fixture.project(&journal, name).expect("restart projection");
         assert_eq!(fs::read(fixture.outbox(name)).expect("source"), b"body");
         assert!(
-            refusal::recognized(
+            refusal::recognized_in(
+                &fixture.actor.endpoint,
                 &journal,
                 &fixture.actor.outbox,
                 "alpha",
@@ -220,7 +222,8 @@ fn mail_refusal_never_trusts_suffix_or_overwrites_actor_entries() {
     fs::write(fixture.outbox(name), b"body").expect("source");
     fs::write(fixture.outbox("actor.reason.toml"), b"actor bytes").expect("fake sidecar");
     assert!(
-        !refusal::recognized(
+        !refusal::recognized_in(
+            &fixture.actor.endpoint,
             &journal,
             &fixture.actor.outbox,
             "alpha",
@@ -236,7 +239,8 @@ fn mail_refusal_never_trusts_suffix_or_overwrites_actor_entries() {
     .expect("replace sidecar");
     fs::write(fixture.outbox("invalid.reason.toml"), b"replacement").expect("actor replacement");
     assert!(
-        refusal::clear(
+        refusal::clear_in(
+            &fixture.actor.endpoint,
             &journal,
             &fixture.actor.outbox,
             &fixture.actor.staging,
@@ -267,7 +271,8 @@ fn mail_refusal_fallback_and_withdrawal_preserve_raw_names() {
             .expect("fallback projection");
         let reason = format!("refusal-{}.reason.toml", digest(name.as_bytes()));
         assert!(
-            refusal::recognized(
+            refusal::recognized_in(
+                &fixture.actor.endpoint,
                 &journal,
                 &fixture.actor.outbox,
                 "alpha",
@@ -276,7 +281,8 @@ fn mail_refusal_fallback_and_withdrawal_preserve_raw_names() {
             .expect("fallback provenance")
         );
         fs::remove_file(fixture.outbox(&name)).expect("withdraw");
-        refusal::maintain(
+        refusal::maintain_in(
+            &fixture.actor.endpoint,
             &journal,
             &fixture.actor.outbox,
             &fixture.actor.staging,
@@ -434,8 +440,13 @@ fn unavailable_pin_transition(deregistered: bool) {
     )
     .expect("publish");
     let current = journal.record(&record.delivery).expect("inbox phase");
-    publication::cleanup_source(&fixture.actor.endpoint, &fixture.actor.endpoint, &current)
-        .expect("cleanup");
+    publication::cleanup_source_in(
+        &HostAddressDomain,
+        &fixture.actor.endpoint,
+        &fixture.actor.endpoint,
+        &current,
+    )
+    .expect("cleanup");
     journal
         .advance(&record.delivery, Phase::Complete, &Witness::Absent, instant)
         .expect("complete");
@@ -465,12 +476,13 @@ fn unavailable_pin_transition(deregistered: bool) {
         fs::set_permissions(config.join(name), fs::Permissions::from_mode(0o644))
             .expect("trusted metadata");
     }
-    let mut unavailable = service
+    let unavailable = service
         .directory
         .inventory()
         .expect("fresh registry despite missing endpoint");
     assert!(unavailable.loops.contains("alpha"));
     assert_ne!(unavailable.failures, [] as [String; 0]);
+    let mut unavailable = unavailable.into_keys();
     let pins = Service::pins(
         &unavailable,
         &service.journal.records().expect("compactor records"),
@@ -498,12 +510,11 @@ fn unavailable_pin_transition(deregistered: bool) {
         unavailable = service
             .directory
             .inventory()
-            .expect("fresh deregistered registry");
+            .expect("fresh deregistered registry")
+            .into_keys();
         assert!(unavailable.loops.is_empty());
     } else {
-        unavailable
-            .retired
-            .insert(Address::parse("alpha").expect("trusted retirement projection"));
+        unavailable.retired.insert("alpha".to_owned());
     }
     let pins = Service::pins(
         &unavailable,
@@ -545,7 +556,8 @@ fn mail_service_records_anchor_refusal_code() {
         actors: BTreeMap::from([(address.clone(), copy_actor(&fixture))]),
         failures: Vec::new(),
         retired: BTreeSet::new(),
-    };
+    }
+    .into_keys();
     seed_anchor_decision(&fixture);
     service
         .directory
@@ -559,7 +571,7 @@ fn mail_service_records_anchor_refusal_code() {
     fs::set_permissions(&config, fs::Permissions::from_mode(0o750))
         .expect("change before decision");
     let error = service
-        .deliver(&inventory, &inventory, &address, name)
+        .deliver(&inventory, &inventory, &address.to_string(), name)
         .expect_err("live decision refusal");
     assert!(
         matches!(error, MailError::Entry(ref reason) if reason.starts_with("anchor-mode:")),
@@ -584,7 +596,7 @@ fn mail_service_records_anchor_refusal_code() {
     fs::set_permissions(allocations, fs::Permissions::from_mode(0o600)).expect("ledger mode");
     let observation = observe(&fixture.actor, name).ok();
     let error = service
-        .refuse_candidate(&inventory, &address, name, observation, error)
+        .refuse_candidate(&inventory, &address.to_string(), name, observation, error)
         .expect_err("service projects then preserves the decision refusal");
     let sidecar: toml::Value = toml::from_str(
         &fs::read_to_string(fixture.outbox("alpha+worker.review.letter.reason.toml"))
@@ -594,7 +606,8 @@ fn mail_service_records_anchor_refusal_code() {
     assert_eq!(sidecar["code"].as_str(), Some("anchor-mode"));
     assert_eq!(sidecar["reason"].as_str(), Some(error.to_string().as_str()));
     assert!(
-        refusal::recognized(
+        refusal::recognized_in(
+            &fixture.actor.endpoint,
             &service.journal,
             &fixture.actor.outbox,
             "alpha",
@@ -765,7 +778,8 @@ fn mail_recovery_history_reads_do_not_multiply_by_mailboxes() {
                 .collect(),
             failures: Vec::new(),
             retired: BTreeSet::new(),
-        };
+        }
+        .into_keys();
         super::super::journal::RECORD_SCANS.with(|count| count.set(0));
         assert_eq!(
             service.recover(&inventory).expect("recovery"),
@@ -786,7 +800,8 @@ fn mail_recovery_history_reads_do_not_multiply_by_mailboxes() {
         actors: BTreeMap::new(),
         failures: Vec::new(),
         retired: BTreeSet::new(),
-    };
+    }
+    .into_keys();
     assert!(
         service.recover(&inventory).is_err(),
         "history validation still refuses corruption"
@@ -877,7 +892,8 @@ fn mail_retention_probes_recorded_names_without_listing_inboxes() {
         )]),
         failures: Vec::new(),
         retired: BTreeSet::new(),
-    };
+    }
+    .into_keys();
     io::NAME_SCANS.with(|count| count.set(0));
     assert!(
         Service::pins(&inventory, std::slice::from_ref(&record))
@@ -923,23 +939,21 @@ fn mail_wake_scan_starts_have_a_minimum_gap() {
 /// ´test:unit:mail-retry-batches-keep-sender-and-slug-order´
 #[test]
 fn mail_retry_batches_keep_sender_and_slug_order() {
-    let key = |sender: &str, name: &str| {
-        (
-            Address::parse(sender).expect("sender"),
-            OsString::from(name),
-        )
-    };
+    let key = |sender: &str, name: &str| (sender.to_owned(), OsString::from(name));
     let alpha_first = key("alpha", "zeta.01.letter");
     let alpha_second = key("alpha", "gamma.02.letter");
     let beta_first = key("beta", "alpha.00.letter");
     let beta_second = key("beta", "alpha.03.letter");
     assert_eq!(
-        retry_order([
-            beta_second.clone(),
-            alpha_second.clone(),
-            beta_first.clone(),
-            alpha_first.clone()
-        ]),
+        retry_order(
+            &HostAddressDomain,
+            [
+                beta_second.clone(),
+                alpha_second.clone(),
+                beta_first.clone(),
+                alpha_first.clone()
+            ]
+        ),
         vec![alpha_first, beta_first, alpha_second, beta_second],
         "deadline order must not replace sender rounds or put recipient before slug"
     );

@@ -1,6 +1,6 @@
 //! Kernel change hints; every admission still verifies its own filesystem objects.
+use super::io;
 use super::journal::{MailError, Result};
-use super::{Address, io};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsString};
 use std::fs::File;
@@ -86,12 +86,12 @@ type ConfigurationIdentity = (u64, u64, u64, i64, i64, i64, i64);
 struct Watch {
     path: PathBuf,
     identity: (u64, u64),
-    sender: Option<Address>,
+    sender: Option<String>,
     configuration: bool,
 }
 
 pub(super) enum Change {
-    Outbox(PathBuf, Address, OsString),
+    Outbox(PathBuf, String, OsString),
     Reconcile,
     Timer,
 }
@@ -232,7 +232,7 @@ impl Notifications {
     }
     /// Register a held inode, never retain its descriptor merely to keep a watch alive.
     #[allow(unsafe_code)]
-    pub fn add(&mut self, path: &Path, file: &File, sender: Option<Address>) -> Result<()> {
+    pub fn add(&mut self, path: &Path, file: &File, sender: Option<String>) -> Result<()> {
         self.requested.insert(path.to_owned());
         let Some(descriptor) = &self.descriptor else {
             return Ok(());
@@ -486,18 +486,14 @@ mod tests {
         let mut notifications = Notifications::new();
         let file = File::open(&outbox).expect("held directory");
         notifications
-            .add(
-                &outbox,
-                &file,
-                Some(Address::parse("alpha").expect("address")),
-            )
+            .add(&outbox, &file, Some("alpha".to_owned()))
             .expect("watch");
         drop(file);
         let draft = root.join("draft");
         std::fs::write(&draft, b"opaque").expect("draft");
         std::fs::rename(draft, outbox.join("beta.01.letter")).expect("submit");
         let changes = notifications.wait(Duration::ZERO).expect("queued event");
-        assert!(changes.iter().any(|change| matches!(change, Change::Outbox(_, sender, name) if sender.to_string() == "alpha" && name == "beta.01.letter")));
+        assert!(changes.iter().any(|change| matches!(change, Change::Outbox(_, sender, name) if sender == "alpha" && name == "beta.01.letter")));
         assert_eq!(notifications.watches.len(), 1);
         std::fs::remove_dir_all(root).expect("cleanup");
     }
@@ -594,11 +590,17 @@ mod tests {
             .add(
                 &outbox,
                 &File::open(&outbox).expect("outbox"),
-                Some(Address::parse("beta").expect("address")),
+                Some("beta".to_owned()),
             )
             .expect("unrelated watch");
         std::fs::write(outbox.join("alpha.01.letter"), b"opaque").expect("unrelated arrival");
-        assert!(notifications.wait(Duration::ZERO).expect("arrival").iter().any(|change| matches!(change, Change::Outbox(_, sender, _) if sender.to_string() == "beta")));
+        assert!(
+            notifications
+                .wait(Duration::ZERO)
+                .expect("arrival")
+                .iter()
+                .any(|change| matches!(change, Change::Outbox(_, sender, _) if sender == "beta"))
+        );
         std::fs::remove_dir_all(root).expect("cleanup");
     }
     /// ´claim:loophome:mail-hint-registration-errors-do-not-stop-other-watches´
@@ -619,7 +621,7 @@ mod tests {
             .add(
                 &root,
                 &File::open(&root).expect("directory"),
-                Some(Address::parse("beta").expect("address")),
+                Some("beta".to_owned()),
             )
             .expect("unrelated watch");
         std::fs::write(root.join("alpha.01.letter"), b"opaque").expect("arrival");
@@ -769,7 +771,7 @@ mod tests {
             .add(
                 &root,
                 &File::open(&root).expect("outbox"),
-                Some(Address::parse("alpha").expect("sender")),
+                Some("alpha".to_owned()),
             )
             .expect("outbox watch");
         assert!(

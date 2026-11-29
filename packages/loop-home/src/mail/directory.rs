@@ -1,6 +1,7 @@
 //! The host registry supplies loops; only the loop-owned mail file supplies workers.
 use super::journal::{MailError, Result, digest};
 use super::publication::{Durability, Endpoint};
+use super::refusal::{HostRefusalReadCustody, RefusalReadCustody};
 use super::{
     Address, acl,
     configuration::{Configuration, WorkerState},
@@ -219,6 +220,44 @@ pub(super) struct Inventory {
     /// A fresh trusted directory, independently of endpoint availability.
     pub retired: BTreeSet<Address>,
 }
+/// Exact address keys presented to the shared delivery loop by the host resolver.
+pub(super) struct KeyedInventory {
+    pub loops: BTreeSet<String>,
+    pub actors: BTreeMap<String, Actor>,
+    pub failures: Vec<String>,
+    pub retired: BTreeSet<String>,
+}
+impl Inventory {
+    pub(super) fn into_keys(self) -> KeyedInventory {
+        KeyedInventory {
+            loops: self.loops,
+            actors: self
+                .actors
+                .into_iter()
+                .map(|(key, actor)| (key.to_string(), actor))
+                .collect(),
+            failures: self.failures,
+            retired: self
+                .retired
+                .into_iter()
+                .map(|key| key.to_string())
+                .collect(),
+        }
+    }
+}
+impl KeyedInventory {
+    pub fn could_have_active_inbox(&self, key: &str) -> bool {
+        Address::parse(key).is_ok_and(|address| {
+            self.loops.contains(address.loop_name()) && !self.retired.contains(key)
+        })
+    }
+}
+/// Read custody for recognizing a sender's own refusal sidecars when its outbox changes.
+/// The host check needs neither the registry nor an opened endpoint, so a change
+/// notification costs no resolution.
+pub(super) fn refusal_read_custody(_sender: &str) -> &'static dyn RefusalReadCustody {
+    &HostRefusalReadCustody
+}
 pub(super) struct Decision {
     configuration: Option<Arc<crate::anchor::Anchor>>,
     pub registry_digest: String,
@@ -264,6 +303,48 @@ fn configuration_file(path: &Path, anchor: Option<&crate::anchor::Anchor>) -> Re
 }
 
 impl Directory {
+    pub fn mailbox_for_key(&self, key: &str) -> Result<PathBuf> {
+        let address = Address::parse(key)
+            .map_err(|_| MailError::Invalid("invalid-directory: mailbox address"))?;
+        Ok(self
+            .home
+            .join(".var/loops")
+            .join(address.relative_mailbox()))
+    }
+    pub fn inventory_keys(&self) -> Result<KeyedInventory> {
+        self.inventory().map(Inventory::into_keys)
+    }
+    pub fn resolve_keys(&self, selected: &BTreeSet<String>) -> Result<KeyedInventory> {
+        let selected = selected
+            .iter()
+            .map(|key| {
+                Address::parse(key)
+                    .map_err(|_| MailError::Invalid("invalid-directory: selected address"))
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
+        self.resolve(&selected).map(Inventory::into_keys)
+    }
+    pub fn resolve_for_admission_keys(
+        &self,
+        selected: &BTreeSet<String>,
+    ) -> Result<(KeyedInventory, KeyedInventory)> {
+        let selected = selected
+            .iter()
+            .map(|key| {
+                Address::parse(key)
+                    .map_err(|_| MailError::Invalid("invalid-directory: selected address"))
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
+        self.resolve_for_admission(&selected)
+            .map(|(targets, accounting)| (targets.into_keys(), accounting.into_keys()))
+    }
+    pub fn decision_key(&self, sender: &str, recipient: &str) -> Result<Decision> {
+        let sender = Address::parse(sender)
+            .map_err(|_| MailError::Invalid("invalid-directory: sender address"))?;
+        let recipient = Address::parse(recipient)
+            .map_err(|_| MailError::Invalid("invalid-directory: recipient address"))?;
+        self.decision(&sender, &recipient)
+    }
     pub(super) fn watch_configuration(
         &self,
         notifications: &mut super::notify::Notifications,

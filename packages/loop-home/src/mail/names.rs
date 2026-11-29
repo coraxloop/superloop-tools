@@ -23,6 +23,13 @@ pub fn valid_identity_name(name: &str) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NameError;
 
+/// Exact submission fields retained by the shared delivery machinery.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Submission {
+    pub recipient: String,
+    pub slug: String,
+}
+
 impl fmt::Display for NameError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("invalid-name: expected the mail identity production")
@@ -30,6 +37,57 @@ impl fmt::Display for NameError {
 }
 
 impl std::error::Error for NameError {}
+
+/// The lexical address and submission language used by one mail journal.
+/// Resolution and authority are established by the caller, not by this language.
+pub trait AddressDomain: fmt::Debug + Send + Sync {
+    /// Check one exact address without resolving it.
+    ///
+    /// # Errors
+    /// Refuses an address outside this domain's language.
+    fn address(&self, value: &str) -> Result<(), NameError>;
+
+    /// Return the exact recipient and ordering slug encoded by a submission basename.
+    ///
+    /// # Errors
+    /// Refuses a basename outside this domain's language.
+    fn submission(&self, filename: &str) -> Result<Submission, NameError>;
+
+    /// Form one delivery basename from an admitted address and instant.
+    ///
+    /// # Errors
+    /// A domain may refuse a name it cannot represent as one delivery component.
+    fn delivery_name(
+        &self,
+        address: &str,
+        instant: &super::instant::Instant,
+    ) -> Result<String, NameError>;
+}
+
+/// The existing loop and worker address language used by host mail.
+#[derive(Debug)]
+pub struct HostAddressDomain;
+
+impl AddressDomain for HostAddressDomain {
+    fn address(&self, value: &str) -> Result<(), NameError> {
+        Address::parse(value).map(|_| ())
+    }
+
+    fn submission(&self, filename: &str) -> Result<Submission, NameError> {
+        Outgoing::parse(filename).map(|outgoing| Submission {
+            recipient: outgoing.recipient.to_string(),
+            slug: outgoing.slug,
+        })
+    }
+
+    fn delivery_name(
+        &self,
+        address: &str,
+        instant: &super::instant::Instant,
+    ) -> Result<String, NameError> {
+        Ok(format!("{address}.{instant}.letter"))
+    }
+}
 
 /// A qualified address; sender authority is never inferred from this syntax.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]

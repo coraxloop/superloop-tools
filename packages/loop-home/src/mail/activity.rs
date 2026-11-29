@@ -58,7 +58,7 @@ impl Activity {
     pub fn unwritten(
         &mut self,
         now: Instant,
-        sender: &super::Address,
+        sender: &str,
         name: &std::ffi::OsStr,
         error: &super::journal::MailError,
     ) {

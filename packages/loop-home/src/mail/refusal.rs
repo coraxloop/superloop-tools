@@ -3,8 +3,8 @@ use super::instant::Instant;
 use super::journal::{Identity, Journal, MailError, RECORD_MAX_BYTES, Result, digest};
 use super::{io, store};
 use nix::fcntl::{OFlag, OpenHow, RenameFlags, ResolveFlag, openat2, renameat2};
-use nix::sys::stat::{Mode, fchmod};
-use nix::unistd::{Gid, UnlinkatFlags, fchown, unlinkat};
+use nix::sys::stat::Mode;
+use nix::unistd::{UnlinkatFlags, unlinkat};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs::File;
@@ -93,7 +93,34 @@ fn entry_code(reason: &str) -> &'static str {
         _ => "entry-refusal",
     }
 }
-fn matches_name(parent: &File, name: &str, binding: &Binding) -> Result<bool> {
+/// Permission checks supplied by the endpoint's custody regime.
+pub trait RefusalReadCustody {
+    fn protected(&self, file: &File) -> Result<bool>;
+    fn staging_owned(&self, file: &File) -> Result<bool>;
+}
+
+pub trait RefusalCustody: RefusalReadCustody {
+    fn grant(&self, file: &File) -> Result<()>;
+}
+
+pub struct HostRefusalReadCustody;
+
+impl RefusalReadCustody for HostRefusalReadCustody {
+    fn protected(&self, file: &File) -> Result<bool> {
+        let info = file.metadata()?;
+        Ok(info.uid() == nix::unistd::geteuid().as_raw() && info.mode() & 0o222 == 0o200)
+    }
+    fn staging_owned(&self, file: &File) -> Result<bool> {
+        Ok(file.metadata()?.uid() == nix::unistd::geteuid().as_raw())
+    }
+}
+
+fn matches_name(
+    custody: &dyn RefusalReadCustody,
+    parent: &File,
+    name: &str,
+    binding: &Binding,
+) -> Result<bool> {
     let file = match io::child(parent, Path::new(name), false) {
         Ok(file) => file,
         Err(MailError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -102,14 +129,14 @@ fn matches_name(parent: &File, name: &str, binding: &Binding) -> Result<bool> {
         Err(error) => return Err(error),
     };
     let info = file.metadata()?;
-    Ok(info.uid() == nix::unistd::geteuid().as_raw()
-        && info.mode() & 0o222 == 0o200
+    Ok(custody.protected(&file)?
         && info.dev() == binding.identity.device
         && info.ino() == binding.identity.inode
         && digest(&io::bounded(&file, RECORD_MAX_BYTES)?) == binding.digest)
 }
 /// Only a service-owned inode with a protected exact binding is a sidecar.
-pub(super) fn recognized(
+pub(super) fn recognized_in(
+    custody: &dyn RefusalReadCustody,
     journal: &Journal,
     outbox: &File,
     sender: &str,
@@ -122,7 +149,7 @@ pub(super) fn recognized(
         let binding: Binding = store::read(journal.publication_root(), &entry, RECORD_MAX_BYTES)?;
         if binding.sender == sender
             && name == OsStr::new(&binding.sidecar)
-            && matches_name(outbox, &binding.sidecar, &binding)?
+            && matches_name(custody, outbox, &binding.sidecar, &binding)?
         {
             return Ok(true);
         }
@@ -142,7 +169,8 @@ fn temporary(key: &str) -> String {
 
 /// Claim before deleting: an actor swap is restored without overwriting its entry.
 /// The protected binding also makes interrupted cleanup restartable.
-pub(super) fn clear(
+pub(super) fn clear_in(
+    custody: &dyn RefusalReadCustody,
     journal: &Journal,
     outbox: &File,
     staging: &File,
@@ -157,7 +185,7 @@ pub(super) fn clear(
     };
     let claimed = format!("reap-{}", digest(key.as_bytes()));
     if !exists(staging, &claimed)? && exists(outbox, &binding.sidecar)? {
-        if !matches_name(outbox, &binding.sidecar, &binding)? {
+        if !matches_name(custody, outbox, &binding.sidecar, &binding)? {
             return Err(MailError::Invalid(
                 "unsafe-storage: refusal sidecar replaced by actor",
             ));
@@ -173,7 +201,7 @@ pub(super) fn clear(
         staging.sync_all()?;
     }
     if exists(staging, &claimed)? {
-        if !matches_name(staging, &claimed, &binding)? {
+        if !matches_name(custody, staging, &claimed, &binding)? {
             renameat2(
                 staging,
                 claimed.as_str(),
@@ -192,7 +220,7 @@ pub(super) fn clear(
     }
     let temporary = temporary(&key);
     if exists(staging, &temporary)? {
-        if !matches_name(staging, &temporary, &binding)? {
+        if !matches_name(custody, staging, &temporary, &binding)? {
             return Err(MailError::Invalid(
                 "unsafe-storage: refusal staging mismatch",
             ));
@@ -221,7 +249,8 @@ fn raw_name(value: &str) -> Result<std::ffi::OsString> {
 }
 
 /// Reconcile withdrawn/changed sources and service-only unpublished projections.
-pub(super) fn maintain(
+pub(super) fn maintain_in(
+    custody: &dyn RefusalReadCustody,
     journal: &Journal,
     outbox: &File,
     staging: &File,
@@ -233,11 +262,12 @@ pub(super) fn maintain(
         .filter(|record| record.completed.is_none())
         .map(|record| (record.sender, record.outgoing))
         .collect();
-    maintain_pending(journal, outbox, staging, sender, &pending)
+    maintain_pending_in(custody, journal, outbox, staging, sender, &pending)
 }
 
 /// Reuse recovery's validated pending set; journal history is independent of the outbox.
-pub(super) fn maintain_pending(
+pub(super) fn maintain_pending_in(
+    custody: &dyn RefusalReadCustody,
     journal: &Journal,
     outbox: &File,
     staging: &File,
@@ -277,7 +307,7 @@ pub(super) fn maintain_pending(
             .is_some_and(|name| pending.contains(&(sender.to_owned(), name.to_owned())))
             && (absent || changed)
         {
-            clear(journal, outbox, staging, sender, &name)?;
+            clear_in(custody, journal, outbox, staging, sender, &name)?;
         } else {
             temporaries.insert(temporary(&key));
         }
@@ -289,8 +319,7 @@ pub(super) fn maintain_pending(
         if name.starts_with("reason-") && !temporaries.contains(name) {
             let file = io::child(staging, Path::new(name), false)?;
             let info = file.metadata()?;
-            if info.uid() != nix::unistd::geteuid().as_raw() || !info.is_file() || info.nlink() != 1
-            {
+            if !custody.staging_owned(&file)? || !info.is_file() || info.nlink() != 1 {
                 return Err(MailError::Invalid(
                     "unsafe-storage: unbound refusal staging",
                 ));
@@ -305,7 +334,7 @@ pub(super) fn maintain_pending(
 pub(super) struct Projection<'a> {
     pub sender: &'a str,
     pub name: &'a OsStr,
-    pub group: u32,
+    pub custody: &'a dyn RefusalCustody,
     pub observation: Option<(u64, String)>,
     pub code: &'a str,
     pub reason: &'a str,
@@ -321,8 +350,21 @@ pub(super) fn project(
     staging: &File,
     projection: Projection<'_>,
 ) -> Result<()> {
-    clear(journal, outbox, staging, projection.sender, projection.name)?;
-    maintain(journal, outbox, staging, projection.sender)?;
+    clear_in(
+        projection.custody,
+        journal,
+        outbox,
+        staging,
+        projection.sender,
+        projection.name,
+    )?;
+    maintain_in(
+        projection.custody,
+        journal,
+        outbox,
+        staging,
+        projection.sender,
+    )?;
     let name = sidecar(projection.name);
     if io::child(outbox, Path::new(&name), false).is_ok() {
         return Err(MailError::Invalid(
@@ -363,8 +405,7 @@ pub(super) fn project(
     )?);
     #[cfg(test)]
     boundary(1)?;
-    fchown(&file, None, Some(Gid::from_raw(projection.group)))?;
-    fchmod(&file, Mode::from_bits_truncate(0o640))?;
+    projection.custody.grant(&file)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     staging.sync_all()?;
