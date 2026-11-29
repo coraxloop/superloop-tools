@@ -419,6 +419,21 @@ pattern = "packages/lane-lifecycle/src/monitor_lock.rs"
 pattern = "packages/loop-home/Cargo.toml"
 
 [[include.rows]]
+pattern = "packages/superloop-test-support/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-test-support/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-test-support/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-test-support/src/lib.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-test-support/src/tests.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/README.md"
 
 [[include.rows]]
