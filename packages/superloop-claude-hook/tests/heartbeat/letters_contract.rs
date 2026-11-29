@@ -89,10 +89,35 @@ fn notice(output: &Output, event: &str) -> String {
     }
 }
 
+fn entry_test_child(name: &str) -> bool {
+    const CHILD: &str = "HOOK_MAIL_ENTRY_CHILD";
+    if std::env::var(CHILD).ok().as_deref() == Some(name) {
+        return true;
+    }
+    // The child alone writes and starts its entry, so a sibling test cannot
+    // fork while that writer is open and retain its descriptor.
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads=1"])
+        .env(CHILD, name)
+        .output()
+        .expect("isolated test start");
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed;"));
+    false
+}
+
 /// ´claim:superloopclaudehook:mail-context-is-presence-only-at-all-three-events´
 /// ´test:integration:mail-context-is-presence-only-at-all-three-events´
 #[test]
 fn mail_context_is_presence_only_at_all_three_events() {
+    if !entry_test_child("mail_context_is_presence_only_at_all_three_events") {
+        return;
+    }
     let fixture = Fixture::new();
     fs::write(
         fixture.inbox.with_file_name("read").join("history"),
@@ -130,6 +155,9 @@ fn mail_context_is_presence_only_at_all_three_events() {
 /// ´test:integration:mail-notice-retains-five-second-fail-open-entry-bound´
 #[test]
 fn mail_notice_retains_five_second_fail_open_entry_bound() {
+    if !entry_test_child("mail_notice_retains_five_second_fail_open_entry_bound") {
+        return;
+    }
     let fixture = Fixture::new();
     fs::write(&fixture.entry, "#!/bin/sh\nexec /bin/sleep 20\n").expect("hung entry");
     let started = Instant::now();
@@ -181,6 +209,11 @@ fn non_loop_stops_keep_the_heartbeat_contract_without_listing() {
 /// ´test:integration:mail-presence-deadline-kills-the-entry-group-and-keeps-the-heartbeat-prompt´
 #[test]
 fn mail_presence_deadline_kills_the_entry_group_and_keeps_the_heartbeat_prompt() {
+    if !entry_test_child(
+        "mail_presence_deadline_kills_the_entry_group_and_keeps_the_heartbeat_prompt",
+    ) {
+        return;
+    }
     let f = Fixture::new();
     f.dir.enable(&f.root.to_string_lossy());
     fs::write(
@@ -240,6 +273,9 @@ fn mail_presence_deadline_kills_the_entry_group_and_keeps_the_heartbeat_prompt()
 /// ´test:integration:mail-notice-composes-with-heartbeat-prompts-counters-and-lapse´
 #[test]
 fn mail_notice_composes_with_heartbeat_prompts_counters_and_lapse() {
+    if !entry_test_child("mail_notice_composes_with_heartbeat_prompts_counters_and_lapse") {
+        return;
+    }
     let f = Fixture::new();
     fs::write(f.inbox.join("arrival"), b"opaque").expect("arrival");
     f.dir.enable(&f.root.to_string_lossy());
@@ -370,6 +406,9 @@ fn message(output: &Output) -> String {
 /// ´test:integration:mail-presence-deployed-entry-precedes-path-and-path-remains-a-fallback´
 #[test]
 fn mail_presence_deployed_entry_precedes_path_and_path_remains_a_fallback() {
+    if !entry_test_child("mail_presence_deployed_entry_precedes_path_and_path_remains_a_fallback") {
+        return;
+    }
     let f = Fixture::new();
     fs::write(f.inbox.join("arrival"), b"opaque").expect("arrival");
     let fallback = f.bin.join("superloop");
@@ -386,6 +425,9 @@ fn mail_presence_deployed_entry_precedes_path_and_path_remains_a_fallback() {
 /// ´test:integration:mail-presence-failures-report-without-blocking´
 #[test]
 fn mail_presence_failures_report_without_blocking() {
+    if !entry_test_child("mail_presence_failures_report_without_blocking") {
+        return;
+    }
     let f = Fixture::new();
     fs::write(
         &f.entry,
@@ -430,6 +472,9 @@ fn mail_presence_failures_report_without_blocking() {
 /// ´test:integration:mail-notice-reports-an-unavailable-inbox-as-a-failure´
 #[test]
 fn mail_notice_reports_an_unavailable_inbox_as_a_failure() {
+    if !entry_test_child("mail_notice_reports_an_unavailable_inbox_as_a_failure") {
+        return;
+    }
     for mode in [None, Some(0o000), Some(0o100), Some(0o400)] {
         // Root bypasses access permissions; the node exercises these as its user.
         if mode.is_some() && nix::unistd::geteuid().is_root() {
