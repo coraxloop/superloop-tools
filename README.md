@@ -24,6 +24,8 @@ External users vendor the sources and merge changes as they prefer, maintaining 
 
 Design records in ``docs/design/`` preserve reasoning and open choices without defining contracts or promising implementation; the scope-floor record explains directory and expansion limits (`rec:scopefloor:directory-and-expansion`).
 
+The node-mail design records local account correspondence, shared delivery machinery, ACL custody and the service-access measurements needed before implementation (`rec:publictools:node-mail-design`).
+
 The contracts live in ``docs/spec/``; the contributing guide describes the build and verification workflow (`sec:contributing:verification`).
 
 The concurrent request-store concept (`proposal:requeststore:concurrent-custody`) derives proposed custody properties and separates per-request publication from the cross-request decisions needed to replace collection-wide locking.
