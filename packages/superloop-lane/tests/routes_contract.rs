@@ -1124,6 +1124,8 @@ fn claude_home_preparation_retains_owner_settings_and_credential() {
         fs::metadata(&credential).expect("metadata").ino(),
         original.ino()
     );
+    let expected_allow = settings["permissions"]["allow"][0].clone();
+    let expected_exclusion = settings["sandbox"]["excludedCommands"][0].clone();
     settings["permissions"]["allow"]
         .as_array_mut()
         .expect("rules")
@@ -1131,7 +1133,24 @@ fn claude_home_preparation_retains_owner_settings_and_credential() {
     fs::write(&settings_path, serde_json::to_vec(&settings).expect("json")).expect("settings");
     let retained = fs::read(&settings_path).expect("settings");
     let plan = claude_apply(root.path(), &["--reconcile"]);
-    assert!(plan["report"]["findings"].as_array().expect("findings").contains(&serde_json::json!({"name":"owner-settings-drift","node":"jay","field":"/permissions/allow"})));
+    assert!(plan["report"]["findings"].as_array().expect("findings").contains(&serde_json::json!({"name":"owner-settings-drift","node":"jay","field":"/permissions/allow","expected":expected_allow})));
+    assert_eq!(fs::read(&settings_path).expect("settings"), retained);
+    settings["permissions"]["allow"]
+        .as_array_mut()
+        .expect("rules")
+        .insert(0, expected_allow);
+    settings["sandbox"]["excludedCommands"][0] = serde_json::json!(
+        expected_exclusion
+            .as_str()
+            .expect("rendered exclusion")
+            .strip_suffix(" *")
+            .expect("arguments wildcard")
+    );
+    fs::write(&settings_path, serde_json::to_vec(&settings).expect("json")).expect("settings");
+    let retained = fs::read(&settings_path).expect("settings");
+    let plan = claude_apply(root.path(), &["--reconcile"]);
+    assert_eq!(plan["changed"], 0);
+    assert!(plan["report"]["findings"].as_array().expect("findings").contains(&serde_json::json!({"name":"owner-settings-drift","node":"jay","field":"/sandbox/excludedCommands","expected":expected_exclusion})));
     assert_eq!(fs::read(&settings_path).expect("settings"), retained);
     fs::remove_file(&settings_path).expect("owner removes settings");
     let plan = claude_apply(root.path(), &["--reconcile"]);
@@ -1299,7 +1318,7 @@ fn registry_routes_render_two_nodes_idempotently() {
     .expect("json");
     assert_eq!(
         settings,
-        serde_json::json!({"permissions":{"allow":["Bash(ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker *)"]},"sandbox":{"excludedCommands":["ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker"]}})
+        serde_json::json!({"permissions":{"allow":["Bash(ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker *)"]},"sandbox":{"excludedCommands":["ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker *"]}})
     );
     for kind in ["codex", "claude", "session"] {
         assert_eq!(
@@ -1563,7 +1582,7 @@ fn assert_rendered_files(root: &std::path::Path) {
     .expect("json");
     assert_eq!(
         settings,
-        serde_json::json!({"permissions":{"allow":["Bash(ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker *)", "Bash(ssh -F /fixture/.config/loops/alpha/claude/ssh_config owl-worker *)"]},"sandbox":{"excludedCommands":["ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker","ssh -F /fixture/.config/loops/alpha/claude/ssh_config owl-worker"]}})
+        serde_json::json!({"permissions":{"allow":["Bash(ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker *)", "Bash(ssh -F /fixture/.config/loops/alpha/claude/ssh_config owl-worker *)"]},"sandbox":{"excludedCommands":["ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker *","ssh -F /fixture/.config/loops/alpha/claude/ssh_config owl-worker *"]}})
     );
 }
 

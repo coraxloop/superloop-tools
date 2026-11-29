@@ -388,11 +388,11 @@ pub(super) fn render(rows: &[Row], owner: &Path, name: &str) -> BTreeMap<String,
     let config = crate::signin_home::claude_home(owner, name).join("ssh_config");
     let commands: Vec<String> = rows
         .iter()
-        .map(|row| format!("ssh -F {} {}", config.display(), row["worker_alias"]))
+        .map(|row| format!("ssh -F {} {} *", config.display(), row["worker_alias"]))
         .collect();
     let allows: Vec<String> = commands
         .iter()
-        .map(|command| format!("Bash({command} *)"))
+        .map(|command| format!("Bash({command})"))
         .collect();
     files.insert(String::from("claude.owner-settings.json"), format!("{}\n", serde_json::json!({"permissions":{"allow":allows},"sandbox":{"excludedCommands":commands}})));
     files

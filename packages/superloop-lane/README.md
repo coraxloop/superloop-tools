@@ -660,6 +660,8 @@ A valid registry with no active routes for the loop produces an empty worker-nod
 
 Standalone `render-routes` publishes configurations without host stanzas, empty host-key files, an empty `excludedCommands` selection and an empty allow list for a selected loop whose route rows are all retired. A loop with no rows refuses as `registry-loop: no routes for selected loop` before publishing, since this command has no separate loop-registration check.
 
+For an active Claude route, the rendered allow rule is `Bash(ssh -F CONFIG ALIAS *)` and its sandbox exclusion uses the same inner `ssh -F CONFIG ALIAS *` pattern, so a route command with arguments is both allowed and released from the sandbox. An existing home with only the earlier bare exclusion reports `owner-settings-drift` at `/sandbox/excludedCommands` with the `expected` entry to merge; preparation preserves the owner's settings rather than changing that array.
+
 **Requirement (Rendered Codex route destination)** · `req:superlooplane:rendered-codex-route-destination`
 
 For `render-routes --owner-home OWNER --loop LOOP`, the Codex artifacts target the owner-side home at `OWNER/.config/loops/LOOP/codex/`, including for a loop used only through the door. The staged `codex.ssh_config` names worker keys beneath that home's `keys/` directory, using the basename of each registered worker identity, and its `known_hosts.routes`; the staged `codex.known_hosts` supplies that host-key file. The renderer writes only to the explicit output staging directory. It neither discovers a different home from existing directories nor provisions the destination or its key links.
