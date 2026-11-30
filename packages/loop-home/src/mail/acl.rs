@@ -59,6 +59,133 @@ fn entries(owner: u16, service: u32, access: u16) -> Vec<u8> {
     bytes
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum NodeRootAcl {
+    Active,
+    Sealed,
+    DifferentAccount(u32),
+}
+
+fn node_root_entries(service: u32, account: u32) -> Vec<u8> {
+    let mut bytes = 2_u32.to_le_bytes().to_vec();
+    let (first, second) = if service < account {
+        (service, account)
+    } else {
+        (account, service)
+    };
+    for (tag, permissions, id) in [
+        (1_u16, 7_u16, UNDEFINED),
+        (2, 1, first),
+        (2, 1, second),
+        (4, 0, UNDEFINED),
+        (16, 1, UNDEFINED),
+        (32, 0, UNDEFINED),
+    ] {
+        bytes.extend(tag.to_le_bytes());
+        bytes.extend(permissions.to_le_bytes());
+        bytes.extend(id.to_le_bytes());
+    }
+    bytes
+}
+
+pub(super) fn node_root_state(file: &File, service: u32, account: u32) -> Result<NodeRootAcl> {
+    let bytes = read(file)?;
+    if bytes == node_root_entries(service, account) {
+        return Ok(NodeRootAcl::Active);
+    }
+    if bytes == entries(7, service, 1) {
+        return Ok(NodeRootAcl::Sealed);
+    }
+    if bytes.len() == 52 {
+        let first = u32::from_le_bytes(bytes[16..20].try_into().unwrap_or_default());
+        let second = u32::from_le_bytes(bytes[24..28].try_into().unwrap_or_default());
+        if first == service && bytes == node_root_entries(service, second) {
+            return Ok(NodeRootAcl::DifferentAccount(second));
+        }
+        if second == service && bytes == node_root_entries(service, first) {
+            return Ok(NodeRootAcl::DifferentAccount(first));
+        }
+    }
+    Err(MailError::Invalid(
+        "unsafe-storage: node mailbox root ACL differs",
+    ))
+}
+
+pub(super) fn node_root_grant(file: &File, service: u32, account: u32) -> Result<()> {
+    write_acl(file, XATTR, &node_root_entries(service, account))?;
+    if node_root_state(file, service, account)? != NodeRootAcl::Active {
+        return Err(MailError::Invalid(
+            "unsafe-storage: node root grant readback",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn node_root_seal(file: &File, service: u32, account: u32) -> Result<()> {
+    if node_root_state(file, service, account)? != NodeRootAcl::Active {
+        return Err(MailError::Invalid(
+            "unsafe-storage: active node root required to seal",
+        ));
+    }
+    write_acl(file, XATTR, &entries(7, service, 1))?;
+    if node_root_state(file, service, account)? != NodeRootAcl::Sealed {
+        return Err(MailError::Invalid(
+            "unsafe-storage: node root seal readback",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn node_exchange_grant(file: &File, account: u32) -> Result<()> {
+    write_acl(file, XATTR, &entries(7, account, 7))?;
+    node_exchange_verify(file, account)
+}
+
+pub(super) fn node_exchange_verify(file: &File, account: u32) -> Result<()> {
+    if read(file)? != entries(7, account, 7) {
+        return Err(MailError::Invalid(
+            "unsafe-storage: node exchange ACL differs",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn node_outbox_default_grant(file: &File, service: u32) -> Result<()> {
+    let attribute = b"system.posix_acl_default\0";
+    write_acl(file, attribute, &entries(7, service, 4))?;
+    node_outbox_default_verify(file, service)
+}
+
+pub(super) fn node_outbox_default_verify(file: &File, service: u32) -> Result<()> {
+    if read_attribute(file, b"system.posix_acl_default\0")? != entries(7, service, 4) {
+        return Err(MailError::Invalid(
+            "unsafe-storage: node outbox default ACL differs",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn node_no_acl(file: &File) -> Result<()> {
+    for attribute in [XATTR, b"system.posix_acl_default\0".as_slice()] {
+        match read_attribute(file, attribute) {
+            Err(MailError::Io(error)) if error.raw_os_error() == Some(libc::ENODATA) => {}
+            Ok(_) => return Err(MailError::Invalid("unsafe-storage: unexpected node ACL")),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn node_no_default(file: &File) -> Result<()> {
+    match read_attribute(file, b"system.posix_acl_default\0") {
+        Err(MailError::Io(error)) if error.raw_os_error() == Some(libc::ENODATA) => Ok(()),
+        Ok(_) => Err(MailError::Invalid(
+            "unsafe-storage: unexpected node default ACL",
+        )),
+        Err(error) => Err(error),
+    }
+}
+
 /// Verify the exact file-only read or directory-only search grant, including mask.
 ///
 /// # Errors

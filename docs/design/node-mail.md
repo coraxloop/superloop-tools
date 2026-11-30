@@ -54,6 +54,8 @@ The existing ``AddressDomain`` boundary supplies spelling, submission parsing an
 
 The mailbox root belongs to the administrator. The service owns ``outbox``, ``inbox`` and ``sent``. The account owns ``draft`` and ``read``. No group is shared between accounts.
 
+**Choice:** the administrator owns the spool and ``accounts`` directories at mode ``0711``. Someone who knows an account name can read the account's uid and whether its root is sealed from that root's access list; the account database and a refusal also expose those facts. Per-account traversal entries on both ancestors would conceal guesses but add grants to keep synchronized with registration.
+
 The table gives the intended discretionary permissions. The mandatory policy and unit restrictions must also permit the service’s operations.
 
 |Object|Owner and permissions|

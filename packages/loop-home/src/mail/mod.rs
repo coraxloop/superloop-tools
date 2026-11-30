@@ -6,6 +6,10 @@
 pub mod instant;
 pub mod journal;
 mod names;
+pub mod node_names;
+pub mod node_provision;
+pub mod node_registration;
+pub mod node_resolver;
 mod preparation_index;
 pub mod publication;
 mod store;

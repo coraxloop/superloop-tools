@@ -124,7 +124,7 @@ impl AddressDomain for RefusingSubmission {
         &self,
         _: &str,
     ) -> std::result::Result<super::super::names::Submission, super::super::NameError> {
-        Err(super::super::NameError)
+        Err(super::super::NameError::Host)
     }
 
     fn delivery_name(

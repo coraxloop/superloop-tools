@@ -95,7 +95,7 @@ impl crate::mail::AddressDomain for FixtureDomain {
         if matches!(value, "node_user" | "peer.one") {
             Ok(())
         } else {
-            Err(crate::mail::NameError)
+            Err(crate::mail::NameError::Host)
         }
     }
 
@@ -109,7 +109,7 @@ impl crate::mail::AddressDomain for FixtureDomain {
                 slug: "01".to_owned(),
             })
         } else {
-            Err(crate::mail::NameError)
+            Err(crate::mail::NameError::Host)
         }
     }
 
