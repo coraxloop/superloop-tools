@@ -24,7 +24,7 @@ External users vendor the sources and merge changes as they prefer, maintaining 
 
 Design records in ``docs/design/`` preserve reasoning and open choices without defining contracts or promising implementation; the scope-floor record explains directory and expansion limits (`rec:scopefloor:directory-and-expansion`).
 
-The node-mail design records local account correspondence, shared delivery machinery, ACL custody and the service-access measurements needed before implementation (`rec:publictools:node-mail-design`).
+The node-mail design records best-effort local delivery, registration and sealed mailbox roots, the shared sending sequence with its persistence order and its access evidence (`rec:publictools:node-mail-design`).
 
 The contracts live in ``docs/spec/``; the contributing guide describes the build and verification workflow (`sec:contributing:verification`).
 

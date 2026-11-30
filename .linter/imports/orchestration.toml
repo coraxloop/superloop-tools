@@ -209,7 +209,7 @@ labels = [
   { label = "inv:nodemail:node-local", head = "Invariant (Node-local correspondence)", kind = "inv", file = "docs/spec/node-mail.md" },
   { label = "inv:nodemail:opaque-delivery", head = "Invariant (Opaque bounded letters and visible refusal)", kind = "inv", file = "docs/spec/node-mail.md" },
   { label = "inv:nodemail:private-correspondence", head = "Invariant (Private correspondence between accounts)", kind = "inv", file = "docs/spec/node-mail.md" },
-  { label = "inv:nodemail:resource-fairness", head = "Invariant (Bounded account consumption and fair admission)", kind = "inv", file = "docs/spec/node-mail.md" },
+  { label = "inv:nodemail:sent-follows-delivery", head = "Invariant (Sent follows delivery)", kind = "inv", file = "docs/spec/node-mail.md" },
   { label = "inv:profiles:test-injective", head = "Invariant (Test derivation is injective)", kind = "inv", file = "adr/015-test-label-profile.md" },
   { label = "inv:server:per-loop-isolation", head = "Invariant (Per-loop isolation)", kind = "inv", file = "docs/spec/server.md" },
   { label = "inv:signing:certify-key-absent-after-establishment", head = "Invariant (Certify key absent after establishment)", kind = "inv", file = "docs/commit-signing.md" },
@@ -265,6 +265,7 @@ labels = [
   { label = "open:docs:proposal-candidate-labels-after-adoption", head = "Open Question (Proposal candidate labels after adoption)", kind = "open", file = "docs/backlog.md" },
   { label = "open:docs:public-signing-key-conformance-check", head = "Open Question (Public key-shape conformance becomes a birth and install check)", kind = "open", file = "docs/backlog.md" },
   { label = "open:docs:published-package-signing-and-derivation", head = "Open Question (Published package derivations and signing generations are specified)", kind = "open", file = "docs/backlog.md" },
+  { label = "open:docs:refreshed-public-key-forge-registration-route", head = "Open Question (Refreshing a registered public key has a forge route)", kind = "open", file = "docs/backlog.md" },
   { label = "open:docs:rulebook-render-headroom-budget-or-raised-bound", head = "Open Question (Whether the rulebook render keeps a measured headroom budget or the hook's bound rises)", kind = "open", file = "docs/backlog.md" },
   { label = "open:docs:signed-letter-activation-questions", head = "Open Question (Signed-letter activation and its remaining decisions)", kind = "open", file = "docs/backlog.md" },
   { label = "open:docs:standing-rules-name-their-purpose", head = "Open Question (The purposes of standing rules are visible to the session)", kind = "open", file = "docs/backlog.md" },
@@ -314,6 +315,7 @@ labels = [
   { label = "prob:dispatch:role-roster-impairment-names-independent-reader", head = "Problem (The role roster states what an impairment route costs a reader)", kind = "prob", file = "docs/backlog.md" },
   { label = "prob:docs:a-landing-that-changes-a-rule-of-the-specification-carries-its-changelog-line", head = "Problem (A landing that changes a rule of the specification carries its changelog line)", kind = "prob", file = "docs/backlog.md" },
   { label = "prob:docs:lane-key-custody-states-arrival-condition", head = "Problem (The worker-key custody statement names its arrival condition)", kind = "prob", file = "docs/backlog.md" },
+  { label = "prob:docs:rulebook-mail-definition-scoped-to-a-host", head = "Problem (The rulebook's mail definition is scoped to a host when a node provides node mail)", kind = "prob", file = "docs/backlog.md" },
   { label = "prob:docs:sandbox-validation-scope-agrees-across-recovery", head = "Problem (Sandbox validation has one scope in launch and recovery)", kind = "prob", file = "docs/backlog.md" },
   { label = "prob:docs:subkey-migration-pipe-and-receiving-home", head = "Problem (Subkey migration text names a pipe and a prepared receiving home)", kind = "prob", file = "docs/backlog.md" },
   { label = "prob:docs:the-dispatch-rules-definition-of-an-invariant-follows-the-charters", head = "Problem (The dispatch rule's definition of an invariant follows the charter's)", kind = "prob", file = "docs/backlog.md" },
@@ -578,7 +580,7 @@ labels = [
   { label = "rule:mail:retention", head = "Rule (Bounded records and staging retention)", kind = "rule", file = "docs/spec/mail.md" },
   { label = "rule:mail:worker-birth-name", head = "Rule (Worker birth name)", kind = "rule", file = "docs/spec/mail.md" },
   { label = "rule:mail:worker-uid-lifetime", head = "Rule (Worker uid lifetime)", kind = "rule", file = "docs/spec/mail.md" },
-  { label = "rule:nodemail:recipient-policy", head = "Rule (Explicit recipient policy)", kind = "rule", file = "docs/spec/node-mail.md" },
+  { label = "rule:nodemail:recipient-policy", head = "Rule (Recipient policy)", kind = "rule", file = "docs/spec/node-mail.md" },
   { label = "rule:oper:compute-on-the-server", head = "Rule (Compute on the server)", kind = "rule", file = "ORCHESTRATION.md" },
   { label = "rule:oper:face-history", head = "Rule (A face keeps its history)", kind = "rule", file = "operations.md" },
   { label = "rule:oper:host-harness-authority", head = "Rule (Host-harness authority)", kind = "rule", file = "operations.md" },
@@ -1100,7 +1102,7 @@ labels = [
 
 [source]
 owner = "ORCHESTRATION"
-commit = "a78bb412b8bf24e7bc04fc44d49fce00f394928f"
+commit = "9e083d2a5e28baf6b8594411bc686b44b6eb5679"
 
 [kinds]
 environments = [
