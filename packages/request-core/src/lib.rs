@@ -2,6 +2,7 @@
 
 pub mod gateway;
 mod model;
+pub mod publication;
 mod review;
 pub mod transaction;
 

@@ -713,6 +713,9 @@ pattern = "packages/request-core/src/lib.rs"
 pattern = "packages/request-core/src/model.rs"
 
 [[include.rows]]
+pattern = "packages/request-core/src/publication.rs"
+
+[[include.rows]]
 pattern = "packages/request-core/src/review.rs"
 
 [[include.rows]]
