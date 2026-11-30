@@ -3423,6 +3423,9 @@ pattern = "packages/loop-home/src/mail/names.rs"
 pattern = "packages/loop-home/src/mail/node_names.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/mail/node_observation.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/mail/node_lease.rs"
 
 [[include.rows]]

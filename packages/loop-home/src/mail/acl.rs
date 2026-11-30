@@ -89,21 +89,27 @@ fn node_root_entries(service: u32, account: u32) -> Vec<u8> {
 }
 
 pub(super) fn node_root_state(file: &File, service: u32, account: u32) -> Result<NodeRootAcl> {
-    let bytes = read(file)?;
-    if bytes == node_root_entries(service, account) {
-        return Ok(NodeRootAcl::Active);
+    match node_root_grantee(file, service)? {
+        Some(grantee) if grantee == account => Ok(NodeRootAcl::Active),
+        Some(grantee) => Ok(NodeRootAcl::DifferentAccount(grantee)),
+        None => Ok(NodeRootAcl::Sealed),
     }
+}
+
+/// Read the one account traversal grant from a checked root ACL, if present.
+pub(super) fn node_root_grantee(file: &File, service: u32) -> Result<Option<u32>> {
+    let bytes = read(file)?;
     if bytes == entries(7, service, 1) {
-        return Ok(NodeRootAcl::Sealed);
+        return Ok(None);
     }
     if bytes.len() == 52 {
         let first = u32::from_le_bytes(bytes[16..20].try_into().unwrap_or_default());
         let second = u32::from_le_bytes(bytes[24..28].try_into().unwrap_or_default());
         if first == service && bytes == node_root_entries(service, second) {
-            return Ok(NodeRootAcl::DifferentAccount(second));
+            return Ok(Some(second));
         }
         if second == service && bytes == node_root_entries(service, first) {
-            return Ok(NodeRootAcl::DifferentAccount(first));
+            return Ok(Some(first));
         }
     }
     Err(MailError::Invalid(

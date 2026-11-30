@@ -51,6 +51,19 @@ fn recovery_folder(
     Ok(folder)
 }
 
+fn checked_marker(parent: &File, name: &str, service: Identity) -> Fallible<File> {
+    let marker = checked_recovery_file(parent, name, service.uid)?;
+    let info = marker.metadata()?;
+    if info.len() != 0 || info.mode() & 0o7777 != 0o600 {
+        return Err(io::Error::other(format!("{name}: marker has bytes or changed mode")).into());
+    }
+    // A stop before marker preparation can retain only the outbox's exact
+    // inherited service-read ACL. All other ACL shapes remain protected.
+    acl::submission_grant_present(&marker, service.uid)?;
+    acl::node_no_default(&marker)?;
+    Ok(marker)
+}
+
 fn candidate_names(outbox: &File, sent: &File) -> Fallible<BTreeSet<String>> {
     let mut found = BTreeSet::new();
     let domain = NodeAddressDomain;
@@ -138,6 +151,22 @@ fn recover_candidate(
         }
         let mut may_have_delivered = sent_marker.is_some();
         let submission = NodeAddressDomain.submission(name)?;
+        if outbox_marker.is_none()
+            && sent_marker.is_none()
+            && source.is_some_and(|info| account.is_some_and(|id| info.st_uid == id.uid))
+            && named_stat(accounts, &submission.recipient)?.is_none()
+        {
+            // An ordinary submission needs admission, not a protected restart event.
+            return Ok((
+                SendOutcome::at(
+                    Disposition::Waiting,
+                    Place::Admission,
+                    "ordinary submission awaits admission",
+                ),
+                false,
+                false,
+            ));
+        }
         let inbox = Some(recovery_inbox(accounts, &submission.recipient, resolver)?);
         let receiving_name = format!("receiving-{sender}.{}.letter", submission.slug);
         let receiving = inbox
@@ -227,15 +256,21 @@ fn recover_candidate(
                         true,
                     ));
                 }
-                rename_fresh(
+                if let Err((place, reason)) = finish_sent(
                     &sent,
                     &marker_name,
                     &parties.recipient,
-                    false,
+                    &held,
+                    parties.sender_id,
                     "recovery-sent-final-named",
-                )?;
-                sync(&sent, "recovered-sent-name")?;
-                give_sent(&held, parties.sender_id)?;
+                    "recovered-sent-name",
+                ) {
+                    return Ok((
+                        SendOutcome::at(Disposition::CompletionPending, place, reason),
+                        true,
+                        false,
+                    ));
+                }
                 return Ok((
                     SendOutcome::at(
                         Disposition::Complete,
@@ -247,7 +282,7 @@ fn recover_candidate(
                 ));
             }
             if outbox_marker.is_some() {
-                checked_recovery_file(&outbox, &marker_name, service.uid)?;
+                checked_marker(&outbox, &marker_name, service)?;
                 remove(
                     &outbox,
                     &marker_name,
@@ -280,15 +315,21 @@ fn recover_candidate(
                     )
                     .into());
                 }
-                rename_fresh(
+                if let Err((place, reason)) = finish_sent(
                     &sent,
                     &marker_name,
                     &parties.recipient,
-                    false,
+                    &held,
+                    parties.sender_id,
                     "recovery-sent-final-named",
-                )?;
-                sync(&sent, "recovered-sent-name")?;
-                give_sent(&held, parties.sender_id)?;
+                    "recovered-sent-name",
+                ) {
+                    return Ok((
+                        SendOutcome::at(Disposition::CompletionPending, place, reason),
+                        true,
+                        false,
+                    ));
+                }
                 return Ok((
                     SendOutcome::at(
                         Disposition::Waiting,
@@ -369,7 +410,7 @@ fn recover_candidate(
             } else {
                 &work.endpoints.outbox
             };
-            checked_recovery_file(dir, &marker_name, service.uid)?;
+            checked_marker(dir, &marker_name, service)?;
         }
         if work.receiving_created {
             checked_recovery_file(&work.endpoints.inbox, &receiving_name, service.uid)?;
@@ -420,12 +461,77 @@ fn recover_candidate(
     }
 }
 
+pub(in crate::mail) fn recover_one(
+    spool: &Path,
+    resolver: &NodeResolver,
+    sender: &str,
+    name: &str,
+) -> Fallible<RecoveryEvent> {
+    let accounts =
+        mail_io::search_child(&mail_io::search_directory(spool)?, Path::new("accounts"))?;
+    let mut event = recover_candidate(&accounts, sender, name, resolver);
+    if event.retry {
+        event.outcome = match Parties::new(resolver, sender, name) {
+            Ok(parties) => send(spool, &parties),
+            Err(error) => SendOutcome::at(
+                Disposition::Returned,
+                Place::Admission,
+                format!("source returned; current registration does not admit retry: {error}"),
+            ),
+        };
+    }
+    Ok(event)
+}
+
+pub(in crate::mail) fn finish_receiving(
+    spool: &Path,
+    resolver: &NodeResolver,
+    sender: &str,
+    source_name: &str,
+) -> Fallible<()> {
+    let submission = NodeAddressDomain.submission(source_name)?;
+    let recipient = resolver
+        .identity(&submission.recipient)
+        .ok_or_else(|| io::Error::other("recipient withdrawn before naming cleanup"))?;
+    let accounts =
+        mail_io::search_child(&mail_io::search_directory(spool)?, Path::new("accounts"))?;
+    let inbox = recovery_inbox(&accounts, &submission.recipient, resolver)?;
+    let name = format!("receiving-{sender}.{}.letter", submission.slug);
+    match named_stat(&inbox, &name)? {
+        None => Ok(()),
+        Some(info) if info.st_uid == recipient.uid => {
+            move_recipient_obstruction(&inbox, &name, sender, recipient.uid)
+        }
+        Some(_) => Err(io::Error::other(format!(
+            "{name}: pending receiving file has unexpected owner"
+        ))
+        .into()),
+    }
+}
+
 /// Reconcile checked service work before accepting ordinary submissions.
 ///
 /// # Errors
 /// Refuses an unreadable or unsafe spool; uncertain individual entries remain protected.
 #[allow(clippy::too_many_lines)]
 pub fn recover(spool: &Path, resolver: &NodeResolver) -> Fallible<Vec<RecoveryEvent>> {
+    recover_with_admission(spool, resolver, true)
+}
+
+/// Reconcile durable work while leaving returned submissions for later admission.
+pub(in crate::mail) fn recover_without_retry(
+    spool: &Path,
+    resolver: &NodeResolver,
+) -> Fallible<Vec<RecoveryEvent>> {
+    recover_with_admission(spool, resolver, false)
+}
+
+#[allow(clippy::too_many_lines)]
+fn recover_with_admission(
+    spool: &Path,
+    resolver: &NodeResolver,
+    admit: bool,
+) -> Fallible<Vec<RecoveryEvent>> {
     let accounts =
         mail_io::search_child(&mail_io::search_directory(spool)?, Path::new("accounts"))?;
     let mut events = Vec::new();
@@ -448,18 +554,84 @@ pub fn recover(spool: &Path, resolver: &NodeResolver) -> Fallible<Vec<RecoveryEv
                 continue;
             }
         };
-        let outbox = recovery_folder(&root, "outbox", resolver.service(), account)?;
-        let sent = recovery_folder(&root, "sent", resolver.service(), account)?;
-        for name in candidate_names(&outbox, &sent)? {
+        let outbox = match recovery_folder(&root, "outbox", resolver.service(), account) {
+            Ok(folder) => folder,
+            Err(error) => {
+                events.push(recovery_event(
+                    sender,
+                    "outbox",
+                    Disposition::ProtectedForRepair,
+                    Place::Admission,
+                    error,
+                    false,
+                ));
+                continue;
+            }
+        };
+        let sent = match recovery_folder(&root, "sent", resolver.service(), account) {
+            Ok(folder) => folder,
+            Err(error) => {
+                events.push(recovery_event(
+                    sender,
+                    "sent",
+                    Disposition::ProtectedForRepair,
+                    Place::Admission,
+                    error,
+                    false,
+                ));
+                continue;
+            }
+        };
+        let candidates = match candidate_names(&outbox, &sent) {
+            Ok(names) => names,
+            Err(error) => {
+                events.push(recovery_event(
+                    sender,
+                    "",
+                    Disposition::ProtectedForRepair,
+                    Place::Admission,
+                    error,
+                    false,
+                ));
+                continue;
+            }
+        };
+        for name in candidates {
             events.push(recover_candidate(&accounts, sender, &name, resolver));
         }
-        for entry in mail_io::names(&sent)? {
+        let sent_names = match mail_io::names(&sent) {
+            Ok(names) => names,
+            Err(error) => {
+                events.push(recovery_event(
+                    sender,
+                    "sent",
+                    Disposition::ProtectedForRepair,
+                    Place::SenderCustody,
+                    error,
+                    false,
+                ));
+                continue;
+            }
+        };
+        for entry in sent_names {
             let Some(name) = entry.to_str() else { continue };
             if !final_delivery_name(name) {
                 continue;
             }
-            let Some(info) = named_stat(&sent, name)? else {
-                continue;
+            let info = match named_stat(&sent, name) {
+                Ok(Some(info)) => info,
+                Ok(None) => continue,
+                Err(error) => {
+                    events.push(recovery_event(
+                        sender,
+                        name,
+                        Disposition::ProtectedForRepair,
+                        Place::SenderCustody,
+                        error,
+                        false,
+                    ));
+                    continue;
+                }
             };
             if info.st_uid != resolver.service().uid {
                 continue;
@@ -495,7 +667,7 @@ pub fn recover(spool: &Path, resolver: &NodeResolver) -> Fallible<Vec<RecoveryEv
                 Err(error) => recovery_event(
                     sender,
                     name,
-                    Disposition::ProtectedForRepair,
+                    Disposition::CompletionPending,
                     Place::SenderCustody,
                     error,
                     true,
@@ -510,13 +682,49 @@ pub fn recover(spool: &Path, resolver: &NodeResolver) -> Fallible<Vec<RecoveryEv
             continue;
         };
         let account = resolver.identity(recipient);
-        let Ok((root, _)) = recovery_root(&accounts, recipient, resolver.service(), account) else {
-            continue;
+        let (root, _) = match recovery_root(&accounts, recipient, resolver.service(), account) {
+            Ok(value) => value,
+            Err(error) => {
+                events.push(recovery_event(
+                    recipient,
+                    "",
+                    Disposition::ProtectedForRepair,
+                    Place::Receiving,
+                    error,
+                    false,
+                ));
+                continue;
+            }
         };
-        let Ok(inbox) = recovery_folder(&root, "inbox", resolver.service(), account) else {
-            continue;
+        let inbox = match recovery_folder(&root, "inbox", resolver.service(), account) {
+            Ok(folder) => folder,
+            Err(error) => {
+                events.push(recovery_event(
+                    recipient,
+                    "inbox",
+                    Disposition::ProtectedForRepair,
+                    Place::Receiving,
+                    error,
+                    false,
+                ));
+                continue;
+            }
         };
-        for entry in mail_io::names(&inbox)? {
+        let inbox_names = match mail_io::names(&inbox) {
+            Ok(names) => names,
+            Err(error) => {
+                events.push(recovery_event(
+                    recipient,
+                    "inbox",
+                    Disposition::ProtectedForRepair,
+                    Place::Receiving,
+                    error,
+                    false,
+                ));
+                continue;
+            }
+        };
+        for entry in inbox_names {
             let Some(name) = entry.to_str() else { continue };
             let Some(stem) = name
                 .strip_prefix("receiving-")
@@ -530,8 +738,20 @@ pub fn recover(spool: &Path, resolver: &NodeResolver) -> Fallible<Vec<RecoveryEv
             if NodeAddressDomain.address(sender).is_err() || slug.is_empty() {
                 continue;
             }
-            let Some(info) = named_stat(&inbox, name)? else {
-                continue;
+            let info = match named_stat(&inbox, name) {
+                Ok(Some(info)) => info,
+                Ok(None) => continue,
+                Err(error) => {
+                    events.push(recovery_event(
+                        recipient,
+                        name,
+                        Disposition::ProtectedForRepair,
+                        Place::Receiving,
+                        error,
+                        false,
+                    ));
+                    continue;
+                }
             };
             let outcome = if account.is_some_and(|id| info.st_uid == id.uid) {
                 move_recipient_obstruction(&inbox, name, sender, info.st_uid).map(|()| {
@@ -568,7 +788,7 @@ pub fn recover(spool: &Path, resolver: &NodeResolver) -> Fallible<Vec<RecoveryEv
     }
     // Reconciliation ends before the first ordinary admission begins.
     for event in &mut events {
-        if event.retry {
+        if admit && event.retry {
             match Parties::new(resolver, &event.sender, &event.name) {
                 Ok(parties) => event.outcome = send(spool, &parties),
                 Err(error) => {

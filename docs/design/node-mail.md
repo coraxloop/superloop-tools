@@ -114,6 +114,7 @@ Startup reconciles service-owned work before admitting new submissions. Empty le
 |State|Action|
 |-----|------|
 |Account-owned source, no service work|Admit it when closed and permitted.|
+|Account-owned source, no marker, with a service-owned unfinished receiving file|Check and remove the unfinished file, sync its inbox removal, then admit the surviving source again.|
 |Service-owned source, no marker|Remove any matching unfinished receiving work, sync its removal, return the source to account custody, then admit it again.|
 |Service-owned source and marker in outbox|A service-owned marker not yet fully prepared is still work of the service. Remove unfinished receiving work and marker, sync their directories, return the source to account custody, then admit it again.|
 |Service-owned source and marker in sent|Remove matching service-owned receiving work, return the source to account custody, then admit it again; a duplicate is possible.|
@@ -174,7 +175,34 @@ The file is read at startup and ``systemctl reload``. An invalid replacement cha
 
 The administrator provisions, not the sending service. Resolve the service name through the user database and a manager-started identity probe before granting access; compare uid and primary gid, provision numeric ACLs and read back their effective masks. A mismatch diagnostic names the service name, both values and their resolvers. Validation and inspection of the whole candidate precede filesystem changes. A sealed root, changed uid or invalid row refuses the whole candidate.
 
-During an accepted change, new admission pauses while running attempts finish. New mailboxes are prepared before their rows become active. Removed rows are sealed before their identities can be allocated elsewhere. A filesystem failure during this operation is an administrative failure: admission stays stopped until the operation is completed or restored. It is not reported as an unchanged successful reload.
+**Procedure (Change node-mail registration)** · `alg:publictools:node-mail-registration-change`
+
+1. For a change, the administrator prepares new mailboxes, puts the complete registration file in place, then asks for reload.
+2. The service lets an attempt in flight finish with its original parties, validates the whole file, and reads active and retained mailbox roots without changing them (`rule:publictools:node-mail-identity-reuse`), (`rule:publictools:node-mail-registration-failures`).
+3. The service then swaps a prepared snapshot and reconciles (`rule:publictools:node-mail-reload-pause`), (`rule:publictools:node-mail-paused-reload-report`).
+4. Only after the new snapshot is active does the administrator seal removed roots.
+
+**Rule (Identity reuse requires sealing)** · `rule:publictools:node-mail-identity-reuse`
+
+A candidate identity still granted by another name's unsealed root pauses admission and names both roots; that identity can be allocated elsewhere only after the earlier root is sealed.
+
+**Rule (Registration failures)** · `rule:publictools:node-mail-registration-failures`
+
+An invalid file leaves the current snapshot unchanged with a diagnostic. An unreadable file, an unprepared root or a retained root whose grant cannot be read pauses admission with the failed place named, at reload and at startup alike. A filesystem failure is not reported as an unchanged successful reload.
+
+**Rule (Work during a reload pause)** · `rule:publictools:node-mail-reload-pause`
+
+A pass under a reload pause reconciles existing work but admits and retries no submission; only a reload whose activation and reconciliation succeed clears the pause.
+
+**Rule (Report a pause after activation)** · `rule:publictools:node-mail-paused-reload-report`
+
+If reconciliation fails after activation, the service reports the pause together with the active snapshot and, when they can be read, the roots awaiting sealing (`req:publictools:node-mail-retained-root-reading`).
+
+**Requirement (Read retained roots once)** · `req:publictools:node-mail-retained-root-reading`
+
+One read of checked roots supplies the names of roots awaiting sealing on reload, on a later request and after restart.
+
+### Mailbox roots and retained history · `sec:publictools:node-mail-retained-roots`
 
 **Choice:** A new mailbox root is made complete under an administrator-only preparation parent beside ``accounts`` on the same filesystem, read back and published by rename without replacement; an unfinished preparation holds nobody’s letter and is removed and begun again, while anything other than an identified unfinished preparation refuses the change. Preparing in place was possible, but a half-made root has no account grant yet and could not be told from a sealed one.
 
@@ -192,7 +220,7 @@ Registration can rebuild structure and access, not letters or the history embodi
 
 Hand-carried correspondence remains separate history. Cutover stops manual carriage for new submissions after the service is ready; it neither resubmits old letters nor deletes old copies. Automated history conversion is not part of first delivery.
 
-**Refusals, waiting and retry**
+### Refusals, waiting and retry · `sec:publictools:node-mail-refusals`
 
 A returned submission remains in outbox under its original name, owned by its sender. The service attempts a plain-text reason beside it, owned by the service and readable by the sender.
 
@@ -226,7 +254,7 @@ The service remembers refused source identity and change observations in memory.
 
 Comparing the source’s change time with the reason’s time is not sufficient. The clock can move, timestamps can compare equal, and takeover itself changes the source. The reason is an explanation, not a reliable retry record.
 
-A held-open letter waits without an account-facing error. Close notifications wake another lease attempt. A bounded retry of known waiting files covers missing hints. The lease decides whether all conflicting opens have gone.
+A held-open letter waits without an account-facing error. A writer's close, a move or any other change of the letter wakes another lease attempt. After an attempt waits, its read-close hints are ignored until its retry is due, so the service's own read-close cannot make it spin. A bounded retry of known waiting files covers those closes and missing hints. The lease decides whether all conflicting opens have gone.
 
 ## Service and access prerequisites · `sec:publictools:node-mail-service`
 

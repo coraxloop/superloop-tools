@@ -76,6 +76,11 @@ impl Queue {
             .get(key)
             .is_some_and(|entry| entry.when <= now && !matches!(entry.work, Work::Reconsider))
     }
+    pub fn source_waiting_before(&self, key: &Key, now: Monotonic) -> bool {
+        self.keys
+            .get(key)
+            .is_some_and(|entry| entry.when > now && matches!(entry.work, Work::Source))
+    }
     pub fn take_source_due(&mut self, key: &Key, now: Monotonic) -> Option<Entry> {
         if self
             .keys

@@ -190,6 +190,7 @@ impl Service {
                             .wait(self.clock.monotonic())
                             .is_some_and(|wait| wait.is_zero());
                     }
+                    super::notify::Change::ReadClose(_, _, _) => {}
                     super::notify::Change::Outbox(path, sender, name) => {
                         if !self.source_ready(&sender, &name, self.clock.monotonic()) {
                             continue;

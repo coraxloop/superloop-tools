@@ -130,7 +130,7 @@ pub struct SendOutcome {
 
 impl SendOutcome {
     #[allow(clippy::needless_pass_by_value)]
-    fn at(disposition: Disposition, place: Place, reason: impl ToString) -> Self {
+    pub(super) fn at(disposition: Disposition, place: Place, reason: impl ToString) -> Self {
         Self {
             disposition,
             place,
@@ -194,7 +194,12 @@ struct Endpoints {
     inbox: File,
 }
 
-fn checked_folder(root: &File, name: &str, service: Identity, account: Identity) -> Fallible<File> {
+pub(super) fn checked_folder(
+    root: &File,
+    name: &str,
+    service: Identity,
+    account: Identity,
+) -> Fallible<File> {
     let folder = mail_io::child(root, Path::new(name), true)?;
     let info = folder.metadata()?;
     if !info.is_dir()
@@ -213,7 +218,12 @@ fn checked_folder(root: &File, name: &str, service: Identity, account: Identity)
     Ok(folder)
 }
 
-fn mailbox(accounts: &File, name: &str, service: Identity, account: Identity) -> Fallible<File> {
+pub(super) fn mailbox(
+    accounts: &File,
+    name: &str,
+    service: Identity,
+    account: Identity,
+) -> Fallible<File> {
     let root = mail_io::search_child(accounts, Path::new(name))?;
     let info = root.metadata()?;
     if !info.is_dir() || info.uid() != 0 || info.gid() != 0 || info.mode() & 0o7777 != 0o710 {
@@ -306,7 +316,7 @@ fn move_name(
     Ok(())
 }
 
-fn move_recipient_obstruction(
+pub(super) fn move_recipient_obstruction(
     inbox: &File,
     name: &str,
     sender: &str,
@@ -559,6 +569,22 @@ fn rename_fresh(
     Err(FreshNameExhausted("no fresh final name after 16 candidates").into())
 }
 
+// Both ordinary completion and restart finish the same held sent inode in this order.
+fn finish_sent(
+    sent: &File,
+    name: &str,
+    recipient: &str,
+    source: &File,
+    sender: Identity,
+    rename_point: &'static str,
+    sync_point: &'static str,
+) -> Result<(), (Place, String)> {
+    rename_fresh(sent, name, recipient, false, rename_point)
+        .map_err(|error| at(Place::SentName, error))?;
+    sync(sent, sync_point).map_err(|error| at(Place::SentName, error))?;
+    give_sent(source, sender).map_err(|error| at(Place::SenderCustody, error))
+}
+
 // Keep the ten ordered transitions together for review against the record.
 #[allow(clippy::too_many_lines)]
 fn perform(work: &mut Work<'_>, lease: &WriteLease<'_>, size: u64) -> Result<(), (Place, String)> {
@@ -756,20 +782,15 @@ fn perform(work: &mut Work<'_>, lease: &WriteLease<'_>, size: u64) -> Result<(),
         .map_err(|error| (Place::SentSource, error.to_string()))?;
 
     // 9. A collision waits for the next actual millisecond.
-    rename_fresh(
+    finish_sent(
         &work.endpoints.sent,
         marker.as_str(),
         &work.parties.recipient,
-        false,
+        work.source,
+        work.parties.sender_id,
         "sent-final-named",
-    )
-    .map_err(|error| at(Place::SentName, error))?;
-    sync(&work.endpoints.sent, "sent-named")
-        .map_err(|error| (Place::SentName, error.to_string()))?;
-
-    // 10. The same held inode is given back after sender-side naming is durable.
-    give_sent(work.source, work.parties.sender_id)
-        .map_err(|error| at(Place::SenderCustody, error))?;
+        "sent-named",
+    )?;
     Ok(())
 }
 
@@ -908,7 +929,10 @@ pub(super) fn checked_recovery_file(parent: &File, name: &str, owner: u32) -> Fa
 mod recovery;
 #[cfg(test)]
 use recovery::final_delivery_name;
+pub(super) use recovery::finish_receiving;
 pub use recovery::recover;
+pub(super) use recovery::recover_one;
+pub(super) use recovery::recover_without_retry;
 
 /// Send one closed submission through the ten exclusive transitions.
 ///
@@ -1179,6 +1203,22 @@ mod tests {
         assert_eq!(output.status.code(), Some(73), "stop {point}: {output:?}");
     }
 
+    fn stop_recovery(point: &str, fixture: &Fixture) {
+        let output =
+            std::process::Command::new(std::env::current_exe().expect("node mail test image"))
+                .arg("--exact")
+                .arg("mail::node_sending::tests::sending_restart_interprets_each_folder_state")
+                .arg("--ignored")
+                .arg("--nocapture")
+                .env("NODE_RECOVERY_CHILD", "1")
+                .env("NODE_RECOVERY_RUN", "1")
+                .env("NODE_RECOVERY_ROOT", &fixture.root)
+                .env("NODE_SEND_STOP", point)
+                .output()
+                .expect("isolated recovery");
+        assert_eq!(output.status.code(), Some(73), "stop {point}: {output:?}");
+    }
+
     #[allow(clippy::exit)]
     fn child_send() {
         if std::env::var_os("NODE_RECOVERY_CHILD").is_none() {
@@ -1186,6 +1226,10 @@ mod tests {
         }
         let root =
             std::path::PathBuf::from(std::env::var_os("NODE_RECOVERY_ROOT").expect("spool path"));
+        if std::env::var_os("NODE_RECOVERY_RUN").is_some() {
+            drop(recover(&root, &Fixture::resolver()));
+            std::process::exit(91);
+        }
         if std::env::var("NODE_RECOVERY_ROLLBACK").is_ok_and(|value| value == "1") {
             let source = root.join("accounts/sender.team/outbox/reader.team.note-1.letter");
             AFTER_COPY.with(|hook| {
@@ -1255,6 +1299,53 @@ mod tests {
         }
     }
 
+    fn assert_finished_after_restart(fixture: &Fixture, point: &str) {
+        let sent = fixture.root.join("accounts/sender.team/sent");
+        let completed: Vec<_> = std::fs::read_dir(sent)
+            .expect("sent directory")
+            .map(|entry| entry.expect("sent entry").path())
+            .filter(|path| {
+                final_delivery_name(path.file_name().expect("name").to_str().expect("utf8"))
+            })
+            .collect();
+        assert_eq!(completed.len(), 1, "stop {point}: one final sent letter");
+        assert_eq!(
+            std::fs::metadata(&completed[0]).expect("sent owner").uid(),
+            0
+        );
+        assert!(
+            !fixture.source().exists(),
+            "stop {point}: source left in outbox"
+        );
+        assert!(
+            std::fs::read_dir(fixture.inbox())
+                .expect("inbox")
+                .map(|entry| entry.expect("inbox entry").path())
+                .any(|path| std::fs::metadata(path).expect("inbox owner").uid() == 1003),
+            "stop {point}: recipient has no delivery"
+        );
+    }
+
+    fn assert_returned_after_restart(fixture: &Fixture, point: &str) {
+        let source = fixture.source();
+        assert_eq!(
+            std::fs::metadata(&source).expect("returned source").uid(),
+            0,
+            "stop {point}"
+        );
+        let held = File::open(&source).expect("returned source descriptor");
+        assert!(
+            acl::submission_grant_present(&held, fixture.resolver.service().uid).expect("grant")
+        );
+        assert!(
+            std::fs::read_dir(fixture.root.join("accounts/sender.team/sent"))
+                .expect("sent directory")
+                .next()
+                .is_none(),
+            "stop {point}: false sent"
+        );
+    }
+
     /// A child stops at every persistent sending boundary; the parent reads the folders anew.
     /// ´claim:loophome:sending-restart-interprets-each-folder-state´
     /// ´test:unit:sending-restart-interprets-each-folder-state´
@@ -1277,7 +1368,22 @@ mod tests {
                 "stop {point}: {events:?}"
             );
             assert_no_false_sent(&fixture);
+            assert_finished_after_restart(&fixture, point);
         }
+
+        let recovery_finish = Fixture::new(b"finish a stopped sent name");
+        stop_child("source-replaced-marker", false, &recovery_finish);
+        normalize_fixture_work(&recovery_finish);
+        stop_recovery("recovery-sent-final-named", &recovery_finish);
+        let events = recover(&recovery_finish.root, &recovery_finish.resolver)
+            .expect("finish after recovery stop");
+        assert!(
+            events
+                .iter()
+                .all(|event| { event.outcome.disposition != Disposition::ProtectedForRepair }),
+            "{events:?}"
+        );
+        assert_finished_after_restart(&recovery_finish, "recovery-sent-final-named");
 
         let masked = Fixture::new(b"grant still in raw access list");
         let marker = masked
@@ -1312,6 +1418,47 @@ mod tests {
             .expect("source with unexpected access list");
         acl::install(&file, 1002, false).expect("different named user");
         assert!(acl::submission_grant_present(&file, foreign_acl.resolver.service().uid).is_err());
+
+        let occupied_marker = Fixture::new(b"marker has no usable contents");
+        let marker = occupied_marker
+            .root
+            .join("accounts/sender.team/outbox/sending-reader.team.note-1.letter");
+        std::fs::write(&marker, b"not an empty marker").expect("occupied marker");
+        let held = File::options()
+            .read(true)
+            .write(true)
+            .open(&marker)
+            .expect("held marker");
+        change_owner(
+            &held,
+            occupied_marker.resolver.service(),
+            "fixture-marker-owner",
+        )
+        .expect("marker custody");
+        fchmod(&held, Mode::from_bits_truncate(0o600)).expect("marker mode");
+        drop(held);
+        std::fs::remove_file(occupied_marker.source()).expect("remove fixture source");
+        let events = recover(&occupied_marker.root, &occupied_marker.resolver)
+            .expect("protect changed marker");
+        assert!(
+            events.iter().any(|event| {
+                event.outcome.disposition == Disposition::ProtectedForRepair
+                    && event.outcome.reason.contains("marker has bytes")
+            }),
+            "{events:?}"
+        );
+        assert!(marker.exists(), "uncertain marker remains for repair");
+
+        let unprovisioned = Fixture::new(b"ordinary undeliverable submission");
+        std::fs::remove_dir_all(unprovisioned.root.join("accounts/reader.team"))
+            .expect("remove unused recipient root");
+        let events = recover(&unprovisioned.root, &unprovisioned.resolver)
+            .expect("ordinary submission remains admissible");
+        assert!(events.iter().any(|event| {
+            event.outcome.disposition == Disposition::Waiting
+                && event.name == "reader.team.note-1.letter"
+        }));
+        assert!(unprovisioned.source().exists());
 
         let withdrawn_sender = Fixture::new(b"retained sender work");
         stop_child("receiving-created", false, &withdrawn_sender);
@@ -1403,6 +1550,11 @@ mod tests {
                 "stop {point}: {events:?}"
             );
             assert_no_false_sent(&fixture);
+            if matches!(*point, "source-return-owner" | "source-return") {
+                assert_returned_after_restart(&fixture, point);
+            } else {
+                assert_finished_after_restart(&fixture, point);
+            }
         }
     }
 
@@ -1813,5 +1965,572 @@ mod tests {
         assert_eq!(outcome.disposition, Disposition::Returned, "{outcome:?}");
         assert_eq!(outcome.place, Place::Admission, "{outcome:?}");
         assert!(outcome.reason.contains("sealed"), "{outcome:?}");
+    }
+
+    /// A lost hint causes a fresh checked pass over registered outboxes.
+    /// ´claim:loophome:node-watch-reconciles-overflow´
+    /// ´test:unit:node-watch-reconciles-overflow´
+    #[test]
+    #[ignore = "requires namespace root with UID/GID 0, 1001 and 1003 mapped"]
+    fn node_watch_reconciles_overflow() {
+        use super::super::node_observation::NodeObservation;
+        let fixture = Fixture::new(b"first letter");
+        let mut owner = NodeObservation::new(fixture.root.clone(), Fixture::resolver());
+        let now = MonotonicInstant::now();
+        let first = owner.start(now).expect("start pass");
+        assert!(
+            first
+                .attempts
+                .iter()
+                .any(|attempt| { attempt.outcome.disposition == Disposition::Complete })
+        );
+
+        let next = fixture
+            .root
+            .join("accounts/sender.team/outbox/reader.team.note-2.letter");
+        std::fs::write(&next, b"second letter").expect("new submission");
+        let held = File::options()
+            .read(true)
+            .write(true)
+            .open(&next)
+            .expect("new source");
+        fchmod(&held, Mode::from_bits_truncate(0o600)).expect("new source mode");
+        acl::install(&held, fixture.resolver.service().uid, false).expect("service read grant");
+        held.sync_all().expect("new source sync");
+        drop(held);
+        let pass = owner.overflow(now).expect("overflow pass");
+        assert!(
+            pass.attempts.iter().any(|attempt| {
+                attempt.name == "reader.team.note-2.letter"
+                    && attempt.outcome.disposition == Disposition::Complete
+            }),
+            "{pass:?}"
+        );
+    }
+
+    /// A held source retries by its deadline without scanning other mailboxes.
+    /// ´claim:loophome:node-retry-tracks-only-known-work´
+    /// ´test:unit:node-retry-tracks-only-known-work´
+    #[test]
+    #[ignore = "requires namespace root with UID/GID 0, 1001 and 1003 mapped"]
+    fn node_retry_tracks_only_known_work() {
+        use super::super::node_observation::NodeObservation;
+        let fixture = Fixture::new(b"wait for a reader");
+        let reader = File::open(fixture.source()).expect("held read");
+        let mut owner = NodeObservation::new(fixture.root.clone(), Fixture::resolver());
+        let now = MonotonicInstant::now();
+        let first = owner.start(now).expect("start pass");
+        assert!(
+            first
+                .attempts
+                .iter()
+                .any(|attempt| { attempt.outcome.disposition == Disposition::Waiting }),
+            "{first:?}"
+        );
+        let scans = mail_io::NAME_SCANS.with(std::cell::Cell::get);
+        for _ in 0..4 {
+            let hinted = owner.observe(now).expect("own read-close hint");
+            assert!(
+                hinted.attempts.is_empty(),
+                "read-close retried early: {hinted:?}"
+            );
+        }
+        assert_eq!(mail_io::NAME_SCANS.with(std::cell::Cell::get), scans);
+        let still_held = owner
+            .tick(now + Duration::from_secs(1))
+            .expect("known retry");
+        assert!(
+            still_held
+                .attempts
+                .iter()
+                .any(|attempt| { attempt.outcome.disposition == Disposition::Waiting }),
+            "{still_held:?}"
+        );
+        assert_eq!(mail_io::NAME_SCANS.with(std::cell::Cell::get), scans);
+        for _ in 0..4 {
+            let hinted = owner
+                .observe(now + Duration::from_secs(1))
+                .expect("retry read-close hint");
+            assert!(
+                hinted.attempts.is_empty(),
+                "read-close retried early: {hinted:?}"
+            );
+        }
+        assert_eq!(mail_io::NAME_SCANS.with(std::cell::Cell::get), scans);
+        drop(reader);
+        let after_close = owner
+            .tick(now + Duration::from_secs(3))
+            .expect("bounded retry after read close");
+        assert!(
+            after_close
+                .attempts
+                .iter()
+                .any(|attempt| { attempt.outcome.disposition == Disposition::Complete }),
+            "{after_close:?}"
+        );
+    }
+
+    fn reload_database() -> Database {
+        Database(BTreeMap::from([
+            (
+                "superloop-node-mail".to_owned(),
+                Identity {
+                    uid: 1001,
+                    gid: 1001,
+                },
+            ),
+            ("sender.team".to_owned(), Identity { uid: 0, gid: 0 }),
+            (
+                "reader.team".to_owned(),
+                Identity {
+                    uid: 1003,
+                    gid: 1003,
+                },
+            ),
+            (
+                "third.team".to_owned(),
+                Identity {
+                    uid: 1004,
+                    gid: 1004,
+                },
+            ),
+        ]))
+    }
+
+    /// A withdrawn sender's held-open source remains its own while admission changes.
+    /// ´claim:loophome:node-held-open-withdrawal-keeps-source´
+    /// ´test:unit:node-held-open-withdrawal-keeps-source´
+    #[test]
+    #[ignore = "requires namespace root with UID/GID 0, 1001 and 1003 mapped"]
+    fn node_held_open_withdrawal_keeps_source() {
+        use super::super::node_observation::{NodeObservation, ReloadOutcome};
+        let fixture = Fixture::new(b"held before withdrawal");
+        let source = fixture.source();
+        let reader = File::open(&source).expect("held source");
+        let mut owner = NodeObservation::new(fixture.root.clone(), Fixture::resolver());
+        let now = MonotonicInstant::now();
+        assert!(
+            owner
+                .start(now)
+                .expect("start")
+                .attempts
+                .iter()
+                .any(|attempt| { attempt.outcome.disposition == Disposition::Waiting })
+        );
+        let file = fixture.root.join("registration.toml");
+        std::fs::write(
+            &file,
+            b"recipients = 'open'\naccounts = [{name='reader.team',uid=1003}]",
+        )
+        .expect("withdrawn sender registration");
+        assert!(matches!(
+            owner.reload(&file, &reload_database(), fixture.resolver.service(), now),
+            ReloadOutcome::Active { .. }
+        ));
+        drop(reader);
+        let observed = owner.observe(now).expect("read-close after withdrawal");
+        assert!(
+            observed.attempts.is_empty(),
+            "withdrawn source was attempted: {observed:?}"
+        );
+        assert!(
+            owner
+                .tick(now + Duration::from_secs(60))
+                .expect("retry after withdrawal")
+                .attempts
+                .is_empty()
+        );
+        assert_eq!(
+            std::fs::read(source).expect("source kept"),
+            b"held before withdrawal"
+        );
+    }
+
+    /// An invalid registration preserves admission; an unprepared valid one pauses it.
+    /// ´claim:loophome:node-reload-preserves-valid-snapshot-on-refusal´
+    /// ´test:unit:node-reload-preserves-valid-snapshot-on-refusal´
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    #[ignore = "requires namespace root with UID/GID 0, 1001, 1003 and 1004 mapped"]
+    fn node_reload_preserves_valid_snapshot_on_refusal() {
+        use super::super::node_observation::{NodeObservation, ReloadOutcome};
+        let fixture = Fixture::new(b"reload admission");
+        let mut owner = NodeObservation::new(fixture.root.clone(), Fixture::resolver());
+        let now = MonotonicInstant::now();
+        let file = fixture.root.join("registration.toml");
+        std::fs::write(&file, b"invalid = true\n").expect("invalid candidate");
+        match owner.reload(&file, &reload_database(), fixture.resolver.service(), now) {
+            ReloadOutcome::Unchanged { diagnostic } => assert!(diagnostic.contains("registration")),
+            other => panic!("invalid candidate changed admission: {other:?}"),
+        }
+        assert_eq!(owner.revision(), 0);
+        assert!(owner.paused().is_none());
+        let first = owner.start(now).expect("old snapshot still admits");
+        assert!(
+            first
+                .attempts
+                .iter()
+                .any(|attempt| attempt.outcome.disposition == Disposition::Complete)
+        );
+
+        std::fs::remove_file(&file).expect("remove candidate");
+        match owner.reload(&file, &reload_database(), fixture.resolver.service(), now) {
+            ReloadOutcome::Paused { reason, .. } => assert!(reason.contains("registration read")),
+            other => panic!("failed candidate read did not pause: {other:?}"),
+        }
+        assert_eq!(owner.revision(), 0);
+
+        std::fs::write(&file, b"recipients = 'open'\naccounts = [{name='sender.team',uid=0},{name='reader.team',uid=1003},{name='third.team',uid=1004}]")
+            .expect("unprepared candidate");
+        match owner.reload(&file, &reload_database(), fixture.resolver.service(), now) {
+            ReloadOutcome::Paused { reason, .. } => {
+                assert!(reason.contains("third.team"), "{reason}");
+            }
+            other => panic!("unprepared candidate was admitted: {other:?}"),
+        }
+        assert!(owner.paused().is_some());
+        assert_eq!(owner.revision(), 0);
+
+        let waiting = fixture
+            .root
+            .join("accounts/sender.team/outbox/reader.team.note-2.letter");
+        std::fs::write(&waiting, b"held through reload pause").expect("waiting source");
+        let held = File::options()
+            .read(true)
+            .write(true)
+            .open(&waiting)
+            .expect("waiting file");
+        fchmod(&held, Mode::from_bits_truncate(0o600)).expect("waiting mode");
+        acl::install(&held, fixture.resolver.service().uid, false).expect("waiting grant");
+        held.sync_all().expect("waiting sync");
+        drop(held);
+        for pass in [
+            owner.start(now).expect("paused start"),
+            owner.overflow(now).expect("paused overflow"),
+            owner.observe(now).expect("paused observation"),
+            owner
+                .tick(now + Duration::from_secs(60))
+                .expect("paused retry"),
+        ] {
+            assert!(pass.attempts.is_empty(), "paused admission: {pass:?}");
+            assert!(waiting.exists(), "paused pass took a new submission");
+            assert!(owner.paused().is_some());
+        }
+
+        std::fs::write(&file, b"recipients = 'open'\naccounts = [{name='sender.team',uid=0},{name='reader.team',uid=1003}]")
+            .expect("restored registration");
+        match owner.reload(&file, &reload_database(), fixture.resolver.service(), now) {
+            ReloadOutcome::Active { revision, removed } => {
+                assert_eq!(revision, 1);
+                assert_eq!(removed.len(), 0);
+            }
+            other => panic!("prepared candidate did not resume: {other:?}"),
+        }
+        assert!(owner.paused().is_none());
+        assert!(
+            !waiting.exists(),
+            "restored active snapshot admits waiting work"
+        );
+        let withdrawn = fixture.root.join("accounts/reader.team");
+        let before = File::open(&withdrawn).expect("active root before removal");
+        let before_state = acl::node_root_state(&before, fixture.resolver.service().uid, 1003)
+            .expect("active root state");
+        std::fs::write(
+            &file,
+            b"recipients = 'open'\naccounts = [{name='sender.team',uid=0}]",
+        )
+        .expect("withdrawn row");
+        match owner.reload(&file, &reload_database(), fixture.resolver.service(), now) {
+            ReloadOutcome::Active { revision, removed } => {
+                assert_eq!(revision, 2);
+                assert_eq!(removed, ["reader.team"]);
+            }
+            other => panic!("withdrawal did not activate: {other:?}"),
+        }
+        let after = File::open(&withdrawn).expect("unsealed root after removal");
+        assert_eq!(
+            acl::node_root_state(&after, fixture.resolver.service().uid, 1003)
+                .expect("retained root state"),
+            before_state,
+            "reload must leave sealing to the administrator"
+        );
+        assert_eq!(
+            owner.awaiting_seal().expect("current retained roots"),
+            ["reader.team"]
+        );
+        let restarted = NodeObservation::new(
+            fixture.root.clone(),
+            Fixture::resolver_with("recipients = 'open'\naccounts = [{name='sender.team',uid=0}]"),
+        );
+        assert_eq!(
+            restarted.awaiting_seal().expect("restarted retained roots"),
+            ["reader.team"]
+        );
+    }
+
+    /// A reused numeric identity waits until the earlier name's root is sealed.
+    /// ´claim:loophome:node-reload-refuses-unsealed-identity-reuse´
+    /// ´test:unit:node-reload-refuses-unsealed-identity-reuse´
+    #[test]
+    #[ignore = "requires namespace root with UID/GID 0, 1001 and 1003 mapped"]
+    fn node_reload_refuses_unsealed_identity_reuse() {
+        use super::super::node_observation::{NodeObservation, ReloadOutcome};
+        let fixture = Fixture::new(b"retained root grant");
+        let mut database = reload_database();
+        database.0.insert(
+            "third.team".to_owned(),
+            Identity {
+                uid: 1003,
+                gid: 1003,
+            },
+        );
+        let text = "recipients = 'open'\naccounts = [{name='sender.team',uid=0},{name='third.team',uid=1003}]";
+        let registration =
+            NodeRegistration::parse("candidate", text.as_bytes()).expect("registration");
+        let candidate = NodeResolver::new(registration, &database, fixture.resolver.service())
+            .expect("candidate resolver");
+        NodeProvisioner::open(&fixture.root)
+            .expect("provisioner")
+            .prepare_all(&candidate)
+            .expect("prepared new root");
+        let file = fixture.root.join("registration.toml");
+        std::fs::write(&file, text).expect("complete candidate");
+        let mut owner = NodeObservation::new(fixture.root.clone(), Fixture::resolver());
+        match owner.reload(
+            &file,
+            &database,
+            fixture.resolver.service(),
+            MonotonicInstant::now(),
+        ) {
+            ReloadOutcome::Paused {
+                reason,
+                active_revision,
+                ..
+            } => {
+                assert!(
+                    reason.contains("reader.team") && reason.contains("third.team"),
+                    "{reason}"
+                );
+                assert_eq!(active_revision, None);
+            }
+            other => panic!("uid reuse activated before sealing: {other:?}"),
+        }
+        assert_eq!(owner.revision(), 0);
+    }
+
+    /// An earlier completion finishes before a new source at the same name is sent.
+    /// ´claim:loophome:node-completion-keeps-new-submission-separate´
+    /// ´test:unit:node-completion-keeps-new-submission-separate´
+    #[test]
+    #[ignore = "requires namespace root with UID/GID 0, 1001 and 1003 mapped"]
+    fn node_completion_keeps_new_submission_separate() {
+        use super::super::node_observation::NodeObservation;
+        let fixture = Fixture::new(b"first submission");
+        let old_inode = std::fs::metadata(fixture.source())
+            .expect("first source")
+            .ino();
+        let mut owner = NodeObservation::new(fixture.root.clone(), Fixture::resolver());
+        FAIL_SYNC.with(|slot| *slot.borrow_mut() = Some("sent-named"));
+        let now = MonotonicInstant::now();
+        let first = owner.start(now).expect("first pass");
+        assert!(
+            first
+                .attempts
+                .iter()
+                .any(|attempt| { attempt.outcome.disposition == Disposition::CompletionPending }),
+            "{first:?}"
+        );
+
+        let source = fixture.source();
+        std::fs::write(&source, b"new submission").expect("reused name");
+        let held = File::options()
+            .read(true)
+            .write(true)
+            .open(&source)
+            .expect("new source");
+        fchmod(&held, Mode::from_bits_truncate(0o600)).expect("new source mode");
+        acl::install(&held, fixture.resolver.service().uid, false).expect("service grant");
+        held.sync_all().expect("new source sync");
+        assert_ne!(held.metadata().expect("new inode").ino(), old_inode);
+        drop(held);
+
+        let retry = owner
+            .tick(now + Duration::from_secs(1))
+            .expect("completion retry");
+        assert!(
+            retry
+                .attempts
+                .iter()
+                .any(|attempt| { attempt.outcome.disposition == Disposition::Complete }),
+            "{retry:?}"
+        );
+        assert!(!source.exists(), "new source remains in the outbox");
+        for folder in [
+            fixture.root.join("accounts/sender.team/sent"),
+            fixture.inbox(),
+        ] {
+            let mut delivered = std::fs::read_dir(folder)
+                .expect("delivered folder")
+                .map(|entry| std::fs::read(entry.expect("delivered entry").path()).expect("bytes"))
+                .collect::<Vec<_>>();
+            delivered.sort();
+            assert_eq!(
+                delivered,
+                [b"first submission".to_vec(), b"new submission".to_vec()]
+            );
+        }
+    }
+
+    /// An owner's later refusal retains recovery's possible earlier delivery.
+    /// ´claim:loophome:node-recovered-reason-retains-delivery-possibility´
+    /// ´test:unit:node-recovered-reason-retains-delivery-possibility´
+    #[test]
+    #[ignore = "requires namespace root with UID/GID 0, 1001 and 1003 mapped"]
+    fn node_recovered_reason_retains_delivery_possibility() {
+        use super::super::node_observation::NodeObservation;
+        let fixture = Fixture::new(b"delivery before interruption");
+        stop_child("inbox-delivered", false, &fixture);
+        normalize_fixture_work(&fixture);
+        FAIL_SYNC.with(|slot| *slot.borrow_mut() = Some("outbox-source"));
+        let mut owner = NodeObservation::new(fixture.root.clone(), Fixture::resolver());
+        let pass = owner
+            .start(MonotonicInstant::now())
+            .expect("recovered pass");
+        assert!(
+            pass.recovery.iter().any(|event| event.may_have_delivered),
+            "{pass:?}"
+        );
+        assert!(
+            pass.attempts
+                .iter()
+                .any(|attempt| { attempt.outcome.disposition == Disposition::Returned }),
+            "{pass:?}"
+        );
+        let reason = fixture
+            .root
+            .join("accounts/sender.team/outbox/reader.team.note-1.letter.error");
+        let text = std::fs::read_to_string(reason).expect("returned reason");
+        assert!(text.contains("This attempt was not delivered."), "{text}");
+        assert!(
+            text.contains("An earlier attempt may have delivered this letter."),
+            "{text}"
+        );
+    }
+
+    /// A failed pass after activation still names its active snapshot and retained roots.
+    /// ´claim:loophome:node-reload-reports-activated-pause´
+    /// ´test:unit:node-reload-reports-activated-pause´
+    #[test]
+    #[ignore = "requires namespace root with UID/GID 0, 1001 and 1003 mapped"]
+    fn node_reload_reports_activated_pause() {
+        use super::super::node_observation::{NodeObservation, RECONCILE_FAILURE, ReloadOutcome};
+        let fixture = Fixture::new(b"retained source");
+        let mut owner = NodeObservation::new(fixture.root.clone(), Fixture::resolver());
+        let file = fixture.root.join("registration.toml");
+        std::fs::write(
+            &file,
+            b"recipients = 'open'\naccounts = [{name='sender.team',uid=0}]",
+        )
+        .expect("withdrawal candidate");
+        RECONCILE_FAILURE.with(|failure| failure.set(true));
+        let now = MonotonicInstant::now();
+        match owner.reload(&file, &reload_database(), fixture.resolver.service(), now) {
+            ReloadOutcome::Paused {
+                reason,
+                active_revision,
+                awaiting_seal,
+            } => {
+                assert!(reason.contains("reconciliation"), "{reason}");
+                assert_eq!(active_revision, Some(1));
+                assert_eq!(
+                    awaiting_seal.expect("checked retained roots"),
+                    ["reader.team"]
+                );
+            }
+            other => panic!("activated pause omitted its snapshot: {other:?}"),
+        }
+        assert_eq!(
+            owner.awaiting_seal().expect("later root read"),
+            ["reader.team"]
+        );
+        assert!(
+            owner
+                .overflow(now)
+                .expect("paused pass")
+                .attempts
+                .is_empty()
+        );
+        assert!(owner.paused().is_some());
+        let restarted = NodeObservation::new(
+            fixture.root.clone(),
+            Fixture::resolver_with("recipients = 'open'\naccounts = [{name='sender.team',uid=0}]"),
+        );
+        assert_eq!(
+            restarted.awaiting_seal().expect("restart root read"),
+            ["reader.team"]
+        );
+        match owner.reload(&file, &reload_database(), fixture.resolver.service(), now) {
+            ReloadOutcome::Active { revision, removed } => {
+                assert_eq!(revision, 2);
+                assert_eq!(removed, ["reader.team"]);
+            }
+            other => panic!("repaired reload stayed paused: {other:?}"),
+        }
+    }
+
+    /// An attempt already under way retains its parties across a later policy change.
+    /// ´claim:loophome:node-reload-finishes-running-binding´
+    /// ´test:unit:node-reload-finishes-running-binding´
+    #[test]
+    #[ignore = "requires namespace root with UID/GID 0, 1001 and 1003 mapped"]
+    fn node_reload_finishes_running_binding() {
+        use super::super::node_observation::{NodeObservation, ReloadOutcome};
+        let fixture = Fixture::new(b"in-flight binding");
+        let root = fixture.root.clone();
+        let service = fixture.resolver.service();
+        let owner = std::sync::Arc::new(std::sync::Mutex::new(NodeObservation::new(
+            root.clone(),
+            Fixture::resolver(),
+        )));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let running = std::sync::Arc::clone(&owner);
+        let thread = std::thread::spawn(move || {
+            AFTER_COPY.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    entered_tx.send(()).expect("entered copy");
+                    release_rx.recv().expect("resume copy");
+                }));
+            });
+            running
+                .lock()
+                .expect("owner")
+                .start(MonotonicInstant::now())
+                .expect("running pass")
+        });
+        entered_rx.recv().expect("copy reached");
+        assert!(
+            owner.try_lock().is_err(),
+            "reload must wait for the active attempt"
+        );
+        let file = root.join("registration.toml");
+        std::fs::write(&file, b"recipients = 'listed'\npairs = []\naccounts = [{name='sender.team',uid=0},{name='reader.team',uid=1003}]")
+            .expect("new policy");
+        release_tx.send(()).expect("release copy");
+        let pass = thread.join().expect("attempt thread");
+        assert!(
+            pass.attempts
+                .iter()
+                .any(|attempt| attempt.outcome.disposition == Disposition::Complete)
+        );
+        let mut guard = owner.lock().expect("owner after attempt");
+        match guard.reload(&file, &reload_database(), service, MonotonicInstant::now()) {
+            ReloadOutcome::Active { revision, .. } => assert_eq!(revision, 1),
+            other => panic!("new policy did not activate: {other:?}"),
+        }
+        assert!(
+            Parties::new(guard.snapshot(), "sender.team", "reader.team.note-2.letter").is_err()
+        );
+        drop(guard);
     }
 }

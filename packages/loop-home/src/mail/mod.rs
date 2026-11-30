@@ -8,6 +8,7 @@ pub mod journal;
 mod names;
 mod node_lease;
 pub mod node_names;
+pub mod node_observation;
 pub mod node_provision;
 mod node_reason;
 pub mod node_registration;

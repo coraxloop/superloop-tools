@@ -1,5 +1,6 @@
 //! Administrator-only mailbox root preparation and retained-root inspection.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
@@ -111,7 +112,7 @@ const fn root_identity() -> Identity {
 fn verify_folders(root: &File, base: &Path, account: Identity, service: Identity) -> Result<()> {
     for folder in FOLDERS {
         let path = base.join(folder);
-        let directory = child(root, folder)
+        let directory = mail_io::search_child(root, Path::new(folder))
             .map_err(|error| refuse(format!("mailbox {}: {error}", path.display())))?;
         let account_owned = folder == "draft" || folder == "read";
         let (owner, mode) = folder_custody(folder, account, service);
@@ -132,12 +133,111 @@ fn verify_folders(root: &File, base: &Path, account: Identity, service: Identity
     Ok(())
 }
 
+fn inspect_active_root(
+    root: &File,
+    path: &Path,
+    name: &str,
+    account: Identity,
+    service: Identity,
+) -> Result<()> {
+    checked_directory(root, path, root_identity(), 0o710)?;
+    let state = acl_at(
+        path,
+        acl::node_no_default(root)
+            .and_then(|()| acl::node_root_state(root, service.uid, account.uid)),
+    )?;
+    match state {
+        NodeRootAcl::Active => verify_folders(root, path, account, service),
+        NodeRootAcl::Sealed => Err(refuse(format!(
+            "Mailbox {name} contains retained mail for its previous holder at {}. Choose another name, or ask the administrator to reopen it for that same holder.",
+            path.display()
+        ))),
+        NodeRootAcl::DifferentAccount(previous) => Err(refuse(format!(
+            "mailbox {}: changed uid from {previous} to {}; withdraw and reconcile this root, never change its ownership in place",
+            path.display(),
+            account.uid
+        ))),
+    }
+}
+
 /// Open an administrator-owned spool whose accounts directory already exists.
 /// The preparation directory is created only after a complete candidate is checked.
 pub struct NodeProvisioner {
     root: File,
     accounts: File,
     path: PathBuf,
+}
+
+fn inspect_opened_spool(path: &Path, root: &File, accounts: &File) -> Result<()> {
+    checked_directory(root, path, root_identity(), 0o711)?;
+    acl_at(path, acl::node_no_acl(root))?;
+    checked_directory(accounts, &path.join("accounts"), root_identity(), 0o711)?;
+    acl_at(&path.join("accounts"), acl::node_no_acl(accounts))?;
+    Ok(())
+}
+
+/// Read the shared search-only root and accounts directory without provisioning.
+pub(crate) fn inspect_spool(path: &Path) -> Result<()> {
+    let root = mail_io::search_directory(path)?;
+    let accounts = mail_io::search_child(&root, Path::new("accounts"))?;
+    inspect_opened_spool(path, &root, &accounts)
+}
+
+/// Check active roots and read unsealed retained roots from the folders alone.
+pub(crate) fn inspect_snapshot_roots(path: &Path, resolver: &NodeResolver) -> Result<Vec<String>> {
+    inspect_spool(path)?;
+    let accounts = mail_io::search_child(&mail_io::search_directory(path)?, Path::new("accounts"))?;
+    let mut candidate_uids = BTreeMap::new();
+    for row in resolver.accounts() {
+        let name = row.name();
+        let place = path.join("accounts").join(name);
+        let account = resolver.identity(name).ok_or_else(|| {
+            refuse(format!(
+                "mailbox {}: resolved account absent",
+                place.display()
+            ))
+        })?;
+        candidate_uids.insert(account.uid, name);
+        let root = mail_io::search_child(&accounts, Path::new(name)).map_err(|error| {
+            refuse(format!(
+                "mailbox {}: {error}; prepare this root before reload",
+                place.display()
+            ))
+        })?;
+        inspect_active_root(&root, &place, name, account, resolver.service())?;
+    }
+    let mut awaiting_seal = Vec::new();
+    for entry in mail_io::names(&accounts)? {
+        let name = entry.to_str().ok_or_else(|| {
+            refuse(format!(
+                "mailbox {}: retained root name is not text",
+                path.join("accounts").join(&entry).display()
+            ))
+        })?;
+        if resolver.identity(name).is_some() {
+            continue;
+        }
+        let place = path.join("accounts").join(name);
+        let root = mail_io::search_child(&accounts, Path::new(name))
+            .map_err(|error| refuse(format!("mailbox {}: {error}", place.display())))?;
+        checked_directory(&root, &place, root_identity(), 0o710)?;
+        acl_at(&place, acl::node_no_default(&root))?;
+        if let Some(uid) = acl_at(
+            &place,
+            acl::node_root_grantee(&root, resolver.service().uid),
+        )? {
+            if let Some(candidate) = candidate_uids.get(&uid) {
+                return Err(refuse(format!(
+                    "mailbox {} still grants uid {uid} claimed by {}; seal the retained root before activating that identity",
+                    place.display(),
+                    path.join("accounts").join(candidate).display()
+                )));
+            }
+            awaiting_seal.push(name.to_owned());
+        }
+    }
+    awaiting_seal.sort();
+    Ok(awaiting_seal)
 }
 
 impl NodeProvisioner {
@@ -148,11 +248,8 @@ impl NodeProvisioner {
             return Err(refuse("mailbox provisioning requires administrator uid 0"));
         }
         let root = mail_io::absolute(path, true)?;
-        checked_directory(&root, path, root_identity(), 0o711)?;
-        acl_at(path, acl::node_no_acl(&root))?;
         let accounts = child(&root, "accounts")?;
-        checked_directory(&accounts, &path.join("accounts"), root_identity(), 0o711)?;
-        acl_at(&path.join("accounts"), acl::node_no_acl(&accounts))?;
+        inspect_opened_spool(path, &root, &accounts)?;
         Ok(Self {
             root,
             accounts,
@@ -193,25 +290,7 @@ impl NodeProvisioner {
         service: Identity,
     ) -> Result<()> {
         let path = self.root_path(name);
-        // The ACL mask exposes the search grants as shown group bits.
-        checked_directory(root, &path, root_identity(), 0o710)?;
-        let state = acl_at(
-            &path,
-            acl::node_no_default(root)
-                .and_then(|()| acl::node_root_state(root, service.uid, account.uid)),
-        )?;
-        match state {
-            NodeRootAcl::Active => verify_folders(root, &path, account, service),
-            NodeRootAcl::Sealed => Err(refuse(format!(
-                "Mailbox {name} contains retained mail for its previous holder at {}. Choose another name, or ask the administrator to reopen it for that same holder.",
-                path.display()
-            ))),
-            NodeRootAcl::DifferentAccount(previous) => Err(refuse(format!(
-                "mailbox {}: changed uid from {previous} to {}; withdraw and reconcile this root, never change its ownership in place",
-                path.display(),
-                account.uid
-            ))),
-        }
+        inspect_active_root(root, &path, name, account, service)
     }
 
     /// Inspect every candidate root before creating or changing any one of them.
