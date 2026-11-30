@@ -31,7 +31,7 @@ The writer closes a file in ``draft``, then moves it into ``outbox`` as ``RECIPI
 |In-memory refusal state, cleared at startup and reload|Avoids repeated unchanged attempts without a persistent record; timestamp comparison alone was possible but unreliable.|
 |Work follows notifications and known waiting files|Avoids repeated whole-population scans; periodic full scans were possible.|
 
-Missing recipient selection is an error and listed pairs are directed. These are design choices implementing (`[ORCHESTRATION-rule:nodemail:recipient-policy]`), not additional meanings claimed for its words. The design makes reason projection best effort; the stronger adopted refusal wording, and the condition it places on deployment, are stated below.
+Missing recipient selection is an error and listed pairs are directed. These are design choices implementing (`[ORCHESTRATION-rule:nodemail:recipient-policy]`), not additional meanings claimed for its words. Reason projection is best effort, as the adopted contract states.
 
 The node entry belongs in the existing ``superloop-mail`` executable, built by package ``superloop`` at ``packages/superloop/src/bin/superloop-mail.rs``, delegating to the ``loop-home`` mail library. **Choice:** a node entry over one sending owner avoids another executable and a copied transport. A second configuration of the host entry alone cannot replace its subordinate identities, registries and journal assumptions. The existing host behavior stays unchanged until its own contract and conversion permit a replacement (`[ORCHESTRATION-spec:mail:superloop-mail-system]`).
 
@@ -64,7 +64,7 @@ The table gives the intended discretionary permissions. The mandatory policy and
 |``draft``, ``read``|Account-owned, mode ``0700``, no service ACL.|
 |``outbox``, ``inbox``, ``sent``|Service-owned; owner ``rwx``, account ACL ``rwx``, group and others ``---``, sticky bit set. The ACL mask is ``rwx``.|
 |New submission|Account-owned; owner ``rw-``, service ACL ``r--``, no other access.|
-|Taken source|Service-owned, mode ``0600``; actor ACL entries removed.|
+|Taken source|Service-owned, mode ``0600``; the submission ACL is masked until the second name check, then removed and synced.|
 |Marker|Service-owned, mode ``0600``, no actor access.|
 |Unfinished receiving file|Service-owned, mode ``0600``, no actor access.|
 |Given inbox or sent letter|Recipient- or sender-owned respectively, mode ``0600``, no service-created grant to another account.|
@@ -89,12 +89,12 @@ Every sync below must succeed before the following transition is allowed. These 
 |Step|Action and persistence order|Failure|
 |----|----------------------------|-------|
 |1|Open the source and obtain an exclusive lease.|A held-open file, one whose size changed since it was checked, or a name whose ``sent/sending-NAME`` still stands waits. Other admission errors leave it unsent.|
-|2|Take ownership, check the source name and size, set mode ``0600`` and remove the submission's access list, check the lease, then sync **the source file and outbox directory**.|Restore the source after safe cleanup. The directory sync preserves the source name before any marker can survive in ``sent``; otherwise power loss could leave the taken source back in ``draft`` and the marker mistaken for a moved empty letter.|
-|3|Exclusively create empty ``outbox/sending-NAME``, then confirm the source name again: a rename the sender began before takeover has finished once this creation holds the outbox.|Never overwrite an existing entry. Resolve existing work or return this submission.|
-|4|Exclusively create the recipient’s ``receiving-SENDER.SLUG.letter``, reserve its full size, then sync **the inbox directory**.|Remove the attempt’s work and return the source.|
+|2|Take ownership, check the source name and size, set mode ``0600`` to mask the submission's access list, check the lease, then sync **the source file and outbox directory**.|Restore the source after safe cleanup. The directory sync preserves the source name before any marker can survive in ``sent``; otherwise power loss could leave the taken source back in ``draft`` and the marker mistaken for a moved empty letter.|
+|3|Exclusively create service-owned empty ``outbox/sending-NAME``, then confirm the source name again: a rename the sender began before takeover has finished once this creation holds the outbox. Remove the source's access list and sync **the source file** before it can move to ``sent``.|Never overwrite an existing entry. Resolve existing work or return this submission.|
+|4|Exclusively create the service-owned recipient file ``receiving-SENDER.SLUG.letter``, reserve its full size, then sync **the inbox directory**.|Remove the attempt’s work and return the source.|
 |5|Move the marker to ``sent/sending-NAME`` without replacement; sync **sent, then outbox**.|Roll back before delivery.|
 |6|Copy the exact source bytes. Sync **the receiving file** after the last byte. Read the lease again while still holding it.|If the lease is no longer exclusive, roll back.|
-|7|Give the receiving file to the recipient. Sync **that same file**. Rename it to its final name without replacement, then sync **the inbox directory** before step 8.|Giving is delivery. Afterwards, finish the sender’s side. If the recipient has already moved the file, sync the inbox directory and continue.|
+|7|Give the receiving file to the recipient. Sync **that same file**. Try to rename it to its final name without replacement, then sync **the inbox directory** before step 8.|Giving is delivery. Afterwards, finish the sender’s side. If the recipient has already moved the file, sync the inbox directory and continue. If the bounded name search is exhausted, leave the recipient-owned file under its ``receiving-`` name, continue sender completion and report the inbox naming as pending.|
 |8|Move the source over its own sent marker. Sync **sent, then outbox**.|Leave completion pending; do not report the letter unsent.|
 |9|Rename the sent letter to its final name without replacement. Sync **sent**.|Leave completion pending. A collision uses the next millisecond.|
 |10|Give the sent letter to the sender and sync **that file**. Release the lease and close the descriptor.|Leave ownership completion pending if it fails.|
@@ -105,7 +105,7 @@ The lease is held through copying and checked after copying, before giving. It r
 
 Rollback removes the marker and syncs **its directory**. It removes the unfinished receiving file and syncs **the inbox directory**. Only then does it return source ownership and sync **the source file**. A cleanup failure before ownership is given back leaves the source protected and reports the obstruction. If the source sync fails after ownership is given back, the letter stays returned with that failure reported; it is not taken from the sender again.
 
-A recipient-owned file already occupying the receiving name is moved to a fresh final name without replacement. Then the service attempts delivery of the source. It does not infer that the source was delivered from that other file’s ownership. If moving the obstruction fails before delivery, this attempt returns unsent.
+A recipient-owned file already occupying the receiving name is moved to a fresh final name without replacement. Then the service attempts delivery of the source. It does not infer that the source was delivered from that other file’s ownership. If moving the obstruction fails before delivery, this attempt returns the letter; an earlier attempt may already have delivered it, and the best-effort reason says so.
 
 **Startup after interruption**
 
@@ -114,12 +114,12 @@ Startup reconciles service-owned work before admitting new submissions. Empty le
 |State|Action|
 |-----|------|
 |Account-owned source, no service work|Admit it when closed and permitted.|
-|Service-owned source, no marker|Remove any matching unfinished receiving work, sync its removal, then return the source.|
-|Service-owned source and marker in outbox|A service-owned marker not yet fully prepared is still work of the service. Remove unfinished receiving work and marker, sync their directories, then retry.|
-|Service-owned source and marker in sent|Remove matching service-owned receiving work and retry delivery; a duplicate is possible.|
+|Service-owned source, no marker|Remove any matching unfinished receiving work, sync its removal, return the source to account custody, then admit it again.|
+|Service-owned source and marker in outbox|A service-owned marker not yet fully prepared is still work of the service. Remove unfinished receiving work and marker, sync their directories, return the source to account custody, then admit it again.|
+|Service-owned source and marker in sent|Remove matching service-owned receiving work, return the source to account custody, then admit it again; a duplicate is possible.|
 |Recipient-owned receiving file encountered during retry|Give it a final name without replacement, then attempt the source’s delivery.|
 |Recipient-owned receiving file with nothing pending|Give it a final name without replacement and sync inbox. This is naming cleanup, not proof of a service delivery.|
-|Service-owned ``sent/sending-NAME``, with no service-owned source of that name|Without an access ACL, it is the source already moved over the marker; finish naming and ownership. With one, the submission's service-read grant whether or not mode ``0600`` has already masked it, the sender moved the letter before takeover completed; give it back, without treating it as sent. A new account-owned ``NAME`` waits.|
+|Service-owned ``sent/sending-NAME``, with no service-owned source of that name|Without an access ACL, it is the source already moved over the marker; finish naming and ownership. With the submission's service-read grant, whether or not mode ``0600`` has already masked it, the sender moved the letter before takeover completed; move it back to its outbox name without replacement, return it to account custody, without treating it as sent, then admit it again. An access ACL of any other shape is neither and falls to the last row. A new account-owned ``NAME`` waits.|
 |Service-owned final sent letter|Finish giving it to the sender.|
 |Account-owned final sent letter|No completion work remains.|
 |Service-owned inbox file with its identifiable service-owned source|Remove the unfinished file and retry that source.|
@@ -127,6 +127,8 @@ Startup reconciles service-owned work before admitting new submissions. Empty le
 |Conflicting markers, foreign owners or an unrecognised combination|Leave it for administrator reconciliation; do not guess.|
 
 A withdrawn sender’s remaining files stay inside its sealed mailbox. Startup does not send them. A withdrawn recipient causes surviving submissions from active senders to be returned; matching service-owned unfinished work is cleaned up before source ownership returns. Recipient-owned mail in the withdrawn mailbox remains there.
+
+If a stopped attempt and sender withdrawal coincide, a service-owned source in the sealed mailbox stays service-owned for administrator reconciliation. Startup removes and syncs only its matching unfinished receiving file in an active recipient's inbox. It does not infer the former sender's number from the sealed root or give that source to a new holder.
 
 An administrator resolving an orphan stops admission for the affected mailbox, inspects the named files and retains uncertain bytes. It does not turn an unexplained marker into a sent letter or grant a sealed mailbox to a new holder.
 
@@ -192,7 +194,7 @@ Hand-carried correspondence remains separate history. Cutover stops manual carri
 
 **Refusals, waiting and retry**
 
-A returned submission remains in outbox under its original name, owned by its sender. Its reason is plain text beside it, owned by the service and readable by the sender.
+A returned submission remains in outbox under its original name, owned by its sender. The service attempts a plain-text reason beside it, owned by the service and readable by the sender.
 
 **Choice:** use ``NAME.error``; if that cannot be represented, use a noncolliding service reason name and identify the source safely in the text. A reason never overwrites an actor’s file. A different sidecar spelling was possible. **Choice:** the service removes its reason when the corresponding letter has gone or is taken again; timed expiry was possible but would detach the explanation from the submission.
 
@@ -218,7 +220,7 @@ This attempt was not delivered.
 
 After interrupted work, the message also says that an earlier attempt may have delivered. After giving, errors are reported as completion pending, not as unsent.
 
-**Choice:** writing the reason is best effort; failure is logged. (`[ORCHESTRATION-inv:nodemail:opaque-delivery]`) in the imported contract promises a reason beside a refused submission without this qualification, so the adopted sentence still says more than this design does. Nothing is deployed until that sentence is amended or the design meets it. Requiring successful reason placement was the alternative.
+**Choice:** writing the reason is best effort; failure is logged. This matches the reason beside a refused submission in (`[ORCHESTRATION-inv:nodemail:opaque-delivery]`). Requiring successful reason placement was the alternative.
 
 The service remembers refused source identity and change observations in memory. It reconsiders changed submissions and affected configuration, and tries everything again at startup and reload. It uses bounded retries for failures whose repair may produce no useful notification. No delivery record is kept.
 
@@ -286,4 +288,4 @@ The first builder can start from the schema, naming, custody and transition cont
 |Connect service observation and reload|Node service integration as library code using ``notify.rs`` and ``retry.rs`` primitives, with its tests; no command runs it yet.|``node_reload_preserves_valid_snapshot_on_refusal``; ``node_reload_finishes_running_binding``; ``node_watch_reconciles_overflow``; ``node_retry_tracks_only_known_work``. Cover held-open withdrawal, startup/reload reconsideration, close hints and bounded retry. Keep host entry and its journal timers separate.|
 |Enable the measured unit|The node entry through ``command.rs`` and ``packages/superloop/src/bin/superloop-mail.rs``, administrator provisioning and system-unit installation in the package's existing installation surfaces; package documentation, Meson inventory and installation ledger for new installed files.|``node_unit_preserves_two_account_boundary`` and deployment evidence for numeric identity, labels, capabilities, repeated provisioning, sealed access, forced lease breaks, full storage and persistence. This commit lands only after that acceptance, so no command runs the node service and no unit enables it before then.|
 
-Retained structure and access can be reprovisioned from registration; letters and the history represented by sealed roots cannot. Existing hand-carried history stays separate. The record chooses a program shape and build order, not permission to erase correspondence, change host mail or enable an unverified service. Deployment waits until the adopted refusal sentence is amended or the design meets it.
+Retained structure and access can be reprovisioned from registration; letters and the history represented by sealed roots cannot. Existing hand-carried history stays separate. The record chooses a program shape and build order, not permission to erase correspondence, change host mail or enable an unverified service. Deployment waits for the measured unit's acceptance in the last build slice.

@@ -3429,6 +3429,9 @@ pattern = "packages/loop-home/src/mail/node_lease.rs"
 pattern = "packages/loop-home/src/mail/node_provision.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/mail/node_reason.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/mail/node_registration.rs"
 
 [[include.rows]]
@@ -3436,6 +3439,9 @@ pattern = "packages/loop-home/src/mail/node_resolver.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/mail/node_sending.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_sending/recovery.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/mail/instant.rs"

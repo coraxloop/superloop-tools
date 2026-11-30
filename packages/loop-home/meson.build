@@ -61,9 +61,11 @@ pkg_loop_home_rust = files(
   'src/mail/node_names.rs',
   'src/mail/node_lease.rs',
   'src/mail/node_provision.rs',
+  'src/mail/node_reason.rs',
   'src/mail/node_registration.rs',
   'src/mail/node_resolver.rs',
   'src/mail/node_sending.rs',
+  'src/mail/node_sending/recovery.rs',
   'src/planner.rs',
   'src/registry.rs',
   'src/runner.rs',
@@ -166,6 +168,7 @@ dependency_ledger += ['''
 {"kind":"call","site":"packages/loop-home/src/mail/configuration_tests.rs:\"/usr/bin/podman\"#1","caller":"loop-home","owner":"LOOPHOME","selector":"\"/usr/bin/podman\"","callee":"external:/usr/bin/podman","lookup":"configured-external","contract":"Rootless inventory fixture enters the real test binary with the received configuration and storage descriptors, then drops to the reserved service identity"}
 {"kind":"call","site":"packages/loop-home/src/mail/configuration_tests.rs:std :: env :: current_exe () . expect (\"test image\")#1","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test image\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Isolate inventory log capture from other tests' process-wide callsite interest"}
 {"kind":"call","site":"packages/loop-home/src/mail/notify.rs:std :: env :: current_exe () . expect (\"test image\")#1","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test image\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Isolate notification log capture from other tests' process-wide callsite interest"}
+{"kind":"call","site":"packages/loop-home/src/mail/node_sending.rs:std :: env :: current_exe () . expect (\"node mail test image\")#1","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"node mail test image\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Stop a named sender test child after one file operation so recovery reads its surviving mailbox state"}
 {"kind":"call","site":"packages/loop-home/src/mail/service_runtime_tests.rs:\"/usr/bin/podman\"#1","caller":"loop-home","owner":"LOOPHOME","selector":"\"/usr/bin/podman\"","callee":"external:/usr/bin/podman","lookup":"configured-external","contract":"Rootless service fixture reenters this test binary, provisions only its marked temporary home, then drops to the reserved service identity"}
 ''']
 

@@ -204,6 +204,31 @@ pub fn verify(file: &File, service: u32, directory: bool) -> Result<()> {
     Ok(())
 }
 
+/// Whether the raw ACL still carries the submission's service-read entry.
+/// The effective mask may be zero after takeover changes the mode to 0600.
+pub(super) fn submission_grant_present(file: &File, service: u32) -> Result<bool> {
+    let actual = match read(file) {
+        Ok(bytes) => bytes,
+        Err(MailError::Io(error)) if error.raw_os_error() == Some(libc::ENODATA) => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    // The mask changes with chmod, but the named service-read entry is the
+    // evidence. Normalize only that mask before checking every other field.
+    let expected = entries(6, service, 4);
+    let mut without_mask = actual;
+    if without_mask.len() == expected.len() {
+        without_mask[30..32].copy_from_slice(&4_u16.to_le_bytes());
+    }
+    if without_mask == expected {
+        return Ok(true);
+    }
+    Err(MailError::Invalid(
+        "unsafe-storage: unrecognized submission ACL",
+    ))
+}
+
 /// Install a named ACL without sharing private siblings or future files.
 ///
 /// # Errors
