@@ -105,7 +105,7 @@ The lease is held through copying and checked after copying, before giving. It r
 
 Rollback removes the marker and syncs **its directory**. It removes the unfinished receiving file and syncs **the inbox directory**. Only then does it return source ownership and sync **the source file**. A cleanup failure before ownership is given back leaves the source protected and reports the obstruction. If the source sync fails after ownership is given back, the letter stays returned with that failure reported; it is not taken from the sender again.
 
-A recipient-owned file already occupying the receiving name is moved to a fresh final name without replacement. Then the service attempts delivery of the source. It does not infer that the source was delivered from that other file’s ownership. If moving the obstruction fails before delivery, this attempt returns the letter; an earlier attempt may already have delivered it, and the best-effort reason says so.
+A recipient-owned file already occupying the receiving name is moved to a fresh final name without replacement. Then the service attempts delivery of the source. It does not infer that the source was delivered from that other file’s ownership. If moving the obstruction fails before delivery, this attempt returns the letter. After interrupted work, an earlier attempt may already have delivered it, and the best-effort reason then says so.
 
 **Startup after interruption**
 
@@ -131,7 +131,7 @@ A withdrawn sender’s remaining files stay inside its sealed mailbox. Startup d
 
 If a stopped attempt and sender withdrawal coincide, a service-owned source in the sealed mailbox stays service-owned for administrator reconciliation. Startup removes and syncs only its matching unfinished receiving file in an active recipient's inbox. It does not infer the former sender's number from the sealed root or give that source to a new holder.
 
-An administrator resolving an orphan stops admission for the affected mailbox, inspects the named files and retains uncertain bytes. It does not turn an unexplained marker into a sent letter or grant a sealed mailbox to a new holder.
+An administrator resolving an orphan withdraws the affected account through ``superloop-mail node apply FILE`` and confirms that the active registration omits it before inspecting the named files and retaining uncertain bytes. It does not turn an unexplained marker into a sent letter or grant a sealed mailbox to a new holder.
 
 ## Registration and recipient policy · `sec:publictools:node-mail-registration`
 
@@ -212,13 +212,75 @@ The withdrawn account’s untaken submissions remain inside, unsent. Its deliver
 
 A row over a sealed root refuses the complete file: ``Mailbox build-team contains retained mail for its previous holder. Choose another name, or ask the administrator to reopen it for that same holder.``
 
-To reopen, the administrator establishes that this is the same holder, verifies the account mapping and restores that root’s traversal grant while admission is stopped. It then reapplies the complete configuration. Reopening is not an automatic consequence of adding a row.
+To reopen, the administrator establishes that this is the same holder, verifies the account mapping and restores that root’s traversal grant while the account remains absent from the active registration and the administrative lock excludes a concurrent change. It then reapplies the complete configuration. Reopening is not an automatic consequence of adding a row.
 
 A changed uid for an active directory also refuses the complete file. It needs withdrawal and administrator reconciliation, not an ownership update in place.
 
 Registration can rebuild structure and access, not letters or the history embodied in retained roots. A restore must preserve those roots and their seals rather than reconstructing history from current rows. This directory is the memory. Retaining even an empty sealed root prevents unnoticed reuse through ordinary provisioning. Deleting it, or recreating the same name and uid without withdrawal, defeats that memory. Open descriptors, surviving processes and aliases outside the root remain the administrator’s responsibility when reusing a uid.
 
 Hand-carried correspondence remains separate history. Cutover stops manual carriage for new submissions after the service is ready; it neither resubmits old letters nor deletes old copies. Automated history conversion is not part of first delivery.
+
+### Administrative operations · `sec:publictools:node-mail-administration`
+
+**Decision (Administrative interface)** · `dec:publictools:node-mail-admin-interface`
+
+These commands expose the registration-change outcomes without deciding them again (`rule:publictools:node-mail-registration-failures`), (`rule:publictools:node-mail-paused-reload-report`). One ``node`` family in ``superloop-mail`` serves the administrator. The account holder continues to use files, not a command client. A complete candidate file is the input to both registration and withdrawal; separate commands that edit individual rows were the alternative.
+
+**Table (Administrative operations)** · `tab:publictools:node-mail-admin-operations`
+
+|Administrator's act|Command and result|
+|-------------------|------------------|
+|Register or withdraw an account|Edit a complete candidate, then ``superloop-mail node apply FILE``. Validate and resolve the whole candidate, inspect custody, prepare missing roots, publish those exact candidate bytes atomically at ``/etc/superloop-node-mail.toml`` with its required custody, then request reload. Report preparation, file installation and activation separately.|
+|Reload an installed file|``systemctl reload superloop-node-mail`` reloads the installed file through the administrative ``superloop-mail node reload`` helper; its job fails unless the helper confirms ``Active``, but the manager command’s success alone does not confirm the reload when a restart overtakes it. The direct helper confirms only the expected counter with outcome ``Active`` in the same service invocation; it prints its outcome, while ``journalctl -u superloop-node-mail`` supplies diagnostics and ``node status`` shows the current invocation’s last published state. A new invocation’s startup state does not establish the old reload’s outcome.|
+|Ask what is happening|``superloop-mail node status`` reports the current invocation's last published admission state and reload outcome, whether installed and active registration agree, and a fresh reading of roots awaiting sealing when they agree. ``systemctl status superloop-node-mail`` reports process state; ``journalctl -u superloop-node-mail`` supplies diagnostics.|
+|Seal a withdrawn mailbox|``superloop-mail node seal ACCOUNT`` checks the active registration and retained root under the administrative lock, then removes only that root's account traversal grant. It does not stop unrelated mail.|
+|Reopen for the same holder|After establishing the holder, use ``superloop-mail node reopen ACCOUNT --registration FILE`` with the complete candidate. Verify the mapping and retained custody, reopen only the named root, then apply the candidate through ``apply``'s already-locked operation. The command cannot establish that two uses of a name are the same person.|
+|Enable an accepted installation|After the acceptance below, ``systemctl enable --now superloop-node-mail``. Installation alone leaves the unit disabled.|
+
+**Rule (Apply outcomes)** · `rule:publictools:node-mail-apply-outcomes`
+
+``apply`` uses the existing parser, resolver and provisioner; it adds no second registration language. Invalid input changes nothing. A later preparation failure can leave completed new roots, which are reported rather than deleted; installation and activation have not thereby succeeded. For a stopped unit, report ``Installed, service stopped`` without starting it. For a running unit, return success only for confirmed active reload; unchanged or paused outcomes fail with the library's diagnostic, active revision when known and the next repair. A failed reload does not silently restore the installed file: show whether it differs from the active snapshot. Loss of confirmation is reported as unknown, not as unchanged or successful activation.
+
+The helper uses the library's reload outcomes without reclassifying them (`def:publictools:node-mail-reload-outcomes`). A reload pause still permits reconciliation of existing work, not new admission or submission retries; only successful activation and reconciliation clear it (`rule:publictools:node-mail-reload-pause`).
+
+**Rule (Administrative serialization)** · `rule:publictools:node-mail-admin-lock`
+
+One administrator-owned exclusive lock serializes ``apply``, reload, ``seal`` and ``reopen`` (`rule:publictools:node-mail-admin-lock-wait`). Its file survives service restarts and is not removed with the unit's runtime directory (`alg:publictools:node-mail-prepare-admin-lock`). ``apply`` calls the reload helper's already-locked operation, not a second command that waits for the same lock. ``ExecReload`` acquires that lock through the helper; raw signals and edits outside this publication path are not an alternative administrative interface. Startup takes the same lock while selecting its initial file. The sending process does not acquire it during a reload for which the helper is waiting. The provisioner's existing spool lock is taken only while this lock is held, never before it.
+
+**Rule (Administrative lock custody)** · `rule:publictools:node-mail-admin-lock-custody`
+
+The administrative lock (`rule:publictools:node-mail-admin-lock`) is a regular, single-link file owned by the administrator; only the administrator and the dedicated service identity may open it, and only the administrator may write it. Read access is enough to take the lock, so granting it to another account would let that account stop registration changes and service startup. Its parent directory and pathname are controlled by the administrator and cannot be replaced by an account or the service. Open through the checked parent without following a symlink, validate the file’s type, owner, group, permissions and link count against (`dec:publictools:node-mail-admin-lock-storage`), then acquire the lock and check that its name still identifies the locked device and inode. If the name changed, release and reopen within the original acquisition deadline; unsafe custody refuses the operation (`rule:publictools:node-mail-admin-lock-wait`).
+
+**Decision (Administrative lock storage)** · `dec:publictools:node-mail-admin-lock-storage`
+
+Use ``/run/lock/superloop-node-mail.lock`` with mode ``0640``, owned by root and the service’s dedicated group, with no additional ACL grants or other account members in that group. A private administrator-owned directory with a service traversal grant was another possible form.
+
+**Procedure (Prepare the administrative lock)** · `alg:publictools:node-mail-prepare-admin-lock`
+
+1. Before the sending process starts, the unit runs ``superloop-mail node init-lock`` with administrator authority through ``ExecStartPre``’s ``+`` prefix; administrator commands use the same preparation operation before attempting to acquire the lock.
+2. Check the parent’s custody and create a missing file exclusively, with the custody required by (`rule:publictools:node-mail-admin-lock-custody`) complete before its name appears.
+3. If the file exists, validate it without replacing it, truncating it or clearing its outstanding-request marker; refuse unsafe custody rather than repairing it while another process may hold the file.
+4. A preparation failure prevents the protected operation and names the failed check and path.
+
+To resolve a custody refusal, the administrator stops the unit, ensures no administrator command is running, and repairs or removes the unsafe file. The next preparation validates the repaired file or creates the missing file afresh. The next service start has a new invocation, so an outstanding marker from the stopped invocation cannot acknowledge its requests.
+
+This preparation recreates a missing lock after boot without a separate administrator action and preserves the same lock through service restarts. Using this one preparation operation avoids a second creation path through a tmpfiles rule.
+
+**Rule (Bounded administrative lock acquisition)** · `rule:publictools:node-mail-admin-lock-wait`
+
+Service startup and every administrator command use a finite monotonic deadline for acquiring the administrative lock; interrupted waits and reopening a replaced pathname do not restart that deadline (`rule:publictools:node-mail-startup-deadline-relation`). Expiry returns a nonzero result without performing the protected operation and reports the waiting operation, lock path and elapsed limit. A timeout neither takes the lock nor erases an outstanding-request marker. The diagnostic tells the administrator to inspect the running operation and outstanding-request state, not to delete the lock or its marker while either may still be in use; startup reports the same failure in the unit log.
+
+**Rule (Bounded administrative lock hold)** · `rule:publictools:node-mail-admin-lock-hold`
+
+Every administrator command bounds the interval for which it holds the administrative lock, including provisioning and any nested already-locked operation. On expiry it stops further work, releases the lock and returns a nonzero result naming the operation, elapsed limit, completed changes and any outcome it could not establish. Completed prepared roots are reported rather than deleted, and an installed registration is not silently restored (`rule:publictools:node-mail-apply-outcomes`). A timed-out seal or reopen reports the root’s last established custody and whether the custody change completed; it does not claim rollback or undo a completed change. An outstanding reload marker remains until the existing confirmation or new-invocation procedure resolves it (`rule:publictools:node-mail-outstanding-reload`).
+
+**Rule (Startup deadline and restart allowance)** · `rule:publictools:node-mail-startup-deadline-relation`
+
+The startup acquisition deadline exceeds the longest bounded interval for which an administrator command can hold the lock (`rule:publictools:node-mail-admin-lock-hold`). The startup failure bound, including preparation and reporting, together with the restart delay must be short enough that persistent lock contention exhausts the start allowance within its window (`dec:publictools:node-mail-restart-policy`). The unit’s numeric bounds and acceptance readings establish both relations; the manager’s start timeout is not a substitute for the startup acquisition deadline.
+
+**Rule (Confirmed custody changes)** · `rule:publictools:node-mail-custody-confirmation`
+
+Sealing and reopening require no outstanding reload, a current invocation's published active snapshot, and exact agreement between its registration bytes and the installed file, all checked under that lock (`rule:publictools:node-mail-admin-lock`). The account must be absent from that snapshot. A paused service whose candidate became active can satisfy this check; a desired file that never became active cannot. A restart cannot select another registration while the lock is held, and the same installed file still excludes the account afterwards. The provisioner must inspect and seal a retained root without requiring the withdrawn row in the active resolver or guessing its former holder from the current account database. Missing confirmation, unreadable custody or changed identity refuses the operation. For uid reuse under a new name, first apply withdrawal, seal the earlier root, then apply the new account (`alg:publictools:node-mail-registration-change`). No stop is needed for ordinary sealing; unexplained work keeps the existing reconciliation procedure.
 
 ### Refusals, waiting and retry · `sec:publictools:node-mail-refusals`
 
@@ -246,7 +308,7 @@ Ask the administrator to repair mailbox access, then retry.
 This attempt was not delivered.
 ```
 
-After interrupted work, the message also says that an earlier attempt may have delivered. After giving, errors are reported as completion pending, not as unsent.
+After interrupted work, the best-effort reason written during recovery says that an earlier attempt may have delivered. A later refusal repeats that line only while the letter is unchanged since its return and the service has not restarted. After giving, errors are reported as completion pending, not as unsent.
 
 **Choice:** writing the reason is best effort; failure is logged. This matches the reason beside a refused submission in (`[ORCHESTRATION-inv:nodemail:opaque-delivery]`). Requiring successful reason placement was the alternative.
 
@@ -260,11 +322,57 @@ A held-open letter waits without an account-facing error. A writer's close, a mo
 
 One systemd service runs under its dedicated account. Notifications identify changed folders. Startup, accepted registration changes and notification overflow inspect all relevant folders. Ordinary work follows changed and waiting letters.
 
-**Choice:** use a persistent no-login service identity and system unit named ``superloop-node-mail``. A dynamic uid would invalidate durable numeric grants. The unit uses its own group and no supplementary account groups, ``CAP_CHOWN`` and ``CAP_LEASE``, ``NoNewPrivileges=yes``, ``UMask=0077``, ``ProtectSystem=strict``, ``ProtectHome=yes``, ``PrivateTmp=yes`` and ``PrivateDevices=yes``. Writable paths are limited to the mail tree. The capability scope remains that stated under custody; no DAC-only claim hides drafts or read history from a capable trusted service.
+**Choice:** use a persistent no-login service identity and system unit named ``superloop-node-mail``. A dynamic uid would invalidate durable numeric grants. The unit uses its own group and no supplementary account groups, ``CAP_CHOWN`` and ``CAP_LEASE``, ``NoNewPrivileges=yes``, ``UMask=0077``, ``ProtectSystem=strict``, ``ProtectHome=yes``, ``PrivateTmp=yes`` and ``PrivateDevices=yes``. Writable paths are limited to the mail tree and the unit's private runtime directory for state publication. The capability scope remains that stated under custody; no DAC-only claim hides drafts or read history from a capable trusted service.
 
 Use the manager's normal executable transition, with no required new process domain or ``SELinuxContext`` override. The access measurements support their tested operations, not an unmeasured final unit. A failed prerequisite prevents enabling and names the operation and object class without printing payload bytes. Additional syscall restrictions need measurements of the actual operations rather than a speculative filter list.
 
 There is no delivery journal, capacity allocation, lifetime ledger, evidence attribute or verification socket. There is no promise of exactly-once delivery, a deadline, a fair share or survival of storage failure.
+
+**Decision (Unit service type)** · `dec:publictools:node-mail-unit-type`
+
+Use ``Type=simple``; the process’s existence completes the manager’s start job, not registration validation or reconciliation. A readiness-notifying type was possible; administrative readiness is instead read from the current invocation’s published state.
+
+**Decision (Unit restart policy)** · `dec:publictools:node-mail-restart-policy`
+
+Restart after failure with a five-second delay, using ``Restart=on-failure`` and ``RestartSec=5s``, so one failure does not leave accounts without mail; use ``StartLimitIntervalSec=10min`` and ``StartLimitBurst=5`` so repeated failures that exhaust the window’s start allowance leave the unit failed and visible rather than restarting indefinitely (`rule:publictools:node-mail-startup-deadline-relation`). An administrator’s stop stays stopped, an admission pause is not a process failure, and the administrator’s commands never restart the unit to escape a refusal; the one restart the design names for an outstanding request is the administrator’s own.
+
+A reload that reaches the manager’s timeout can also trigger a restart under this policy; the reload remains unconfirmed, and the administrator reads the unit log and current invocation’s status rather than treating startup as its acknowledgement.
+
+**Decision (Reload acknowledgement without a listener)** · `dec:publictools:node-mail-reload-channel`
+
+Use the manager's signal route and one atomically replaced state file in the unit's private runtime directory, not a listening control endpoint.
+
+**Definition (Runtime observation)** · `def:publictools:node-mail-runtime-observation`
+
+The runtime observation contains the manager's invocation identity, active revision, exact active registration bytes, admission state and pause reason, and the completed-reload counter with its last outcome and diagnostic. The active bytes are those accepted by the resolver, not a later reading of the installed file; a process-local revision number alone cannot identify them. This is transient administrative observation, not another registration authority or retained mail record.
+
+**Rule (Publish runtime observation)** · `rule:publictools:node-mail-state-publication`
+
+The service writes the runtime observation; outside that writer only the administrator can read it. Startup reads registration, never this observation. Publish after startup, every completed reload and any later admission-state change; the reload counter advances only for a completed reload. Report publication failure in the unit log; it supplies no acknowledgement.
+
+**Procedure (Await initial runtime publication)** · `alg:publictools:node-mail-await-startup`
+
+Before acquiring the administrative lock, a command that finds a live invocation without its first runtime publication waits within a separate finite monotonic bound, holding no lock. Queries and repeated polls consume that bound rather than extending it; expiry returns a nonzero result without changing registration or custody and directs the administrator to ``node status`` after startup publishes. Under the lock, the command performs the existing invocation, registration, state and outstanding-request checks; it never waits there for first publication. ``apply`` makes these checks first under the lock, before preparing roots or installing its file, so an unpublished invocation found there stops it with nothing changed. If these checks find the live invocation still unpublished, the command sends no signal and ends with a nonzero result, reporting activation not established. The diagnostic directs the administrator to ``node status`` to read whether installed and active registration agree once the service has published. The administrator repeats ``apply`` once ``node status`` shows the current invocation’s publication.
+
+**Procedure (Request and await reload)** · `alg:publictools:node-mail-reload-handshake`
+
+The administrative helper runs with root authority; the sending process keeps its dedicated identity. The unit invokes ``ExecReload`` with the ``+`` prefix so the helper has administrator authority despite the sending process’s dedicated identity. The helper treats both manager states ``active`` and ``reloading`` as live when the main process and invocation pass its identity checks; an invocation awaiting its first publication follows (`alg:publictools:node-mail-await-startup`), and a published observation must match that invocation. The helper checks the live manager invocation and published state, records the expected next counter under the lock, signals that main process and waits for the completed outcome from that same invocation (`rule:publictools:node-mail-admin-lock`), (`rule:publictools:node-mail-outstanding-reload`).
+
+**Rule (Outstanding reload)** · `rule:publictools:node-mail-outstanding-reload`
+
+Signals cannot coalesce two commands because only one reload is outstanding. The lock file retains only the outstanding invocation and counter so a helper timeout or death does not let the next command mistake a late reply for its own. Until that outcome is observed, another registration or custody change is refused; a confirmed new service invocation instead requires its fresh startup state before proceeding. The refusal names the outstanding request and both ways out: wait for its outcome, or restart the unit so that a new invocation publishes its startup state. No counter wraps within an invocation.
+
+**Rule (Reload confirmation)** · `rule:publictools:node-mail-reload-confirmation`
+
+The helper bounds the initial-publication wait, lock acquisition and all subsequent confirmation work separately; manager queries and repeated polls consume those bounds rather than extending them. Configure ``TimeoutStartSec`` above the sum of those bounds, with time remaining for the helper to report its outcome, and verify that reload timeout behaviour under the system manager during acceptance. The direct helper obeys the same bounds without relying on the manager to terminate it. When the helper observes a vanished process, changed invocation, malformed state, unexpected counter or timeout, it reports unconfirmed outcome with a nonzero exit; it never triggers an automatic replay or sealing. Missing state for an invocation whose publication this command has already observed, or for which the lock’s outstanding marker records a request, reports unconfirmed without that wait; otherwise an unpublished invocation follows (`alg:publictools:node-mail-await-startup`). If the helper is terminated before confirmation, the reload remains unconfirmed regardless of the manager command’s exit status. A state file left by a crashed process is not live evidence.
+
+**Definition (Reload outcomes)** · `def:publictools:node-mail-reload-outcomes`
+
+``Unchanged`` reports rejection and preserves the prior admission state, including an existing pause. ``Active`` reports the activated revision. ``Paused`` reports whether activation occurred before reconciliation failed; unreadable registration and failed preparation are not labelled successful unchanged reloads.
+
+**Rule (Status and retained-root reading)** · `rule:publictools:node-mail-status-reading`
+
+Status labels its state as the last published observation, not a promise that a running process is admitting mail. If installed and active bytes differ, it gives no sealing advice based on the installed rows. Otherwise the administrator's read-only retained-root inspection supplies the awaiting-seal list independently of unrelated active-root damage; an unreadable root is an error, not an empty result. No service request or cached list is needed for that reading (`req:publictools:node-mail-retained-root-reading`).
 
 ## Supplied measurements and their limits · `sec:publictools:node-mail-measurements`
 
@@ -304,7 +412,44 @@ The supplied run ended at 23:35:51 UTC on 2026-11-29 and cleanup at 23:35:52 UTC
 
 ## Build slices and evidence still needed · `sec:publictools:node-mail-tests-and-decisions`
 
-Before enabling, test the actual unit with confined accounts, the full mode/ACL layout, root-only sealing and uid reuse, close notifications, a competing opener and forced lease breaks, final-name collisions, full storage and failure at every named sync. Power-loss tests check the synchronization protocol; they do not substitute for its orders. No host namespace observation establishes node deployment access. No general load benchmark, new checker or second parser is needed for these boundaries (`[ORCHESTRATION-prin:environment:testing-serves-the-product]`).
+**Requirement (Acceptance evidence)** · `req:publictools:node-mail-acceptance-evidence`
+
+Before enabling, test the actual unit with confined accounts, the full mode/ACL layout, root-only sealing and uid reuse, close notifications, a competing opener and forced lease breaks, final-name collisions and reachable full-storage failures. Read the library's stop fixtures at the candidate commit for every transition and named sync, and record their coverage, counts and results alongside the actual unit's arbitrary-time kills and abrupt storage-loss results. The final executable has no stop points or separate test variant. Power-loss tests check the synchronization protocol; they do not substitute for its orders. No host namespace observation establishes node deployment access. No general load benchmark, new checker or second parser is needed for these boundaries (`[ORCHESTRATION-prin:environment:testing-serves-the-product]`).
+
+The focused unit case also exercises all three reload outcomes, a pause after activation, repair and successful reload, two close reload requests, helper death or timeout, service restart with stale state, installed/active disagreement, live sealing and reopening, held-open withdrawal, final-name collisions, close notifications and overflow. Check that unrelated active-root damage does not conceal retained roots awaiting sealing. The command uses the existing library outcomes; these cases test the real manager and command connection.
+
+Under the system manager, read the helper’s authority and the unit’s ``active`` and ``reloading`` states, verify the lock and confirmation deadlines against ``TimeoutStartSec``, and overtake a reload with a restart. Record the manager command’s exit separately from the helper’s confirmation and the new invocation’s startup state; none may be substituted for another. With the complete unit restrictions, including ``ProtectSystem=strict``, read the pre-start initializer’s authority and demonstrate that ``ExecStartPre`` with the ``+`` prefix can create the missing lock in its directory; this access is acceptance evidence still to obtain, not a consequence established by the supplied probes.
+
+Measure whether failed pre-start preparation triggers the configured restart policy. Read the longest bounded administrative lock hold and the startup failure bound, then hold the lock continuously and verify that startup failures exhaust the configured start allowance rather than restarting indefinitely.
+
+Exercise ``apply`` immediately after process start and verify that waiting for initial publication holds no lock and remains bounded; an unpublished invocation found by the checks under the lock must stop ``apply`` before root preparation or file installation, send no signal and report that nothing changed. Exercise administrative hold expiry during root preparation, sealing and reopening, and verify that reports distinguish completed changes from unknown outcomes without deleting prepared roots or clearing an outstanding reload marker.
+
+Under the configured restart policy, obtain refused reloads with both ``Unchanged`` and ``Paused`` outcomes and verify that the helper’s nonzero exit leaves the same service invocation running. Separately force a reload to reach the manager’s timeout and record the reload result, any restart and the resulting invocation; a new startup does not confirm the interrupted reload.
+
+**Procedure (Run unit acceptance)** · `alg:publictools:node-mail-acceptance-run`
+
+Acceptance runs the candidate executable, built from the unlanded last commit, and its unit restrictions on disposable storage with test accounts, from an operations script independently read before its root actions. For the acceptance, before any production use, mount that storage at the service's own spool path, ``/var/spool/superloop-node-mail``, so acceptance exercises its persistent label mapping; remove the disposable mount afterwards. Record the executable revision, unit configuration, numeric identities, kernel, policy, filesystem, the persistent mapping read and observed labels, commands, outcomes and walls. The supplied probes above are scoped evidence, not acceptance of the final unit. Controlled acceptance runs are permitted before acceptance; production activation and automatic enabling are not.
+
+**Table (Deployment acceptance evidence)** · `tab:publictools:node-mail-deployment-evidence`
+
+|Evidence|Smallest deployment reading|Acceptance result|
+|--------|---------------------------|-----------------|
+|Numeric identity|Compare the user database, a manager-started identity probe before grants, and the actual service process.|Uid and primary gid agree; a mismatch prevents grants and activation.|
+|Labels|Read the persistent mapping for the service's own spool path with disposable storage mounted there; restore labels twice, inspect root, folders and new files, then use confined account logins and the actual unit.|The recorded mapping, effective labels and access agree with the design; the second restoration changes nothing. A hand-applied label or a spool mounted at another path is insufficient.|
+|Capabilities and confinement|Read actual identities, groups and capabilities; send through the hardened unit and try a private-home read and an outside-tree write.|Only the planned powers and reach remain; no claim that mode bits hide reachable draft or read contents from the trusted capable service.|
+|Administrative lock|Start with the lock absent, exercise repeated preparation with an outstanding marker, try opening and locking as an unrelated account, hold the lock through each caller’s deadline, and exercise pathname replacement during acquisition.|Startup needs no manual initialization; valid preparation preserves the inode and marker; unrelated accounts cannot open the file; every unmet acquisition ends with the named diagnostic; no caller proceeds while holding an inode different from the current lock.|
+|Restart policy|Record the effective service type (`dec:publictools:node-mail-unit-type`), restart delay, start-limit values and startup acquisition deadline; fail pre-start preparation, hold the administrative lock continuously, and fail the candidate process once and then repeatedly with runs lasting thirty seconds. Separately stop it administratively and exercise a live admission pause and an outstanding reload across process death.|A failed preparation is retried under the restart policy; one process failure produces a delayed new invocation and reconciliation. Persistent lock contention and repeated process failures exhaust the ten-minute start allowance and reach a visible failed state; an administrative stop stays stopped; a live pause does not trigger restart; stale state acknowledges no reload and permits no sealing.|
+|Repeated provisioning|Prepare two roots, add representative mail, prepare again and compare bytes, ownership and effective ACLs.|No lost mail, reset or widened grant.|
+|Sealing and reuse|Withdraw and activate, seal while unrelated mail continues, try fresh access by the withdrawn uid and ordinary registration over the retained name.|Root traversal and ordinary name reuse are refused; contents remain. Open descriptors, surviving processes and external aliases remain the administrator's separate reuse responsibility.|
+|Lease breaks|Hold conflicting opens and force lease breaks during real sending by the final unit; use the library stop fixtures for controlled transition coverage, not stop points in the executable.|Before giving, unchecked bytes do not proceed; afterwards completion follows the sending contract and is not reported unsent.|
+|Full storage|Exhaust a bounded disposable filesystem at reservation and at reachable metadata operations, including reason placement and completion. A copy cannot exhaust space already fully reserved; completion exhaustion requires actual metadata exhaustion.|No false sent; pre-delivery failures return or retain protected work when cleanup fails, and post-delivery failures remain completion work. Reason failure is logged.|
+|Persistence|Read and count the library stop fixtures at the candidate commit for interruption at every transition and failure at every named sync. Separately kill the final unit at arbitrary moments and abruptly remove its underlying storage on a disposable deployment-representative stack.|Restart follows the state table without false sent. Process killing alone does not establish power-loss durability; missing fixture or deployment evidence is not a pass.|
+
+**Gate (Enable the accepted unit)** · `gate:publictools:node-mail-enable`
+
+Enable only when every reading in (`tab:publictools:node-mail-deployment-evidence`) and every case in (`req:publictools:node-mail-acceptance-evidence`) passes for that candidate and deployment, with no unresolved boundary failure; otherwise report ``not yet`` with the failed operation and remedy. A successful start, green library tests or an old access probe is insufficient.
+
+### Build slices · `sec:publictools:node-mail-build-slices`
 
 The first builder can start from the schema, naming, custody and transition contracts above without choosing limits, generations or a journal. New module names below identify proposed owning surfaces within the existing mail library, not additional services. Test names describe focused cases to add, not tests claimed to exist. Host behavior remains unchanged until its separate contract and cutover are authorized.
 
@@ -314,6 +459,6 @@ The first builder can start from the schema, naming, custody and transition cont
 |Implement exclusive sending|One sending owner in the mail library and its tests; extend reusable checked filesystem operations, not the host's journal sequence.|``sending_waits_for_open_source``; ``sending_rechecks_lease_after_copy``; ``sending_delivers_before_sent``; ``sending_orders_syncs``. Cover source substitution, racing opens, empty/binary/boundary bytes, reservation and no-replace collisions. Pinned endpoint access remains useful; the old eleven-method journal adapter need not constrain the new sequence.|
 |Recover interrupted sends|Restart and rollback in that same sending owner; node reason projection beside ``refusal.rs``.|``sending_restart_interprets_each_folder_state``; ``sending_rollback_precedes_source_return``; ``sending_restart_handles_reused_submission_name``. Cover interruption at every transition and sync boundary, every state, empty source versus marker, recipient moves, withdrawn parties and partial cleanup. Duplicates are allowed; false sent is not. No node ``Journal`` is instantiated.|
 |Connect service observation and reload|Node service integration as library code using ``notify.rs`` and ``retry.rs`` primitives, with its tests; no command runs it yet.|``node_reload_preserves_valid_snapshot_on_refusal``; ``node_reload_finishes_running_binding``; ``node_watch_reconciles_overflow``; ``node_retry_tracks_only_known_work``. Cover held-open withdrawal, startup/reload reconsideration, close hints and bounded retry. Keep host entry and its journal timers separate.|
-|Enable the measured unit|The node entry through ``command.rs`` and ``packages/superloop/src/bin/superloop-mail.rs``, administrator provisioning and system-unit installation in the package's existing installation surfaces; package documentation, Meson inventory and installation ledger for new installed files.|``node_unit_preserves_two_account_boundary`` and deployment evidence for numeric identity, labels, capabilities, repeated provisioning, sealed access, forced lease breaks, full storage and persistence. This commit lands only after that acceptance, so no command runs the node service and no unit enables it before then.|
+|Enable the measured unit|The node entry through ``command.rs`` and ``packages/superloop/src/bin/superloop-mail.rs``, administrator provisioning and system-unit installation in the package's existing installation surfaces; package documentation, Meson inventory and installation ledger for new installed files. When the unit is accepted, state its lasting contract in ``docs/spec/``, including the administrator’s commands, administrative lock custody and reload confirmation.|``node_unit_preserves_two_account_boundary`` and deployment evidence for numeric identity, labels, capabilities, repeated provisioning, sealed access, forced lease breaks, full storage and persistence. This commit lands only after that acceptance. Controlled runs of the candidate unit, built from this unlanded commit, on disposable acceptance storage are allowed beforehand; production activation and automatic enabling are not.|
 
 Retained structure and access can be reprovisioned from registration; letters and the history represented by sealed roots cannot. Existing hand-carried history stays separate. The record chooses a program shape and build order, not permission to erase correspondence, change host mail or enable an unverified service. Deployment waits for the measured unit's acceptance in the last build slice.
