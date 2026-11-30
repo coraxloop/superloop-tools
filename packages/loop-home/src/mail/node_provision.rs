@@ -183,31 +183,20 @@ pub(crate) fn inspect_spool(path: &Path) -> Result<()> {
     inspect_opened_spool(path, &root, &accounts)
 }
 
-/// Check active roots and read unsealed retained roots from the folders alone.
-pub(crate) fn inspect_snapshot_roots(path: &Path, resolver: &NodeResolver) -> Result<Vec<String>> {
-    inspect_spool(path)?;
-    let accounts = mail_io::search_child(&mail_io::search_directory(path)?, Path::new("accounts"))?;
+fn retained_roots(path: &Path, accounts: &File, resolver: &NodeResolver) -> Result<Vec<String>> {
     let mut candidate_uids = BTreeMap::new();
     for row in resolver.accounts() {
         let name = row.name();
-        let place = path.join("accounts").join(name);
         let account = resolver.identity(name).ok_or_else(|| {
             refuse(format!(
                 "mailbox {}: resolved account absent",
-                place.display()
+                path.join("accounts").join(name).display()
             ))
         })?;
         candidate_uids.insert(account.uid, name);
-        let root = mail_io::search_child(&accounts, Path::new(name)).map_err(|error| {
-            refuse(format!(
-                "mailbox {}: {error}; prepare this root before reload",
-                place.display()
-            ))
-        })?;
-        inspect_active_root(&root, &place, name, account, resolver.service())?;
     }
     let mut awaiting_seal = Vec::new();
-    for entry in mail_io::names(&accounts)? {
+    for entry in mail_io::names(accounts)? {
         let name = entry.to_str().ok_or_else(|| {
             refuse(format!(
                 "mailbox {}: retained root name is not text",
@@ -218,7 +207,7 @@ pub(crate) fn inspect_snapshot_roots(path: &Path, resolver: &NodeResolver) -> Re
             continue;
         }
         let place = path.join("accounts").join(name);
-        let root = mail_io::search_child(&accounts, Path::new(name))
+        let root = mail_io::search_child(accounts, Path::new(name))
             .map_err(|error| refuse(format!("mailbox {}: {error}", place.display())))?;
         checked_directory(&root, &place, root_identity(), 0o710)?;
         acl_at(&place, acl::node_no_default(&root))?;
@@ -238,6 +227,40 @@ pub(crate) fn inspect_snapshot_roots(path: &Path, resolver: &NodeResolver) -> Re
     }
     awaiting_seal.sort();
     Ok(awaiting_seal)
+}
+
+/// Read retained roots awaiting sealing without inspecting unrelated active folders.
+pub(crate) fn retained_roots_awaiting_seal(
+    path: &Path,
+    resolver: &NodeResolver,
+) -> Result<Vec<String>> {
+    inspect_spool(path)?;
+    let accounts = mail_io::search_child(&mail_io::search_directory(path)?, Path::new("accounts"))?;
+    retained_roots(path, &accounts, resolver)
+}
+
+/// Check active roots and read unsealed retained roots from the folders alone.
+pub(crate) fn inspect_snapshot_roots(path: &Path, resolver: &NodeResolver) -> Result<Vec<String>> {
+    inspect_spool(path)?;
+    let accounts = mail_io::search_child(&mail_io::search_directory(path)?, Path::new("accounts"))?;
+    for row in resolver.accounts() {
+        let name = row.name();
+        let place = path.join("accounts").join(name);
+        let account = resolver.identity(name).ok_or_else(|| {
+            refuse(format!(
+                "mailbox {}: resolved account absent",
+                place.display()
+            ))
+        })?;
+        let root = mail_io::search_child(&accounts, Path::new(name)).map_err(|error| {
+            refuse(format!(
+                "mailbox {}: {error}; prepare this root before reload",
+                place.display()
+            ))
+        })?;
+        inspect_active_root(&root, &place, name, account, resolver.service())?;
+    }
+    retained_roots(path, &accounts, resolver)
 }
 
 impl NodeProvisioner {

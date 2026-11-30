@@ -126,6 +126,8 @@ pub struct SendOutcome {
     pub disposition: Disposition,
     pub place: Place,
     pub reason: String,
+    /// Held sent inode when the last ownership step must be retried in this process.
+    pub(crate) pending_sent_file: Option<File>,
 }
 
 impl SendOutcome {
@@ -135,6 +137,7 @@ impl SendOutcome {
             disposition,
             place,
             reason: reason.to_string(),
+            pending_sent_file: None,
         }
     }
 }
@@ -426,7 +429,7 @@ fn return_source(source: &File, sender: Identity, service: Identity) -> Result<(
     sync(source, "source-return").map_err(|error| ReturnError::Returned(error.to_string()))
 }
 
-fn give_sent(source: &File, sender: Identity) -> Fallible<()> {
+pub(super) fn give_sent(source: &File, sender: Identity) -> Fallible<()> {
     change_owner(source, sender, "sent-owner")?;
     sync(source, "sent-letter")?;
     Ok(())
@@ -980,6 +983,10 @@ pub fn send(spool: &Path, parties: &Parties) -> SendOutcome {
         }
         Err(error) => return SendOutcome::at(Disposition::Returned, Place::Admission, error),
     }
+    let pending_sent_file = match source.try_clone() {
+        Ok(file) => file,
+        Err(error) => return SendOutcome::at(Disposition::Returned, Place::Source, error),
+    };
     let mut work = Work {
         endpoints: &endpoints,
         source: &source,
@@ -997,7 +1004,7 @@ pub fn send(spool: &Path, parties: &Parties) -> SendOutcome {
         parties.recipient,
         parties.receiving()
     );
-    let outcome = match result {
+    let mut outcome = match result {
         Ok(()) if work.inbox_name == InboxNameState::Pending => SendOutcome::at(
             Disposition::CompletionPending,
             Place::Delivery,
@@ -1028,6 +1035,11 @@ pub fn send(spool: &Path, parties: &Parties) -> SendOutcome {
             ),
         },
     };
+    if outcome.disposition == Disposition::CompletionPending
+        && outcome.place == Place::SenderCustody
+    {
+        outcome.pending_sent_file = Some(pending_sent_file);
+    }
     // Closing the source right after this ends any lease left. A release that fails,
     // as it does once the kernel has broken the lease, changes nothing on disk.
     let _release = lease.release();
@@ -2258,7 +2270,7 @@ mod tests {
             owner.awaiting_seal().expect("current retained roots"),
             ["reader.team"]
         );
-        let restarted = NodeObservation::new(
+        let mut restarted = NodeObservation::new(
             fixture.root.clone(),
             Fixture::resolver_with("recipients = 'open'\naccounts = [{name='sender.team',uid=0}]"),
         );
@@ -2266,6 +2278,20 @@ mod tests {
             restarted.awaiting_seal().expect("restarted retained roots"),
             ["reader.team"]
         );
+        let draft =
+            File::open(fixture.root.join("accounts/sender.team/draft")).expect("active draft");
+        fchmod(&draft, Mode::from_bits_truncate(0o755)).expect("drift active folder");
+        assert_eq!(
+            restarted
+                .awaiting_seal()
+                .expect("retained roots despite active drift"),
+            ["reader.team"]
+        );
+        assert!(
+            restarted.start(now).is_err(),
+            "active drift must pause admission"
+        );
+        assert!(restarted.paused().is_some());
     }
 
     /// A reused numeric identity waits until the earlier name's root is sealed.
@@ -2381,6 +2407,156 @@ mod tests {
         }
     }
 
+    /// Two failed sent naming attempts remain pending until the next retry succeeds.
+    /// ´claim:loophome:node-sent-naming-retries-keep-completion´
+    /// ´test:unit:node-sent-naming-retries-keep-completion´
+    #[test]
+    #[ignore = "requires namespace root with UID/GID 0, 1001 and 1003 mapped"]
+    fn node_sent_naming_retries_keep_completion() {
+        use super::super::node_observation::NodeObservation;
+        let fixture = Fixture::new(b"sent naming remains pending");
+        BEFORE_SENT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|| {
+                FRESH_COLLISIONS.with(|count| count.set(FRESH_NAME_ATTEMPTS));
+                Ok(())
+            }));
+        });
+        let mut owner = NodeObservation::new(fixture.root.clone(), Fixture::resolver());
+        let now = MonotonicInstant::now();
+        let first = owner.start(now).expect("first attempt");
+        assert!(
+            first.attempts.iter().any(|attempt| {
+                attempt.outcome.disposition == Disposition::CompletionPending
+                    && attempt.outcome.place == Place::SentName
+            }),
+            "{first:?}"
+        );
+        FRESH_COLLISIONS.with(|count| count.set(FRESH_NAME_ATTEMPTS));
+        let second = owner
+            .tick(now + Duration::from_secs(31))
+            .expect("second attempt");
+        assert!(
+            second.attempts.iter().any(|attempt| {
+                attempt.outcome.disposition == Disposition::CompletionPending
+                    && attempt.outcome.place == Place::SentName
+            }),
+            "{second:?}"
+        );
+        FRESH_COLLISIONS.with(|count| count.set(0));
+        let third = owner
+            .tick(now + Duration::from_secs(120))
+            .expect("third attempt");
+        assert!(
+            third
+                .attempts
+                .iter()
+                .any(|attempt| { attempt.outcome.disposition == Disposition::Complete }),
+            "{third:?}"
+        );
+        assert!(!fixture.source().exists(), "source has its final sent name");
+        let sent = std::fs::read_dir(fixture.root.join("accounts/sender.team/sent"))
+            .expect("sent directory")
+            .map(|entry| entry.expect("sent entry").path())
+            .collect::<Vec<_>>();
+        assert_eq!(sent.len(), 1, "one completed sent letter");
+        assert!(
+            sent[0]
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| !name.starts_with("sending-")),
+            "sent letter keeps its working name"
+        );
+        assert_eq!(
+            std::fs::read(&sent[0]).expect("sent bytes"),
+            b"sent naming remains pending"
+        );
+    }
+
+    /// A failed final ownership sync is retried on the held sent inode.
+    /// ´claim:loophome:node-pending-sent-ownership-finishes-without-a-source-name´
+    /// ´test:unit:node-pending-sent-ownership-finishes-without-a-source-name´
+    #[test]
+    #[ignore = "requires namespace root with UID/GID 0, 1001 and 1003 mapped"]
+    fn node_pending_sent_ownership_finishes_without_a_source_name() {
+        use super::super::node_observation::NodeObservation;
+        let fixture = Fixture::new(b"sent ownership pending");
+        let mut owner = NodeObservation::new(fixture.root.clone(), Fixture::resolver());
+        FAIL_SYNC.with(|slot| *slot.borrow_mut() = Some("sent-letter"));
+        let now = MonotonicInstant::now();
+        let first = owner.start(now).expect("first pass");
+        assert!(
+            first.attempts.iter().any(|attempt| {
+                attempt.outcome.disposition == Disposition::CompletionPending
+                    && attempt.outcome.place == Place::SenderCustody
+            }),
+            "{first:?}"
+        );
+        assert!(!fixture.source().exists(), "source has its final sent name");
+
+        let next = owner
+            .tick(now + Duration::from_secs(30))
+            .expect("ownership retry");
+        assert!(
+            next.attempts
+                .iter()
+                .any(|attempt| { attempt.outcome.disposition == Disposition::Complete }),
+            "{next:?}"
+        );
+        let sent = std::fs::read_dir(fixture.root.join("accounts/sender.team/sent"))
+            .expect("sent directory")
+            .next()
+            .expect("sent letter")
+            .expect("sent entry")
+            .path();
+        assert_eq!(
+            std::fs::read(&sent).expect("sent bytes"),
+            b"sent ownership pending"
+        );
+        assert_eq!(std::fs::metadata(sent).expect("sent owner").uid(), 0);
+    }
+
+    /// A naming failure for delivered work does not suppress the next source.
+    /// ´claim:loophome:node-pending-receiving-name-checks-reused-source´
+    /// ´test:unit:node-pending-receiving-name-checks-reused-source´
+    #[test]
+    #[ignore = "requires namespace root with UID/GID 0, 1001 and 1003 mapped"]
+    fn node_pending_receiving_name_checks_reused_source() {
+        use super::super::node_observation::NodeObservation;
+        let fixture = Fixture::new(b"earlier delivery");
+        let mut owner = NodeObservation::new(fixture.root.clone(), Fixture::resolver());
+        FRESH_COLLISIONS.with(|count| count.set(FRESH_NAME_ATTEMPTS));
+        let now = MonotonicInstant::now();
+        let first = owner.start(now).expect("first pass");
+        assert!(
+            first.attempts.iter().any(|attempt| {
+                attempt.outcome.disposition == Disposition::CompletionPending
+                    && attempt.outcome.place == Place::Delivery
+            }),
+            "{first:?}"
+        );
+        let source = fixture.source();
+        std::fs::write(&source, b"new submission").expect("new source");
+        let held = File::options()
+            .read(true)
+            .write(true)
+            .open(&source)
+            .expect("source");
+        fchmod(&held, Mode::from_bits_truncate(0o600)).expect("source mode");
+        acl::install(&held, fixture.resolver.service().uid, false).expect("service grant");
+        held.sync_all().expect("source sync");
+        drop(held);
+        FRESH_COLLISIONS.with(|count| count.set(FRESH_NAME_ATTEMPTS));
+        let next = owner
+            .tick(now + Duration::from_secs(30))
+            .expect("new source pass");
+        assert!(
+            next.attempts.iter().any(|attempt| {
+                attempt.outcome.reason != "earlier receiving name remains pending"
+            }),
+            "new source was not attempted: {next:?}"
+        );
+    }
+
     /// An owner's later refusal retains recovery's possible earlier delivery.
     /// ´claim:loophome:node-recovered-reason-retains-delivery-possibility´
     /// ´test:unit:node-recovered-reason-retains-delivery-possibility´
@@ -2413,6 +2589,51 @@ mod tests {
         assert!(text.contains("This attempt was not delivered."), "{text}");
         assert!(
             text.contains("An earlier attempt may have delivered this letter."),
+            "{text}"
+        );
+    }
+
+    /// A reused name does not pass the earlier letter's delivery warning to a new source.
+    /// ´claim:loophome:node-recovered-warning-binds-returned-source´
+    /// ´test:unit:node-recovered-warning-binds-returned-source´
+    #[test]
+    #[ignore = "requires namespace root with UID/GID 0, 1001 and 1003 mapped"]
+    fn node_recovered_warning_binds_returned_source() {
+        use super::super::node_observation::NodeObservation;
+        let fixture = Fixture::new(b"earlier delivery");
+        stop_child("sent-source", false, &fixture);
+        normalize_fixture_work(&fixture);
+        let source = fixture.source();
+        std::fs::write(&source, vec![b'x'; 1_048_577]).expect("new oversized source");
+        let held = File::options()
+            .read(true)
+            .write(true)
+            .open(&source)
+            .expect("new source");
+        fchmod(&held, Mode::from_bits_truncate(0o600)).expect("source mode");
+        acl::install(&held, fixture.resolver.service().uid, false).expect("service grant");
+        held.sync_all().expect("source sync");
+        drop(held);
+        let mut owner = NodeObservation::new(fixture.root.clone(), Fixture::resolver());
+        let pass = owner
+            .start(MonotonicInstant::now())
+            .expect("recovered pass");
+        assert!(
+            pass.recovery.iter().any(|event| event.may_have_delivered),
+            "{pass:?}"
+        );
+        assert!(
+            pass.attempts
+                .iter()
+                .any(|attempt| { attempt.outcome.disposition == Disposition::Returned }),
+            "{pass:?}"
+        );
+        let reason = fixture
+            .root
+            .join("accounts/sender.team/outbox/reader.team.note-1.letter.error");
+        let text = std::fs::read_to_string(reason).expect("new source reason");
+        assert!(
+            !text.contains("An earlier attempt may have delivered this letter."),
             "{text}"
         );
     }

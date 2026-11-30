@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::io as mail_io;
-use super::node_provision::{inspect_snapshot_roots, inspect_spool};
+use super::node_provision::{inspect_snapshot_roots, inspect_spool, retained_roots_awaiting_seal};
 use super::node_reason;
 use super::node_registration::NodeRegistration;
 use super::node_resolver::{AccountDatabase, Identity, NodeResolver};
@@ -52,9 +52,9 @@ impl SourceStamp {
     }
 }
 
-#[derive(Clone, Copy)]
 struct Completion {
     place: Place,
+    sent_file: Option<File>,
 }
 
 /// One checked attempt and its disposition.
@@ -101,7 +101,7 @@ pub struct NodeObservation {
     pending: BTreeSet<Key>,
     completion: BTreeMap<Key, Completion>,
     refused: BTreeMap<Key, SourceStamp>,
-    may_have_delivered: BTreeSet<Key>,
+    may_have_delivered: BTreeMap<Key, SourceStamp>,
     in_flight: Option<Key>,
     paused: Option<String>,
     reload_pause: bool,
@@ -120,7 +120,7 @@ impl NodeObservation {
             pending: BTreeSet::new(),
             completion: BTreeMap::new(),
             refused: BTreeMap::new(),
-            may_have_delivered: BTreeSet::new(),
+            may_have_delivered: BTreeMap::new(),
             in_flight: None,
             paused: None,
             reload_pause: false,
@@ -144,12 +144,12 @@ impl NodeObservation {
     /// # Errors
     /// Reports an unsafe or unreadable spool while retaining the paused state.
     pub fn start(&mut self, now: Instant) -> Fallible<NodePass> {
-        if let Err(error) = self.awaiting_seal() {
+        if let Err(error) = inspect_snapshot_roots(&self.spool, &self.resolver) {
             // Only a reload that activates and reconciles clears this pause, as for a
             // reload refused at inspection; a later pass does not inspect the roots again.
             self.paused = Some(format!("startup mailbox custody: {error}"));
             self.reload_pause = true;
-            return Err(error);
+            return Err(error.into());
         }
         self.reconcile(now, !self.reload_pause)
     }
@@ -159,7 +159,7 @@ impl NodeObservation {
     /// # Errors
     /// Names unsafe or unreadable root custody instead of guessing its grant.
     pub fn awaiting_seal(&self) -> Fallible<Vec<String>> {
-        Ok(inspect_snapshot_roots(&self.spool, &self.resolver)?)
+        Ok(retained_roots_awaiting_seal(&self.spool, &self.resolver)?)
     }
 
     fn accounts(&self) -> Fallible<File> {
@@ -254,11 +254,18 @@ impl NodeObservation {
         };
         for event in &recovery {
             if event.may_have_delivered
-                && event.outcome.disposition != Disposition::Complete
+                && event.outcome.disposition == Disposition::Returned
                 && !event.name.is_empty()
             {
-                self.may_have_delivered
-                    .insert((event.sender.clone(), OsString::from(event.name.as_str())));
+                let key = (event.sender.clone(), OsString::from(event.name.as_str()));
+                match self.source_stamp(&key) {
+                    Ok(Some(stamp)) => {
+                        self.may_have_delivered.insert(key, stamp);
+                    }
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(sender = %event.sender, name = %event.name,
+                        reason = %error, "returned source identity could not be checked"),
+                }
             }
             if event.outcome.disposition == Disposition::ProtectedForRepair {
                 tracing::warn!(sender = %event.sender, name = %event.name,
@@ -324,39 +331,73 @@ impl NodeObservation {
         let Some(name) = key.1.to_str() else {
             return Err(std::io::Error::other("submission name is not text").into());
         };
-        if let Some(completion) = self.completion.get(key).copied() {
-            if completion.place == Place::Delivery
-                && let Err(error) = finish_receiving(&self.spool, &self.resolver, &key.0, name)
+        if let Some(completion) = self.completion.remove(key) {
+            let receiving_pending = completion.place == Place::Delivery
+                && match finish_receiving(&self.spool, &self.resolver, &key.0, name) {
+                    Ok(()) => false,
+                    Err(error) => {
+                        tracing::warn!(sender = %key.0, name, reason = %error,
+                            "earlier receiving name remains pending; checking current submission");
+                        true
+                    }
+                };
+            if completion.place == Place::SenderCustody
+                && let Some(held) = completion.sent_file.as_ref()
             {
+                let sender = self.resolver.identity(&key.0).ok_or_else(|| {
+                    std::io::Error::other("sender withdrawn during sent completion")
+                })?;
+                if let Err(error) = super::node_sending::give_sent(held, sender) {
+                    self.completion.insert(key.clone(), completion);
+                    return Ok(NodeAttempt {
+                        sender: key.0.clone(),
+                        name: name.to_owned(),
+                        outcome: SendOutcome::at(
+                            Disposition::CompletionPending,
+                            Place::SenderCustody,
+                            format!("pending sent ownership: {error}"),
+                        ),
+                    });
+                }
+            }
+            self.completion.insert(key.clone(), completion);
+            if !receiving_pending {
+                // Recovery finishes the earlier sent side under the start table, even
+                // when a new source now occupies this outbox name. The new source is
+                // then admitted on its own checked descriptor, irrespective of inode reuse.
+                let outcome = recover_one(&self.spool, &self.resolver, &key.0, name)?.outcome;
+                if !matches!(
+                    outcome.disposition,
+                    Disposition::Complete | Disposition::Waiting
+                ) {
+                    return Ok(NodeAttempt {
+                        sender: key.0.clone(),
+                        name: name.to_owned(),
+                        outcome,
+                    });
+                }
+                self.completion.remove(key);
+                self.retries.remove(key);
+            }
+        }
+        let before = self.source_stamp(key)?;
+        if before.is_none() {
+            if self
+                .completion
+                .get(key)
+                .is_some_and(|completion| completion.place == Place::Delivery)
+            {
+                self.retries.schedule(key.clone(), Work::Source, now);
                 return Ok(NodeAttempt {
                     sender: key.0.clone(),
                     name: name.to_owned(),
                     outcome: SendOutcome::at(
                         Disposition::CompletionPending,
                         Place::Delivery,
-                        format!("pending receiving name: {error}"),
+                        "earlier receiving name remains pending",
                     ),
                 });
             }
-            // Recovery finishes the earlier sent side under the start table, even
-            // when a new source now occupies this outbox name. The new source is
-            // then admitted on its own checked descriptor, irrespective of inode reuse.
-            let outcome = recover_one(&self.spool, &self.resolver, &key.0, name)?.outcome;
-            if !matches!(
-                outcome.disposition,
-                Disposition::Complete | Disposition::Waiting
-            ) {
-                return Ok(NodeAttempt {
-                    sender: key.0.clone(),
-                    name: name.to_owned(),
-                    outcome,
-                });
-            }
-            self.completion.remove(key);
-            self.retries.remove(key);
-        }
-        let before = self.source_stamp(key)?;
-        if before.is_none() {
             self.retries.remove(key);
             self.refused.remove(key);
             self.completion.remove(key);
@@ -381,7 +422,7 @@ impl NodeObservation {
                 ),
             });
         }
-        let outcome = match Parties::new(&self.resolver, &key.0, name) {
+        let mut outcome = match Parties::new(&self.resolver, &key.0, name) {
             Ok(parties) => send(&self.spool, &parties),
             Err(error) => SendOutcome::at(Disposition::Returned, Place::Admission, error),
         };
@@ -393,6 +434,7 @@ impl NodeObservation {
                         key.clone(),
                         Completion {
                             place: outcome.place,
+                            sent_file: outcome.pending_sent_file.take(),
                         },
                     );
                 }
@@ -412,7 +454,7 @@ impl NodeObservation {
                         sender_id,
                         self.resolver.service(),
                         &outcome.reason,
-                        self.may_have_delivered.contains(key),
+                        self.may_have_delivered.get(key) == before.as_ref(),
                     ) {
                         Ok(_) => {
                             self.may_have_delivered.remove(key);
