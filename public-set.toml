@@ -3423,6 +3423,9 @@ pattern = "packages/loop-home/src/mail/names.rs"
 pattern = "packages/loop-home/src/mail/node_names.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/mail/node_lease.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/mail/node_provision.rs"
 
 [[include.rows]]
@@ -3430,6 +3433,9 @@ pattern = "packages/loop-home/src/mail/node_registration.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/mail/node_resolver.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_sending.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/mail/instant.rs"

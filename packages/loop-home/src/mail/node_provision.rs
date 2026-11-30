@@ -13,6 +13,7 @@ use nix::unistd::{Gid, Uid, UnlinkatFlags, fchown, unlinkat};
 
 use super::acl::{self, NodeRootAcl};
 use super::io as mail_io;
+use super::journal::MailError;
 use super::node_resolver::{Identity, NodeResolver};
 
 const FOLDERS: [&str; 5] = ["draft", "outbox", "inbox", "sent", "read"];
@@ -50,6 +51,18 @@ type Result<T> = std::result::Result<T, ProvisionError>;
 
 fn refuse(reason: impl Into<String>) -> ProvisionError {
     ProvisionError(reason.into())
+}
+
+fn acl_at<T>(path: &Path, result: std::result::Result<T, MailError>) -> Result<T> {
+    result.map_err(|error| refuse(format!("mailbox {}: {error}", path.display())))
+}
+
+fn folder_custody(folder: &str, account: Identity, service: Identity) -> (Identity, u32) {
+    if folder == "draft" || folder == "read" {
+        (account, 0o700)
+    } else {
+        (service, 0o1770)
+    }
 }
 
 fn checked_directory(file: &File, path: &Path, owner: Identity, mode: u32) -> Result<()> {
@@ -101,11 +114,7 @@ fn verify_folders(root: &File, base: &Path, account: Identity, service: Identity
         let directory = child(root, folder)
             .map_err(|error| refuse(format!("mailbox {}: {error}", path.display())))?;
         let account_owned = folder == "draft" || folder == "read";
-        let (owner, mode) = if account_owned {
-            (account, 0o700)
-        } else {
-            (service, 0o1770)
-        };
+        let (owner, mode) = folder_custody(folder, account, service);
         checked_directory(&directory, &path, owner, mode)?;
         let acls = if account_owned {
             acl::node_no_acl(&directory)
@@ -118,7 +127,7 @@ fn verify_folders(root: &File, base: &Path, account: Identity, service: Identity
                 }
             })
         };
-        acls.map_err(|error| refuse(format!("mailbox {}: {error}", path.display())))?;
+        acl_at(&path, acls)?;
     }
     Ok(())
 }
@@ -140,10 +149,10 @@ impl NodeProvisioner {
         }
         let root = mail_io::absolute(path, true)?;
         checked_directory(&root, path, root_identity(), 0o711)?;
-        acl::node_no_acl(&root)?;
+        acl_at(path, acl::node_no_acl(&root))?;
         let accounts = child(&root, "accounts")?;
         checked_directory(&accounts, &path.join("accounts"), root_identity(), 0o711)?;
-        acl::node_no_acl(&accounts)?;
+        acl_at(&path.join("accounts"), acl::node_no_acl(&accounts))?;
         Ok(Self {
             root,
             accounts,
@@ -186,9 +195,11 @@ impl NodeProvisioner {
         let path = self.root_path(name);
         // The ACL mask exposes the search grants as shown group bits.
         checked_directory(root, &path, root_identity(), 0o710)?;
-        let state = acl::node_no_default(root)
-            .and_then(|()| acl::node_root_state(root, service.uid, account.uid))
-            .map_err(|error| refuse(format!("mailbox {}: {error}", path.display())))?;
+        let state = acl_at(
+            &path,
+            acl::node_no_default(root)
+                .and_then(|()| acl::node_root_state(root, service.uid, account.uid)),
+        )?;
         match state {
             NodeRootAcl::Active => verify_folders(root, &path, account, service),
             NodeRootAcl::Sealed => Err(refuse(format!(
@@ -209,13 +220,13 @@ impl NodeProvisioner {
     /// Refuses sealed, mismapped or drifted existing roots with a named path.
     pub fn inspect_candidate(&self, resolver: &NodeResolver) -> Result<()> {
         for row in resolver.accounts() {
-            let account = resolver.identity(&row.name).ok_or_else(|| {
+            let account = resolver.identity(row.name()).ok_or_else(|| {
                 refuse(format!(
                     "account {:?}: identity absent from resolved snapshot",
-                    row.name
+                    row.name()
                 ))
             })?;
-            self.inspect_account(&row.name, account, resolver.service())?;
+            self.inspect_account(row.name(), account, resolver.service())?;
         }
         Ok(())
     }
@@ -232,7 +243,7 @@ impl NodeProvisioner {
             root_identity(),
             0o700,
         )?;
-        acl::node_no_acl(&parent)?;
+        acl_at(&self.path.join(".provisioning"), acl::node_no_acl(&parent))?;
         Ok(parent)
     }
 
@@ -312,27 +323,25 @@ impl NodeProvisioner {
         self.clear_incomplete(parent, name)?;
         let stage = owner_directory(parent, name, root_identity(), 0o700)?;
         for folder in FOLDERS {
-            let owner = if folder == "draft" || folder == "read" {
-                account
-            } else {
-                service
-            };
-            let mode = if folder == "draft" || folder == "read" {
-                0o700
-            } else {
-                0o1770
-            };
+            let (owner, mode) = folder_custody(folder, account, service);
             let directory = owner_directory(&stage, folder, owner, mode)?;
             if folder != "draft" && folder != "read" {
-                acl::node_exchange_grant(&directory, account.uid)?;
+                let path = self.path.join(".provisioning").join(name).join(folder);
+                acl_at(&path, acl::node_exchange_grant(&directory, account.uid))?;
                 if folder == "outbox" {
-                    acl::node_outbox_default_grant(&directory, service.uid)?;
+                    acl_at(
+                        &path,
+                        acl::node_outbox_default_grant(&directory, service.uid),
+                    )?;
                 }
             }
             directory.sync_all()?;
         }
-        acl::node_root_grant(&stage, service.uid, account.uid)?;
         let stage_path = self.path.join(".provisioning").join(name);
+        acl_at(
+            &stage_path,
+            acl::node_root_grant(&stage, service.uid, account.uid),
+        )?;
         checked_directory(&stage, &stage_path, root_identity(), 0o710)?;
         verify_folders(&stage, &stage_path, account, service)?;
         stage.sync_all()?;
@@ -378,10 +387,10 @@ impl NodeProvisioner {
         let mut made = 0;
         for row in resolver.accounts() {
             let account = resolver
-                .identity(&row.name)
+                .identity(row.name())
                 .ok_or_else(|| refuse("resolved account missing"))?;
-            if self.present_root(&row.name)?.is_none() {
-                self.prepare_one(&parent, &row.name, account, resolver.service())?;
+            if self.present_root(row.name())?.is_none() {
+                self.prepare_one(&parent, row.name(), account, resolver.service())?;
                 made += 1;
             }
         }
@@ -405,7 +414,10 @@ impl NodeProvisioner {
             ))
         })?;
         checked_directory(&root, &self.root_path(name), root_identity(), 0o710)?;
-        if acl::node_root_state(&root, resolver.service().uid, account.uid)? == NodeRootAcl::Sealed
+        if acl_at(
+            &self.root_path(name),
+            acl::node_root_state(&root, resolver.service().uid, account.uid),
+        )? == NodeRootAcl::Sealed
         {
             return Err(refuse(format!(
                 "mailbox {}: already sealed; no access changed",
@@ -413,7 +425,10 @@ impl NodeProvisioner {
             )));
         }
         self.inspect_root(&root, name, account, resolver.service())?;
-        acl::node_root_seal(&root, resolver.service().uid, account.uid)?;
+        acl_at(
+            &self.root_path(name),
+            acl::node_root_seal(&root, resolver.service().uid, account.uid),
+        )?;
         root.sync_all()?;
         self.accounts.sync_all()?;
         Ok(())
@@ -437,14 +452,20 @@ impl NodeProvisioner {
             ))
         })?;
         checked_directory(&root, &self.root_path(name), root_identity(), 0o710)?;
-        if acl::node_root_state(&root, resolver.service().uid, account.uid)? != NodeRootAcl::Sealed
+        if acl_at(
+            &self.root_path(name),
+            acl::node_root_state(&root, resolver.service().uid, account.uid),
+        )? != NodeRootAcl::Sealed
         {
             return Err(refuse(format!(
                 "mailbox {name}: sealed root required for explicit reopening"
             )));
         }
         verify_folders(&root, &self.root_path(name), account, resolver.service())?;
-        acl::node_root_grant(&root, resolver.service().uid, account.uid)?;
+        acl_at(
+            &self.root_path(name),
+            acl::node_root_grant(&root, resolver.service().uid, account.uid),
+        )?;
         root.sync_all()?;
         self.accounts.sync_all()?;
         Ok(())

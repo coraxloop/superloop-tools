@@ -1,6 +1,6 @@
 //! Bind one complete registration to the local account database.
 
-use super::node_registration::{NodeRegistration, Policy, RegisteredAccount, RegistrationError};
+use super::node_registration::{NodeRegistration, RegisteredAccount, RegistrationError};
 use std::collections::BTreeMap;
 
 const SERVICE_NAME: &str = "superloop-node-mail";
@@ -57,13 +57,14 @@ impl NodeResolver {
             SERVICE_NAME,
             &format!(
                 "registration {} service {SERVICE_NAME:?}",
-                registration.file
+                registration.file()
             ),
+            "create or restore the service account before applying registration",
         )?;
         if service != manager_service {
             return Err(RegistrationError(format!(
                 "registration {} service {SERVICE_NAME}: user database uid:gid {}:{} differs from service manager uid:gid {}:{}; correct the service identity before applying registration",
-                registration.file,
+                registration.file(),
                 service.uid,
                 service.gid,
                 manager_service.uid,
@@ -74,38 +75,46 @@ impl NodeResolver {
         for row in registration.accounts() {
             let place = format!(
                 "registration {} accounts[{}].name {:?}",
-                registration.file, row.index, row.name
+                registration.file(),
+                row.index(),
+                row.name()
             );
-            if row.name == SERVICE_NAME {
+            if row.name() == SERVICE_NAME {
                 return Err(RegistrationError(format!(
                     "{place}: the service cannot be a recipient; remove this row"
                 )));
             }
-            let identity = lookup(database, &row.name, &place)?;
-            if identity.uid != row.uid {
+            let identity = lookup(
+                database,
+                row.name(),
+                &place,
+                "correct registration or create the account",
+            )?;
+            if identity.uid != row.uid() {
                 return Err(RegistrationError(format!(
                     "registration {} accounts[{}].uid: database resolves {:?} to {}, not {}; correct the uid before applying registration",
-                    registration.file, row.index, row.name, identity.uid, row.uid
+                    registration.file(),
+                    row.index(),
+                    row.name(),
+                    identity.uid,
+                    row.uid()
                 )));
             }
             if identity.uid == service.uid {
                 return Err(RegistrationError(format!(
                     "registration {} accounts[{}].uid: service uid {} cannot be a recipient; remove this row",
-                    registration.file, row.index, service.uid
+                    registration.file(),
+                    row.index(),
+                    service.uid
                 )));
             }
-            identities.insert(row.name.clone(), identity);
+            identities.insert(row.name().to_owned(), identity);
         }
         Ok(Self {
             registration,
             service,
             identities,
         })
-    }
-
-    #[must_use]
-    pub fn account(&self, name: &str) -> Option<&RegisteredAccount> {
-        self.registration.accounts.get(name)
     }
 
     #[must_use]
@@ -119,13 +128,7 @@ impl NodeResolver {
 
     #[must_use]
     pub fn permits(&self, sender: &str, recipient: &str) -> bool {
-        self.registration.accounts.contains_key(sender)
-            && self.registration.accounts.contains_key(recipient)
-            && (self.registration.policy == Policy::Open
-                || self
-                    .registration
-                    .pairs
-                    .contains(&(sender.to_owned(), recipient.to_owned())))
+        self.registration.permits(sender, recipient)
     }
 
     #[must_use]
@@ -138,11 +141,12 @@ fn lookup(
     database: &impl AccountDatabase,
     name: &str,
     place: &str,
+    absent_remedy: &str,
 ) -> Result<Identity, RegistrationError> {
     match database.identity(name) {
         Ok(Some(identity)) => Ok(identity),
         Ok(None) => Err(RegistrationError(format!(
-            "{place}: absent from local user database; correct registration or create the account"
+            "{place}: absent from local user database; {absent_remedy}"
         ))),
         Err(reason) => Err(RegistrationError(format!(
             "{place}: local user database lookup failed: {reason}; retry after repairing lookup"

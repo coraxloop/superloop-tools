@@ -14,7 +14,7 @@ The writer needs to distinguish waiting, sending and delivered. The reader needs
 
 The writer closes a file in ``draft``, then moves it into ``outbox`` as ``RECIPIENT.SLUG.letter``. The reader ignores ``receiving-`` names in ``inbox``, reads completed letters and moves them into ``read``.
 
-**Choice:** the final names are ``SENDER.TIMESTAMP.letter`` in ``inbox`` and ``RECIPIENT.TIMESTAMP.letter`` in ``sent``. The timestamp has the form ``YYYY-MM-DDTHH:MM:SS.mmmZ``. A taken name means waiting for the next UTC millisecond and trying another name. Nothing is replaced. There is no persisted watermark or promise of a total delivery order. **Choice:** the inbox and sent names are chosen independently and may have different timestamps; neither is a reference to the other. Choosing one common timestamp was possible but would couple completion to a second directory’s collisions.
+**Choice:** the final names are ``SENDER.TIMESTAMP.letter`` in ``inbox`` and ``RECIPIENT.TIMESTAMP.letter`` in ``sent``. The timestamp has the form ``YYYY-MM-DDTHH:MM:SS.mmmZ``. A taken name means waiting for the next UTC millisecond and trying another name, for at most sixteen candidates and 100 ms. Exhaustion returns a letter before delivery and leaves completion pending after delivery, so one account cannot hold the shared sender indefinitely. Nothing is replaced. There is no persisted watermark or promise of a total delivery order. **Choice:** the inbox and sent names are chosen independently and may have different timestamps; neither is a reference to the other. Choosing one common timestamp was possible but would couple completion to a second directory’s collisions.
 
 |Choice|Reason and alternative|
 |------|----------------------|
@@ -82,15 +82,15 @@ The service remains trusted. ``CAP_LEASE`` permits obtaining a lease on a file i
 
 This design reads “any sending error” as an error **before delivery**. After delivery, an error cannot truthfully return the attempt as unsent.
 
-The service first checks the address, policy, filename, file kind, owner, size and opened endpoint identities. It refuses symlinks and additional hard links. It uses descriptors for the objects it checked and confirms that the source name still identifies the opened file.
+The service first checks the address, policy, filename, file kind, owner, size and opened endpoint identities. A letter waits while ``sent/sending-NAME`` stands for its name. It refuses symlinks and additional hard links. It uses descriptors for the objects it checked and confirms that the source name still identifies the opened file.
 
 Every sync below must succeed before the following transition is allowed. These syncs establish the required persistence order on storage that supports durable file and directory synchronization. Tests check that the implementation and storage honor it.
 
 |Step|Action and persistence order|Failure|
 |----|----------------------------|-------|
-|1|Open the source and obtain an exclusive lease.|A held-open file waits. Other admission errors leave it unsent.|
-|2|Take ownership, remove actor access, check the lease and source identity, then sync **the source file and outbox directory**.|Restore the source after safe cleanup. The directory sync preserves the source name before any marker can survive in ``sent``; otherwise power loss could leave the taken source back in ``draft`` and the marker mistaken for a moved empty letter.|
-|3|Exclusively create empty ``outbox/sending-NAME``.|Never overwrite an existing entry. Resolve existing work or return this submission.|
+|1|Open the source and obtain an exclusive lease.|A held-open file, one whose size changed since it was checked, or a name whose ``sent/sending-NAME`` still stands waits. Other admission errors leave it unsent.|
+|2|Take ownership, check the source name and size, set mode ``0600`` and remove the submission's access list, check the lease, then sync **the source file and outbox directory**.|Restore the source after safe cleanup. The directory sync preserves the source name before any marker can survive in ``sent``; otherwise power loss could leave the taken source back in ``draft`` and the marker mistaken for a moved empty letter.|
+|3|Exclusively create empty ``outbox/sending-NAME``, then confirm the source name again: a rename the sender began before takeover has finished once this creation holds the outbox.|Never overwrite an existing entry. Resolve existing work or return this submission.|
 |4|Exclusively create the recipient’s ``receiving-SENDER.SLUG.letter``, reserve its full size, then sync **the inbox directory**.|Remove the attempt’s work and return the source.|
 |5|Move the marker to ``sent/sending-NAME`` without replacement; sync **sent, then outbox**.|Roll back before delivery.|
 |6|Copy the exact source bytes. Sync **the receiving file** after the last byte. Read the lease again while still holding it.|If the lease is no longer exclusive, roll back.|
@@ -101,9 +101,9 @@ Every sync below must succeed before the following transition is allowed. These 
 
 The directory syncs in steps 5, 8 and 9 preserve progress for restart; delivery has its own persistence boundary before step 8, so these syncs are not what establishes sent following delivery. Step 10 changes no directory entry, so it needs a file sync, not another directory sync.
 
-The lease is held through copying and checked after copying, before giving. It remains held through sender-side completion. Lease-break handling must prevent further unchecked use of the source; a forced break during prolonged completion is part of the required interruption testing.
+The lease is held through copying and checked after copying, before giving. It remains held through sender-side completion. After delivery the service reads no more of the source, so a broken lease leaves nothing to protect and completion goes on. Lease-break handling before delivery must prevent further unchecked use of the source.
 
-Rollback removes the marker and syncs **its directory**. It removes the unfinished receiving file and syncs **the inbox directory**. Only then does it return source ownership and sync **the source file**. A cleanup failure leaves the source protected and reports the obstruction.
+Rollback removes the marker and syncs **its directory**. It removes the unfinished receiving file and syncs **the inbox directory**. Only then does it return source ownership and sync **the source file**. A cleanup failure before ownership is given back leaves the source protected and reports the obstruction. If the source sync fails after ownership is given back, the letter stays returned with that failure reported; it is not taken from the sender again.
 
 A recipient-owned file already occupying the receiving name is moved to a fresh final name without replacement. Then the service attempts delivery of the source. It does not infer that the source was delivered from that other file’s ownership. If moving the obstruction fails before delivery, this attempt returns unsent.
 
@@ -115,11 +115,11 @@ Startup reconciles service-owned work before admitting new submissions. Empty le
 |-----|------|
 |Account-owned source, no service work|Admit it when closed and permitted.|
 |Service-owned source, no marker|Remove any matching unfinished receiving work, sync its removal, then return the source.|
-|Service-owned source and marker in outbox|Remove unfinished receiving work and marker, sync their directories, then retry.|
+|Service-owned source and marker in outbox|A service-owned marker not yet fully prepared is still work of the service. Remove unfinished receiving work and marker, sync their directories, then retry.|
 |Service-owned source and marker in sent|Remove matching service-owned receiving work and retry delivery; a duplicate is possible.|
 |Recipient-owned receiving file encountered during retry|Give it a final name without replacement, then attempt the source’s delivery.|
 |Recipient-owned receiving file with nothing pending|Give it a final name without replacement and sync inbox. This is naming cleanup, not proof of a service delivery.|
-|Service-owned ``sent/sending-NAME``, with no service-owned source of that name|It is the source already moved over the marker; finish naming and ownership. A new account-owned ``NAME`` waits.|
+|Service-owned ``sent/sending-NAME``, with no service-owned source of that name|Without an access ACL, it is the source already moved over the marker; finish naming and ownership. With one, the submission's service-read grant whether or not mode ``0600`` has already masked it, the sender moved the letter before takeover completed; give it back, without treating it as sent. A new account-owned ``NAME`` waits.|
 |Service-owned final sent letter|Finish giving it to the sender.|
 |Account-owned final sent letter|No completion work remains.|
 |Service-owned inbox file with its identifiable service-owned source|Remove the unfinished file and retry that source.|

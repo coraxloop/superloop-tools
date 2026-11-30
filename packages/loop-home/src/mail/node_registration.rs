@@ -45,18 +45,32 @@ struct RawAccount {
 /// One exact name and its expected local numeric identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RegisteredAccount {
-    pub name: String,
-    pub uid: u32,
-    pub(super) index: usize,
+    name: String,
+    uid: u32,
+    index: usize,
+}
+
+impl RegisteredAccount {
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(super) const fn uid(&self) -> u32 {
+        self.uid
+    }
+
+    pub(super) const fn index(&self) -> usize {
+        self.index
+    }
 }
 
 /// Whole validated candidate. A service later installs it atomically with admission.
 #[derive(Clone, Debug)]
 pub struct NodeRegistration {
-    pub(super) file: String,
-    pub(super) accounts: BTreeMap<String, RegisteredAccount>,
-    pub(super) policy: Policy,
-    pub(super) pairs: BTreeSet<(String, String)>,
+    file: String,
+    accounts: BTreeMap<String, RegisteredAccount>,
+    policy: Policy,
+    pairs: BTreeSet<(String, String)>,
 }
 
 fn error(file: &str, context: impl AsRef<str>) -> RegistrationError {
@@ -211,7 +225,20 @@ impl NodeRegistration {
         })
     }
 
-    pub fn accounts(&self) -> impl Iterator<Item = &RegisteredAccount> {
+    pub(super) fn file(&self) -> &str {
+        &self.file
+    }
+
+    pub(super) fn permits(&self, sender: &str, recipient: &str) -> bool {
+        self.accounts.contains_key(sender)
+            && self.accounts.contains_key(recipient)
+            && (self.policy == Policy::Open
+                || self
+                    .pairs
+                    .contains(&(sender.to_owned(), recipient.to_owned())))
+    }
+
+    pub(super) fn accounts(&self) -> impl Iterator<Item = &RegisteredAccount> {
         self.accounts.values()
     }
 }
@@ -273,8 +300,25 @@ mod tests {
                 .contains("duplicate uid")
         );
         let listed = parse("recipients = 'listed'\naccounts = [{name='a',uid=1},{name='b',uid=2}]\npairs = [['a','b']]").unwrap();
-        assert!(listed.pairs.contains(&("a".to_owned(), "b".to_owned())));
-        assert!(!listed.pairs.contains(&("b".to_owned(), "a".to_owned())));
+        let listed_database = Database(BTreeMap::from([
+            (
+                "superloop-node-mail".to_owned(),
+                Ok(Some(Identity { uid: 3, gid: 3 })),
+            ),
+            ("a".to_owned(), Ok(Some(Identity { uid: 1, gid: 1 }))),
+            ("b".to_owned(), Ok(Some(Identity { uid: 2, gid: 2 }))),
+        ]));
+        let listed_resolver =
+            NodeResolver::new(listed, &listed_database, Identity { uid: 3, gid: 3 })
+                .expect("listed resolver");
+        for (sender, recipient, allowed) in [
+            ("a", "b", true),
+            ("b", "a", false),
+            ("a", "a", false),
+            ("missing", "b", false),
+        ] {
+            assert_eq!(listed_resolver.permits(sender, recipient), allowed);
+        }
         assert!(
             parse("recipients = 'listed'\naccounts = []")
                 .unwrap_err()
@@ -327,21 +371,21 @@ mod tests {
         let candidate =
             || parse("recipients = 'open'\naccounts = [{name='build.team',uid=24001}]").unwrap();
         let service = Identity { uid: 2, gid: 2 };
+        let absent_service = NodeResolver::new(candidate(), &Database(BTreeMap::new()), service)
+            .unwrap_err()
+            .to_string();
+        assert!(absent_service.contains("service \"superloop-node-mail\""));
+        assert!(absent_service.contains("create or restore the service account"));
         let mut database = Database(BTreeMap::from([(
             "superloop-node-mail".to_owned(),
             Ok(Some(service)),
         )]));
+        let absent_account = NodeResolver::new(candidate(), &database, service)
+            .unwrap_err()
+            .to_string();
+        assert!(absent_account.contains("absent"));
         assert!(
-            NodeResolver::new(candidate(), &database, service)
-                .unwrap_err()
-                .to_string()
-                .contains("absent")
-        );
-        assert!(
-            NodeResolver::new(candidate(), &database, service)
-                .unwrap_err()
-                .to_string()
-                .contains("registration /etc/superloop-node-mail.toml accounts[0].name")
+            absent_account.contains("registration /etc/superloop-node-mail.toml accounts[0].name")
         );
         database
             .0
@@ -372,7 +416,10 @@ mod tests {
                 gid: 24001,
             })),
         );
-        assert!(NodeResolver::new(candidate(), &database, service).is_ok());
+        let open_resolver =
+            NodeResolver::new(candidate(), &database, service).expect("open resolver");
+        assert!(open_resolver.permits("build.team", "build.team"));
+        assert!(!open_resolver.permits("build.team", "missing"));
         let service_row =
             parse("recipients = 'open'\naccounts = [{name='superloop-node-mail',uid=2}]").unwrap();
         assert!(
@@ -392,17 +439,13 @@ mod tests {
                 .to_string()
                 .contains("service uid")
         );
-        assert!(
-            NodeResolver::new(candidate(), &database, Identity { uid: 3, gid: 2 })
-                .unwrap_err()
-                .to_string()
-                .contains("service manager")
-        );
-        assert!(
-            NodeResolver::new(candidate(), &database, Identity { uid: 2, gid: 3 })
-                .unwrap_err()
-                .to_string()
-                .contains("service manager")
-        );
+        for manager in [Identity { uid: 3, gid: 2 }, Identity { uid: 2, gid: 3 }] {
+            assert!(
+                NodeResolver::new(candidate(), &database, manager)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("service manager")
+            );
+        }
     }
 }
