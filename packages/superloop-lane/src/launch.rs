@@ -708,7 +708,21 @@ fn installed_proxy(owner_home: &Path, request: &LaunchRequest) -> Result<PathBuf
 }
 
 pub(crate) fn launch_environment(owner_home: &Path) -> Result<BTreeMap<String, String>, LaneError> {
+    let marker = superloop_cli_common::host_priority::inherited_marker();
+    launch_environment_with_marker(owner_home, marker.as_deref())
+}
+
+fn launch_environment_with_marker(
+    owner_home: &Path,
+    marker: Option<&str>,
+) -> Result<BTreeMap<String, String>, LaneError> {
     let mut environment = build::podman_environment(owner_home)?;
+    if let Some(marker) = marker {
+        environment.insert(
+            superloop_cli_common::host_priority::MARKER_ENV.into(),
+            marker.to_owned(),
+        );
+    }
     if let Some(registry) = std::env::var_os("ENTER_LOOP_REGISTRY") {
         let path = PathBuf::from(registry);
         if !path.is_absolute()
@@ -7855,6 +7869,18 @@ pub(crate) fn check_pins(
 
 #[cfg(test)]
 mod tests {
+    /// The launch's cleared child environment carries a selected priority chain.
+    /// ´test:unit:launch-environment-carries-priority-chain´
+    #[test]
+    fn launch_environment_carries_priority_chain() {
+        let home = std::path::Path::new("/fixture/home");
+        let marker = superloop_cli_common::host_priority::MARKER_ENV;
+        let present = super::launch_environment_with_marker(home, Some("1:alpha:10"))
+            .expect("present marker");
+        assert_eq!(present.get(marker).map(String::as_str), Some("1:alpha:10"));
+        let absent = super::launch_environment_with_marker(home, None).expect("absent marker");
+        assert!(!absent.contains_key(marker));
+    }
 
     /// ´test:unit:boxed-backend-entry-vector-retains-protected-selection´
     #[test]

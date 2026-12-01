@@ -123,6 +123,37 @@ pub fn entry_plan(
     lang: &str,
     io: IoMode,
 ) -> EntryPlan {
+    entry_plan_with_marker(
+        record,
+        executable,
+        caller_home,
+        report_path,
+        custody,
+        podman,
+        command,
+        term,
+        lang,
+        io,
+        None,
+    )
+}
+
+/// Compose an entered session with the marker checked by its host entry.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn entry_plan_with_marker(
+    record: &LoopRecord,
+    executable: &Path,
+    caller_home: &Path,
+    report_path: &Path,
+    custody: Option<&Custody>,
+    podman: &[String],
+    command: &[String],
+    term: &str,
+    lang: &str,
+    io: IoMode,
+    priority_marker: Option<&str>,
+) -> EntryPlan {
     entry_plan_inner(
         record,
         executable,
@@ -136,6 +167,7 @@ pub fn entry_plan(
         io,
         false,
         true,
+        priority_marker,
     )
 }
 
@@ -166,6 +198,7 @@ pub(crate) fn verify_entry_plan(
         IoMode::Capture,
         false,
         false,
+        None,
     )
 }
 
@@ -182,6 +215,7 @@ pub(crate) fn driver_launch_plan(
     command: &[String],
     term: &str,
     lang: &str,
+    priority_marker: Option<&str>,
 ) -> EntryPlan {
     entry_plan_inner(
         record,
@@ -196,6 +230,7 @@ pub(crate) fn driver_launch_plan(
         IoMode::Inherit,
         true,
         true,
+        priority_marker,
     )
 }
 
@@ -214,6 +249,7 @@ fn entry_plan_inner(
     io: IoMode,
     direct_argv: bool,
     ensure: bool,
+    priority_marker: Option<&str>,
 ) -> EntryPlan {
     let home = home_text(record);
     let custody_step = custody.map_or_else(String::new, |custody| {
@@ -237,6 +273,9 @@ fn entry_plan_inner(
         "${gpg_environment:+\"$gpg_environment\"} ",
         |_| "GNUPGHOME=\"$h/.config/custody/gpg\" GH_CONFIG_DIR=\"$h/.config/custody/gh\" ",
     );
+    let priority_environment = priority_marker.map_or_else(String::new, |marker| {
+        format!("HOST_NICENESS_CHAIN={} ", shell_word(marker))
+    });
     let command_line = if direct_argv {
         String::from("\"$@\"")
     } else {
@@ -289,7 +328,7 @@ fn entry_plan_inner(
     let command_uid = record.uid;
     let command_name = &record.name;
     let execution = format!(
-        "mail_group=$({} _mail-group {} {})\ngroup_option=--clear-groups\nif [ -n \"$mail_group\" ]; then group_option=--groups=$mail_group; fi\nexec {setpriv} --reuid={} --regid={} \"$group_option\" {env_program} -i HOME=\"$h\" USER={} LOGNAME={} SHELL=/bin/bash PATH=\"{entered_path}\" TERM={} LANG={} TMPDIR={cache_home}/tmp XDG_RUNTIME_DIR=\"$h/.run\" XDG_CONFIG_HOME=\"$h/.config\" XDG_CACHE_HOME={cache_home} XDG_DATA_HOME=\"$h/.local/share\" XDG_STATE_HOME=\"$h/.local/state\" {}{}",
+        "mail_group=$({} _mail-group {} {})\ngroup_option=--clear-groups\nif [ -n \"$mail_group\" ]; then group_option=--groups=$mail_group; fi\nexec {setpriv} --reuid={} --regid={} \"$group_option\" {env_program} -i HOME=\"$h\" USER={} LOGNAME={} SHELL=/bin/bash PATH=\"{entered_path}\" TERM={} LANG={} TMPDIR={cache_home}/tmp XDG_RUNTIME_DIR=\"$h/.run\" XDG_CONFIG_HOME=\"$h/.config\" XDG_CACHE_HOME={cache_home} XDG_DATA_HOME=\"$h/.local/share\" XDG_STATE_HOME=\"$h/.local/state\" {}{}{}",
         shell_word(&executable.to_string_lossy()),
         shell_word(&caller_home.to_string_lossy()),
         shell_word(&record.name),
@@ -299,6 +338,7 @@ fn entry_plan_inner(
         shell_word(command_name),
         shell_word(term),
         shell_word(lang),
+        priority_environment,
         custody_environment,
         command_line
     );

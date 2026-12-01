@@ -3596,6 +3596,7 @@ fn ordinary_entry_fixture(settings_present: bool, words: &[&str]) -> (TestDir, c
         &[String::from("podman")],
         &command,
         ("vt100", "C.UTF-8"),
+        None,
     )
     .expect("ordinary entry plan");
     (directory, plan)
@@ -3702,6 +3703,7 @@ fn driver_launch_plan_forwards_exact_argv() {
         &command,
         "vt100",
         "C.UTF-8",
+        None,
     );
     assert_eq!(
         &plan.command.argv[5..],
@@ -3720,6 +3722,35 @@ fn driver_launch_plan_forwards_exact_argv() {
     assert!(plan.inner_script.ends_with(" \"$@\""));
     assert!(!plan.outer_script.contains("touch nope"));
     assert_eq!(plan.command.io, IoMode::Inherit);
+}
+
+/// ´claim:loophome:entry-plan-carries-priority-chain´
+/// ´test:crate:entry-plan-carries-priority-chain´
+#[test]
+fn entry_plan_carries_priority_chain() {
+    let make = |marker| {
+        crate::planner::entry_plan_with_marker(
+            &record("alpha", 41001, "/srv/alpha"),
+            Path::new("/fixture/superloop"),
+            Path::new("/caller"),
+            Path::new("/fixture/report"),
+            None,
+            &[String::from("podman")],
+            &[String::from("/bin/true")],
+            "vt100",
+            "C.UTF-8",
+            IoMode::Inherit,
+            marker,
+        )
+    };
+    let present = make(Some("1:alpha:10"));
+    assert!(
+        present
+            .inner_script
+            .contains("HOST_NICENESS_CHAIN=1:alpha:10")
+    );
+    let absent = make(None);
+    assert!(!absent.inner_script.contains("HOST_NICENESS_CHAIN="));
 }
 
 /// ´claim:loophome:driver-launch-refuses-unsafe-settings-and-run-paths´

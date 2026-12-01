@@ -28,7 +28,7 @@ External users vendor the sources and merge changes as they prefer, maintaining 
 
 Design records in ``docs/design/`` preserve reasoning and open choices. A record that states the approved design of a build in formal statements binds that build and its acceptance; the lasting contract is stated in ``docs/spec/`` when the build is accepted. The scope-floor record explains directory and expansion limits (`rec:scopefloor:directory-and-expansion`).
 
-The node-mail design records best-effort local delivery, registration and sealed mailbox roots, the shared sending sequence with its persistence order and access evidence, and the administration and acceptance of its unit (`rec:publictools:node-mail-design`).
+The node-mail design records best-effort local delivery, administration through one registration file, service-owned and sealed mailbox roots, the shared sending sequence with its persistence order and access evidence, and acceptance of its unit (`rec:publictools:node-mail-design`).
 
 The lasting contracts live in ``docs/spec/``; the contributing guide describes the build and verification workflow (`sec:contributing:verification`).
 
@@ -36,7 +36,7 @@ The concurrent request-store concept (`proposal:requeststore:concurrent-custody`
 
 ## Versioning · `sec:publictools:versioning`
 
-This is version 0.14.3; before 1.0 backwards compatibility is explicitly excluded, every release may change any interface, file format or command, and compatibility code (a reader that accepts an older form, a shim, a deprecated alias) is a defect to be reported, not a courtesy.
+This is version 0.15.0; before 1.0 backwards compatibility is explicitly excluded, every release may change any interface, file format or command, and compatibility code (a reader that accepts an older form, a shim, a deprecated alias) is a defect to be reported, not a courtesy.
 
 ## Public releases · `sec:publictools:public-releases`
 

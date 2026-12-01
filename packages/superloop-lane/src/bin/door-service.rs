@@ -27,6 +27,15 @@ fn main() {
         let _written = writeln!(io::stderr().lock(), "door-service-usage: LOOP");
         std::process::exit(2);
     }
+    // SAFETY: this service has not started threads before its entry.
+    #[allow(unsafe_code)]
+    unsafe {
+        superloop_cli_common::host_priority::apply(
+            Some(&loop_name),
+            superloop_cli_common::host_priority::ChainRole::Entry,
+            &mut io::stderr().lock(),
+        );
+    }
     if let Err(error) = superloop_lane::door::run_service(&loop_name) {
         let _written = writeln!(io::stderr().lock(), "{}", error.line());
         std::process::exit(i32::from(error.status));

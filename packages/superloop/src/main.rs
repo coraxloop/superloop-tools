@@ -29,5 +29,12 @@ fn main() -> ExitCode {
         &mut runner,
         &mut output,
         &mut error,
+        &mut |loop_name, report| {
+            // SAFETY: the entry has not started threads before selecting its row.
+            #[allow(unsafe_code)]
+            unsafe {
+                superloop_cli_common::host_priority::entry_marker(loop_name, report)
+            }
+        },
     ))
 }

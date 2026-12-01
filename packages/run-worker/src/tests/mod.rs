@@ -862,6 +862,7 @@ fn configured_hook_registration_quotes_path_and_refuses_relative_path() {
         &mut runner,
         &mut stdout,
         &mut stderr,
+        &mut |_, _| {},
     );
     assert_eq!(status, 4);
     assert!(String::from_utf8_lossy(&stderr).contains("absolute UTF-8 path"));
@@ -1283,6 +1284,7 @@ fn a_start_before_the_epoch_is_refused_not_computed() {
         &mut FakeNamespace::default(),
         &mut Vec::new(),
         &mut error,
+        &mut |_, _| {},
     );
     assert_eq!(code, 4);
     assert_eq!(
@@ -1628,6 +1630,7 @@ fn a_missing_launch_record_is_refused() {
         &mut FakeNamespace::default(),
         &mut Vec::new(),
         &mut error,
+        &mut |_, _| {},
     );
     assert_eq!(code, 4);
     assert!(
@@ -1682,6 +1685,7 @@ fn invalid_lane_names_are_usage_refusals_before_the_runner() {
             &mut runner,
             &mut Vec::new(),
             &mut error,
+            &mut |_, _| {},
         );
         assert_eq!(status, 2);
         assert_eq!(
@@ -1760,6 +1764,7 @@ fn refusals_precede_every_privileged_call() {
             &mut runner,
             &mut output,
             &mut error,
+            &mut |_, _| {},
         );
         assert_eq!(code, status);
         assert_eq!(runner.commands, [] as [CommandSpec; 0]);
@@ -1791,6 +1796,7 @@ fn allocation_refusal_escapes_control_bytes() {
         &mut runner,
         &mut Vec::new(),
         &mut error,
+        &mut |_, _| {},
     );
     assert_eq!(status, 4);
     let line = String::from_utf8(error).expect("UTF-8 diagnostic");

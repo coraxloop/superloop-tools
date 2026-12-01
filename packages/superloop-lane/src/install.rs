@@ -3085,7 +3085,11 @@ fn run_with_lane_bin_inner(
 ///
 /// Refuses an absent or widened grant, missing helper, or failed proxy process.
 #[allow(clippy::too_many_lines)]
-pub fn run_proxy(owner_home: &Path, args: &[String]) -> Result<(), LaneError> {
+pub fn run_proxy(
+    owner_home: &Path,
+    args: &[String],
+    mut priority: impl FnMut(&str),
+) -> Result<(), LaneError> {
     let [loop_name, option, proxy_bin] = args else {
         return Err(LaneError::input(
             "proxy-usage",
@@ -3109,6 +3113,7 @@ pub fn run_proxy(owner_home: &Path, args: &[String]) -> Result<(), LaneError> {
     let row = registry
         .row(loop_name, owner_home)
         .map_err(|error| LaneError::input("registry-row", error.message()))?;
+    priority(loop_name);
     let settings = Settings::read(
         &owner_home
             .join(".config/loops")

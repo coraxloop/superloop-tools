@@ -1298,6 +1298,9 @@ pattern = "packages/superloop-cli-common/meson.build"
 pattern = "packages/superloop-cli-common/src/burn_match.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-cli-common/src/host_priority.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-cli-common/src/lib.rs"
 
 [[include.rows]]

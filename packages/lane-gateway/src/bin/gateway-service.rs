@@ -45,6 +45,15 @@ fn main() -> ExitCode {
             Err(error) => emit_failure(&error),
         },
         ["serve"] => {
+            // SAFETY: this service has not started threads before its entry.
+            #[allow(unsafe_code)]
+            unsafe {
+                superloop_cli_common::host_priority::apply(
+                    None,
+                    superloop_cli_common::host_priority::ChainRole::Entry,
+                    &mut std::io::stderr().lock(),
+                );
+            }
             let config = match ServeConfig::from_environment(&gateway) {
                 Ok(config) => config,
                 Err(error) => return emit_failure(&error),

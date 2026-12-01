@@ -13,8 +13,7 @@ use crate::custody::bind_custody_entry;
 use crate::driver_launch::validate_driver_launch;
 use crate::ensure::{ensure_roots_entry, inspect_roots_entry};
 use crate::planner::{
-    BridgeKind, Custody, IoMode, bridge_command, custody_tier, driver_launch_plan, entry_plan,
-    provision_plan,
+    BridgeKind, Custody, IoMode, bridge_command, custody_tier, driver_launch_plan, provision_plan,
 };
 use crate::runner::publication_error;
 use crate::verify::{
@@ -712,6 +711,7 @@ pub(crate) fn ordinary_entry_plan(
     podman: &[String],
     command: &[String],
     locale: (&str, &str),
+    priority_marker: Option<&str>,
 ) -> Result<crate::EntryPlan, LoopError> {
     let settings_path = crate::driver_launch::settings_path(caller_home, &record.name);
     let configured_command;
@@ -731,7 +731,7 @@ pub(crate) fn ordinary_entry_plan(
     } else {
         command
     };
-    Ok(entry_plan(
+    Ok(crate::planner::entry_plan_with_marker(
         record,
         executable,
         caller_home,
@@ -742,6 +742,7 @@ pub(crate) fn ordinary_entry_plan(
         locale.0,
         locale.1,
         IoMode::Inherit,
+        priority_marker,
     ))
 }
 
@@ -757,6 +758,7 @@ fn execute<R: Runner, W: io::Write>(
     custody: Option<&Custody>,
     podman: &[String],
     locale: (&str, &str),
+    priority_marker: Option<&str>,
     registration: &(Option<u32>, Option<Vec<String>>),
     runner: &mut R,
     output: &mut W,
@@ -774,6 +776,7 @@ fn execute<R: Runner, W: io::Write>(
                 podman,
                 command,
                 locale,
+                priority_marker,
             )?;
             let (status, wall) = run_entry(runner, &plan)?;
             Ok((status, wall, report_file.read()?, None))
@@ -824,6 +827,7 @@ fn execute<R: Runner, W: io::Write>(
                 &command,
                 term,
                 lang,
+                priority_marker,
             );
             let (status, wall) = run_entry(runner, &plan)?;
             Ok((status, wall, report_file.read()?, None))
@@ -832,7 +836,7 @@ fn execute<R: Runner, W: io::Write>(
             kind, arguments, ..
         } => {
             let command = bridge_command(*kind, arguments);
-            let plan = entry_plan(
+            let plan = crate::planner::entry_plan_with_marker(
                 record,
                 executable,
                 caller_home,
@@ -843,6 +847,7 @@ fn execute<R: Runner, W: io::Write>(
                 term,
                 lang,
                 IoMode::Inherit,
+                priority_marker,
             );
             let (status, wall) = run_entry(runner, &plan)?;
             Ok((status, wall, report_file.read()?, None))
@@ -1056,6 +1061,7 @@ pub fn enter_loop_entry<I, A, R, W, E>(
     runner: &mut R,
     output: &mut W,
     error: &mut E,
+    priority: &mut impl FnMut(&str, &mut E) -> Option<String>,
 ) -> u8
 where
     I: IntoIterator<Item = A>,
@@ -1161,6 +1167,7 @@ where
         Ok(record) => record,
         Err(failure) => return publish_error(error, &failure),
     };
+    let priority_marker = priority(&record.name, error);
     let runs_root = registry.runs_root(&record.name);
     let pinned_run = if let Action::DriverLaunch {
         run,
@@ -1253,6 +1260,7 @@ where
         custody.as_ref(),
         &podman,
         (&term, &lang),
+        priority_marker.as_deref(),
         &registration,
         runner,
         output,

@@ -85,6 +85,7 @@ The inner script reads `t=$1` and `h=$2`. With custody, its next line runs the e
 |`XDG_STATE_HOME`|`HOME/.local/state`.|
 |`GNUPGHOME`|`HOME/.config/custody/gpg` with a custody tier; otherwise `HOME/.config/gpg-loops/NAME` when that directory exists; unset otherwise.|
 |`GH_CONFIG_DIR`|`HOME/.config/custody/gh`, present only with a custody tier.|
+|`HOST_NICENESS_CHAIN`|The entry's checked, canonical version, name and niceness marker when its addition and marker write succeeded, including at niceness 19 where no request is needed, or when it inherited a valid marker for this loop; absent otherwise, and always absent from `verify`'s probe.|
 
 A tiered loop home holds its clone, memory and keys under `private/`, so ordinary entry resolves its `HOME` there; the ensure step keeps that tier present. `verify` uses the same resolution only for a complete home, and skips entry when the ensure step would create, correct or refuse a row.
 
