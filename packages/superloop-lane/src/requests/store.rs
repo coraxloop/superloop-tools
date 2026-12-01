@@ -475,6 +475,7 @@ thread_local! {
     pub(crate) static AFTER_WRITER_LOCK_TIMEOUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static STRETCH_SHARED_HOLD: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     static LOCK_RETRY_CLOCK: std::cell::RefCell<Option<std::rc::Rc<FixtureLockClock>>> = const { std::cell::RefCell::new(None) };
+    static FIRST_LOCK_SLEEP_USED_LOCAL_TICKET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -521,6 +522,12 @@ fn lock_retry_now() -> Instant {
 }
 
 fn lock_retry_sleep(bound: Duration, ticket: Option<&queue::Ticket<'_>>) {
+    #[cfg(test)]
+    FIRST_LOCK_SLEEP_USED_LOCAL_TICKET.with(|slot| {
+        if slot.get().is_none() {
+            slot.set(Some(ticket.is_some()));
+        }
+    });
     #[cfg(test)]
     if LOCK_RETRY_CLOCK.with(|slot| {
         let Some(clock) = slot.borrow().as_ref().cloned() else {
@@ -1712,9 +1719,10 @@ impl Store {
                 .map(|end| end + self.credited_wait().saturating_sub(initial_credit));
             let deadline =
                 caller_deadline.map_or(attempt_deadline, |end| end.min(attempt_deadline));
+            let local_head = ticket.as_ref().is_none_or(queue::Ticket::is_head);
             let head = if *turn_unavailable {
                 true
-            } else if !ticket.as_ref().is_none_or(queue::Ticket::is_head) {
+            } else if !local_head {
                 false
             } else {
                 match turn
@@ -1867,7 +1875,7 @@ impl Store {
                 let sleep_started = lock_retry_now();
                 let bound = Duration::from_millis(10)
                     .min(deadline.saturating_duration_since(lock_retry_now()));
-                lock_retry_sleep(bound, if head { None } else { ticket.as_ref() });
+                lock_retry_sleep(bound, if local_head { None } else { ticket.as_ref() });
                 if let Some(wait) = &self.wait_credit {
                     wait.credit(lock_retry_now().saturating_duration_since(sleep_started));
                 }
@@ -4307,6 +4315,30 @@ pub(crate) mod tests {
         );
         assert!(!error.detail.contains("no known holder in this process"));
         drop(held);
+    }
+
+    /// # Panics
+    /// Panics if a writer deferred by an older reader waits on its own local queue.
+    /// ´test:unit:request-writer-deferred-by-shared-reader-sleeps-outside-local-queue´
+    #[test]
+    fn request_writer_deferred_by_shared_reader_sleeps_outside_local_queue() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        drop(store.fixture_exclusive_lock().expect("create request lock"));
+        let reader = store.lock(false).expect("older reader holds its turn");
+        super::FIRST_LOCK_SLEEP_USED_LOCAL_TICKET.with(|slot| slot.set(None));
+        super::WRITER_LOCK_WAIT_OVERRIDE.with(|bound| bound.set(Some(Duration::from_millis(100))));
+        let result = store.fixture_exclusive_lock();
+        super::WRITER_LOCK_WAIT_OVERRIDE.with(|bound| bound.set(None));
+        assert!(super::is_lock_contention(
+            &result.expect_err("reader still holds custody")
+        ));
+        assert_eq!(
+            super::FIRST_LOCK_SLEEP_USED_LOCAL_TICKET.with(std::cell::Cell::take),
+            Some(false),
+            "a local-head writer must sleep while an older shared reader has the turn"
+        );
+        drop(reader);
     }
 
     /// ´test:unit:request-turn-malformed-state-keeps-plain-lock-available´
