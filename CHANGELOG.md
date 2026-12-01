@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.14.3] - 2026-12-01
+
 ### Fixed
 
 - Compare the UTC label time written by the common request collection with the decimal time of a later mode setting, so a corrected enforce class can leave audit when that setting resolves its correction (``proto:superlooplane:door-mode-maintenance``). Compatibility: existing UTC and decimal labels are read and request records do not change shape. Lane commands follow the corrected order from the host install, among them `retire` and the policy snapshot a lane command publishes; the door service runs the program pinned by its door installation, so a door loop's requests follow it only through its door step after the host install, at an idle boundary, and not by a restart alone (``rule:superlooplane:door-rebuild-rollout``). A class held in audit by this defect then takes the strictest of its newest class setting, the loop setting and the row floor without another mode command, which can be enforce or allow.
@@ -1311,7 +1313,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.14.2...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.14.3...HEAD
+[0.14.3]: https://github.com/coraxloop/superloop-tools/compare/v0.14.2...v0.14.3
 [0.14.2]: https://github.com/coraxloop/superloop-tools/compare/v0.14.1...v0.14.2
 [0.14.1]: https://github.com/coraxloop/superloop-tools/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/coraxloop/superloop-tools/compare/v0.13.3...v0.14.0
