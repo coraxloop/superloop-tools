@@ -7,7 +7,7 @@ mod review;
 pub mod transaction;
 
 pub use model::{Collection, Decision, Kind, Request, State};
-pub use review::{Review, now_ns, utc_time};
+pub use review::{Review, now_ns, parse_utc_time, utc_time};
 
 /// Inclusive byte limit for a stored request collection snapshot.
 pub const COLLECTION_STORAGE_CAP: u64 = 64 * 1024 * 1024;

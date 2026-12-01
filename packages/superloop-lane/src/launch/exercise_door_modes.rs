@@ -353,10 +353,8 @@ fn label_after_file(record: &Value) -> bool {
         .as_str()
         .zip(record["label"]["at"].as_str())
         .is_some_and(|(filed, label)| {
-            filed
-                .parse::<u128>()
-                .ok()
-                .zip(label.parse::<u128>().ok())
+            crate::requests::command::label_time(filed)
+                .zip(crate::requests::command::label_time(label))
                 .is_some_and(|(filed, label)| label > filed)
         })
 }
@@ -557,6 +555,22 @@ mod tests {
 
     use crate::error::LaneError;
     use crate::requests::store::{Store, tests::Fixture};
+
+    /// ´test:unit:door-mode-exercise-orders-utc-and-decimal-labels´
+    #[test]
+    fn door_mode_exercise_orders_utc_and_decimal_labels() {
+        let filed = 1_700_000_000_123_456_789_u64;
+        for label in [request_core::utc_time(filed + 1), (filed + 1).to_string()] {
+            assert!(super::label_after_file(
+                &json!({"filed_at":filed.to_string(),
+                "label":{"at":label}})
+            ));
+        }
+        assert!(!super::label_after_file(
+            &json!({"filed_at":filed.to_string(),
+            "label":{"at":request_core::utc_time(filed - 1)}})
+        ));
+    }
 
     std::thread_local! {
         static CASE_FAULT: RefCell<Option<&'static str>> = const { RefCell::new(None) };
