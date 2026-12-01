@@ -24,5 +24,16 @@ fn main() -> ExitCode {
         &mut runner,
         &mut output,
         &mut error,
+        &mut |loop_name, report| {
+            // SAFETY: this entry has not started threads before parsing its action.
+            #[allow(unsafe_code)]
+            unsafe {
+                superloop_cli_common::host_priority::apply(
+                    Some(loop_name),
+                    superloop_cli_common::host_priority::ChainRole::Descendant,
+                    report,
+                );
+            }
+        },
     ))
 }

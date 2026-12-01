@@ -1001,6 +1001,7 @@ pub fn run_worker_entry<I, A, R, W, E>(
     runner: &mut R,
     output: &mut W,
     error: &mut E,
+    priority: &mut impl FnMut(&str, &mut E),
 ) -> u8
 where
     I: IntoIterator<Item = A>,
@@ -1010,8 +1011,10 @@ where
     E: io::Write,
 {
     let started = Instant::now();
-    let outcome = crate::cli::parse_invocation(arguments)
-        .and_then(|invocation| execute(&invocation, environment, runner, output));
+    let outcome = crate::cli::parse_invocation(arguments).and_then(|invocation| {
+        priority(invocation.action.loop_name(), error);
+        execute(&invocation, environment, runner, output)
+    });
     let status = match outcome {
         Ok(status) => status,
         Err(failure) => {

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Start covered host work at its starting niceness plus 10, or plus 5 for the loop named `orchestration`, capped at 19 and added once per inherited process chain. The loop entry, lane launcher and rotation, host and runtime workers, and vendor, door, shared mail and gateway services use this policy; a loop's vendor and door services add that loop's value, and the shared mail and gateway services, which serve every loop, add 10. A failed priority request is reported without stopping the work, and launch evidence now lists the chain marker. Compatibility: install the matching entry and lane programs together; restart vendor, shared mail and gateway services, and run each door's verified door step at an idle boundary rather than relying on a restart alone. A door service started by that step, or any restarted service, adds its value to the niceness it starts with, so remove a niceness set for it by hand, such as a `Nice=` line in a unit drop-in, and start a service run by hand from an ordinary shell rather than from an entered session. An entered session takes the value on its next entry and a lane on its next transient launch or rotation; running processes keep their current niceness. Because the value adds to the starting niceness, a loop previously niced by hand should start its next session from an ordinary shell. Entering a different loop from an existing session adds that loop's value, up to 19.
+
 ## [0.14.3] - 2026-12-01
 
 ### Fixed

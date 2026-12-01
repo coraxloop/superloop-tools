@@ -17,6 +17,17 @@ pub fn command(args: &[OsString]) -> ExitCode {
         );
         return ExitCode::from(2);
     };
+    if let Some(loop_name) = args.first().and_then(|name| name.to_str()) {
+        // SAFETY: this helper runs before starting any thread or child.
+        #[allow(unsafe_code)]
+        unsafe {
+            superloop_cli_common::host_priority::apply(
+                Some(loop_name),
+                superloop_cli_common::host_priority::ChainRole::Descendant,
+                &mut std::io::stderr().lock(),
+            );
+        }
+    }
     let failure = Command::new(&program).arg("launch").args(args).exec();
     let _written = writeln!(std::io::stderr().lock(), "worker-run: {failure}");
     ExitCode::from(1)

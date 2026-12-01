@@ -252,6 +252,7 @@ fn fixture_verify_process() {
         &mut FixturePodmanRunner,
         &mut stdout,
         &mut stderr,
+        &mut |_, _| None,
     );
     fs::write(result.with_extension("stdout"), stdout).expect("fixture stdout");
     fs::write(result.with_extension("stderr"), stderr).expect("fixture stderr");

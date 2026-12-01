@@ -2402,6 +2402,7 @@ fn proxy_rechecks_shared_settings_grant_before_unshare() {
             "--proxy-bin".into(),
             home.join("proxy").display().to_string(),
         ],
+        |_| {},
     )
     .expect_err("widened proxy grant");
     assert_eq!(error.kind, "settings-grant");

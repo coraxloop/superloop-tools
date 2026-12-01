@@ -434,6 +434,15 @@ fn run(args: &[String]) -> Result<i32, LaneError> {
     }
     if args.first().is_some_and(|value| value == "launch") {
         let request = launch::LaunchRequest::parse(&args[1..])?;
+        // SAFETY: this binary has not started threads before the launch entry.
+        #[allow(unsafe_code)]
+        unsafe {
+            superloop_cli_common::host_priority::apply(
+                Some(&request.loop_name),
+                superloop_cli_common::host_priority::ChainRole::Entry,
+                &mut io::stderr().lock(),
+            );
+        }
         let report = launch::run_with_failure_report(&caller_home()?, &request, &mut |unsaved| {
             print_unsaved_launch_report(io::stdout().lock(), unsaved);
         })?;
@@ -523,6 +532,15 @@ fn run(args: &[String]) -> Result<i32, LaneError> {
     }
     if args.first().is_some_and(|value| value == "rotate") {
         let request = launch::rotation::RotateRequest::parse(&args[1..])?;
+        // SAFETY: this binary has not started threads before the rotation entry.
+        #[allow(unsafe_code)]
+        unsafe {
+            superloop_cli_common::host_priority::apply(
+                Some(&request.loop_name),
+                superloop_cli_common::host_priority::ChainRole::Entry,
+                &mut io::stderr().lock(),
+            );
+        }
         let report = launch::rotation::run(&caller_home()?, &request)?;
         writeln!(io::stdout().lock(), "{report}")
             .map_err(|error| LaneError::operation("stdout", error.to_string()))?;
@@ -771,7 +789,18 @@ fn run(args: &[String]) -> Result<i32, LaneError> {
         return Ok(0);
     }
     if args.first().is_some_and(|value| value == "_proxy") {
-        return install::run_proxy(&caller_home()?, &args[1..]).map(|()| 0);
+        return install::run_proxy(&caller_home()?, &args[1..], |loop_name| {
+            // SAFETY: this service has not started threads before its entry.
+            #[allow(unsafe_code)]
+            unsafe {
+                superloop_cli_common::host_priority::apply(
+                    Some(loop_name),
+                    superloop_cli_common::host_priority::ChainRole::Entry,
+                    &mut io::stderr().lock(),
+                );
+            }
+        })
+        .map(|()| 0);
     }
     if args
         .first()
