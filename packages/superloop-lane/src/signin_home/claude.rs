@@ -238,7 +238,7 @@ fn findings(
                 .is_some_and(|values| values.contains(rule))
             {
                 findings.push(
-                    json!({"name":"owner-settings-drift","node":row["node"],"field":pointer}),
+                    json!({"name":"owner-settings-drift","node":row["node"],"field":pointer,"expected":rule}),
                 );
             }
         }

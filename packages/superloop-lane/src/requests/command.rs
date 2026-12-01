@@ -167,6 +167,12 @@ pub(super) fn label(
     })
 }
 
+pub fn label_time(at: &str) -> Option<u128> {
+    at.parse::<u128>()
+        .ok()
+        .or_else(|| request_core::parse_utc_time(at).map(u128::from))
+}
+
 pub(super) fn feedback(value: &Value) -> execute_command::learning::Feedback {
     let decision = |value: &Value| match value.as_str() {
         Some("allow") => Some(Judgement::Allow),
@@ -179,7 +185,7 @@ pub(super) fn feedback(value: &Value) -> execute_command::learning::Feedback {
         enforced: value["mode"] == "enforce",
         would_do: decision(&value["would_do"]["decision"]),
         treatment: decision(&value["label"]["treatment"]),
-        labelled_at: value["label"]["at"].as_str().and_then(|at| at.parse().ok()),
+        labelled_at: value["label"]["at"].as_str().and_then(label_time),
     }
 }
 
@@ -261,8 +267,32 @@ pub(super) fn retained_outcome(
 
 #[cfg(test)]
 mod tests {
-    use super::binding;
+    use super::{binding, feedback};
     use serde_json::json;
+
+    /// ´test:unit:utc-and-decimal-labels-straddle-one-nanosecond-setting´
+    #[test]
+    fn utc_and_decimal_labels_straddle_one_nanosecond_setting() {
+        let set_at = 1_700_000_000_123_456_789_u64;
+        for (label_at, pending) in [(set_at - 1, false), (set_at + 1, true)] {
+            let record = json!({"state":"adjudicated","mode":"enforce",
+                "would_do":{"decision":"refuse"},
+                "label":{"treatment":"allow","at":request_core::utc_time(label_at)}});
+            assert_eq!(
+                feedback(&record).correction_pending(Some((false, Some(u128::from(set_at))))),
+                pending
+            );
+            assert_eq!(feedback(&record).labelled_at, Some(u128::from(label_at)));
+        }
+        let decimal = json!({"state":"adjudicated","mode":"enforce",
+            "would_do":{"decision":"refuse"},
+            "label":{"treatment":"allow","at":(set_at - 1).to_string()}});
+        assert!(!feedback(&decimal).correction_pending(Some((false, Some(u128::from(set_at))))));
+        let unreadable = json!({"state":"adjudicated","mode":"enforce",
+            "would_do":{"decision":"refuse"},
+            "label":{"treatment":"allow","at":"unknown"}});
+        assert!(feedback(&unreadable).correction_pending(Some((false, Some(u128::from(set_at))))));
+    }
 
     /// ´test:unit:door-label-binds-source-shape-and-current-review´
     #[test]

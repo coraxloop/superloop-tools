@@ -28,7 +28,7 @@ Protocol-coupled clients and server helpers share a release authority. A server 
 
 **Rule (Dependency tiers)** · `rule:buildcontracts:tiers`
 
-Internal source dependencies point strictly downward: tier 0 is common command vocabulary, tier 1 is domain libraries, tier 2 is public tools, and tier 3 is private helpers. Tier 3 may depend only on tiers 0 and 1. The rule covers ordinary, development, build and target-specific dependencies. Process invocation is a separately declared protocol and does not authorize a source edge. Owners, consumers, external admissions, resolved closure, test tools, executable-bearing calls and installation destinations are checked against the ledger; no unnamed exception disables a census.
+Internal source dependencies point strictly downward: tier 0 is common command vocabulary and the development-only executable-fixture support in `superloop-test-support`, tier 1 is domain libraries, tier 2 is public tools, and tier 3 is private helpers. Tier 3 may depend only on tiers 0 and 1. The rule covers ordinary, development, build and target-specific dependencies. `superloop-test-support` has no internal source dependencies and may be consumed only through development dependencies. Process invocation is a separately declared protocol and does not authorize a source edge. Owners, consumers, external admissions, resolved closure, test tools, executable-bearing calls and installation destinations are checked against the ledger; no unnamed exception disables a census.
 
 Every workspace package declares the shared `tracing` dependency, including binaries and test support. Spans and events are core vocabulary: adding an instrumentation point anywhere in the workspace requires no package dependency change. Executable entry points choose subscribers; libraries only emit observations.
 
@@ -41,6 +41,7 @@ Every workspace package declares the shared `tracing` dependency, including bina
 |`lane-gateway`|Tier 3; release group `lane-gateway`.|
 |`lane-lifecycle`|Tier 1; release group `lane-lifecycle`.|
 |`loop-home`|Tier 1; release group `loop-home`.|
+|`superloop-test-support`|Tier 0; release group `test-support`; development dependency only.|
 |`permission-triage`|Tier 3; release group `requests`.|
 |`pulldown-cmark-to-cmark`|Tier 1; release group `pulldown-cmark-to-cmark`.|
 |`request-core`|Tier 1; release group `request-core`.|

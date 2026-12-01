@@ -19,17 +19,112 @@ pub fn valid_identity_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
+/// Why a literal node address or submission cannot name one mail component.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NodeNameReason {
+    AddressComponent,
+    Suffix,
+    SlugMissing,
+    SlugSpelling,
+    Length { actual: usize, maximum: usize },
+}
+
 /// Lexical refusal, separate from an unavailable backing endpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct NameError;
+pub enum NameError {
+    /// The existing host language, including its original diagnostic text.
+    Host,
+    /// A structured refusal from the literal node language.
+    Node(NodeNameReason),
+}
+
+/// Exact submission fields retained by the shared delivery machinery.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Submission {
+    pub recipient: String,
+    pub slug: String,
+}
 
 impl fmt::Display for NameError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("invalid-name: expected the mail identity production")
+        match self {
+            Self::Host => {
+                formatter.write_str("invalid-name: expected the mail identity production")
+            }
+            Self::Node(reason) => match reason {
+                NodeNameReason::AddressComponent => formatter.write_str(
+                    "invalid-name: account must be a nonempty literal UTF-8 component other than dot or dot-dot, without a slash or NUL, and not beginning sending- or receiving-",
+                ),
+                NodeNameReason::Length { actual, maximum } => write!(
+                    formatter,
+                    "invalid-name: name is {actual} bytes; one component permits {maximum}"
+                ),
+                NodeNameReason::Suffix => formatter.write_str(
+                    "invalid-name: expected ACCOUNT.SLUG.letter; bad .letter suffix",
+                ),
+                NodeNameReason::SlugMissing => formatter.write_str(
+                    "invalid-name: expected ACCOUNT.SLUG.letter; missing final dot and slug",
+                ),
+                NodeNameReason::SlugSpelling => formatter.write_str(
+                    "invalid-name: expected ACCOUNT.SLUG.letter; slug must be 1–64 lowercase ASCII letters, digits or hyphens",
+                ),
+            },
+        }
     }
 }
 
 impl std::error::Error for NameError {}
+
+/// The lexical address and submission language used by one mail journal.
+/// Resolution and authority are established by the caller, not by this language.
+pub trait AddressDomain: fmt::Debug + Send + Sync {
+    /// Check one exact address without resolving it.
+    ///
+    /// # Errors
+    /// Refuses an address outside this domain's language.
+    fn address(&self, value: &str) -> Result<(), NameError>;
+
+    /// Return the exact recipient and ordering slug encoded by a submission basename.
+    ///
+    /// # Errors
+    /// Refuses a basename outside this domain's language.
+    fn submission(&self, filename: &str) -> Result<Submission, NameError>;
+
+    /// Form one delivery basename from an admitted address and instant.
+    ///
+    /// # Errors
+    /// A domain may refuse a name it cannot represent as one delivery component.
+    fn delivery_name(
+        &self,
+        address: &str,
+        instant: &super::instant::Instant,
+    ) -> Result<String, NameError>;
+}
+
+/// The existing loop and worker address language used by host mail.
+#[derive(Debug)]
+pub struct HostAddressDomain;
+
+impl AddressDomain for HostAddressDomain {
+    fn address(&self, value: &str) -> Result<(), NameError> {
+        Address::parse(value).map(|_| ())
+    }
+
+    fn submission(&self, filename: &str) -> Result<Submission, NameError> {
+        Outgoing::parse(filename).map(|outgoing| Submission {
+            recipient: outgoing.recipient.to_string(),
+            slug: outgoing.slug,
+        })
+    }
+
+    fn delivery_name(
+        &self,
+        address: &str,
+        instant: &super::instant::Instant,
+    ) -> Result<String, NameError> {
+        Ok(format!("{address}.{instant}.letter"))
+    }
+}
 
 /// A qualified address; sender authority is never inferred from this syntax.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -49,7 +144,7 @@ impl Address {
             .map_or((value, None), |(name, worker)| (name, Some(worker)));
         if !valid_identity_name(loop_name) || worker.is_some_and(|name| !valid_identity_name(name))
         {
-            return Err(NameError);
+            return Err(NameError::Host);
         }
         Ok(Self {
             loop_name: loop_name.to_owned(),
@@ -132,13 +227,13 @@ impl Outgoing {
         let (address, slug) = filename
             .strip_suffix(".letter")
             .and_then(|stem| stem.split_once('.'))
-            .ok_or(NameError)?;
+            .ok_or(NameError::Host)?;
         if !(1..=64).contains(&slug.len())
             || !slug
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         {
-            return Err(NameError);
+            return Err(NameError::Host);
         }
         Ok(Self {
             recipient: Address::parse(address)?,

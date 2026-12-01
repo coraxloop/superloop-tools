@@ -41,6 +41,53 @@ pub fn utc_time(ns: u64) -> String {
     )
 }
 
+/// Decode exactly the fixed UTC representation emitted by [`utc_time`].
+#[must_use]
+pub fn parse_utc_time(at: &str) -> Option<u64> {
+    let bytes = at.as_bytes();
+    if bytes.len() != 30
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'.'
+        || bytes[29] != b'Z'
+    {
+        return None;
+    }
+    let digits = |start, end| at.get(start..end)?.parse::<u64>().ok();
+    let year = digits(0, 4)?;
+    let month = digits(5, 7)?;
+    let day = digits(8, 10)?;
+    let hour = digits(11, 13)?;
+    let minute = digits(14, 16)?;
+    let second = digits(17, 19)?;
+    let fraction = digits(20, 29)?;
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let year_prime = year - u64::from(month <= 2);
+    let era = year_prime / 400;
+    let year_of_era = year_prime - era * 400;
+    let month_prime = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = (era * 146_097 + day_of_era).checked_sub(719_468)?;
+    let ns = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?
+        .checked_mul(1_000_000_000)?
+        .checked_add(fraction)?;
+    (utc_time(ns) == at).then_some(ns)
+}
+
 fn civil_date(days_since_epoch: u64) -> (u64, u64, u64) {
     let days = days_since_epoch + 719_468;
     let era = days / 146_097;
@@ -128,6 +175,23 @@ pub fn valid(id: &str, history: &[Review]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ´test:unit:utc-review-time-inverse-accepts-only-rendered-instants´
+    #[test]
+    fn utc_review_time_inverse_accepts_only_rendered_instants() {
+        for ns in [0, 1, 1_700_000_000_123_456_789, u64::MAX] {
+            assert_eq!(parse_utc_time(&utc_time(ns)), Some(ns));
+        }
+        for at in [
+            "2026-02-29T00:00:00.000000000Z",
+            "2026-12-01T15:40:58.233667058+00:00",
+            "2026-12-01T15:40:58.23366705Z",
+            "2026-12-01T15:40:60.233667058Z",
+            "1969-12-31T23:59:59.999999999Z",
+        ] {
+            assert_eq!(parse_utc_time(at), None, "{at}");
+        }
+    }
 
     /// ´test:unit:review-identifier-pins-domain-separators-and-canonical-utc-bytes´
     #[test]

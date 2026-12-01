@@ -6,6 +6,10 @@ superloop-tools is tooling for running and auditing loops of collaborative engin
 
 These tools are well made and ergonomic in the practical sense: they are designed for the comfort and efficiency of whoever calls and operates them, when an operation goes wrong as much as when it goes right. A friction met in their use is therefore read as one of two things: a manufacturing defect, ground down where it is; or, more often, the symptom of an engineering or design question that was settled without its user's comfort and efficiency in mind, and then the repair goes to that question and to wherever else it was left unasked, not only to the place where the friction surfaced. A loop and its workers act through these tools all day, so an awkward tool is paid for at every use, and a user who cannot see, stop or recover an operation works around it.
 
+**Principle (Time is independent of what grows through use)** · `prin:publictools:time-independent-of-what-grows-through-use`
+
+An operation's time may be linear over a small set that changes by administration, such as the number of mailboxes or of superloops. It does not depend on a thing that grows through use, such as the number of sent messages.
+
 Slice workers start with the contributing guide (`guide:contributing:superloop-tools`) and read the backlog with its priorities register.
 
 ## Build · `sec:publictools:build`
@@ -22,15 +26,17 @@ Private helpers, including `build-sync`, `gateway-service`, `gateway-runner`, `w
 
 External users vendor the sources and merge changes as they prefer, maintaining their own lockfile. The public repository therefore carries no ``Cargo.lock`` and pins dependencies at the compatibility major only, certifying no dependency chain.
 
-Design records in ``docs/design/`` preserve reasoning and open choices without defining contracts or promising implementation; the scope-floor record explains directory and expansion limits (`rec:scopefloor:directory-and-expansion`).
+Design records in ``docs/design/`` preserve reasoning and open choices. A record that states the approved design of a build in formal statements binds that build and its acceptance; the lasting contract is stated in ``docs/spec/`` when the build is accepted. The scope-floor record explains directory and expansion limits (`rec:scopefloor:directory-and-expansion`).
 
-The contracts live in ``docs/spec/``; the contributing guide describes the build and verification workflow (`sec:contributing:verification`).
+The node-mail design records best-effort local delivery, registration and sealed mailbox roots, the shared sending sequence with its persistence order and access evidence, and the administration and acceptance of its unit (`rec:publictools:node-mail-design`).
+
+The lasting contracts live in ``docs/spec/``; the contributing guide describes the build and verification workflow (`sec:contributing:verification`).
 
 The concurrent request-store concept (`proposal:requeststore:concurrent-custody`) derives proposed custody properties and separates per-request publication from the cross-request decisions needed to replace collection-wide locking.
 
 ## Versioning · `sec:publictools:versioning`
 
-This is version 0.14.2; before 1.0 backwards compatibility is explicitly excluded, every release may change any interface, file format or command, and compatibility code (a reader that accepts an older form, a shim, a deprecated alias) is a defect to be reported, not a courtesy.
+This is version 0.14.3; before 1.0 backwards compatibility is explicitly excluded, every release may change any interface, file format or command, and compatibility code (a reader that accepts an older form, a shim, a deprecated alias) is a defect to be reported, not a courtesy.
 
 ## Public releases · `sec:publictools:public-releases`
 

@@ -1,0 +1,20 @@
+[package]
+name = "superloop-test-support"
+description = "Development-only executable fixture publication"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[package.metadata.superloop]
+tier = 0
+release-group = "test-support"
+
+[dependencies]
+tracing.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

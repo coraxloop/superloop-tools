@@ -12,7 +12,9 @@ use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
-use superloop_lane::requests::{Mode, ModeSetting, RequestRecord, judgement, store::Store};
+use superloop_lane::requests::{
+    Mode, ModeSetting, RequestRecord, judgement, modes::ModeTarget, store::Store,
+};
 
 struct Fixture {
     home: tempfile::TempDir,
@@ -380,6 +382,103 @@ fn requests_entry_transactions_review_and_effect_claim() {
             .value()["effect"],
         effect
     );
+}
+
+/// ´test:integration:collection-written-utc-label-clears-after-newer-enforce-setting´
+#[test]
+fn collection_written_utc_label_clears_after_newer_enforce_setting() {
+    let fixture = Fixture::new();
+    let estate = fixture.home.path().join(".config/loops/registry.toml");
+    let source = fs::read_to_string(&estate).expect("estate row");
+    fs::write(
+        &estate,
+        source.replace("uid = 41001", "uid = 41001, door_floor = \"allow\""),
+    )
+    .expect("allow floor");
+    let store = fixture.store();
+    let class = ModeTarget::class("git").expect("class");
+    store
+        .set_mode(&ModeTarget::Loop, Mode::Allow, "owner", "first", "1", &[])
+        .expect("loop setting");
+    store
+        .set_mode(&class, Mode::Enforce, "owner", "first", "2", &[])
+        .expect("class setting");
+    let setting = store.effective_mode("git").expect("initial mode");
+    let mut record = json!({"schema":3,"id":"R:1a","loop":"alpha","run":"R","worker_uid":3000,
+        "class":"git","shape_key":"git:upload","operation":"git-upload","mirror_ref":"refs/heads/lane/alpha",
+        "mode":"enforce","floor":"allow","class_setting":setting["class"],"loop_setting":setting["loop"],
+        "would_do":{"decision":"refuse","reason":"fixture wrong answer"},
+        "effect":{"state":"pending","reason":null,"exit_status":null,"ref_check":null,"stdin_bytes":0,"bound":16_777_216,"output_bytes":0,"stdout_bytes":0,"stderr_bytes":0,"queue_wall_seconds":null,"mediation_wall_seconds":0.0,"compute_wall_seconds":0.0},
+        "state":"waiting","mark_reason":null,"review":null,"label":null,"filed_at":"1"});
+    judgement::initialize(&mut record);
+    let mut agreeing = record.clone();
+    store
+        .file(RequestRecord::decode(record).expect("request"))
+        .expect("file");
+    let id = store.collection_id("R:1a");
+    let batch = json!({"schema":1,"items":[{"id":id,"decision":{"answer":{"outcome":"allow"},"reason":"correction"}}]});
+    fixture.success(&["triage", "alpha"], Some(&batch));
+    let label_at = store.request("R:1a").expect("projected label").value()["label"]["at"]
+        .as_str()
+        .expect("label time")
+        .to_owned();
+    let label_ns = request_core::parse_utc_time(&label_at).expect("production UTC label");
+    assert_eq!(request_core::utc_time(label_ns), label_at);
+    let audit = store.effective_mode("git").expect("corrected mode");
+    agreeing["id"] = json!("R:2b");
+    agreeing["worker_uid"] = json!(3001);
+    agreeing["mode"] = json!("audit");
+    agreeing["class_setting"] = audit["class"].clone();
+    agreeing["loop_setting"] = audit["loop"].clone();
+    agreeing["would_do"]["decision"] = json!("allow");
+    agreeing["filed_at"] = json!("3");
+    judgement::initialize(&mut agreeing);
+    store
+        .file(RequestRecord::decode(agreeing).expect("agreeing request"))
+        .expect("file agreeing request");
+    let agreement = store.collection_id("R:2b");
+    fixture.success(
+        &["triage", "alpha"],
+        Some(&json!({"schema":1,"items":[{"id":agreement,
+        "decision":{"answer":{"outcome":"allow"},"reason":"agreement"}}]})),
+    );
+    let citations = ["R:2b".to_owned()];
+    store
+        .set_mode(
+            &class,
+            Mode::Enforce,
+            "owner",
+            "older",
+            &(label_ns - 1).to_string(),
+            &citations,
+        )
+        .expect("older enforce setting");
+    let pending = store.effective_mode("git").expect("older setting");
+    assert_eq!(pending["mode"], "audit");
+    assert_eq!(pending["correction_pending"], true);
+    store
+        .set_mode(
+            &class,
+            Mode::Audit,
+            "owner",
+            "review",
+            &label_ns.to_string(),
+            &[],
+        )
+        .expect("return to audit");
+    store
+        .set_mode(
+            &class,
+            Mode::Enforce,
+            "owner",
+            "newer",
+            &(label_ns + 1).to_string(),
+            &citations,
+        )
+        .expect("newer enforce setting");
+    let resolved = store.effective_mode("git").expect("newer setting");
+    assert_eq!(resolved["mode"], "enforce");
+    assert!(resolved["correction_pending"].is_null());
 }
 
 /// ´test:integration:requests-entry-departed-waiters-never-perform´

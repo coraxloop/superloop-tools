@@ -53,6 +53,9 @@ allowances = []
 [LOOPHOME."labels.mints-well-formed"]
 allowances = []
 
+[SUPERLOOPTESTSUPPORT."labels.mints-well-formed"]
+allowances = []
+
 [TOOLS."labels.mints-well-formed"]
 allowances = []
 
@@ -96,6 +99,9 @@ allowances = []
 allowances = []
 
 [LOOPHOME."labels.mints-kind-conform"]
+allowances = []
+
+[SUPERLOOPTESTSUPPORT."labels.mints-kind-conform"]
 allowances = []
 
 [TOOLS."labels.mints-kind-conform"]
@@ -143,6 +149,9 @@ allowances = []
 [LOOPHOME."labels.mints-unique"]
 allowances = []
 
+[SUPERLOOPTESTSUPPORT."labels.mints-unique"]
+allowances = []
+
 [TOOLS."labels.mints-unique"]
 allowances = []
 
@@ -186,6 +195,9 @@ allowances = []
 allowances = []
 
 [LOOPHOME."labels.heads-conform"]
+allowances = []
+
+[SUPERLOOPTESTSUPPORT."labels.heads-conform"]
 allowances = []
 
 [TOOLS."labels.heads-conform"]
@@ -233,6 +245,9 @@ allowances = []
 [LOOPHOME."labels.citations-local-resolve"]
 allowances = []
 
+[SUPERLOOPTESTSUPPORT."labels.citations-local-resolve"]
+allowances = []
+
 [TOOLS."labels.citations-local-resolve"]
 allowances = []
 
@@ -276,6 +291,9 @@ allowances = []
 allowances = []
 
 [LOOPHOME."labels.citations-import-form"]
+allowances = []
+
+[SUPERLOOPTESTSUPPORT."labels.citations-import-form"]
 allowances = []
 
 [TOOLS."labels.citations-import-form"]
@@ -323,6 +341,9 @@ allowances = []
 [LOOPHOME."labels.citations-imported-resolve"]
 allowances = []
 
+[SUPERLOOPTESTSUPPORT."labels.citations-imported-resolve"]
+allowances = []
+
 [TOOLS."labels.citations-imported-resolve"]
 allowances = []
 
@@ -366,6 +387,9 @@ allowances = []
 allowances = []
 
 [LOOPHOME."labels.citations-layer-conform"]
+allowances = []
+
+[SUPERLOOPTESTSUPPORT."labels.citations-layer-conform"]
 allowances = []
 
 [TOOLS."labels.citations-layer-conform"]
@@ -413,6 +437,9 @@ allowances = []
 [LOOPHOME."labels.generated-regions-conform"]
 allowances = []
 
+[SUPERLOOPTESTSUPPORT."labels.generated-regions-conform"]
+allowances = []
+
 [TOOLS."labels.generated-regions-conform"]
 allowances = []
 
@@ -458,6 +485,9 @@ allowances = []
 [LOOPHOME."labels.outlines-conform"]
 allowances = []
 
+[SUPERLOOPTESTSUPPORT."labels.outlines-conform"]
+allowances = []
+
 [TOOLS."labels.outlines-conform"]
 allowances = []
 
@@ -492,6 +522,9 @@ allowances = []
 allowances = []
 
 [LOOPHOME."profile.tests-conform"]
+allowances = []
+
+[SUPERLOOPTESTSUPPORT."profile.tests-conform"]
 allowances = []
 
 [PERMISSIONTRIAGE."profile.tests-conform"]

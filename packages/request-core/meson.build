@@ -2,6 +2,7 @@ pkg_request_core_rust = files(
   'src/lib.rs',
   'src/gateway.rs',
   'src/model.rs',
+  'src/publication.rs',
   'src/review.rs',
   'src/transaction.rs',
   'tests/transaction.rs',

@@ -86,6 +86,121 @@ fn accept(journal: &mut Journal) -> Record {
     journal.accept(&record).expect("accept");
     record
 }
+
+#[derive(Debug)]
+struct FixtureDomain;
+
+impl crate::mail::AddressDomain for FixtureDomain {
+    fn address(&self, value: &str) -> std::result::Result<(), crate::mail::NameError> {
+        if matches!(value, "node_user" | "peer.one") {
+            Ok(())
+        } else {
+            Err(crate::mail::NameError::Host)
+        }
+    }
+
+    fn submission(
+        &self,
+        filename: &str,
+    ) -> std::result::Result<crate::mail::names::Submission, crate::mail::NameError> {
+        if filename == "peer.one.01.letter" {
+            Ok(crate::mail::names::Submission {
+                recipient: "peer.one".to_owned(),
+                slug: "01".to_owned(),
+            })
+        } else {
+            Err(crate::mail::NameError::Host)
+        }
+    }
+
+    fn delivery_name(
+        &self,
+        address: &str,
+        instant: &Instant,
+    ) -> std::result::Result<String, crate::mail::NameError> {
+        Ok(format!("{address}.{instant}.letter"))
+    }
+}
+
+/// ´claim:loophome:journal-admission-uses-selected-address-domain´
+/// ´test:unit:journal-admission-uses-its-address-domain´
+#[test]
+fn journal_admission_uses_its_address_domain() {
+    let fixture = Fixture::new();
+    let mut journal = Journal::create_in(fixture.directory(), std::sync::Arc::new(FixtureDomain))
+        .expect("domain journal");
+    let host = record(&journal.reserve(first()).expect("reserve"));
+    host.validate().expect("host grammar admits this record");
+    assert!(
+        host.validate_in(&FixtureDomain).is_err(),
+        "domain refuses host address"
+    );
+    assert!(
+        journal.accept(&host).is_err(),
+        "domain refuses host admission"
+    );
+    let mut selected = host;
+    selected.sender = "node_user".into();
+    selected.recipient = "peer.one".into();
+    selected.outgoing = "peer.one.01.letter".into();
+    selected.sent_name = format!("peer.one.{}.letter", selected.delivery);
+    selected.inbox_name = format!("node_user.{}.letter", selected.delivery);
+    assert!(
+        selected.validate().is_err(),
+        "host grammar refuses both names"
+    );
+    selected
+        .validate_in(&FixtureDomain)
+        .expect("domain validation");
+    journal.accept(&selected).expect("domain admission");
+    assert_eq!(journal.record(&first()).expect("domain record"), selected);
+
+    drop(journal);
+    assert!(
+        Journal::open(fixture.directory()).is_err(),
+        "host recovery refuses record"
+    );
+    let recovered = Journal::open_in(fixture.directory(), std::sync::Arc::new(FixtureDomain))
+        .expect("domain recovery");
+    assert_eq!(
+        recovered.record(&first()).expect("recovered record"),
+        selected
+    );
+}
+
+/// ´claim:loophome:host-record-encoding-remains-byte-identical´
+/// ´test:unit:host-record-encoding-remains-byte-identical´
+#[test]
+fn host_record_encoding_remains_byte_identical() {
+    let encoded = store::encode(&record(&first())).expect("host record bytes");
+    let previous = r#"version = 1
+delivery = "2026-01-01T00:00:00.000Z"
+acceptance = "2026-01-01T00:00:00.000Z"
+sender = "alpha"
+recipient = "beta+w"
+outgoing = "beta+w.01.letter"
+bytes = 3
+digest = "712450d3c4a79eea9509e75dc1dacdeff58034df538536cfae2da882bd8a0c50"
+registry_digest = "872491a30d60d598962de6e7b834ab76b2aa65fbab102c6ebaaae6acdc238822"
+configuration_digests = ["7946526cf851ce208d73184ac6f2e1089eab9f78ae798ad943dd76991d8daba1"]
+source_path = "/fixture/alpha/.mail-staging/source"
+sent_name = "beta+w.2026-01-01T00:00:00.000Z.letter"
+inbox_name = "alpha.2026-01-01T00:00:00.000Z.letter"
+phase = "accepted"
+
+[source_identity]
+device = 1
+inode = 2
+
+[recipient_temporary]
+path = "/fixture/beta/workers/w/.mail-staging/payload"
+
+[recipient_temporary.identity]
+device = 1
+inode = 3
+"#;
+    assert_eq!(encoded, previous.as_bytes());
+}
 fn complete(journal: &mut Journal, record: &Record) {
     journal
         .advance(&record.delivery, Phase::Sent, &present(record), first())

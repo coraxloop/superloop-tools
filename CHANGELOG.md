@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.14.3] - 2026-12-01
+
+### Fixed
+
+- Compare the UTC label time written by the common request collection with the decimal time of a later mode setting, so a corrected enforce class can leave audit when that setting resolves its correction (``proto:superlooplane:door-mode-maintenance``). Compatibility: existing UTC and decimal labels are read and request records do not change shape. Lane commands follow the corrected order from the host install, among them `retire` and the policy snapshot a lane command publishes; the door service runs the program pinned by its door installation, so a door loop's requests follow it only through its door step after the host install, at an idle boundary, and not by a restart alone (``rule:superlooplane:door-rebuild-rollout``). A class held in audit by this defect then takes the strictest of its newest class setting, the loop setting and the row floor without another mode command, which can be enforce or allow.
+
+- Bound owner-side request reads at 120 seconds, stopping a stalled helper and waiting up to five seconds for each output worker; a helper that cannot be reaped after the kill is still waited for. A busy helper executable now refuses immediately. Give a waiting writer a turn across processes while shared readers continue to arrive; when turn ordering fails, log its reason and continue under the request lock. A writer first in its local queue now sleeps and earns bounded lock-wait credit while an older shared reader ticket defers it, instead of spinning without a credit frame. Turn-state writes no longer sync, failed removals are retried and abandoned tickets expire within ten seconds of their last renewal. An exclusive refusal names known local readers with acquisition instants, and a contended shared acquisition has a matching release line (``proto:superlooplane:request-lock-hold-observation``). Compatibility: older and newer request commands may run together; writers receive their turn once the door service and lane commands run this program; the door service runs the program pinned by its door installation, so each door loop gains the turn through its door step after the host install, at an idle boundary, and not by a restart alone (``rule:superlooplane:door-rebuild-rollout``); request records do not change shape.
+
+- Give the node-mail design record’s confined-account measurement its whole 15:20–15:23 window and replace its time-bound justification with the limits the record states (``prob:docs:node-mail-design-record-corrects-two-phrases``; ``sec:publictools:node-mail-measure-account``).
+
+- Render a Claude worker route's sandbox exclusion with the argument wildcard already used by its allow rule (``req:superlooplane:standalone-route-selection``). A 2026-11-29 route check found that the bare exclusion left an allowed SSH command with arguments inside the sandbox, where it could not reach the node; the wildcard exclusion released that command. Compatibility: update the host lane program and merge the `expected` exclusion reported by `owner-settings-drift` into an existing Claude home's owner settings; preparation does not change those settings for the owner.
+
 ## [0.14.2] - 2026-11-28
 
 ### Changed
@@ -1301,7 +1313,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.14.2...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.14.3...HEAD
+[0.14.3]: https://github.com/coraxloop/superloop-tools/compare/v0.14.2...v0.14.3
 [0.14.2]: https://github.com/coraxloop/superloop-tools/compare/v0.14.1...v0.14.2
 [0.14.1]: https://github.com/coraxloop/superloop-tools/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/coraxloop/superloop-tools/compare/v0.13.3...v0.14.0

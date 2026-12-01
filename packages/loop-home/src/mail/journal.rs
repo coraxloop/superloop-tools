@@ -12,7 +12,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::instant::Instant;
 use super::store;
-use super::{Address, Outgoing};
+use super::{Address, AddressDomain, HostAddressDomain, Outgoing};
 
 /// Inclusive opaque payload bound, in bytes.
 pub const MAX_LETTER_BYTES: u64 = 1_048_576;
@@ -182,21 +182,38 @@ impl Record {
     /// # Errors
     /// Refuses schema, name, digest, phase, path and instant inconsistencies.
     pub fn validate(&self) -> Result<()> {
-        let sender =
-            Address::parse(&self.sender).map_err(|_| MailError::Invalid("record sender"))?;
-        let recipient =
-            Address::parse(&self.recipient).map_err(|_| MailError::Invalid("record recipient"))?;
-        let outgoing =
-            Outgoing::parse(&self.outgoing).map_err(|_| MailError::Invalid("record outgoing"))?;
+        self.validate_in(&HostAddressDomain)
+    }
+
+    /// Validate this record against the address language selected by its journal.
+    ///
+    /// # Errors
+    /// Refuses schema, name, digest, phase, path and instant inconsistencies.
+    pub fn validate_in(&self, domain: &dyn AddressDomain) -> Result<()> {
+        domain
+            .address(&self.sender)
+            .map_err(|_| MailError::Invalid("record sender"))?;
+        domain
+            .address(&self.recipient)
+            .map_err(|_| MailError::Invalid("record recipient"))?;
+        let submission = domain
+            .submission(&self.outgoing)
+            .map_err(|_| MailError::Invalid("record outgoing"))?;
+        let inbox_name = domain
+            .delivery_name(&self.sender, &self.delivery)
+            .map_err(|_| MailError::Invalid("inconsistent journal record"))?;
+        let sent_name = domain
+            .delivery_name(&self.recipient, &self.delivery)
+            .map_err(|_| MailError::Invalid("inconsistent journal record"))?;
         if self.version != 1
             || self.delivery != self.acceptance
-            || outgoing.recipient != recipient
+            || submission.recipient != self.recipient
             || self.bytes > MAX_LETTER_BYTES
             || !valid_digest(&self.digest)
             || !valid_digest(&self.registry_digest)
             || self.configuration_digests.iter().any(|d| !valid_digest(d))
-            || self.inbox_name != format!("{sender}.{}.letter", self.delivery)
-            || self.sent_name != format!("{recipient}.{}.letter", self.delivery)
+            || self.inbox_name != inbox_name
+            || self.sent_name != sent_name
             || (self.phase == Phase::Complete && self.completed.is_none())
             || (self.completed.is_some()
                 && !matches!(self.phase, Phase::Complete | Phase::Discarded))
@@ -262,7 +279,19 @@ pub enum Recovery {
 /// # Errors
 /// Refuses a mismatched witness or a surviving witness after recorded publication.
 pub fn recover(record: &Record, witness: &Witness) -> Result<Recovery> {
-    record.validate()?;
+    recover_in(record, witness, &HostAddressDomain)
+}
+
+/// Interpret a witness using the address language of the record's journal.
+///
+/// # Errors
+/// Refuses an invalid record, mismatched witness or surviving witness after publication.
+pub fn recover_in(
+    record: &Record,
+    witness: &Witness,
+    domain: &dyn AddressDomain,
+) -> Result<Recovery> {
+    record.validate_in(domain)?;
     if matches!(witness, Witness::Invalid) {
         return Err(MailError::Invalid(
             "publication witness requires reconciliation",
@@ -352,6 +381,7 @@ struct ReservationPins {
 /// Exclusive, descriptor-pinned service journal. Provisioning supplies a private
 /// directory; opening never invents missing recovery state.
 pub struct Journal {
+    domain: std::sync::Arc<dyn AddressDomain>,
     root: File,
     records: File,
     usage: store::Usage,
@@ -363,6 +393,12 @@ pub struct Journal {
 }
 
 impl Journal {
+    /// The address language selected when this journal was opened.
+    #[must_use]
+    pub fn address_domain(&self) -> &dyn AddressDomain {
+        self.domain.as_ref()
+    }
+
     pub(super) fn write_private<T: serde::Serialize>(
         &self,
         parent: &File,
@@ -391,6 +427,14 @@ impl Journal {
     /// # Errors
     /// Refuses unsafe/nonempty storage, unsupported sync or concurrent access.
     pub fn create(root: File) -> Result<Self> {
+        Self::create_in(root, std::sync::Arc::new(HostAddressDomain))
+    }
+
+    /// Initialize an empty journal with an explicitly selected address language.
+    ///
+    /// # Errors
+    /// Refuses unsafe/nonempty storage, unsupported sync or concurrent access.
+    pub fn create_in(root: File, domain: std::sync::Arc<dyn AddressDomain>) -> Result<Self> {
         store::private(&root, true)?;
         if !store::names(&root)?.is_empty() {
             return Err(MailError::Invalid("journal is not empty"));
@@ -437,6 +481,7 @@ impl Journal {
             false,
         )?;
         let journal = Self {
+            domain,
             root,
             records,
             _lock: lock,
@@ -457,6 +502,14 @@ impl Journal {
     /// # Errors
     /// Missing/corrupt state, unsafe objects and a second writer refuse opening.
     pub fn open(root: File) -> Result<Self> {
+        Self::open_in(root, std::sync::Arc::new(HostAddressDomain))
+    }
+
+    /// Open existing recovery state using the address language supplied by the caller.
+    ///
+    /// # Errors
+    /// Refuses missing/corrupt state, unsafe objects and a second writer.
+    pub fn open_in(root: File, domain: std::sync::Arc<dyn AddressDomain>) -> Result<Self> {
         store::private(&root, true)?;
         let lock = Flock::lock(
             store::open(&root, "writer.lock", false)?,
@@ -501,6 +554,7 @@ impl Journal {
             return Err(MailError::Invalid("corrupt journal state"));
         }
         let mut journal = Self {
+            domain,
             root,
             records,
             _lock: lock,
@@ -600,7 +654,7 @@ impl Journal {
                                         RECORD_MAX_BYTES
                                     },
                                 )?;
-                                committed.validate()?;
+                                committed.validate_in(self.domain.as_ref())?;
                             } else if target.starts_with("cleanup-")
                                 || target.starts_with("prepare-")
                                 || target.starts_with("refusal-")
@@ -625,7 +679,7 @@ impl Journal {
                             if records && error.kind() == io::ErrorKind::NotFound =>
                         {
                             let record: Record = store::read(directory, &name, RECORD_MAX_BYTES)?;
-                            record.validate()?;
+                            record.validate_in(self.domain.as_ref())?;
                             if record.phase != Phase::Accepted
                                 || target != format!("{}.toml", record.delivery)
                                 || self
@@ -788,7 +842,7 @@ impl Journal {
     /// # Errors
     /// Refuses reused/unreserved instants, invalid fields and metadata capacity.
     pub fn accept(&mut self, record: &Record) -> Result<()> {
-        record.validate()?;
+        record.validate_in(self.domain.as_ref())?;
         if self.state.greatest_reserved.as_ref() != Some(&record.delivery)
             || !self.state.acceptance_available
             || record.phase != Phase::Accepted
@@ -810,7 +864,7 @@ impl Journal {
     pub fn record(&self, instant: &Instant) -> Result<Record> {
         let record: Record =
             store::read(&self.records, &format!("{instant}.toml"), RECORD_MAX_BYTES)?;
-        record.validate()?;
+        record.validate_in(self.domain.as_ref())?;
         if &record.delivery != instant {
             return Err(MailError::Invalid("journal key mismatch"));
         }
@@ -853,7 +907,7 @@ impl Journal {
     }
 
     fn replace(&self, record: &Record) -> Result<()> {
-        record.validate()?;
+        record.validate_in(self.domain.as_ref())?;
         self.write_record(record, true)
     }
 
@@ -921,7 +975,7 @@ impl Journal {
         now: Instant,
     ) -> Result<()> {
         let mut record = self.record(instant)?;
-        let action = recover(&record, witness)?;
+        let action = recover_in(&record, witness, self.domain.as_ref())?;
         let allowed = matches!(
             (record.phase, phase, action),
             (Phase::Accepted, Phase::Sent, Recovery::Publish)
@@ -956,7 +1010,9 @@ impl Journal {
         disposition: &str,
     ) -> Result<()> {
         let mut record = self.record(instant)?;
-        if recover(&record, witness)? != Recovery::Publish || disposition.is_empty() {
+        if recover_in(&record, witness, self.domain.as_ref())? != Recovery::Publish
+            || disposition.is_empty()
+        {
             return Err(MailError::Invalid(
                 "discard requires recoverable unpublished payload",
             ));
@@ -1015,7 +1071,7 @@ impl Journal {
             result => result?,
         };
         let published = matches!(
-            recover(&record, witness)?,
+            recover_in(&record, witness, self.domain.as_ref())?,
             Recovery::Finish | Recovery::Terminal
         ) && record.phase != Phase::Discarded;
         Ok(

@@ -66,6 +66,9 @@ pattern = "ci/test_docstring_carrier.py"
 pattern = "docs/backlog.md"
 
 [[include.rows]]
+pattern = "docs/design/node-mail.md"
+
+[[include.rows]]
 pattern = "docs/design/scope-floor-location-and-expansion.md"
 
 [[include.rows]]
@@ -419,6 +422,21 @@ pattern = "packages/lane-lifecycle/src/monitor_lock.rs"
 pattern = "packages/loop-home/Cargo.toml"
 
 [[include.rows]]
+pattern = "packages/superloop-test-support/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-test-support/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-test-support/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-test-support/src/lib.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-test-support/src/tests.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/README.md"
 
 [[include.rows]]
@@ -693,6 +711,9 @@ pattern = "packages/request-core/src/lib.rs"
 
 [[include.rows]]
 pattern = "packages/request-core/src/model.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/publication.rs"
 
 [[include.rows]]
 pattern = "packages/request-core/src/review.rs"
@@ -3400,6 +3421,33 @@ pattern = "packages/loop-home/src/mail/mod.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/mail/names.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_names.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_observation.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_lease.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_provision.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_reason.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_registration.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_resolver.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_sending.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_sending/recovery.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/mail/instant.rs"

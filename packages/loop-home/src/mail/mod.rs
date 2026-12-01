@@ -6,11 +6,21 @@
 pub mod instant;
 pub mod journal;
 mod names;
+mod node_lease;
+pub mod node_names;
+pub mod node_observation;
+pub mod node_provision;
+mod node_reason;
+pub mod node_registration;
+pub mod node_resolver;
+pub mod node_sending;
 mod preparation_index;
 pub mod publication;
 mod store;
 
-pub use names::{Address, NameError, Outgoing, valid_identity_name};
+pub use names::{
+    Address, AddressDomain, HostAddressDomain, NameError, Outgoing, Submission, valid_identity_name,
+};
 
 pub mod acl;
 mod activity;

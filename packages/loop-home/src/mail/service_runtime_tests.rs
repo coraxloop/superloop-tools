@@ -464,7 +464,7 @@ fn mail_retry_clock_finishes_accepted_publication_without_a_wake() {
                 Vec::<String>::new()
             );
             assert_eq!(
-                publication::pending_preparations(&service.journal)
+                publication::pending_preparation_keys(&service.journal)
                     .expect("intent")
                     .len(),
                 1
@@ -475,8 +475,8 @@ fn mail_retry_clock_finishes_accepted_publication_without_a_wake() {
             );
             delivered(home, "alpha", 2);
             assert_eq!(
-                publication::pending_preparations(&service.journal).expect("reconciled intent"),
-                Vec::<(Address, Address, String)>::new()
+                publication::pending_preparation_keys(&service.journal).expect("reconciled intent"),
+                Vec::<(String, String, String)>::new()
             );
         },
     );
@@ -582,7 +582,7 @@ fn mail_refusal_timer_drops_a_source_that_becomes_permanent() {
     fixture(
         "mail_refusal_timer_drops_a_source_that_becomes_permanent",
         |service, home| {
-            let sender = Address::parse("alpha").expect("sender");
+            let sender = "alpha".to_owned();
             let name = OsStr::new("malformed");
             let source = home.join(".var/loops/alpha/mail/outbox/malformed");
             fs::write(&source, b"invalid fixture source").expect("source");
@@ -634,10 +634,7 @@ fn mail_selected_scan_leaves_unrelated_outboxes_queued() {
             super::super::journal::RECORD_SCANS.with(|count| count.set(0));
             assert_eq!(
                 service
-                    .scan_selected(
-                        &mut notifications,
-                        [Address::parse("alpha").expect("sender")].into()
-                    )
+                    .scan_selected(&mut notifications, ["alpha".to_owned()].into())
                     .expect("selected scan"),
                 Vec::<String>::new()
             );
@@ -659,19 +656,13 @@ fn mail_selected_scan_leaves_unrelated_outboxes_queued() {
                 seconds: seconds.clone(),
             });
             service.retries.schedule(
-                (
-                    Address::parse("beta").expect("pending sender"),
-                    "beta.self.letter".into(),
-                ),
+                ("beta".to_owned(), "beta.self.letter".into()),
                 retry::Work::Source,
                 now,
             );
             assert_eq!(
                 service
-                    .scan_selected(
-                        &mut notifications,
-                        [Address::parse("alpha").expect("event sender")].into()
-                    )
+                    .scan_selected(&mut notifications, ["alpha".to_owned()].into())
                     .expect("known retry sender"),
                 Vec::<String>::new()
             );
@@ -734,20 +725,14 @@ fn mail_selected_scan_includes_known_work_in_round_robin_order() {
                 "a permanent refusal does not select its sender"
             );
             service.retries.schedule(
-                (
-                    Address::parse("beta").expect("sender"),
-                    "beta.01.letter".into(),
-                ),
+                ("beta".to_owned(), "beta.01.letter".into()),
                 retry::Work::Source,
                 now,
             );
             seconds.store(1, Ordering::Relaxed);
             assert_eq!(
                 service
-                    .scan_selected(
-                        &mut notifications,
-                        [Address::parse("alpha").expect("sender")].into()
-                    )
+                    .scan_selected(&mut notifications, ["alpha".to_owned()].into())
                     .expect("selected known work"),
                 Vec::<String>::new()
             );
@@ -784,7 +769,7 @@ fn mail_retention_clock_does_not_enumerate_outbox_work() {
         "mail_retention_clock_does_not_enumerate_outbox_work",
         |service, home| {
             let mut notifications = notify::Notifications::new();
-            let mut inventory = service.directory.inventory().expect("endpoints");
+            let mut inventory = service.directory.inventory_keys().expect("endpoints");
             service.watch_inventory(&mut notifications, &mut inventory, None);
             service.configuration_changed(&notifications);
             drop(inventory);
@@ -840,7 +825,7 @@ fn mail_withdrawn_refusal_cleans_only_its_known_key() {
     fixture(
         "mail_withdrawn_refusal_cleans_only_its_known_key",
         |service, home| {
-            let sender = Address::parse("alpha").expect("sender");
+            let sender = "alpha".to_owned();
             let name = OsStr::new("malformed");
             let outbox = home.join(".var/loops/alpha/mail/outbox");
             fs::write(outbox.join(name), b"refused").expect("source");
@@ -902,14 +887,7 @@ fn mail_event_batch_selects_all_senders_without_inbox_reconciliation() {
             else {
                 panic!("inbox content or absent successful sources forced reconciliation");
             };
-            assert_eq!(
-                selected,
-                [
-                    Address::parse("alpha").expect("alpha"),
-                    Address::parse("beta").expect("beta")
-                ]
-                .into()
-            );
+            assert_eq!(selected, ["alpha".to_owned(), "beta".to_owned()].into());
             service
                 .scan_selected(&mut notifications, selected)
                 .expect("selected delivery");
@@ -932,7 +910,7 @@ fn mail_claimed_retry_survives_unavailable_refusal_history() {
                 seconds: seconds.clone(),
             });
             let mut notifications = notify::Notifications::new();
-            let senders = BTreeSet::from([Address::parse("alpha").expect("sender")]);
+            let senders = BTreeSet::from(["alpha".to_owned()]);
             publication::STOP.with(|stop| stop.set(Some(17)));
             REFUSAL_HISTORY_FAILURE.with(|failure| failure.set(true));
             assert_eq!(
@@ -963,10 +941,9 @@ fn mail_claimed_retry_survives_unavailable_refusal_history() {
                 "accepted work finishes without another claim"
             );
             assert!(
-                !service.refused.contains_key(&(
-                    Address::parse("alpha").expect("sender"),
-                    "alpha.self.letter".into()
-                )),
+                !service
+                    .refused
+                    .contains_key(&("alpha".to_owned(), "alpha.self.letter".into())),
                 "completed work must not select its sender"
             );
             let base = home.join(".var/loops/alpha");
@@ -1218,7 +1195,7 @@ fn repaired_source(case: &str, repair: &str) {
             assert_eq!(service.attempts, 1);
             service.scan().expect("unchanged refusal");
             assert_eq!(service.attempts, 1);
-            let sender = Address::parse("alpha").expect("sender");
+            let sender = "alpha".to_owned();
             let name = OsStr::new("alpha.self.letter");
             let before = service
                 .source_identity(&sender, name)
@@ -1337,7 +1314,12 @@ fn mail_targeted_resolution_does_not_discover_unrelated_mailboxes() {
                 .inventory()
                 .expect("global accounting remains separate");
             assert_eq!(accounting.actors.len(), 2);
-            admitted_actor(&selected, &accounting, &alpha).expect("same pinned endpoint");
+            admitted_actor(
+                &selected.into_keys(),
+                &accounting.into_keys(),
+                &alpha.to_string(),
+            )
+            .expect("same pinned endpoint");
         },
     );
 }
@@ -1389,7 +1371,7 @@ fn mail_targeted_admission_retains_global_identity_exclusions() {
                 .expect("global identity admission");
             assert!(!accounting.actors.contains_key(&sender));
             let error = service
-                .candidate(&sender, OsStr::new("beta.collision.letter"))
+                .candidate(&sender.to_string(), OsStr::new("beta.collision.letter"))
                 .expect_err("collision must refuse before reading or claiming source");
             assert!(
                 error
@@ -1431,9 +1413,13 @@ fn mail_targeted_admission_detects_replacement_between_views() {
                 .expect("held target");
             root.change("replace-outbox");
             let accounting = service.directory.inventory().expect("fresh census");
-            let error = admitted_actor(&targets, &accounting, &address)
-                .err()
-                .expect("replacement refuses");
+            let error = admitted_actor(
+                &targets.into_keys(),
+                &accounting.into_keys(),
+                &address.to_string(),
+            )
+            .err()
+            .expect("replacement refuses");
             assert!(
                 error
                     .to_string()
@@ -1475,9 +1461,13 @@ fn mail_targeted_admission_rechecks_actor_policy() {
                 (current.dev(), current.ino()),
                 "the inode did not change"
             );
-            let error = admitted_actor(&targets, &accounting, &address)
-                .err()
-                .expect("actor change refuses");
+            let error = admitted_actor(
+                &targets.into_keys(),
+                &accounting.into_keys(),
+                &address.to_string(),
+            )
+            .err()
+            .expect("actor change refuses");
             assert!(
                 error
                     .to_string()
@@ -1627,7 +1617,7 @@ fn mail_activity_counts_unwritten_refusals_and_stays_quiet() {
             assert_eq!(data["counters"]["scans_started"].as_integer(), Some(1));
             assert_eq!(data["counters"]["candidate_attempts"].as_integer(), Some(2));
             assert_eq!(data["counters"]["deliveries"].as_integer(), Some(2));
-            let missing = Address::parse("alpha+absent").expect("sender");
+            let missing = "alpha+absent".to_owned();
             assert!(
                 service
                     .candidate(&missing, OsStr::new("alpha.missing.letter"))
@@ -1694,7 +1684,7 @@ fn mail_prunes_on_pressure_or_controlled_hourly_deadline() {
                 seconds: seconds.clone(),
             });
             service.scan().expect("startup");
-            let inventory = service.directory.inventory().expect("accounting");
+            let inventory = service.directory.inventory_keys().expect("accounting");
             super::super::journal::RECORD_SCANS.with(|count| count.set(0));
             service.admit_capacity(&inventory).expect("room remains");
             assert_eq!(

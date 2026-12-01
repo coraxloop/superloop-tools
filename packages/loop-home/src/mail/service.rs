@@ -1,11 +1,15 @@
 //! Serialized scan, admission and recovery through the journal/publication interface.
+#[cfg(test)]
+use super::Address;
+#[cfg(test)]
+use super::directory::Inventory;
 use super::journal::{
     Journal, MAX_LETTER_BYTES, MailError, PRUNE_INTERVAL_SECONDS, Phase, Pins, Record, Result,
     Witness, digest,
 };
 use super::{
-    Address, Outgoing,
-    directory::{Actor, Directory, Inventory},
+    AddressDomain,
+    directory::{Actor, Directory, KeyedInventory},
     instant::Instant,
     io, publication, refusal, retry,
 };
@@ -41,7 +45,7 @@ impl Clock for HostClock {
 
 pub(super) enum Wake {
     Scan,
-    Senders(BTreeSet<Address>),
+    Senders(BTreeSet<String>),
     Maintenance,
     Retry,
 }
@@ -93,13 +97,12 @@ impl Service {
             attempts: 0,
         }
     }
-    fn pins(inventory: &Inventory, records: &[Record]) -> Result<Pins> {
+    fn pins(inventory: &KeyedInventory, records: &[Record]) -> Result<Pins> {
         let mut pins = Pins::default();
         // Probe only journalled names. Unrelated inbox history cannot affect retention.
         for record in records {
-            let recipient = Address::parse(&record.recipient)
-                .map_err(|_| MailError::Invalid("invalid-directory: journal recipient"))?;
-            if let Some(actor) = inventory.actors.get(&recipient) {
+            let recipient = &record.recipient;
+            if let Some(actor) = inventory.actors.get(recipient) {
                 if actor.active {
                     match nix::sys::stat::fstatat(
                         &actor.inbox,
@@ -114,8 +117,7 @@ impl Service {
                     }
                 }
             } else if record.phase == Phase::Complete
-                && inventory.loops.contains(recipient.loop_name())
-                && !inventory.retired.contains(&recipient)
+                && inventory.could_have_active_inbox(recipient)
             {
                 // Unavailability does not establish that an active inbox is empty.
                 pins.active_inboxes.insert(record.delivery.clone());
@@ -123,7 +125,7 @@ impl Service {
         }
         Ok(pins)
     }
-    fn prune(&mut self, inventory: &Inventory) -> Result<()> {
+    fn prune(&mut self, inventory: &KeyedInventory) -> Result<()> {
         self.journal
             .prune_projected(&Instant::now()?, |records| Self::pins(inventory, records))?;
         self.last_prune = Some(self.clock.monotonic());
@@ -188,12 +190,19 @@ impl Service {
                             .wait(self.clock.monotonic())
                             .is_some_and(|wait| wait.is_zero());
                     }
+                    super::notify::Change::ReadClose(_, _, _) => {}
                     super::notify::Change::Outbox(path, sender, name) => {
                         if !self.source_ready(&sender, &name, self.clock.monotonic()) {
                             continue;
                         }
                         let recognized = io::absolute(&path, true).and_then(|outbox| {
-                            refusal::recognized(&self.journal, &outbox, &sender.to_string(), &name)
+                            refusal::recognized_in(
+                                super::directory::refusal_read_custody(&sender),
+                                &self.journal,
+                                &outbox,
+                                &sender,
+                                &name,
+                            )
                         });
                         if !matches!(recognized, Ok(true)) {
                             let present = self.source_identity(&sender, &name);
@@ -236,13 +245,8 @@ impl Service {
             self.configuration = notifications.configuration();
         }
     }
-    fn source_identity(&self, sender: &Address, name: &OsStr) -> Result<SourceObservation> {
-        let path = self
-            .directory
-            .home
-            .join(".var/loops")
-            .join(sender.relative_mailbox())
-            .join("outbox");
+    fn source_identity(&self, sender: &str, name: &OsStr) -> Result<SourceObservation> {
+        let path = self.directory.mailbox_for_key(sender)?.join("outbox");
         let outbox = io::absolute(&path, true)?;
         let info =
             nix::sys::stat::fstatat(&outbox, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)?;
@@ -259,8 +263,8 @@ impl Service {
             modified_ns: info.st_mtime_nsec,
         })
     }
-    fn source_ready(&mut self, sender: &Address, name: &OsStr, now: Monotonic) -> bool {
-        let key = (sender.clone(), name.to_owned());
+    fn source_ready(&mut self, sender: &str, name: &OsStr, now: Monotonic) -> bool {
+        let key = (sender.to_owned(), name.to_owned());
         let Some(prior) = self.refused.get(&key).copied() else {
             return true;
         };
@@ -272,9 +276,9 @@ impl Service {
         }
         self.retries.ready(&key, now) || current.ok() != Some(prior)
     }
-    fn retry_later(&mut self, sender: &Address, name: &OsStr, work: retry::Work) {
+    fn retry_later(&mut self, sender: &str, name: &OsStr, work: retry::Work) {
         self.retries.schedule(
-            (sender.clone(), name.to_owned()),
+            (sender.to_owned(), name.to_owned()),
             work,
             self.clock.monotonic(),
         );
@@ -290,7 +294,7 @@ impl Service {
             .due(now)
             .into_iter()
             .collect::<BTreeMap<_, _>>();
-        for key in retry_order(entries.keys().cloned()) {
+        for key in retry_order(self.journal.address_domain(), entries.keys().cloned()) {
             let Some(entry) = entries.remove(&key) else {
                 continue;
             };
@@ -323,14 +327,13 @@ impl Service {
         }
         failures
     }
-    fn retry_letter(&mut self, sender: &Address, name: &OsStr, work: &retry::Work) -> Result<()> {
+    fn retry_letter(&mut self, sender: &String, name: &OsStr, work: &retry::Work) -> Result<()> {
         match work {
             retry::Work::Accepted(delivery) => {
                 let record = self.journal.record(delivery)?;
                 if record.completed.is_none() {
-                    let inventory = self.directory.inventory()?;
-                    let recipient = Address::parse(&record.recipient)
-                        .map_err(|_| MailError::Invalid("journal recipient"))?;
+                    let inventory = self.directory.inventory_keys()?;
+                    let recipient = record.recipient.clone();
                     publication::reconcile_retry_preparation(
                         &self.journal,
                         &actor(&inventory, sender)?.endpoint,
@@ -343,7 +346,7 @@ impl Service {
             }
             retry::Work::Restoration(recipient) => {
                 let accepted = self.journal.records()?.into_iter().find(|record| {
-                    record.sender == sender.to_string()
+                    record.sender == sender.as_str()
                         && Some(record.outgoing.as_str()) == name.to_str()
                         && record.completed.is_none()
                 });
@@ -352,7 +355,7 @@ impl Service {
                     self.retry_later(sender, name, work.clone());
                     return self.retry_letter(sender, name, &work);
                 }
-                let inventory = self.directory.inventory()?;
+                let inventory = self.directory.inventory_keys()?;
                 let text = name
                     .to_str()
                     .ok_or(MailError::Invalid("restoration name encoding"))?;
@@ -362,31 +365,27 @@ impl Service {
             retry::Work::Source | retry::Work::Reconsider => self.retry_source(sender, name),
         }
     }
-    fn retry_source(&mut self, sender: &Address, name: &OsStr) -> Result<()> {
+    fn retry_source(&mut self, sender: &String, name: &OsStr) -> Result<()> {
         // The due queue authorizes this attempt even though it has removed the deadline.
         self.refused.remove(&(sender.clone(), name.to_owned()));
         // Presence is only a hint; candidate performs every fresh admission check itself.
-        let path = self
-            .directory
-            .home
-            .join(".var/loops")
-            .join(sender.relative_mailbox())
-            .join("outbox");
+        let path = self.directory.mailbox_for_key(sender)?.join("outbox");
         let outbox = io::absolute(&path, true)?;
         match nix::sys::stat::fstatat(&outbox, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW) {
             Err(nix::errno::Errno::ENOENT) => {
-                let inventory = self.directory.inventory()?;
+                let inventory = self.directory.inventory_keys()?;
                 let source = actor(&inventory, sender)?;
                 match nix::sys::stat::fstatat(
                     &source.outbox,
                     name,
                     nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
                 ) {
-                    Err(nix::errno::Errno::ENOENT) => refusal::clear(
+                    Err(nix::errno::Errno::ENOENT) => refusal::clear_in(
+                        &source.endpoint,
                         &self.journal,
                         &source.outbox,
                         &source.staging,
-                        &sender.to_string(),
+                        sender,
                         name,
                     ),
                     Err(error) => Err(error.into()),
@@ -410,7 +409,7 @@ impl Service {
         }
         notifications.begin_scan();
         self.directory.watch_roots(notifications)?;
-        let mut inventory = self.directory.inventory()?;
+        let mut inventory = self.directory.inventory_keys()?;
         // Only configuration needs a second identity check after inventory. Roots were armed first.
         self.directory.watch_configuration(notifications)?;
         self.watch_inventory(notifications, &mut inventory, None);
@@ -433,15 +432,14 @@ impl Service {
     fn watch_inventory(
         &self,
         notifications: &mut super::notify::Notifications,
-        inventory: &mut Inventory,
-        selected: Option<&BTreeSet<Address>>,
+        inventory: &mut KeyedInventory,
+        selected: Option<&BTreeSet<String>>,
     ) {
-        let root = self.directory.home.join(".var/loops");
         let mut failures = Vec::new();
         inventory.actors.retain(|address, actor| {
             if selected.is_some_and(|selected| !selected.contains(address)) { return true; }
-            let mailbox = root.join(address.relative_mailbox());
             let registered = (|| -> Result<()> {
+                let mailbox = self.directory.mailbox_for_key(address)?;
                 notifications.path(&mailbox, true)?;
                 notifications.add(&mailbox.join("outbox"), &actor.outbox, Some(address.clone()))?;
                 notifications.add(&mailbox.join("inbox"), &actor.inbox, None)?;
@@ -460,12 +458,12 @@ impl Service {
     pub fn scan_selected(
         &mut self,
         notifications: &mut super::notify::Notifications,
-        mut selected: BTreeSet<Address>,
+        mut selected: BTreeSet<String>,
     ) -> Result<Vec<String>> {
         self.start_scan();
         selected.extend(self.retries.due_senders(self.clock.monotonic()));
         let maintenance_failures = if self.maintenance_due() || self.prune_due() {
-            let accounting = self.directory.inventory()?;
+            let accounting = self.directory.inventory_keys()?;
             if self.maintenance_due() {
                 self.maintain_inventory(notifications, &accounting)?;
             } else {
@@ -475,7 +473,7 @@ impl Service {
         } else {
             Vec::new()
         };
-        let mut inventory = self.directory.resolve(&selected)?;
+        let mut inventory = self.directory.resolve_keys(&selected)?;
         self.watch_inventory(notifications, &mut inventory, Some(&selected));
         self.configuration_changed(notifications);
         let mut failures = inventory.failures.clone();
@@ -496,7 +494,7 @@ impl Service {
         &mut self,
         notifications: &mut super::notify::Notifications,
     ) -> Result<Vec<String>> {
-        let inventory = self.directory.inventory()?;
+        let inventory = self.directory.inventory_keys()?;
         self.maintain_inventory(notifications, &inventory)?;
         let mut failures = inventory.failures.clone();
         failures.extend(self.retry_due());
@@ -505,16 +503,15 @@ impl Service {
     fn maintain_inventory(
         &mut self,
         notifications: &mut super::notify::Notifications,
-        inventory: &Inventory,
+        inventory: &KeyedInventory,
     ) -> Result<()> {
         self.journal.remeasure()?;
         self.directory.watch_configuration(notifications)?;
         if notifications.configuration() != self.configuration {
             notifications.reconcile();
         }
-        let root = self.directory.home.join(".var/loops");
         for (address, actor) in &inventory.actors {
-            let mailbox = root.join(address.relative_mailbox());
+            let mailbox = self.directory.mailbox_for_key(address)?;
             if !notifications.covers(&mailbox.join("outbox"), &actor.outbox)?
                 || !notifications.covers(&mailbox.join("inbox"), &actor.inbox)?
             {
@@ -548,7 +545,7 @@ impl Service {
                         )?;
                     }
                     if self.last_prune.is_some() && self.prune_due() {
-                        let inventory = self.directory.inventory()?;
+                        let inventory = self.directory.inventory_keys()?;
                         self.prune(&inventory)?;
                     }
                     tracing::trace!(now = %now, "clock wait tick");
@@ -558,9 +555,9 @@ impl Service {
             }
         }
     }
-    fn recover(&mut self, inventory: &Inventory) -> Result<Vec<String>> {
+    fn recover(&mut self, inventory: &KeyedInventory) -> Result<Vec<String>> {
         let mut failures = Vec::new();
-        for (sender, recipient, name) in publication::pending_restorations(&self.journal)? {
+        for (sender, recipient, name) in publication::pending_restoration_keys(&self.journal)? {
             let _span = tracing::info_span!("mail.recover_restoration", %sender, %recipient, letter = %name).entered();
             if let Err(error) = self.reconcile(inventory, &sender, &recipient, &name) {
                 self.retry_later(
@@ -572,10 +569,10 @@ impl Service {
                 failures.push(error.to_string());
             }
         }
-        for (sender, recipient, name) in publication::pending_preparations(&self.journal)? {
+        for (sender, recipient, name) in publication::pending_preparation_keys(&self.journal)? {
             let _span = tracing::info_span!("mail.recover_preparation", %sender, %recipient, letter = %name).entered();
             let accepted = self.journal.records()?.into_iter().find(|record| {
-                record.sender == sender.to_string()
+                record.sender == sender.as_str()
                     && record.outgoing == name
                     && record.completed.is_none()
             });
@@ -611,11 +608,12 @@ impl Service {
             .map(|record| (record.sender, record.outgoing))
             .collect::<BTreeSet<_>>();
         for (sender, actor) in &inventory.actors {
-            if let Err(error) = refusal::maintain_pending(
+            if let Err(error) = refusal::maintain_pending_in(
+                &actor.endpoint,
                 &self.journal,
                 &actor.outbox,
                 &actor.staging,
-                &sender.to_string(),
+                sender,
                 &pending,
             ) {
                 tracing::warn!(%sender, reason = %error, "refusal maintenance failed");
@@ -623,8 +621,8 @@ impl Service {
             }
             for name in io::names(&actor.staging)? {
                 if let Some(name) = name.to_str()
-                    && let Ok(outgoing) = Outgoing::parse(name)
-                    && !pending.contains(&(sender.to_string(), name.to_owned()))
+                    && let Ok(outgoing) = self.journal.address_domain().submission(name)
+                    && !pending.contains(&(sender.clone(), name.to_owned()))
                     && let Err(error) = self.reconcile(inventory, sender, &outgoing.recipient, name)
                 {
                     self.retry_later(
@@ -639,7 +637,7 @@ impl Service {
         }
         Ok(failures)
     }
-    fn recover_accepted(&mut self, inventory: &Inventory) -> Result<Vec<String>> {
+    fn recover_accepted(&mut self, inventory: &KeyedInventory) -> Result<Vec<String>> {
         let mut failures = Vec::new();
         for record in self
             .journal
@@ -652,8 +650,7 @@ impl Service {
             if let Err(error) = self.finish(inventory, &record) {
                 tracing::warn!(reason = %error, "publication remains pending");
                 self.journal.pending(&record.delivery, &error.to_string())?;
-                let sender = Address::parse(&record.sender)
-                    .map_err(|_| MailError::Invalid("journal sender"))?;
+                let sender = record.sender.clone();
                 self.retry_later(
                     &sender,
                     OsStr::new(&record.outgoing),
@@ -678,9 +675,9 @@ impl Service {
     }
     fn reconcile(
         &mut self,
-        inventory: &Inventory,
-        sender: &Address,
-        recipient: &Address,
+        inventory: &KeyedInventory,
+        sender: &String,
+        recipient: &String,
         name: &str,
     ) -> Result<()> {
         let _span =
@@ -694,12 +691,10 @@ impl Service {
             name,
         )
     }
-    fn finish(&mut self, inventory: &Inventory, record: &Record) -> Result<()> {
+    fn finish(&mut self, inventory: &KeyedInventory, record: &Record) -> Result<()> {
         let _span = tracing::info_span!("mail.finish", sender = %record.sender, recipient = %record.recipient, letter = %record.outgoing, delivery = %record.delivery).entered();
-        let sender_address =
-            Address::parse(&record.sender).map_err(|_| MailError::Invalid("journal sender"))?;
-        let recipient_address = Address::parse(&record.recipient)
-            .map_err(|_| MailError::Invalid("journal recipient"))?;
+        let sender_address = record.sender.clone();
+        let recipient_address = record.recipient.clone();
         let sender = actor(inventory, &sender_address)?;
         let recipient = actor(inventory, &recipient_address)?;
         if record.phase == Phase::Discarded {
@@ -733,8 +728,14 @@ impl Service {
                 &record.delivery,
             )?;
             let current = self.journal.record(&record.delivery)?;
-            publication::cleanup_source(&sender.endpoint, &recipient.endpoint, &current)?;
-            refusal::clear(
+            publication::cleanup_source_in(
+                self.journal.address_domain(),
+                &sender.endpoint,
+                &recipient.endpoint,
+                &current,
+            )?;
+            refusal::clear_in(
+                &sender.endpoint,
                 &self.journal,
                 &sender.outbox,
                 &sender.staging,
@@ -757,7 +758,7 @@ impl Service {
     fn project(
         &mut self,
         actor: &Actor,
-        sender: &Address,
+        sender: &String,
         name: &OsStr,
         observation: Option<(u64, String)>,
         diagnostic: (&str, &str),
@@ -765,17 +766,17 @@ impl Service {
     ) -> Result<()> {
         let recipient = name
             .to_str()
-            .and_then(|name| Outgoing::parse(name).ok())
-            .map(|outgoing| outgoing.recipient.to_string());
+            .and_then(|name| self.journal.address_domain().submission(name).ok())
+            .map(|outgoing| outgoing.recipient);
         let _span = tracing::info_span!("mail.refusal", %sender, recipient = recipient.as_deref(), letter = %name.to_string_lossy(), code = diagnostic.0).entered();
         refusal::project(
             &self.journal,
             &actor.outbox,
             &actor.staging,
             refusal::Projection {
-                sender: &sender.to_string(),
+                sender,
                 name,
-                group: actor.group,
+                custody: &actor.endpoint,
                 observation,
                 code: diagnostic.0,
                 reason: diagnostic.1,
@@ -784,7 +785,7 @@ impl Service {
                 staging_bytes: publication::staging_bytes(
                     &self
                         .directory
-                        .inventory()?
+                        .inventory_keys()?
                         .actors
                         .values()
                         .map(|actor| &actor.endpoint)
@@ -812,9 +813,9 @@ impl Service {
     }
     fn candidates(
         &self,
-        inventory: &Inventory,
-        selected: Option<&BTreeSet<Address>>,
-    ) -> Result<BTreeMap<Address, VecDeque<OsString>>> {
+        inventory: &KeyedInventory,
+        selected: Option<&BTreeSet<String>>,
+    ) -> Result<BTreeMap<String, VecDeque<OsString>>> {
         let mut queues = BTreeMap::new();
         for (sender, actor) in &inventory.actors {
             if !actor.active || selected.is_some_and(|selected| !selected.contains(sender)) {
@@ -822,11 +823,17 @@ impl Service {
             }
             let mut names = Vec::new();
             for name in io::names(&actor.outbox)? {
-                if !refusal::recognized(&self.journal, &actor.outbox, &sender.to_string(), &name)? {
+                if !refusal::recognized_in(
+                    &actor.endpoint,
+                    &self.journal,
+                    &actor.outbox,
+                    sender,
+                    &name,
+                )? {
                     names.push(name);
                 }
             }
-            names.sort_by_cached_key(|name| sort_key(name));
+            names.sort_by_cached_key(|name| sort_key(self.journal.address_domain(), name));
             queues.insert(sender.clone(), names.into());
         }
         Ok(queues)
@@ -835,10 +842,10 @@ impl Service {
     pub fn scan(&mut self) -> Result<Vec<String>> {
         self.activity.counters.scans_started += 1;
         let _span = tracing::trace_span!("mail.scan").entered();
-        let inventory = self.directory.inventory()?;
+        let inventory = self.directory.inventory_keys()?;
         self.scan_inventory(&inventory)
     }
-    fn forget_absent_refusals(&mut self, inventory: &Inventory) {
+    fn forget_absent_refusals(&mut self, inventory: &KeyedInventory) {
         let absent = self
             .refused
             .keys()
@@ -862,7 +869,7 @@ impl Service {
             self.retries.remove_source(&key);
         }
     }
-    fn scan_inventory(&mut self, inventory: &Inventory) -> Result<Vec<String>> {
+    fn scan_inventory(&mut self, inventory: &KeyedInventory) -> Result<Vec<String>> {
         let mut failures = inventory.failures.clone();
         failures.extend(self.recover(inventory)?);
         self.forget_absent_refusals(inventory);
@@ -878,7 +885,7 @@ impl Service {
         failures.extend(self.retry_due());
         Ok(failures)
     }
-    fn candidate(&mut self, sender_address: &Address, name: &OsStr) -> Result<()> {
+    fn candidate(&mut self, sender_address: &String, name: &OsStr) -> Result<()> {
         if !self.source_ready(sender_address, name, self.clock.monotonic()) {
             return Ok(());
         }
@@ -921,22 +928,19 @@ impl Service {
         }
         result
     }
-    fn try_candidate(&mut self, sender_address: &Address, name: &OsStr) -> Result<()> {
+    fn try_candidate(&mut self, sender_address: &String, name: &OsStr) -> Result<()> {
         let recipient = name
             .to_str()
-            .and_then(|name| Outgoing::parse(name).ok())
-            .map(|outgoing| outgoing.recipient.to_string());
+            .and_then(|name| self.journal.address_domain().submission(name).ok())
+            .map(|outgoing| outgoing.recipient);
         let _span = tracing::info_span!("mail.delivery", sender = %sender_address, recipient = recipient.as_deref(), letter = %name.to_string_lossy()).entered();
         let mut targets = BTreeSet::from([sender_address.clone()]);
         if let Some(recipient) = &recipient {
-            targets.insert(
-                Address::parse(recipient)
-                    .map_err(|_| MailError::Invalid("invalid-name: recipient"))?,
-            );
+            targets.insert(recipient.clone());
         }
         // The current staging/retention contract still requires the global census.
         // It also retains cross-mailbox UID collision admission, before any source read.
-        let (inventory, accounting) = self.directory.resolve_for_admission(&targets)?;
+        let (inventory, accounting) = self.directory.resolve_for_admission_keys(&targets)?;
         let sender = admitted_actor(&inventory, &accounting, sender_address)?;
         let observation = observe(sender, name).ok();
         match self.deliver(&inventory, &accounting, sender_address, name) {
@@ -948,8 +952,8 @@ impl Service {
     }
     fn refuse_candidate(
         &mut self,
-        inventory: &Inventory,
-        sender_address: &Address,
+        inventory: &KeyedInventory,
+        sender_address: &String,
         name: &OsStr,
         observation: Option<(u64, String)>,
         error: MailError,
@@ -960,7 +964,7 @@ impl Service {
             return Err(std::io::Error::other("fixture refusal history unavailable").into());
         }
         let accepted = self.journal.records()?.into_iter().find(|record| {
-            record.sender == sender_address.to_string()
+            record.sender == sender_address.as_str()
                 && Some(record.outgoing.as_str()) == name.to_str()
                 && record.completed.is_none()
         });
@@ -981,7 +985,7 @@ impl Service {
             )?;
         } else {
             if let Some(text) = name.to_str()
-                && let Ok(outgoing) = Outgoing::parse(text)
+                && let Ok(outgoing) = self.journal.address_domain().submission(text)
                 && inventory.actors.contains_key(&outgoing.recipient)
                 && nix::sys::stat::fstatat(
                     &sender.staging,
@@ -1014,7 +1018,7 @@ impl Service {
         }
         Err(error)
     }
-    fn admit_capacity(&mut self, accounting: &Inventory) -> Result<()> {
+    fn admit_capacity(&mut self, accounting: &KeyedInventory) -> Result<()> {
         let pruned = self.prune_due();
         if pruned {
             self.prune(accounting)?;
@@ -1036,19 +1040,22 @@ impl Service {
     }
     fn deliver(
         &mut self,
-        inventory: &Inventory,
-        accounting: &Inventory,
-        sender_address: &Address,
+        inventory: &KeyedInventory,
+        accounting: &KeyedInventory,
+        sender_address: &String,
         name: &OsStr,
     ) -> Result<()> {
         let text = name.to_str().ok_or(MailError::Invalid(
             "invalid-name: outgoing filename is not UTF-8",
         ))?;
-        let outgoing = Outgoing::parse(text)
+        let outgoing = self
+            .journal
+            .address_domain()
+            .submission(text)
             .map_err(|_| MailError::Invalid("invalid-name: outgoing filename"))?;
         let decision = self
             .directory
-            .decision(sender_address, &outgoing.recipient)?;
+            .decision_key(sender_address, &outgoing.recipient)?;
         let sender = actor(inventory, sender_address)?;
         let recipient = admitted_actor(inventory, accounting, &outgoing.recipient)?;
         self.admit_capacity(accounting)?;
@@ -1058,11 +1065,12 @@ impl Service {
             device: original_info.dev(),
             inode: original_info.ino(),
         };
-        refusal::clear(
+        refusal::clear_in(
+            &sender.endpoint,
             &self.journal,
             &sender.outbox,
             &sender.staging,
-            &sender_address.to_string(),
+            sender_address,
             name,
         )?;
         renameat2(
@@ -1120,9 +1128,9 @@ fn scan_delay(last: Option<Monotonic>, now: Monotonic) -> Duration {
 
 // Target resolution must not bypass the global census's collision/exclusion checks.
 fn admitted_actor<'a>(
-    targets: &'a Inventory,
-    accounting: &Inventory,
-    address: &Address,
+    targets: &'a KeyedInventory,
+    accounting: &KeyedInventory,
+    address: &String,
 ) -> Result<&'a Actor> {
     let target = actor(targets, address)?;
     let admitted = actor(accounting, address)?;
@@ -1149,7 +1157,7 @@ fn admitted_actor<'a>(
     Ok(target)
 }
 
-fn actor<'a>(inventory: &'a Inventory, address: &Address) -> Result<&'a Actor> {
+fn actor<'a>(inventory: &'a KeyedInventory, address: &String) -> Result<&'a Actor> {
     inventory.actors.get(address).ok_or_else(|| {
         MailError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -1184,33 +1192,31 @@ fn observe_file(actor: &Actor, name: &OsStr) -> Result<(std::fs::File, (u64, Str
     let bytes = io::bounded(&file, MAX_LETTER_BYTES)?;
     Ok((file, (bytes.len() as u64, digest(&bytes))))
 }
-fn retry_order(keys: impl IntoIterator<Item = retry::Key>) -> Vec<retry::Key> {
-    let mut queues = BTreeMap::<Address, VecDeque<OsString>>::new();
+fn retry_order(
+    domain: &dyn AddressDomain,
+    keys: impl IntoIterator<Item = retry::Key>,
+) -> Vec<retry::Key> {
+    let mut queues = BTreeMap::<String, VecDeque<OsString>>::new();
     for (sender, name) in keys {
         queues.entry(sender).or_default().push_back(name);
     }
     for names in queues.values_mut() {
         names
             .make_contiguous()
-            .sort_by_cached_key(|name| sort_key(name));
+            .sort_by_cached_key(|name| sort_key(domain, name));
     }
     schedule(queues)
 }
-fn sort_key(name: &OsStr) -> (Vec<u8>, Vec<u8>) {
+fn sort_key(domain: &dyn AddressDomain, name: &OsStr) -> (Vec<u8>, Vec<u8>) {
     name.to_str()
-        .and_then(|name| Outgoing::parse(name).ok())
+        .and_then(|name| domain.submission(name).ok())
         .map_or_else(
             || (Vec::new(), name.as_bytes().to_vec()),
-            |outgoing| {
-                (
-                    outgoing.slug.into_bytes(),
-                    outgoing.recipient.to_string().into_bytes(),
-                )
-            },
+            |outgoing| (outgoing.slug.into_bytes(), outgoing.recipient.into_bytes()),
         )
 }
 
-fn schedule(mut queues: BTreeMap<Address, VecDeque<OsString>>) -> Vec<(Address, OsString)> {
+fn schedule(mut queues: BTreeMap<String, VecDeque<OsString>>) -> Vec<(String, OsString)> {
     let mut result = Vec::new();
     while queues.values().any(|queue| !queue.is_empty()) {
         for (sender, queue) in &mut queues {

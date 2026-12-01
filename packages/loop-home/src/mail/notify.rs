@@ -1,6 +1,6 @@
 //! Kernel change hints; every admission still verifies its own filesystem objects.
+use super::io;
 use super::journal::{MailError, Result};
-use super::{Address, io};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsString};
 use std::fs::File;
@@ -18,6 +18,7 @@ const MASK: u32 = libc::IN_CLOSE_WRITE
     | libc::IN_ATTRIB
     | libc::IN_DELETE_SELF
     | libc::IN_MOVE_SELF;
+const NODE_MASK: u32 = MASK | libc::IN_CLOSE_NOWRITE;
 
 fn resource_exhausted(error: &MailError) -> bool {
     matches!(error, MailError::Io(error) if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM)))
@@ -59,7 +60,7 @@ fn open_instance() -> std::io::Result<File> {
     Ok(unsafe { File::from_raw_fd(descriptor) })
 }
 #[allow(unsafe_code)]
-fn register(descriptor: &File, held: &CString, path: &Path) -> std::io::Result<i32> {
+fn register(descriptor: &File, held: &CString, path: &Path, mask: u32) -> std::io::Result<i32> {
     #[cfg(not(test))]
     let _ = path;
     #[cfg(test)]
@@ -73,7 +74,7 @@ fn register(descriptor: &File, held: &CString, path: &Path) -> std::io::Result<i
     }) {
         return Err(std::io::Error::from_raw_os_error(error));
     }
-    let id = unsafe { libc::inotify_add_watch(descriptor.as_raw_fd(), held.as_ptr(), MASK) };
+    let id = unsafe { libc::inotify_add_watch(descriptor.as_raw_fd(), held.as_ptr(), mask) };
     if id < 0 {
         Err(std::io::Error::last_os_error())
     } else {
@@ -86,17 +87,19 @@ type ConfigurationIdentity = (u64, u64, u64, i64, i64, i64, i64);
 struct Watch {
     path: PathBuf,
     identity: (u64, u64),
-    sender: Option<Address>,
+    sender: Option<String>,
     configuration: bool,
 }
 
 pub(super) enum Change {
-    Outbox(PathBuf, Address, OsString),
+    Outbox(PathBuf, String, OsString),
+    ReadClose(PathBuf, String, OsString),
     Reconcile,
     Timer,
 }
 
 pub(super) struct Notifications {
+    read_close: bool,
     descriptor: Option<File>,
     watches: BTreeMap<i32, Watch>,
     paths: BTreeMap<PathBuf, i32>,
@@ -111,6 +114,7 @@ pub(super) struct Notifications {
 impl Notifications {
     pub fn new() -> Self {
         let mut notifications = Self {
+            read_close: false,
             descriptor: None,
             watches: BTreeMap::new(),
             paths: BTreeMap::new(),
@@ -123,6 +127,11 @@ impl Notifications {
             reminder: None,
         };
         notifications.begin_scan();
+        notifications
+    }
+    pub fn new_node() -> Self {
+        let mut notifications = Self::new();
+        notifications.read_close = true;
         notifications
     }
     pub fn begin_scan(&mut self) {
@@ -232,7 +241,7 @@ impl Notifications {
     }
     /// Register a held inode, never retain its descriptor merely to keep a watch alive.
     #[allow(unsafe_code)]
-    pub fn add(&mut self, path: &Path, file: &File, sender: Option<Address>) -> Result<()> {
+    pub fn add(&mut self, path: &Path, file: &File, sender: Option<String>) -> Result<()> {
         self.requested.insert(path.to_owned());
         let Some(descriptor) = &self.descriptor else {
             return Ok(());
@@ -259,7 +268,8 @@ impl Notifications {
         let held = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
             .map_err(|_| MailError::Invalid("notification descriptor spelling"))?;
         // The proc descriptor link resolves the held inode, not an untrusted original path.
-        let id = match register(descriptor, &held, path) {
+        let mask = if self.read_close { NODE_MASK } else { MASK };
+        let id = match register(descriptor, &held, path, mask) {
             Ok(id) => id,
             Err(error) => {
                 if self.uncovered.insert(path.to_owned()) {
@@ -437,14 +447,25 @@ impl Notifications {
                     && let Some(end) = name.iter().position(|byte| *byte == 0)
                     && end != 0
                 {
-                    changes.push(Change::Outbox(
-                        watch.path.clone(),
-                        sender.clone(),
-                        OsString::from_vec(name[..end].to_vec()),
-                    ));
+                    let change = if mask & libc::IN_CLOSE_NOWRITE != 0 {
+                        Change::ReadClose(
+                            watch.path.clone(),
+                            sender.clone(),
+                            OsString::from_vec(name[..end].to_vec()),
+                        )
+                    } else {
+                        Change::Outbox(
+                            watch.path.clone(),
+                            sender.clone(),
+                            OsString::from_vec(name[..end].to_vec()),
+                        )
+                    };
+                    changes.push(change);
                 } else if watch.configuration
                     || mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0
-                    || name.is_empty()
+                    // A read of the watched folder itself, reported only under the node
+                    // mask, changes nothing in it; reconciling would follow every listing.
+                    || (name.is_empty() && mask & libc::IN_CLOSE_NOWRITE == 0)
                 {
                     changes.push(Change::Reconcile);
                 }
@@ -486,18 +507,14 @@ mod tests {
         let mut notifications = Notifications::new();
         let file = File::open(&outbox).expect("held directory");
         notifications
-            .add(
-                &outbox,
-                &file,
-                Some(Address::parse("alpha").expect("address")),
-            )
+            .add(&outbox, &file, Some("alpha".to_owned()))
             .expect("watch");
         drop(file);
         let draft = root.join("draft");
         std::fs::write(&draft, b"opaque").expect("draft");
         std::fs::rename(draft, outbox.join("beta.01.letter")).expect("submit");
         let changes = notifications.wait(Duration::ZERO).expect("queued event");
-        assert!(changes.iter().any(|change| matches!(change, Change::Outbox(_, sender, name) if sender.to_string() == "alpha" && name == "beta.01.letter")));
+        assert!(changes.iter().any(|change| matches!(change, Change::Outbox(_, sender, name) if sender == "alpha" && name == "beta.01.letter")));
         assert_eq!(notifications.watches.len(), 1);
         std::fs::remove_dir_all(root).expect("cleanup");
     }
@@ -594,11 +611,17 @@ mod tests {
             .add(
                 &outbox,
                 &File::open(&outbox).expect("outbox"),
-                Some(Address::parse("beta").expect("address")),
+                Some("beta".to_owned()),
             )
             .expect("unrelated watch");
         std::fs::write(outbox.join("alpha.01.letter"), b"opaque").expect("unrelated arrival");
-        assert!(notifications.wait(Duration::ZERO).expect("arrival").iter().any(|change| matches!(change, Change::Outbox(_, sender, _) if sender.to_string() == "beta")));
+        assert!(
+            notifications
+                .wait(Duration::ZERO)
+                .expect("arrival")
+                .iter()
+                .any(|change| matches!(change, Change::Outbox(_, sender, _) if sender == "beta"))
+        );
         std::fs::remove_dir_all(root).expect("cleanup");
     }
     /// ´claim:loophome:mail-hint-registration-errors-do-not-stop-other-watches´
@@ -619,7 +642,7 @@ mod tests {
             .add(
                 &root,
                 &File::open(&root).expect("directory"),
-                Some(Address::parse("beta").expect("address")),
+                Some("beta".to_owned()),
             )
             .expect("unrelated watch");
         std::fs::write(root.join("alpha.01.letter"), b"opaque").expect("arrival");
@@ -769,7 +792,7 @@ mod tests {
             .add(
                 &root,
                 &File::open(&root).expect("outbox"),
-                Some(Address::parse("alpha").expect("sender")),
+                Some("alpha".to_owned()),
             )
             .expect("outbox watch");
         assert!(
@@ -790,6 +813,18 @@ mod tests {
             .expect("source event");
         assert!(matches!(changes.as_slice(), [Change::Outbox(_, _, _)]));
         assert_eq!(notifications.configuration(), generation);
+        assert_ne!(NODE_MASK & libc::IN_CLOSE_NOWRITE, 0);
+        let changes = notifications
+            .decode(&event(source, libc::IN_CLOSE_NOWRITE, b"beta.01.letter\0"))
+            .expect("read-close event");
+        assert!(matches!(changes.as_slice(), [Change::ReadClose(_, _, _)]));
+        let changes = notifications
+            .decode(&event(source, libc::IN_CLOSE_NOWRITE | libc::IN_ISDIR, b""))
+            .expect("folder read-close event");
+        assert!(
+            changes.is_empty(),
+            "a read of the folder itself changes nothing"
+        );
         let changes = notifications
             .decode(&event(configuration, libc::IN_CLOSE_WRITE, b""))
             .expect("configuration event");

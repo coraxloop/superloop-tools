@@ -1,10 +1,10 @@
 //! A clock for known unfinished letters, independent of population discovery.
-use super::{Address, instant::Instant};
+use super::instant::Instant;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::time::{Duration, Instant as Monotonic};
 
-pub(super) type Key = (Address, OsString);
+pub(super) type Key = (String, OsString);
 const FIRST: Duration = Duration::from_secs(1);
 const CEILING: Duration = Duration::from_secs(30);
 const BATCH: usize = 64;
@@ -13,7 +13,7 @@ const BATCH: usize = 64;
 pub(super) enum Work {
     Source,
     Reconsider,
-    Restoration(Address),
+    Restoration(String),
     Accepted(Instant),
 }
 pub(super) struct Entry {
@@ -59,7 +59,7 @@ impl Queue {
         self.deadlines.remove(&(entry.when, key.clone()));
         Some(entry)
     }
-    pub fn due_senders(&self, now: Monotonic) -> BTreeSet<Address> {
+    pub fn due_senders(&self, now: Monotonic) -> BTreeSet<String> {
         self.deadlines
             .iter()
             .take_while(|(when, _)| *when <= now)
@@ -75,6 +75,11 @@ impl Queue {
         self.keys
             .get(key)
             .is_some_and(|entry| entry.when <= now && !matches!(entry.work, Work::Reconsider))
+    }
+    pub fn source_waiting_before(&self, key: &Key, now: Monotonic) -> bool {
+        self.keys
+            .get(key)
+            .is_some_and(|entry| entry.when > now && matches!(entry.work, Work::Source))
     }
     pub fn take_source_due(&mut self, key: &Key, now: Monotonic) -> Option<Entry> {
         if self
@@ -141,7 +146,7 @@ impl Queue {
 mod tests {
     use super::*;
     fn key(name: &str) -> Key {
-        (Address::parse("alpha").expect("address"), name.into())
+        ("alpha".to_owned(), name.into())
     }
     /// ´claim:loophome:mail-retries-back-off-without-unrelated-wakes´
     /// ´test:unit:mail-retries-back-off-without-unrelated-wakes´

@@ -1,3 +1,4 @@
+use super::super::HostAddressDomain;
 use super::*;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -111,6 +112,57 @@ fn read(endpoint: &Endpoint, folder: &str, name: &str) -> Vec<u8> {
     fs::read(endpoint.mailbox_path.join(folder).join(name)).expect("published bytes")
 }
 
+#[derive(Debug)]
+struct RefusingSubmission;
+
+impl AddressDomain for RefusingSubmission {
+    fn address(&self, value: &str) -> std::result::Result<(), super::super::NameError> {
+        HostAddressDomain.address(value)
+    }
+
+    fn submission(
+        &self,
+        _: &str,
+    ) -> std::result::Result<super::super::names::Submission, super::super::NameError> {
+        Err(super::super::NameError::Host)
+    }
+
+    fn delivery_name(
+        &self,
+        address: &str,
+        instant: &Instant,
+    ) -> std::result::Result<String, super::super::NameError> {
+        HostAddressDomain.delivery_name(address, instant)
+    }
+}
+
+/// A claimed source is parsed by the journal's selected domain before preparation.
+/// ´claim:loophome:publication-uses-selected-address-domain´
+/// ´test:unit:mail-publication-uses-selected-address-domain´
+#[test]
+fn mail_publication_uses_selected_address_domain() {
+    let fixture = Fixture::new();
+    let endpoint = fixture.endpoint("alpha", group());
+    let root = fixture.root.join(".mail-service");
+    fs::create_dir(&root).expect("journal directory");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private journal");
+    let journal = Journal::create_in(
+        File::open(root).expect("journal root"),
+        std::sync::Arc::new(RefusingSubmission),
+    )
+    .expect("selected domain journal");
+    let outgoing = source(&endpoint, &endpoint, b"body");
+    assert!(matches!(
+        prepare(&journal, &endpoint, &endpoint, &outgoing),
+        Err(MailError::Invalid("invalid-name"))
+    ));
+    assert!(
+        !journal
+            .preparation_pending("alpha", &outgoing)
+            .expect("no intent")
+    );
+}
+
 /// ´claim:loophome:mail-publication-links-only-readable-shared-inodes´
 /// ´test:unit:mail-publication-links-only-readable-shared-inodes´
 #[test]
@@ -139,7 +191,8 @@ fn mail_publication_links_only_readable_shared_inodes() {
             .expect("sent identity");
         assert_eq!(identity(&inbox), identity(&sent));
         assert_eq!(inbox.mode() & 0o777, 0o640);
-        cleanup_source(
+        cleanup_source_in(
+            &HostAddressDomain,
             &endpoint,
             &endpoint,
             &journal.record(&record.delivery).expect("phase"),
@@ -153,6 +206,83 @@ fn mail_publication_links_only_readable_shared_inodes() {
             0
         );
     }
+}
+
+struct DistinctReadCustody<'a>(&'a Endpoint);
+
+impl PublicationEndpoint for DistinctReadCustody<'_> {
+    fn key(&self) -> String {
+        self.0.key()
+    }
+    fn read_custody_id(&self) -> String {
+        "fixture-distinct-readers".to_owned()
+    }
+    fn staging_path(&self) -> &Path {
+        self.0.staging_path()
+    }
+    fn inbox(&self) -> &File {
+        self.0.inbox()
+    }
+    fn sent(&self) -> &File {
+        self.0.sent()
+    }
+    fn outbox(&self) -> &File {
+        self.0.outbox()
+    }
+    fn staging(&self) -> &File {
+        self.0.staging()
+    }
+    fn fresh(&self) -> Result<()> {
+        self.0.fresh()
+    }
+    fn grant_payload(&self, file: &File) -> Result<()> {
+        self.0.grant_payload(file)
+    }
+    fn payload_access(&self, file: &File, info: &Metadata) -> Result<bool> {
+        self.0.payload_access(file, info)
+    }
+    fn owns_unpublished(&self, file: &File) -> Result<bool> {
+        self.0.owns_unpublished(file)
+    }
+}
+
+/// Different declared readers force separate payloads even when host groups match.
+/// ´claim:loophome:mail-publication-copies-for-distinct-custody-ids´
+/// ´test:unit:mail-publication-copies-with-one-available-group´
+#[test]
+fn mail_publication_copies_with_one_available_group() {
+    let fixture = Fixture::new();
+    let sender = fixture.endpoint("alpha", group());
+    let recipient = fixture.endpoint("beta", group());
+    let recipient_custody = DistinctReadCustody(&recipient);
+    let mut journal = fixture.journal();
+    let outgoing = source(&sender, &recipient, b"copy-path");
+    let record = prepare(&journal, &sender, &recipient_custody, &outgoing)
+        .expect("prepare separate payloads")
+        .accept(
+            &mut journal,
+            now(),
+            digest(b"registry"),
+            vec![digest(b"configuration")],
+        )
+        .expect("accept separate payloads");
+    assert!(record.sender_temporary.is_some());
+    publish(&mut journal, &sender, &recipient_custody, &record.delivery)
+        .expect("publish separate payloads");
+    let sent = fs::metadata(sender.mailbox_path.join("sent").join(&record.sent_name))
+        .expect("sent payload");
+    let inbox = fs::metadata(
+        recipient
+            .mailbox_path
+            .join("inbox")
+            .join(&record.inbox_name),
+    )
+    .expect("inbox payload");
+    assert_ne!(identity(&sent), identity(&inbox));
+    assert_eq!(read(&sender, "sent", &record.sent_name), b"copy-path");
+    assert_eq!(read(&recipient, "inbox", &record.inbox_name), b"copy-path");
+    publish(&mut journal, &sender, &recipient_custody, &record.delivery)
+        .expect("recovery does not redeliver");
 }
 
 /// ´claim:loophome:mail-publication-copies-for-distinct-actor-read-groups´
@@ -446,7 +576,7 @@ fn mail_unpublished_restoration_survives_withdrawal_after_rename() {
         drop(journal);
         let mut journal = fixture.reopen();
         assert_eq!(
-            pending_restorations(&journal)
+            pending_restoration_keys(&journal)
                 .expect("startup inventory")
                 .len(),
             1
@@ -465,8 +595,8 @@ fn mail_unpublished_restoration_survives_withdrawal_after_rename() {
         }
         assert_eq!(staging_bytes(&[&endpoint]).expect("reaped payloads"), 0);
         assert_eq!(
-            pending_restorations(&journal).expect("no retained cleanup records"),
-            [] as [(Address, Address, String); 0]
+            pending_restoration_keys(&journal).expect("no retained cleanup records"),
+            [] as [(String, String, String); 0]
         );
         journal.reserve(now()).expect("admission resumes");
     }
@@ -517,7 +647,8 @@ fn mail_terminal_cleanup_never_removes_a_reused_outgoing_name() {
     let outgoing = source(&endpoint, &endpoint, b"first");
     let record = accepted(&mut journal, &endpoint, &endpoint, &outgoing);
     publish(&mut journal, &endpoint, &endpoint, &record.delivery).expect("first delivery");
-    cleanup_source(
+    cleanup_source_in(
+        &HostAddressDomain,
         &endpoint,
         &endpoint,
         &journal.record(&record.delivery).expect("inbox"),
@@ -527,7 +658,8 @@ fn mail_terminal_cleanup_never_removes_a_reused_outgoing_name() {
         .advance(&record.delivery, Phase::Complete, &Witness::Absent, now())
         .expect("terminal");
     source(&endpoint, &endpoint, b"second");
-    cleanup_source(
+    cleanup_source_in(
+        &HostAddressDomain,
         &endpoint,
         &endpoint,
         &journal.record(&record.delivery).expect("terminal"),
@@ -554,7 +686,8 @@ fn mail_retained_witness_names_are_not_reused_by_later_submissions() {
     let outgoing = source(&endpoint, &endpoint, b"first");
     let first = accepted(&mut journal, &endpoint, &endpoint, &outgoing);
     publish(&mut journal, &endpoint, &endpoint, &first.delivery).expect("publish first");
-    cleanup_source(
+    cleanup_source_in(
+        &HostAddressDomain,
         &endpoint,
         &endpoint,
         &journal.record(&first.delivery).expect("inbox"),
@@ -635,7 +768,10 @@ fn mail_preparation_intent_recovery_preserves_accepted_delivery() {
     );
     drop(journal);
     let mut journal = fixture.reopen();
-    assert_eq!(pending_preparations(&journal).expect("inventory").len(), 1);
+    assert_eq!(
+        pending_preparation_keys(&journal).expect("inventory").len(),
+        1
+    );
     assert!(reconcile_unpublished(&mut journal, &endpoint, &endpoint, &outgoing).is_err());
     let delivery = reconcile_accepted_preparation(&journal, &endpoint, &endpoint, &outgoing)
         .expect("retain acceptance and retire only intent");
@@ -647,8 +783,8 @@ fn mail_preparation_intent_recovery_preserves_accepted_delivery() {
         b"accepted once"
     );
     assert_eq!(
-        pending_preparations(&journal).expect("intent retired"),
-        [] as [(Address, Address, String); 0]
+        pending_preparation_keys(&journal).expect("intent retired"),
+        [] as [(String, String, String); 0]
     );
 }
 
@@ -686,7 +822,8 @@ fn steering_binds_only_an_unchanged_own_loop_delivery() {
     let outgoing = source(&sender, &recipient, bytes);
     let record = accepted(&mut journal, &sender, &recipient, &outgoing);
     publish(&mut journal, &sender, &recipient, &record.delivery).expect("publication");
-    cleanup_source(
+    cleanup_source_in(
+        &HostAddressDomain,
         &sender,
         &recipient,
         &journal.record(&record.delivery).expect("record"),
@@ -777,7 +914,7 @@ fn retired_custody_finishes_pending_publication_with_mailbox_sealed() {
         publish(&mut journal, sender, recipient, &record.delivery)
             .expect("pending publication finishes");
         let current = journal.record(&record.delivery).expect("published record");
-        cleanup_source(sender, recipient, &current).expect("source cleanup");
+        cleanup_source_in(&HostAddressDomain, sender, recipient, &current).expect("source cleanup");
         journal
             .advance(&record.delivery, Phase::Complete, &Witness::Absent, now())
             .expect("complete");

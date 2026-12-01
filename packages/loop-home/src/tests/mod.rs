@@ -600,8 +600,8 @@ fn entry_path_resolves_the_deployed_keygen_sibling() {
         ("true", "#!/bin/sh\nexit 77\n"),
     ] {
         let path = bin.join(name);
-        fs::write(&path, script).expect("fixture command");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("executable");
+        superloop_test_support::publish_new(&path, script.as_bytes(), 0o700)
+            .expect("fixture command");
     }
     for (command, expected) in [
         ("fixture-sibling-tool", &b"keygen sibling\n"[..]),

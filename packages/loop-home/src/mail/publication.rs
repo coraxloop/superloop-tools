@@ -19,9 +19,11 @@ use serde::{Deserialize, Serialize};
 use super::instant::Instant;
 use super::journal::{
     Identity, Journal, MAX_LETTER_BYTES, MailError, Phase, Record, Recovery, Result, Temporary,
-    Witness, digest, recover,
+    Witness, digest, recover_in,
 };
-use super::{Address, Outgoing, store};
+use super::names::AddressDomain;
+use super::refusal::{HostRefusalReadCustody, RefusalCustody, RefusalReadCustody};
+use super::{Address, store};
 
 /// Provisioner's declaration of the backing filesystem's crash guarantees.
 ///
@@ -381,78 +383,9 @@ impl Endpoint {
         Ok(())
     }
 
+    #[cfg(test)]
     fn temporary(&self, name: &str, bytes: &[u8]) -> Result<Temporary> {
-        component(name)?;
-        let mut file = File::from(openat2(
-            &self.staging,
-            name,
-            OpenHow::new()
-                .flags(OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC)
-                .mode(Mode::S_IRUSR | Mode::S_IWUSR)
-                .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
-        )?);
-        #[cfg(test)]
-        boundary(1)?;
-        file.write_all(bytes)?;
-        fchown(&file, None, Some(Gid::from_raw(self.group)))?;
-        fchmod(&file, Mode::S_IRUSR | Mode::S_IWUSR | Mode::S_IRGRP)?;
-        #[cfg(test)]
-        boundary(2)?;
-        file.sync_all()?;
-        #[cfg(test)]
-        boundary(3)?;
-        self.staging.sync_all()?;
-        #[cfg(test)]
-        boundary(4)?;
-        Ok(Temporary {
-            path: self
-                .staging_path
-                .join(name)
-                .to_str()
-                .ok_or(MailError::Invalid("endpoint path encoding"))?
-                .to_owned(),
-            identity: identity(&file.metadata()?),
-        })
-    }
-
-    fn temporary_name<'a>(&self, temporary: &'a Temporary) -> Result<&'a str> {
-        let path = Path::new(&temporary.path);
-        if path.parent() != Some(self.staging_path.as_path()) {
-            return Err(MailError::Invalid("temporary belongs to another endpoint"));
-        }
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or(MailError::Invalid("temporary name encoding"))?;
-        component(name)?;
-        Ok(name)
-    }
-
-    fn payload(
-        &self,
-        directory: &File,
-        name: &str,
-        expected: &Identity,
-        record: &Record,
-    ) -> Result<File> {
-        let mut file = child(directory, name, false)?;
-        let info = file.metadata()?;
-        if !info.is_file()
-            || identity(&info) != *expected
-            || info.uid() != geteuid().as_raw()
-            || info.gid() != self.group
-            || info.mode() & 0o777 != 0o640
-            || info.len() != record.bytes
-        {
-            return Err(MailError::Invalid(
-                "mismatched publication identity or permissions",
-            ));
-        }
-        let bytes = bounded(&mut file)?;
-        if digest(&bytes) != record.digest {
-            return Err(MailError::Invalid("mismatched publication digest"));
-        }
-        Ok(file)
+        temporary(self, name, bytes)
     }
 
     /// Observe the protected recipient temporary; the inbox pathname is not read.
@@ -460,24 +393,199 @@ impl Endpoint {
     /// # Errors
     /// Refuses changed endpoint identity or a record pointing outside this staging root.
     pub fn witness(&self, record: &Record) -> Result<Witness> {
-        self.fresh()?;
-        let name = self.temporary_name(&record.recipient_temporary)?;
-        match self.payload(
-            &self.staging,
-            name,
-            &record.recipient_temporary.identity,
-            record,
-        ) {
-            Ok(_) => Ok(Witness::Present {
-                identity: record.recipient_temporary.identity.clone(),
-                bytes: record.bytes,
-                digest: record.digest.clone(),
-            }),
-            Err(MailError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                Ok(Witness::Absent)
-            }
-            Err(_) => Ok(Witness::Invalid),
-        }
+        witness(self, record)
+    }
+}
+
+/// Pinned directories and permission grants supplied by an endpoint's custody regime.
+/// The journaled publication and restoration sequence is shared by implementations.
+pub trait PublicationEndpoint {
+    /// Exact domain address bound to this endpoint.
+    fn key(&self) -> String;
+    /// Equal only when the two payloads grant the same readers access.
+    /// A shared inode additionally requires equal endpoint keys and devices;
+    /// two different keys with equal custody IDs are refused.
+    fn read_custody_id(&self) -> String;
+    fn staging_path(&self) -> &Path;
+    fn inbox(&self) -> &File;
+    fn sent(&self) -> &File;
+    fn outbox(&self) -> &File;
+    fn staging(&self) -> &File;
+    /// Recheck the pinned endpoint before each shared operation.
+    /// # Errors
+    /// Refuses changed identity, custody or durability.
+    fn fresh(&self) -> Result<()>;
+    /// Grant the intended reader access to a newly created payload file.
+    /// # Errors
+    /// Reports a failed permission grant.
+    fn grant_payload(&self, file: &File) -> Result<()>;
+    /// Check reader access and service ownership of an existing payload file.
+    /// # Errors
+    /// Reports a failed metadata or access check.
+    fn payload_access(&self, file: &File, info: &Metadata) -> Result<bool>;
+    /// Check custody of a private unpublished snapshot.
+    /// # Errors
+    /// Reports a failed metadata read.
+    fn owns_unpublished(&self, file: &File) -> Result<bool>;
+}
+
+/// Create and durably grant one private payload copy.
+/// # Errors
+/// Refuses collisions, invalid components and failed custody or sync.
+fn temporary(endpoint: &dyn PublicationEndpoint, name: &str, bytes: &[u8]) -> Result<Temporary> {
+    component(name)?;
+    let mut file = File::from(openat2(
+        endpoint.staging(),
+        name,
+        OpenHow::new()
+            .flags(OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC)
+            .mode(Mode::S_IRUSR | Mode::S_IWUSR)
+            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
+    )?);
+    #[cfg(test)]
+    boundary(1)?;
+    file.write_all(bytes)?;
+    endpoint.grant_payload(&file)?;
+    #[cfg(test)]
+    boundary(2)?;
+    file.sync_all()?;
+    #[cfg(test)]
+    boundary(3)?;
+    endpoint.staging().sync_all()?;
+    #[cfg(test)]
+    boundary(4)?;
+    Ok(Temporary {
+        path: endpoint
+            .staging_path()
+            .join(name)
+            .to_str()
+            .ok_or(MailError::Invalid("endpoint path encoding"))?
+            .to_owned(),
+        identity: identity(&file.metadata()?),
+    })
+}
+/// Resolve a recorded temporary only inside this endpoint.
+/// # Errors
+/// Refuses a path outside its pinned staging directory.
+fn temporary_name<'a>(
+    endpoint: &dyn PublicationEndpoint,
+    temporary: &'a Temporary,
+) -> Result<&'a str> {
+    let path = Path::new(&temporary.path);
+    if path.parent() != Some(endpoint.staging_path()) {
+        return Err(MailError::Invalid("temporary belongs to another endpoint"));
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(MailError::Invalid("temporary name encoding"))?;
+    component(name)?;
+    Ok(name)
+}
+/// Verify one published or private payload against its record.
+/// # Errors
+/// Refuses identity, permissions, length or digest changes.
+fn payload(
+    endpoint: &dyn PublicationEndpoint,
+    directory: &File,
+    name: &str,
+    expected: &Identity,
+    record: &Record,
+) -> Result<File> {
+    let mut file = child(directory, name, false)?;
+    let info = file.metadata()?;
+    if !info.is_file()
+        || identity(&info) != *expected
+        || !endpoint.payload_access(&file, &info)?
+        || info.len() != record.bytes
+    {
+        return Err(MailError::Invalid(
+            "mismatched publication identity or permissions",
+        ));
+    }
+    let bytes = bounded(&mut file)?;
+    if digest(&bytes) != record.digest {
+        return Err(MailError::Invalid("mismatched publication digest"));
+    }
+    Ok(file)
+}
+/// Observe the recipient's private witness without trusting an inbox name.
+/// # Errors
+/// Refuses an unavailable or changed endpoint.
+pub(super) fn witness(endpoint: &dyn PublicationEndpoint, record: &Record) -> Result<Witness> {
+    endpoint.fresh()?;
+    let name = temporary_name(endpoint, &record.recipient_temporary)?;
+    match payload(
+        endpoint,
+        endpoint.staging(),
+        name,
+        &record.recipient_temporary.identity,
+        record,
+    ) {
+        Ok(_) => Ok(Witness::Present {
+            identity: record.recipient_temporary.identity.clone(),
+            bytes: record.bytes,
+            digest: record.digest.clone(),
+        }),
+        Err(MailError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(Witness::Absent),
+        Err(_) => Ok(Witness::Invalid),
+    }
+}
+
+impl PublicationEndpoint for Endpoint {
+    fn key(&self) -> String {
+        self.address.to_string()
+    }
+    fn read_custody_id(&self) -> String {
+        format!("host-group:{}", self.group)
+    }
+    fn staging_path(&self) -> &Path {
+        &self.staging_path
+    }
+    fn inbox(&self) -> &File {
+        &self.inbox
+    }
+    fn sent(&self) -> &File {
+        &self.sent
+    }
+    fn outbox(&self) -> &File {
+        &self.outbox
+    }
+    fn staging(&self) -> &File {
+        &self.staging
+    }
+    fn fresh(&self) -> Result<()> {
+        Self::fresh(self)
+    }
+    fn grant_payload(&self, file: &File) -> Result<()> {
+        fchown(file, None, Some(Gid::from_raw(self.group)))?;
+        fchmod(file, Mode::S_IRUSR | Mode::S_IWUSR | Mode::S_IRGRP)?;
+        Ok(())
+    }
+    fn payload_access(&self, _file: &File, info: &Metadata) -> Result<bool> {
+        Ok(info.uid() == geteuid().as_raw()
+            && info.gid() == self.group
+            && info.mode() & 0o777 == 0o640)
+    }
+    fn owns_unpublished(&self, file: &File) -> Result<bool> {
+        Ok(file.metadata()?.uid() == geteuid().as_raw())
+    }
+}
+
+impl RefusalReadCustody for Endpoint {
+    fn protected(&self, file: &File) -> Result<bool> {
+        HostRefusalReadCustody.protected(file)
+    }
+    fn staging_owned(&self, file: &File) -> Result<bool> {
+        HostRefusalReadCustody.staging_owned(file)
+    }
+}
+
+impl RefusalCustody for Endpoint {
+    fn grant(&self, file: &File) -> Result<()> {
+        fchown(file, None, Some(Gid::from_raw(self.group)))?;
+        fchmod(file, Mode::from_bits_truncate(0o640))?;
+        Ok(())
     }
 }
 
@@ -535,12 +643,20 @@ impl Prepared {
         if identity(&journal.publication_root().metadata()?) != self.journal_identity {
             return Err(MailError::Invalid("preparation belongs to another journal"));
         }
+        let sent_name = journal
+            .address_domain()
+            .delivery_name(&self.recipient, &now)
+            .map_err(|_| MailError::Invalid("invalid-name"))?;
+        let inbox_name = journal
+            .address_domain()
+            .delivery_name(&self.sender, &now)
+            .map_err(|_| MailError::Invalid("invalid-name"))?;
         let delivery = journal.reserve(now)?;
         let record = Record {
             version: 1,
             acceptance: delivery.clone(),
-            sent_name: format!("{}.{}.letter", self.recipient, delivery),
-            inbox_name: format!("{}.{}.letter", self.sender, delivery),
+            sent_name,
+            inbox_name,
             delivery,
             sender: self.sender,
             recipient: self.recipient,
@@ -566,6 +682,28 @@ impl Prepared {
     }
 }
 
+fn addressed_submission(
+    journal: &Journal,
+    sender: &dyn PublicationEndpoint,
+    recipient: &dyn PublicationEndpoint,
+    outgoing: &str,
+) -> Result<()> {
+    let domain = journal.address_domain();
+    domain
+        .address(&sender.key())
+        .map_err(|_| MailError::Invalid("invalid-name"))?;
+    domain
+        .address(&recipient.key())
+        .map_err(|_| MailError::Invalid("invalid-name"))?;
+    let submitted = domain
+        .submission(outgoing)
+        .map_err(|_| MailError::Invalid("invalid-name"))?;
+    if submitted.recipient != recipient.key() {
+        return Err(MailError::Invalid("recipient binding"));
+    }
+    Ok(())
+}
+
 /// Snapshot a claimed source under its exact outgoing basename in sender staging.
 ///
 /// The admission service claims it only after reserving capacity for all copies.
@@ -576,20 +714,17 @@ impl Prepared {
 /// occupied staging names and permissions or durability failures.
 pub fn prepare(
     journal: &Journal,
-    sender: &Endpoint,
-    recipient: &Endpoint,
+    sender: &dyn PublicationEndpoint,
+    recipient: &dyn PublicationEndpoint,
     outgoing: &str,
 ) -> Result<Prepared> {
     sender.fresh()?;
     recipient.fresh()?;
-    let parsed = Outgoing::parse(outgoing).map_err(|_| MailError::Invalid("invalid-name"))?;
-    if parsed.recipient != recipient.address {
-        return Err(MailError::Invalid("recipient binding"));
-    }
-    if sender.group == recipient.group && sender.address != recipient.address {
+    addressed_submission(journal, sender, recipient, outgoing)?;
+    if sender.read_custody_id() == recipient.read_custody_id() && sender.key() != recipient.key() {
         return Err(MailError::Invalid("peer actors share a mailbox group"));
     }
-    let mut source = child(&sender.staging, outgoing, false)?;
+    let mut source = child(sender.staging(), outgoing, false)?;
     let before = source.metadata()?;
     if !before.is_file() || before.nlink() != 1 {
         return Err(MailError::Invalid("invalid-file"));
@@ -603,7 +738,7 @@ pub fn prepare(
     if !unchanged(&before, &source.metadata()?) {
         return Err(MailError::Invalid("changed-source"));
     }
-    if journal.preparation_pending(&sender.address.to_string(), outgoing)?
+    if journal.preparation_pending(&sender.key(), outgoing)?
         || preparation_names(journal, sender, recipient, outgoing)?.is_some()
     {
         return Err(MailError::Invalid("source preparation requires recovery"));
@@ -612,24 +747,24 @@ pub fn prepare(
         allocate_preparation(journal, sender, recipient, outgoing, &identity(&before))?;
     let (snapshot_name, copy_name) = preparation_names(journal, sender, recipient, outgoing)?
         .ok_or(MailError::Invalid("missing preparation intent"))?;
-    let receiver = recipient.temporary(&snapshot_name, &bytes)?;
-    let shared = sender.group == recipient.group
-        && sender.staging.metadata()?.dev() == recipient.staging.metadata()?.dev();
+    let receiver = temporary(recipient, &snapshot_name, &bytes)?;
+    let shared = sender.read_custody_id() == recipient.read_custody_id()
+        && sender.staging().metadata()?.dev() == recipient.staging().metadata()?.dev();
     let copy = if shared {
         None
     } else {
-        Some(sender.temporary(&copy_name, &bytes)?)
+        Some(temporary(sender, &copy_name, &bytes)?)
     };
     Ok(Prepared {
-        sender: sender.address.to_string(),
-        recipient: recipient.address.to_string(),
+        sender: sender.key(),
+        recipient: recipient.key(),
         outgoing: outgoing.to_owned(),
         preparation,
         journal_identity: identity(&journal.publication_root().metadata()?),
         bytes: bytes.len() as u64,
         digest: digest(&bytes),
         source_path: sender
-            .staging_path
+            .staging_path()
             .join(outgoing)
             .to_str()
             .ok_or(MailError::Invalid("source path encoding"))?
@@ -640,33 +775,42 @@ pub fn prepare(
     })
 }
 
-fn bindings(sender: &Endpoint, recipient: &Endpoint, record: &Record) -> Result<()> {
-    record.validate()?;
+fn bindings(
+    domain: &dyn AddressDomain,
+    sender: &dyn PublicationEndpoint,
+    recipient: &dyn PublicationEndpoint,
+    record: &Record,
+) -> Result<()> {
+    record.validate_in(domain)?;
     sender.fresh()?;
     recipient.fresh()?;
-    if record.sender != sender.address.to_string()
-        || record.recipient != recipient.address.to_string()
-        || Path::new(&record.source_path) != sender.staging_path.join(&record.outgoing)
+    if record.sender != sender.key()
+        || record.recipient != recipient.key()
+        || Path::new(&record.source_path) != sender.staging_path().join(&record.outgoing)
     {
         return Err(MailError::Invalid("transaction endpoint binding"));
     }
-    recipient.temporary_name(&record.recipient_temporary)?;
+    temporary_name(recipient, &record.recipient_temporary)?;
     if let Some(temporary) = &record.sender_temporary {
-        sender.temporary_name(temporary)?;
+        temporary_name(sender, temporary)?;
     }
     Ok(())
 }
 
-fn sent(sender: &Endpoint, recipient: &Endpoint, record: &Record) -> Result<()> {
+fn sent(
+    sender: &dyn PublicationEndpoint,
+    recipient: &dyn PublicationEndpoint,
+    record: &Record,
+) -> Result<()> {
     if let Some(temporary) = &record.sender_temporary {
-        let name = sender.temporary_name(temporary)?;
-        match sender.payload(&sender.staging, name, &temporary.identity, record) {
+        let name = temporary_name(sender, temporary)?;
+        match payload(sender, sender.staging(), name, &temporary.identity, record) {
             Ok(file) => {
                 file.sync_all()?;
                 renameat2(
-                    &sender.staging,
+                    sender.staging(),
                     name,
-                    &sender.sent,
+                    sender.sent(),
                     record.sent_name.as_str(),
                     RenameFlags::RENAME_NOREPLACE,
                 )?;
@@ -678,26 +822,27 @@ fn sent(sender: &Endpoint, recipient: &Endpoint, record: &Record) -> Result<()> 
             Err(error) => return Err(error),
         }
     } else {
-        if sender.group != recipient.group
-            || sender.address != recipient.address
-            || sender.staging.metadata()?.dev() != recipient.staging.metadata()?.dev()
+        if sender.read_custody_id() != recipient.read_custody_id()
+            || sender.key() != recipient.key()
+            || sender.staging().metadata()?.dev() != recipient.staging().metadata()?.dev()
         {
             return Err(MailError::Invalid(
                 "shared inode cannot satisfy actor read permissions",
             ));
         }
-        let name = recipient.temporary_name(&record.recipient_temporary)?;
+        let name = temporary_name(recipient, &record.recipient_temporary)?;
         match linkat(
-            &recipient.staging,
+            recipient.staging(),
             name,
-            &sender.sent,
+            sender.sent(),
             record.sent_name.as_str(),
             AtFlags::empty(),
         ) {
             Ok(()) => (),
             Err(nix::errno::Errno::EEXIST) => {
-                sender.payload(
-                    &sender.sent,
+                payload(
+                    sender,
+                    sender.sent(),
                     &record.sent_name,
                     &record.recipient_temporary.identity,
                     record,
@@ -708,8 +853,8 @@ fn sent(sender: &Endpoint, recipient: &Endpoint, record: &Record) -> Result<()> 
     }
     #[cfg(test)]
     boundary(5)?;
-    sender.sent.sync_all()?;
-    sender.staging.sync_all()?;
+    sender.sent().sync_all()?;
+    sender.staging().sync_all()?;
     #[cfg(test)]
     boundary(6)?;
     Ok(())
@@ -726,17 +871,17 @@ fn sent(sender: &Endpoint, recipient: &Endpoint, record: &Record) -> Result<()> 
 /// changed endpoints and any failed durability operation; no overwrite fallback exists.
 pub fn publish(
     journal: &mut Journal,
-    sender: &Endpoint,
-    recipient: &Endpoint,
+    sender: &dyn PublicationEndpoint,
+    recipient: &dyn PublicationEndpoint,
     delivery: &Instant,
 ) -> Result<()> {
     let record = journal.record(delivery)?;
-    bindings(sender, recipient, &record)?;
+    bindings(journal.address_domain(), sender, recipient, &record)?;
     if record.phase == Phase::Complete {
         return Ok(());
     }
-    let witness = recipient.witness(&record)?;
-    match recover(&record, &witness)? {
+    let witness = witness(recipient, &record)?;
+    match recover_in(&record, &witness, journal.address_domain())? {
         Recovery::Publish => {
             sent(sender, recipient, &record)?;
             if record.phase == Phase::Accepted {
@@ -744,18 +889,18 @@ pub fn publish(
             }
             #[cfg(test)]
             boundary(7)?;
-            let name = recipient.temporary_name(&record.recipient_temporary)?;
+            let name = temporary_name(recipient, &record.recipient_temporary)?;
             renameat2(
-                &recipient.staging,
+                recipient.staging(),
                 name,
-                &recipient.inbox,
+                recipient.inbox(),
                 record.inbox_name.as_str(),
                 RenameFlags::RENAME_NOREPLACE,
             )?;
             #[cfg(test)]
             boundary(8)?;
-            recipient.staging.sync_all()?;
-            recipient.inbox.sync_all()?;
+            recipient.staging().sync_all()?;
+            recipient.inbox().sync_all()?;
             #[cfg(test)]
             boundary(9)?;
             journal.advance(delivery, Phase::Inbox, &Witness::Absent, delivery.clone())?;
@@ -763,8 +908,8 @@ pub fn publish(
             boundary(10)?;
         }
         Recovery::Finish => {
-            recipient.staging.sync_all()?;
-            recipient.inbox.sync_all()?;
+            recipient.staging().sync_all()?;
+            recipient.inbox().sync_all()?;
             if record.phase != Phase::Inbox {
                 journal.advance(delivery, Phase::Inbox, &Witness::Absent, delivery.clone())?;
             }
@@ -792,26 +937,30 @@ fn remove_matching(parent: &File, name: &str, expected: &Identity) -> Result<()>
     }
 }
 
-/// Remove only the matching claimed source after proven inbox publication. The
-/// caller must also remove its bound refusal sidecar before recording completion.
-///
+/// Remove only the matching claimed source after proven inbox publication.
+/// The caller also removes its bound refusal sidecar before recording completion.
 /// # Errors
-/// Refuses cleanup before publication or for a changed source identity.
-pub fn cleanup_source(sender: &Endpoint, recipient: &Endpoint, record: &Record) -> Result<()> {
-    bindings(sender, recipient, record)?;
+/// Refuses a mismatched record, witness or source identity.
+pub fn cleanup_source_in(
+    domain: &dyn AddressDomain,
+    sender: &dyn PublicationEndpoint,
+    recipient: &dyn PublicationEndpoint,
+    record: &Record,
+) -> Result<()> {
+    bindings(domain, sender, recipient, record)?;
     if record.phase == Phase::Complete {
         return Ok(());
     }
     if record.phase != Phase::Inbox
         || !matches!(
-            recover(record, &recipient.witness(record)?)?,
+            recover_in(record, &witness(recipient, record)?, domain)?,
             Recovery::Finish | Recovery::Terminal
         )
         || record.phase == Phase::Discarded
     {
         return Err(MailError::Invalid("source cleanup before publication"));
     }
-    remove_matching(&sender.staging, &record.outgoing, &record.source_identity)
+    remove_matching(sender.staging(), &record.outgoing, &record.source_identity)
 }
 
 /// Resume a previously journaled discard.
@@ -825,21 +974,25 @@ pub fn cleanup_source(sender: &Endpoint, recipient: &Endpoint, record: &Record) 
 /// sender-copy identity. Protected payloads remain pending when restoration fails.
 pub fn discard(
     journal: &mut Journal,
-    sender: &Endpoint,
-    recipient: &Endpoint,
+    sender: &dyn PublicationEndpoint,
+    recipient: &dyn PublicationEndpoint,
     delivery: &Instant,
 ) -> Result<()> {
     let record = journal.record(delivery)?;
-    let _span = tracing::info_span!("mail.discard", sender = %sender.address, recipient = %recipient.address, letter = %record.outgoing).entered();
-    bindings(sender, recipient, &record)?;
+    let _span = tracing::info_span!("mail.discard", sender = %sender.key(), recipient = %recipient.key(), letter = %record.outgoing).entered();
+    bindings(journal.address_domain(), sender, recipient, &record)?;
     if record.phase != Phase::Discarded {
         return Err(MailError::Invalid("discard decision is not durable"));
     }
     if record.completed.is_some() {
         return Ok(());
     }
-    recover(&record, &recipient.witness(&record)?)?;
-    match child(&sender.staging, &record.outgoing, false) {
+    recover_in(
+        &record,
+        &witness(recipient, &record)?,
+        journal.address_domain(),
+    )?;
+    match child(sender.staging(), &record.outgoing, false) {
         Ok(mut source) => {
             if identity(&source.metadata()?) != record.source_identity
                 || digest(&bounded(&mut source)?) != record.digest
@@ -849,9 +1002,9 @@ pub fn discard(
                 ));
             }
             renameat2(
-                &sender.staging,
+                sender.staging(),
                 record.outgoing.as_str(),
-                &sender.outbox,
+                sender.outbox(),
                 record.outgoing.as_str(),
                 RenameFlags::RENAME_NOREPLACE,
             )?;
@@ -861,18 +1014,18 @@ pub fn discard(
     }
     #[cfg(test)]
     boundary(11)?;
-    sender.staging.sync_all()?;
-    sender.outbox.sync_all()?;
+    sender.staging().sync_all()?;
+    sender.outbox().sync_all()?;
     if let Some(temporary) = &record.sender_temporary {
-        remove_matching(&sender.sent, &record.sent_name, &temporary.identity)?;
+        remove_matching(sender.sent(), &record.sent_name, &temporary.identity)?;
         remove_matching(
-            &sender.staging,
-            sender.temporary_name(temporary)?,
+            sender.staging(),
+            temporary_name(sender, temporary)?,
             &temporary.identity,
         )?;
     } else {
         remove_matching(
-            &sender.sent,
+            sender.sent(),
             &record.sent_name,
             &record.recipient_temporary.identity,
         )?;
@@ -880,8 +1033,8 @@ pub fn discard(
     #[cfg(test)]
     boundary(12)?;
     remove_matching(
-        &recipient.staging,
-        recipient.temporary_name(&record.recipient_temporary)?,
+        recipient.staging(),
+        temporary_name(recipient, &record.recipient_temporary)?,
         &record.recipient_temporary.identity,
     )?;
     #[cfg(test)]
@@ -898,13 +1051,13 @@ pub fn discard(
 ///
 /// # Errors
 /// Refuses unsafe entries and count overflow; never counts a hard-link alias twice.
-pub fn staging_bytes(endpoints: &[&Endpoint]) -> Result<u64> {
+pub fn staging_bytes<E: PublicationEndpoint + ?Sized>(endpoints: &[&E]) -> Result<u64> {
     let mut identities = BTreeSet::new();
     let mut bytes = 0u64;
     for endpoint in endpoints {
         endpoint.fresh()?;
-        for name in store::names(&endpoint.staging)? {
-            let file = child(&endpoint.staging, &name, false)?;
+        for name in store::names(endpoint.staging())? {
+            let file = child(endpoint.staging(), &name, false)?;
             let info = file.metadata()?;
             if !info.is_file() {
                 return Err(MailError::Invalid("invalid staging file"));
@@ -945,7 +1098,7 @@ struct Preparation {
     snapshot_path: String,
     copy_path: Option<String>,
 }
-fn preparation_key(sender: &Address, outgoing: &str) -> String {
+fn preparation_key(sender: &str, outgoing: &str) -> String {
     format!(
         "prepare-{}.toml",
         digest(format!("{sender}\0{outgoing}").as_bytes())
@@ -961,15 +1114,21 @@ fn preparations(journal: &Journal) -> Result<Vec<Preparation>> {
                 &name,
                 super::journal::RECORD_MAX_BYTES,
             )?;
-            let sender = Address::parse(&intent.sender)
+            journal
+                .address_domain()
+                .address(&intent.sender)
                 .map_err(|_| MailError::Invalid("preparation sender"))?;
-            let recipient = Address::parse(&intent.recipient)
+            journal
+                .address_domain()
+                .address(&intent.recipient)
                 .map_err(|_| MailError::Invalid("preparation recipient"))?;
-            let outgoing = Outgoing::parse(&intent.outgoing)
+            let outgoing = journal
+                .address_domain()
+                .submission(&intent.outgoing)
                 .map_err(|_| MailError::Invalid("preparation outgoing"))?;
             if intent.version != 1
-                || outgoing.recipient != recipient
-                || name != preparation_key(&sender, &intent.outgoing)
+                || outgoing.recipient != intent.recipient
+                || name != preparation_key(&intent.sender, &intent.outgoing)
                 || !Path::new(&intent.snapshot_path).is_absolute()
                 || intent
                     .copy_path
@@ -984,11 +1143,11 @@ fn preparations(journal: &Journal) -> Result<Vec<Preparation>> {
 }
 fn preparation_names(
     journal: &Journal,
-    sender: &Endpoint,
-    recipient: &Endpoint,
+    sender: &dyn PublicationEndpoint,
+    recipient: &dyn PublicationEndpoint,
     outgoing: &str,
 ) -> Result<Option<(String, String)>> {
-    let key = preparation_key(&sender.address, outgoing);
+    let key = preparation_key(&sender.key(), outgoing);
     let intent: Preparation = match store::read(
         journal.publication_root(),
         &key,
@@ -999,14 +1158,14 @@ fn preparation_names(
         Err(error) => return Err(error),
     };
     if intent.version != 1
-        || intent.sender != sender.address.to_string()
-        || intent.recipient != recipient.address.to_string()
+        || intent.sender != sender.key()
+        || intent.recipient != recipient.key()
         || intent.outgoing != outgoing
     {
         return Err(MailError::Invalid("preparation intent binding"));
     }
-    let name = |endpoint: &Endpoint, path: &str| -> Result<String> {
-        if Path::new(path).parent() != Some(endpoint.staging_path.as_path()) {
+    let name = |endpoint: &dyn PublicationEndpoint, path: &str| -> Result<String> {
+        if Path::new(path).parent() != Some(endpoint.staging_path()) {
             return Err(MailError::Invalid("preparation staging binding"));
         }
         let value = Path::new(path)
@@ -1026,8 +1185,8 @@ fn preparation_names(
 }
 fn allocate_preparation(
     journal: &Journal,
-    sender: &Endpoint,
-    recipient: &Endpoint,
+    sender: &dyn PublicationEndpoint,
+    recipient: &dyn PublicationEndpoint,
     outgoing: &str,
     source_identity: &Identity,
 ) -> Result<String> {
@@ -1037,10 +1196,10 @@ fn allocate_preparation(
         used.extend(preparation.copy_path);
     }
     for endpoint in [sender, recipient] {
-        for name in store::names(&endpoint.staging)? {
+        for name in store::names(endpoint.staging())? {
             used.insert(
                 endpoint
-                    .staging_path
+                    .staging_path()
                     .join(name)
                     .to_string_lossy()
                     .into_owned(),
@@ -1051,8 +1210,8 @@ fn allocate_preparation(
     // without probing one old name per retained record on the first new delivery.
     let (snapshot, copy) = loop {
         let serial = journal.preparation_serial()?;
-        let snapshot = recipient.staging_path.join(format!("payload-{serial}"));
-        let copy = sender.staging_path.join(format!("copy-{serial}"));
+        let snapshot = recipient.staging_path().join(format!("payload-{serial}"));
+        let copy = sender.staging_path().join(format!("copy-{serial}"));
         if !used.contains(snapshot.to_string_lossy().as_ref())
             && !used.contains(copy.to_string_lossy().as_ref())
             && !journal.temporary_reserved(&snapshot)?
@@ -1061,12 +1220,12 @@ fn allocate_preparation(
             break (snapshot, copy);
         }
     };
-    let shared = sender.group == recipient.group
-        && sender.staging.metadata()?.dev() == recipient.staging.metadata()?.dev();
+    let shared = sender.read_custody_id() == recipient.read_custody_id()
+        && sender.staging().metadata()?.dev() == recipient.staging().metadata()?.dev();
     let intent = Preparation {
         version: 1,
-        sender: sender.address.to_string(),
-        recipient: recipient.address.to_string(),
+        sender: sender.key(),
+        recipient: recipient.key(),
         outgoing: outgoing.to_owned(),
         source_identity: source_identity.clone(),
         snapshot_path: snapshot
@@ -1083,7 +1242,7 @@ fn allocate_preparation(
             )
         },
     };
-    let key = preparation_key(&sender.address, outgoing);
+    let key = preparation_key(&sender.key(), outgoing);
     journal.write_private(journal.publication_root(), &key, &intent, false)?;
     Ok(key)
 }
@@ -1092,19 +1251,11 @@ fn allocate_preparation(
 ///
 /// # Errors
 /// Refuses malformed private metadata; the inventory is not an address registry.
-pub fn pending_preparations(journal: &Journal) -> Result<Vec<(Address, Address, String)>> {
-    preparations(journal)?
+pub fn pending_preparation_keys(journal: &Journal) -> Result<Vec<(String, String, String)>> {
+    Ok(preparations(journal)?
         .into_iter()
-        .map(|intent| {
-            Ok((
-                Address::parse(&intent.sender)
-                    .map_err(|_| MailError::Invalid("preparation sender"))?,
-                Address::parse(&intent.recipient)
-                    .map_err(|_| MailError::Invalid("preparation recipient"))?,
-                intent.outgoing,
-            ))
-        })
-        .collect()
+        .map(|intent| (intent.sender, intent.recipient, intent.outgoing))
+        .collect())
 }
 
 /// Reconcile this known accepted letter's preparation when one remains.
@@ -1112,8 +1263,8 @@ pub fn pending_preparations(journal: &Journal) -> Result<Vec<(Address, Address, 
 /// existing intent receives all ordinary accepted-preparation validation.
 pub(super) fn reconcile_retry_preparation(
     journal: &Journal,
-    sender: &Endpoint,
-    recipient: &Endpoint,
+    sender: &dyn PublicationEndpoint,
+    recipient: &dyn PublicationEndpoint,
     outgoing: &str,
 ) -> Result<()> {
     if preparation_names(journal, sender, recipient, outgoing)?.is_some() {
@@ -1129,14 +1280,14 @@ pub(super) fn reconcile_retry_preparation(
 /// Refuses missing or mismatched acceptance evidence without touching payloads.
 pub fn reconcile_accepted_preparation(
     journal: &Journal,
-    sender: &Endpoint,
-    recipient: &Endpoint,
+    sender: &dyn PublicationEndpoint,
+    recipient: &dyn PublicationEndpoint,
     outgoing: &str,
 ) -> Result<Instant> {
-    let _span = tracing::info_span!("mail.reconcile_accepted_preparation", sender = %sender.address, recipient = %recipient.address, letter = %outgoing).entered();
+    let _span = tracing::info_span!("mail.reconcile_accepted_preparation", sender = %sender.key(), recipient = %recipient.key(), letter = %outgoing).entered();
     preparation_names(journal, sender, recipient, outgoing)?
         .ok_or(MailError::Invalid("missing preparation"))?;
-    let key = preparation_key(&sender.address, outgoing);
+    let key = preparation_key(&sender.key(), outgoing);
     let intent: Preparation = store::read(
         journal.publication_root(),
         &key,
@@ -1163,11 +1314,14 @@ pub fn reconcile_accepted_preparation(
     Ok(record.delivery)
 }
 
-fn unpublished_identity(endpoint: &Endpoint, name: &str) -> Result<Option<Identity>> {
-    match child(&endpoint.staging, name, false) {
+fn unpublished_identity(
+    endpoint: &dyn PublicationEndpoint,
+    name: &str,
+) -> Result<Option<Identity>> {
+    match child(endpoint.staging(), name, false) {
         Ok(file) => {
             let info = file.metadata()?;
-            if !info.is_file() || info.uid() != geteuid().as_raw() {
+            if !info.is_file() || !endpoint.owns_unpublished(&file)? {
                 return Err(MailError::Invalid("unsafe unpublished snapshot"));
             }
             Ok(Some(identity(&info)))
@@ -1182,7 +1336,7 @@ fn unpublished_identity(endpoint: &Endpoint, name: &str) -> Result<Option<Identi
 ///
 /// # Errors
 /// Refuses malformed or unsafe private restoration metadata.
-pub fn pending_restorations(journal: &Journal) -> Result<Vec<(Address, Address, String)>> {
+pub fn pending_restoration_keys(journal: &Journal) -> Result<Vec<(String, String, String)>> {
     store::names(journal.publication_root())?
         .into_iter()
         .filter(|name| name.starts_with("cleanup-"))
@@ -1192,31 +1346,34 @@ pub fn pending_restorations(journal: &Journal) -> Result<Vec<(Address, Address, 
                 &name,
                 super::journal::RECORD_MAX_BYTES,
             )?;
-            Ok((
-                Address::parse(&intent.sender).map_err(|_| MailError::Invalid("cleanup sender"))?,
-                Address::parse(&intent.recipient)
-                    .map_err(|_| MailError::Invalid("cleanup recipient"))?,
-                intent.outgoing,
-            ))
+            journal
+                .address_domain()
+                .address(&intent.sender)
+                .map_err(|_| MailError::Invalid("cleanup sender"))?;
+            journal
+                .address_domain()
+                .address(&intent.recipient)
+                .map_err(|_| MailError::Invalid("cleanup recipient"))?;
+            Ok((intent.sender, intent.recipient, intent.outgoing))
         })
         .collect()
 }
 
 fn build_intent(
     journal: &Journal,
-    sender: &Endpoint,
-    recipient: &Endpoint,
+    sender: &dyn PublicationEndpoint,
+    recipient: &dyn PublicationEndpoint,
     outgoing: &str,
     snapshot_name: &str,
     copy_name: &str,
 ) -> Result<CleanupIntent> {
-    let mut source = child(&sender.staging, outgoing, false)?;
+    let mut source = child(sender.staging(), outgoing, false)?;
     let info = source.metadata()?;
     if !info.is_file() {
         return Err(MailError::Invalid("unrecoverable source"));
     }
     if preparations(journal)?.iter().any(|intent| {
-        intent.sender == sender.address.to_string()
+        intent.sender == sender.key()
             && intent.outgoing == outgoing
             && intent.source_identity != identity(&info)
     }) {
@@ -1233,7 +1390,7 @@ fn build_intent(
     let uncommitted = journal
         .uncommitted()
         .into_iter()
-        .find(|record| record.sender == sender.address.to_string() && record.outgoing == outgoing);
+        .find(|record| record.sender == sender.key() && record.outgoing == outgoing);
     if uncommitted.as_ref().is_some_and(|record| {
         record.source_identity != identity(&info)
             || record.bytes != bytes.len() as u64
@@ -1245,8 +1402,8 @@ fn build_intent(
     }
     let intent = CleanupIntent {
         version: 1,
-        sender: sender.address.to_string(),
-        recipient: recipient.address.to_string(),
+        sender: sender.key(),
+        recipient: recipient.key(),
         outgoing: outgoing.to_owned(),
         source_identity: identity(&info),
         bytes: info.len(),
@@ -1272,8 +1429,12 @@ fn build_intent(
     Ok(intent)
 }
 
-fn restore_unpublished(sender: &Endpoint, outgoing: &str, intent: &CleanupIntent) -> Result<()> {
-    match child(&sender.staging, outgoing, false) {
+fn restore_unpublished(
+    sender: &dyn PublicationEndpoint,
+    outgoing: &str,
+    intent: &CleanupIntent,
+) -> Result<()> {
+    match child(sender.staging(), outgoing, false) {
         Ok(mut source) => {
             let before = source.metadata()?;
             if identity(&before) != intent.source_identity
@@ -1287,9 +1448,9 @@ fn restore_unpublished(sender: &Endpoint, outgoing: &str, intent: &CleanupIntent
                 ));
             }
             renameat2(
-                &sender.staging,
+                sender.staging(),
                 outgoing,
-                &sender.outbox,
+                sender.outbox(),
                 outgoing,
                 RenameFlags::RENAME_NOREPLACE,
             )?;
@@ -1312,20 +1473,15 @@ fn restore_unpublished(sender: &Endpoint, outgoing: &str, intent: &CleanupIntent
 /// mutated sources and unsafe metadata. A failed cleanup remains capacity-accounted.
 pub fn reconcile_unpublished(
     journal: &mut Journal,
-    sender: &Endpoint,
-    recipient: &Endpoint,
+    sender: &dyn PublicationEndpoint,
+    recipient: &dyn PublicationEndpoint,
     outgoing: &str,
 ) -> Result<()> {
-    let _span = tracing::info_span!("mail.reconcile_unpublished", sender = %sender.address, recipient = %recipient.address, letter = %outgoing).entered();
-    let parsed = Outgoing::parse(outgoing).map_err(|_| MailError::Invalid("invalid-name"))?;
-    if parsed.recipient != recipient.address {
-        return Err(MailError::Invalid("recipient binding"));
-    }
+    let _span = tracing::info_span!("mail.reconcile_unpublished", sender = %sender.key(), recipient = %recipient.key(), letter = %outgoing).entered();
+    addressed_submission(journal, sender, recipient, outgoing)?;
     sender.fresh()?;
     recipient.fresh()?;
-    let matches = |record: &Record| {
-        record.sender == sender.address.to_string() && record.outgoing == outgoing
-    };
+    let matches = |record: &Record| record.sender == sender.key() && record.outgoing == outgoing;
     if journal
         .records()?
         .iter()
@@ -1346,7 +1502,7 @@ pub fn reconcile_unpublished(
         .unwrap_or_else(|| ("unused-snapshot".to_owned(), "unused-copy".to_owned()));
     let intent_name = format!(
         "cleanup-{}.toml",
-        digest(format!("{}\0{outgoing}", sender.address).as_bytes())
+        digest(format!("{}\0{outgoing}", sender.key()).as_bytes())
     );
     let intent = match store::read::<CleanupIntent>(
         journal.publication_root(),
@@ -1369,8 +1525,8 @@ pub fn reconcile_unpublished(
         Err(error) => return Err(error),
     };
     if intent.version != 1
-        || intent.sender != sender.address.to_string()
-        || intent.recipient != recipient.address.to_string()
+        || intent.sender != sender.key()
+        || intent.recipient != recipient.key()
         || intent.outgoing != outgoing
     {
         return Err(MailError::Invalid("cleanup intent binding"));
@@ -1382,14 +1538,14 @@ pub fn reconcile_unpublished(
     restore_unpublished(sender, outgoing, &intent)?;
     #[cfg(test)]
     boundary(15)?;
-    sender.staging.sync_all()?;
-    sender.outbox.sync_all()?;
+    sender.staging().sync_all()?;
+    sender.outbox().sync_all()?;
     for (endpoint, name, expected) in [
         (recipient, intent.snapshot_name.clone(), &intent.snapshot),
         (sender, intent.copy_name.clone(), &intent.copy),
     ] {
         if let Some(expected) = expected {
-            remove_matching(&endpoint.staging, &name, expected)?;
+            remove_matching(endpoint.staging(), &name, expected)?;
         }
     }
     #[cfg(test)]
@@ -1402,7 +1558,7 @@ pub fn reconcile_unpublished(
     {
         journal.reconcile_uncommitted(delivery, outgoing, intent.bytes, &intent.digest)?;
     }
-    let key = preparation_key(&sender.address, outgoing);
+    let key = preparation_key(&sender.key(), outgoing);
     if store::names(journal.publication_root())?.contains(&key) {
         journal.remove_private(journal.publication_root(), &key)?;
     }

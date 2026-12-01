@@ -195,6 +195,8 @@ The two crossing signatures are greppable in any transcript: an entry naming an 
 
 ## Test matrix · `sec:loophome:test-matrix`
 
+The mailbox custody cases marked ignored need a user namespace mapping the service and account numbers. Build their library test program with `cargo test --locked --profile gate -p loop-home --lib --no-run`, then run its printed executable path as `LIBTEST` with `podman unshare "$LIBTEST" --ignored --nocapture`. Set `SUPERLOOP_TEST_BINARY` to the built `superloop` executable for cases that invoke it. This runs the ignored cases rather than counting them as ordinary package passes.
+
 |Layer|Cases|Evidence|
 |-----|-----|--------|
 |Pure entry planner|`a_valid_registry_produces_the_exact_outer_and_inner_scripts`, `the_outer_script_resolves_private_before_the_passwd_line`, `a_custody_tier_produces_the_exact_custody_inner_script`, `provision_plan_is_one_exact_ensure_command`, `entry_report_file_has_mode_0600_and_is_removed`, custody derivation and quoting, the `ensure-roots` first line|One exact podman argv; exact no-tier scripts include the entered-home pre-custody choice, while the custody script retains its exports; the ensure line precedes the `private` test; provision ensures roots before its explicit mail provisioning entry.|
