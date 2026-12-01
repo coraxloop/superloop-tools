@@ -6,6 +6,10 @@ superloop-tools is tooling for running and auditing loops of collaborative engin
 
 These tools are well made and ergonomic in the practical sense: they are designed for the comfort and efficiency of whoever calls and operates them, when an operation goes wrong as much as when it goes right. A friction met in their use is therefore read as one of two things: a manufacturing defect, ground down where it is; or, more often, the symptom of an engineering or design question that was settled without its user's comfort and efficiency in mind, and then the repair goes to that question and to wherever else it was left unasked, not only to the place where the friction surfaced. A loop and its workers act through these tools all day, so an awkward tool is paid for at every use, and a user who cannot see, stop or recover an operation works around it.
 
+**Principle (Time is independent of what grows through use)** · `prin:publictools:time-independent-of-what-grows-through-use`
+
+An operation's time may be linear over a small set that changes by administration, such as the number of mailboxes or of superloops. It does not depend on a thing that grows through use, such as the number of sent messages.
+
 Slice workers start with the contributing guide (`guide:contributing:superloop-tools`) and read the backlog with its priorities register.
 
 ## Build · `sec:publictools:build`
