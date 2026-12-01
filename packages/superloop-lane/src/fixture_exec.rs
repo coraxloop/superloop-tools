@@ -133,7 +133,7 @@ pub fn write_executable(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> 
 }
 
 #[cfg(test)]
-fn spawn_with_retry(
+pub fn spawn_with_retry(
     command: &mut Command,
     limit: std::time::Duration,
     mut after_busy: impl FnMut(),

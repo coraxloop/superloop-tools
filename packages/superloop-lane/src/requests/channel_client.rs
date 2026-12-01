@@ -231,18 +231,13 @@ fn finish_reader(
 fn bounded_owner_read(mut command: Command) -> Result<Value, LaneError> {
     command.stdin(Stdio::null()).process_group(0);
     let deadline = Instant::now() + read_deadline();
-    let mut child = loop {
-        match command.spawn() {
-            Ok(child) => break child,
-            Err(error)
-                if error.raw_os_error() == Some(nix::libc::ETXTBSY)
-                    && Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(error) => return Err(failure(format!("owner read: {error}"))),
+    let mut child = command.spawn().map_err(|error| {
+        if error.raw_os_error() == Some(nix::libc::ETXTBSY) {
+            failure("owner read helper executable is busy; inspect its installation")
+        } else {
+            failure(format!("owner read: {error}"))
         }
-    };
+    })?;
     let stdout = child
         .stdout
         .take()
@@ -287,7 +282,7 @@ fn bounded_owner_read(mut command: Command) -> Result<Value, LaneError> {
     let diagnostic = finish_reader(diagnostic)?;
     if timed_out {
         return Err(failure(format!(
-            "owner read did not complete within {} seconds; helper stopped",
+            "owner read did not complete within {} seconds; helper stopped; inspect the helper and request store size",
             OWNER_READ_DEADLINE.as_secs()
         )));
     }
@@ -340,12 +335,23 @@ mod tests {
         crate::fixture_exec::write_executable(
             &helper,
             format!(
-                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nsleep 30 & wait\n",
+                "#!/bin/sh\nif [ \"$1\" = \"--fixture-ready\" ]; then exit 0; fi\nprintf '%s' \"$$\" > '{}'\nsleep 30 & wait\n",
                 pid.display()
             )
             .as_bytes(),
         )
         .expect("fixture helper");
+        let mut probe = Command::new(&helper);
+        probe.arg("--fixture-ready");
+        assert!(
+            crate::fixture_exec::spawn_with_retry(&mut probe, Duration::from_secs(2), || {
+                std::thread::sleep(Duration::from_millis(20));
+            })
+            .expect("fixture helper ready")
+            .wait()
+            .expect("fixture probe")
+            .success()
+        );
         let client = Client::paths(helper, temp.path().join("registry")).expect("client");
         READ_DEADLINE_OVERRIDE.with(|value| value.set(Some(Duration::from_secs(2))));
         let result = client.call("--owner-read", "", "alpha", None);
@@ -365,6 +371,29 @@ mod tests {
             nix::sys::signal::kill(nix::unistd::Pid::from_raw(number), None),
             Err(nix::errno::Errno::ESRCH),
             "timed-out helper is reaped"
+        );
+    }
+
+    /// ´test:unit:owner-read-busy-helper-refuses-without-a-production-retry´
+    #[test]
+    fn owner_read_busy_helper_refuses_without_a_production_retry() {
+        let temp = tempfile::tempdir().expect("fixture directory");
+        let helper = temp.path().join("helper");
+        crate::fixture_exec::write_executable(&helper, b"#!/bin/sh\nprintf '{}'\n")
+            .expect("fixture helper");
+        let _writer = fs::OpenOptions::new()
+            .write(true)
+            .open(&helper)
+            .expect("hold helper open for writing");
+        let client = Client::paths(helper, temp.path().join("registry")).expect("client");
+        READ_DEADLINE_OVERRIDE.with(|value| value.set(Some(Duration::from_secs(2))));
+        let result = client.call("--owner-read", "", "alpha", None);
+        READ_DEADLINE_OVERRIDE.with(|value| value.set(None));
+        let error = result.expect_err("busy helper refuses");
+        assert_eq!(error.kind, "requests-helper-refusal");
+        assert!(
+            error.detail.contains("helper executable is busy"),
+            "{error:?}"
         );
     }
 }
