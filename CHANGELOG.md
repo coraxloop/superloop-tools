@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Bound owner-side request reads at 120 seconds, ending a stalled helper and its output workers; give a waiting request writer a turn across processes even while shared readers continue to arrive. An exclusive refusal now names known readers of its process with acquisition instants, or says no known holder in this process, and a contended shared acquisition has a matching release line (``proto:superlooplane:request-lock-hold-observation``). Compatibility: update the lane command and door service together at an idle door; request records do not change shape.
+
 - Give the node-mail design record’s confined-account measurement its whole 15:20–15:23 window and replace its time-bound justification with the limits the record states (``prob:docs:node-mail-design-record-corrects-two-phrases``; ``sec:publictools:node-mail-measure-account``).
 
 - Render a Claude worker route's sandbox exclusion with the argument wildcard already used by its allow rule (``req:superlooplane:standalone-route-selection``). A 2026-11-29 route check found that the bare exclusion left an allowed SSH command with arguments inside the sandbox, where it could not reach the node; the wildcard exclusion released that command. Compatibility: update the host lane program and merge the `expected` exclusion reported by `owner-settings-drift` into an existing Claude home's owner settings; preparation does not change those settings for the owner.

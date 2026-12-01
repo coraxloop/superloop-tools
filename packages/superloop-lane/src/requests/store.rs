@@ -89,20 +89,67 @@ fn writer_lock_wait() -> Duration {
     WRITER_LOCK_WAIT
 }
 
-// Diagnostic only: flock remains authoritative. Other processes and shared
-// readers have an unknown holder; never infer an identity from stale disk data.
+// Diagnostic only: flock remains authoritative. Never infer a kernel holder
+// from ticket metadata or claim to know a reader in another process.
 static LOCK_HOLDERS: Mutex<BTreeMap<(u64, u64), String>> = Mutex::new(BTreeMap::new());
+static READ_HOLDERS: Mutex<BTreeMap<(u64, u64), BTreeMap<u64, ReaderHold>>> =
+    Mutex::new(BTreeMap::new());
+static READ_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static WRITER_QUEUE: queue::Queue = queue::Queue::new();
 static JOIN_ORDER: Mutex<()> = Mutex::new(());
 const TURN_META_WAIT: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Debug)]
+struct ReaderHold {
+    request_id: Option<String>,
+    acquired_unix_ms: u64,
+}
+
+#[derive(Debug)]
+struct ReaderObservation {
+    key: (u64, u64),
+    sequence: u64,
+    loop_name: String,
+    request_id: Option<String>,
+    acquired_unix_ms: u64,
+    started: Instant,
+    logged_acquisition: bool,
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+        .unwrap_or_default()
+}
+
+fn local_readers(key: (u64, u64)) -> Vec<ReaderHold> {
+    READ_HOLDERS
+        .lock()
+        .ok()
+        .and_then(|holders| {
+            holders
+                .get(&key)
+                .map(|rows| rows.values().cloned().collect())
+        })
+        .unwrap_or_default()
+}
+
+fn emit_lock_event(value: &Value) {
+    #[cfg(test)]
+    LOCK_EVENTS.with(|events| events.borrow_mut().push(value.clone()));
+    let _logged = writeln!(std::io::stderr().lock(), "door-request-lock {value}");
+}
+
 #[derive(Debug)]
 pub(crate) struct StoreLock {
-    _file: File,
+    file: Option<File>,
     holder: Option<(u64, u64)>,
+    reader: Option<ReaderObservation>,
     observation: Option<hold::Guard>,
     view: Option<view::Guard>,
-    _turn: queue::SharedTicket,
+    turn: Option<queue::SharedTicket>,
     #[cfg(test)]
     read_started: Option<Instant>,
 }
@@ -117,11 +164,32 @@ impl Drop for StoreLock {
         if let Some(observation) = &mut self.observation {
             observation.releasing();
         }
+        drop(self.file.take());
+        drop(self.turn.take());
+        if let Some(reader) = self.reader.take() {
+            if let Ok(mut holders) = READ_HOLDERS.lock()
+                && let Some(rows) = holders.get_mut(&reader.key)
+            {
+                rows.remove(&reader.sequence);
+                if rows.is_empty() {
+                    holders.remove(&reader.key);
+                }
+            }
+            if reader.logged_acquisition {
+                emit_lock_event(&json!({
+                    "loop":reader.loop_name,"request_id":reader.request_id,"lock":LOCK_FILE,
+                    "operation":"read","outcome":"released","read_hold_id":reader.sequence,
+                    "acquired_unix_ms":reader.acquired_unix_ms,
+                    "hold_seconds":reader.started.elapsed().as_secs_f64()
+                }));
+            }
+        }
         if let Some(key) = self.holder
             && let Ok(mut holders) = LOCK_HOLDERS.lock()
         {
             holders.remove(&key);
         }
+        drop(self.observation.take());
     }
 }
 
@@ -373,6 +441,7 @@ thread_local! {
     static AFTER_READER_LOCK_ACQUIRED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static READ_ACQUISITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static READ_HOLD_WALLS: std::cell::RefCell<Vec<Duration>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LOCK_EVENTS: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
     static AFTER_WRITER_POLL: std::cell::RefCell<Option<WriterPollHook>> = const { std::cell::RefCell::new(None) };
     pub(crate) static AFTER_WRITER_LOCK_CONTENTION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static AFTER_WRITER_LOCK_RETRY: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
@@ -1565,7 +1634,7 @@ impl Store {
             if let Some(error) =
                 self.request_stop(contended.then_some((started, holder.as_deref())))
             {
-                self.log_lock_wait(changing, started, "stopped", holder.as_deref());
+                self.log_lock_wait(changing, started, "stopped", holder.as_deref(), None, &[]);
                 return Err(error);
             }
             let caller_deadline = caller_deadline
@@ -1597,8 +1666,37 @@ impl Store {
                 let acquired = Instant::now();
                 let acquired_turn = turn.take().expect("registered turn");
                 drop(ticket.take());
+                let reader = (!changing).then(|| {
+                    let sequence = READ_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                    let acquired_unix_ms = unix_millis();
+                    if let Ok(mut holders) = READ_HOLDERS.lock() {
+                        holders.entry(key).or_default().insert(
+                            sequence,
+                            ReaderHold {
+                                request_id: self.request_id.clone(),
+                                acquired_unix_ms,
+                            },
+                        );
+                    }
+                    ReaderObservation {
+                        key,
+                        sequence,
+                        loop_name: self.loop_name.clone(),
+                        request_id: self.request_id.clone(),
+                        acquired_unix_ms,
+                        started: acquired,
+                        logged_acquisition: contended,
+                    }
+                });
                 if contended {
-                    self.log_lock_wait(changing, started, "acquired", holder.as_deref());
+                    self.log_lock_wait(
+                        changing,
+                        started,
+                        "acquired",
+                        holder.as_deref(),
+                        reader.as_ref().map(|value| value.sequence),
+                        &[],
+                    );
                 }
                 let holder_key = if changing && let Some(id) = &self.request_id {
                     if let Ok(mut holders) = LOCK_HOLDERS.lock() {
@@ -1612,11 +1710,12 @@ impl Store {
                     observation.acquired(acquired);
                 }
                 let guard = StoreLock {
-                    _file: File::from(fd),
+                    file: Some(File::from(fd)),
                     holder: holder_key,
+                    reader,
                     observation,
                     view: Some(view::Guard::acquired(key)),
-                    _turn: acquired_turn,
+                    turn: Some(acquired_turn),
                     #[cfg(test)]
                     read_started: (!changing).then_some(acquired),
                 };
@@ -1691,10 +1790,31 @@ impl Store {
                 }
                 continue;
             }
+            let known = if changing {
+                local_readers(key)
+            } else {
+                Vec::new()
+            };
+            let known_text = known
+                .iter()
+                .map(|reader| {
+                    format!(
+                        "{}@{}",
+                        reader.request_id.as_deref().unwrap_or("unknown"),
+                        reader.acquired_unix_ms
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let absence = if changing && holder.is_none() && known.is_empty() {
+                "; no known holder in this process"
+            } else {
+                ""
+            };
             let refusal = problem(
                 "requests-record-refusal",
                 format!(
-                    "request lock: {error}; wait_seconds={:.3}; holder_request_id={}",
+                    "request lock: {error}; wait_seconds={:.3}; holder_request_id={}; known_readers=[{known_text}]{absence}",
                     started.elapsed().as_secs_f64(),
                     holder.as_deref().unwrap_or("unknown")
                 ),
@@ -1706,7 +1826,7 @@ impl Store {
                 } else {
                     "timeout"
                 };
-                self.log_lock_wait(changing, started, outcome, holder.as_deref());
+                self.log_lock_wait(changing, started, outcome, holder.as_deref(), None, &known);
                 #[cfg(test)]
                 if changing {
                     AFTER_WRITER_LOCK_TIMEOUT.with(|hook| {
@@ -1725,19 +1845,27 @@ impl Store {
         }
     }
 
-    fn log_lock_wait(&self, changing: bool, started: Instant, outcome: &str, holder: Option<&str>) {
-        if !changing && self.request_id.is_none() {
-            return;
-        }
-        let _logged = writeln!(
-            std::io::stderr().lock(),
-            "door-request-lock {}",
-            json!({
-                "loop":self.loop_name,"request_id":self.request_id,"lock":LOCK_FILE,
-                "operation":if changing {"write"} else {"read"},"outcome":outcome,
-                "wait_seconds":started.elapsed().as_secs_f64(),"holder_request_id":holder
-            })
-        );
+    fn log_lock_wait(
+        &self,
+        changing: bool,
+        started: Instant,
+        outcome: &str,
+        holder: Option<&str>,
+        read_hold_id: Option<u64>,
+        known_readers: &[ReaderHold],
+    ) {
+        emit_lock_event(&json!({
+            "loop":self.loop_name,"request_id":self.request_id,"lock":LOCK_FILE,
+            "operation":if changing {"write"} else {"read"},"outcome":outcome,
+            "wait_seconds":started.elapsed().as_secs_f64(),"holder_request_id":holder,
+            "read_hold_id":read_hold_id,
+            "known_readers":known_readers.iter().map(|reader| json!({
+                "request_id":reader.request_id,"acquired_unix_ms":reader.acquired_unix_ms
+            })).collect::<Vec<_>>(),
+            "holder_note":if changing && holder.is_none() && known_readers.is_empty() {
+                Some("no known holder in this process")
+            } else { None }
+        }));
     }
 
     fn lock(&self, changing: bool) -> Result<StoreLock, LaneError> {
@@ -3555,8 +3683,10 @@ fn now_nanos() -> u128 {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs::{self, File};
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     use serde_json::json;
 
@@ -4065,6 +4195,95 @@ pub(crate) mod tests {
             "requests-record-refusal",
             "request lock owner or mode differs"
         )));
+    }
+
+    /// ´test:unit:request-writer-timeout-names-known-local-reader´
+    #[test]
+    fn request_writer_timeout_names_known_local_reader() {
+        let fixture = Fixture::new();
+        drop(
+            fixture
+                .store()
+                .fixture_exclusive_lock()
+                .expect("create request lock"),
+        );
+        let held = fixture
+            .store()
+            .with_request_id("R:reader")
+            .lock(false)
+            .expect("reader holds shared lock");
+        let writer = fixture.store().with_request_id("R:writer");
+        super::WRITER_LOCK_WAIT_OVERRIDE.with(|bound| bound.set(Some(Duration::from_millis(30))));
+        let error = writer
+            .fixture_exclusive_lock()
+            .expect_err("writer waits for reader");
+        super::WRITER_LOCK_WAIT_OVERRIDE.with(|bound| bound.set(None));
+        assert!(
+            error.detail.contains("known_readers=[R:reader@"),
+            "{error:?}"
+        );
+        assert!(!error.detail.contains("no known holder in this process"));
+        drop(held);
+    }
+
+    /// ´test:unit:request-writer-timeout-names-no-known-local-holder´
+    #[test]
+    fn request_writer_timeout_names_no_known_local_holder() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        drop(store.fixture_exclusive_lock().expect("create request lock"));
+        let path = PathBuf::from(format!("/proc/self/fd/{}", store.state.as_raw_fd()))
+            .join(super::LOCK_FILE);
+        let kernel_reader = nix::fcntl::Flock::lock(
+            File::open(path).expect("separate reader descriptor"),
+            nix::fcntl::FlockArg::LockSharedNonblock,
+        )
+        .expect("separate kernel reader");
+        super::WRITER_LOCK_WAIT_OVERRIDE.with(|bound| bound.set(Some(Duration::from_millis(30))));
+        let error = store
+            .fixture_exclusive_lock()
+            .expect_err("writer waits for unknown reader");
+        super::WRITER_LOCK_WAIT_OVERRIDE.with(|bound| bound.set(None));
+        assert!(
+            error.detail.contains("no known holder in this process"),
+            "{error:?}"
+        );
+        drop(kernel_reader);
+    }
+
+    /// ´test:unit:contended-read-journal-pairs-acquisition-and-release´
+    #[test]
+    fn contended_read_journal_pairs_acquisition_and_release() {
+        let fixture = Fixture::new();
+        let held = fixture
+            .store()
+            .fixture_exclusive_lock()
+            .expect("writer holds lock");
+        let (contended, noticed) = std::sync::mpsc::channel();
+        let reader = fixture.store().with_request_id("R:reader");
+        let worker = std::thread::spawn(move || {
+            super::AFTER_READER_LOCK_CONTENTION.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    contended.send(()).expect("contention signal");
+                }));
+            });
+            let guard = reader.lock(false).expect("reader acquires after writer");
+            drop(guard);
+            super::LOCK_EVENTS.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
+        });
+        noticed
+            .recv_timeout(Duration::from_secs(120))
+            .expect("reader contended");
+        drop(held);
+        let events = worker.join().expect("reader worker");
+        let reads: Vec<_> = events
+            .iter()
+            .filter(|value| value["operation"] == "read" && !value["read_hold_id"].is_null())
+            .collect();
+        assert_eq!(reads.len(), 2, "{events:?}");
+        assert_eq!(reads[0]["outcome"], "acquired");
+        assert_eq!(reads[1]["outcome"], "released");
+        assert_eq!(reads[0]["read_hold_id"], reads[1]["read_hold_id"]);
     }
 
     /// # Panics
