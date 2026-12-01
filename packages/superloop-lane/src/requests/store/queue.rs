@@ -9,6 +9,9 @@
 //! if removal fails, and a still-waiting caller renews it between bounded
 //! attempts. This lease covers the 120-second owner-read bound without a
 //! metadata write under the request flock. That flock alone governs records.
+//! If a turn record, process observation, metadata lock or metadata write
+//! fails, the caller reports that reason once and proceeds under flock alone.
+//! A broken turn record never changes the custody checks on the request lock.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};

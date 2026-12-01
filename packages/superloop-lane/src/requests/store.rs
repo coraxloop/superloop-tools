@@ -442,6 +442,7 @@ thread_local! {
     static READ_ACQUISITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static READ_HOLD_WALLS: std::cell::RefCell<Vec<Duration>> = const { std::cell::RefCell::new(Vec::new()) };
     static LOCK_EVENTS: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TURN_EVENTS: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
     static AFTER_WRITER_POLL: std::cell::RefCell<Option<WriterPollHook>> = const { std::cell::RefCell::new(None) };
     pub(crate) static AFTER_WRITER_LOCK_CONTENTION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static AFTER_WRITER_LOCK_RETRY: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
@@ -1426,6 +1427,28 @@ impl Store {
         )))
     }
 
+    fn turn_unavailable(
+        &self,
+        error: &LaneError,
+        ticket: &mut Option<queue::Ticket<'static>>,
+        turn: &mut Option<queue::SharedTicket>,
+        unavailable: &mut bool,
+    ) {
+        drop(ticket.take());
+        drop(turn.take());
+        if !*unavailable {
+            let report = json!({"loop":self.loop_name.as_str(),"request_id":self.request_id.as_deref(),
+                "reason":error.detail.as_str(),"action":"request lock continues without turn ordering"});
+            #[cfg(test)]
+            TURN_EVENTS.with(|events| events.borrow_mut().push(report.clone()));
+            let _written = writeln!(
+                std::io::stderr().lock(),
+                "door-request-turn-unavailable {report}"
+            );
+        }
+        *unavailable = true;
+    }
+
     fn lock_retry(
         &self,
         changing: bool,
@@ -1433,6 +1456,7 @@ impl Store {
     ) -> Result<StoreLock, ReadFailure> {
         let mut ticket = None;
         let mut turn = None;
+        let mut turn_unavailable = false;
         let started = Instant::now();
         let initial_credit = self.credited_wait();
         let deadline = deadline.map(|end| end + initial_credit);
@@ -1449,7 +1473,14 @@ impl Store {
             }
             let deadline =
                 base_deadline.map(|end| end + self.credited_wait().saturating_sub(initial_credit));
-            let result = self.lock_attempt(changing, deadline, true, &mut ticket, &mut turn);
+            let result = self.lock_attempt(
+                changing,
+                deadline,
+                true,
+                &mut ticket,
+                &mut turn,
+                &mut turn_unavailable,
+            );
             let deadline =
                 base_deadline.map(|end| end + self.credited_wait().saturating_sub(initial_credit));
             match result {
@@ -1497,6 +1528,7 @@ impl Store {
         retry: bool,
         ticket: &mut Option<queue::Ticket<'static>>,
         turn: &mut Option<queue::SharedTicket>,
+        turn_unavailable: &mut bool,
     ) -> Result<StoreLock, ReadFailure> {
         #[cfg(test)]
         if !changing {
@@ -1592,31 +1624,45 @@ impl Store {
             )
             .into());
         }
-        if turn.is_none() {
+        if !*turn_unavailable && turn.is_none() {
             // Local writers must enter both queues in the same order. An
             // interleaved remote reader would otherwise make them wait in a
             // cycle, one on the reader and the other on its local predecessor.
-            let _join = JOIN_ORDER
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let shared = queue::SharedTicket::join(
-                state,
-                self.owner,
-                if changing {
-                    queue::Access::Write
-                } else {
-                    queue::Access::Read
-                },
-                Instant::now() + TURN_META_WAIT,
-            )?;
-            if changing {
-                *ticket = Some(WRITER_QUEUE.join(key));
+            let joined = {
+                let _join = JOIN_ORDER
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let shared = queue::SharedTicket::join(
+                    state,
+                    self.owner,
+                    if changing {
+                        queue::Access::Write
+                    } else {
+                        queue::Access::Read
+                    },
+                    Instant::now() + TURN_META_WAIT,
+                );
+                match shared {
+                    Ok(shared) => {
+                        if changing {
+                            *ticket = Some(WRITER_QUEUE.join(key));
+                        }
+                        *turn = Some(shared);
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            };
+            if let Err(error) = joined {
+                self.turn_unavailable(&error, ticket, turn, turn_unavailable);
             }
-            *turn = Some(shared);
-        } else {
-            turn.as_ref()
+        } else if !*turn_unavailable
+            && let Err(error) = turn
+                .as_ref()
                 .expect("registered turn")
-                .renew_wait(Instant::now() + TURN_META_WAIT)?;
+                .renew_wait(Instant::now() + TURN_META_WAIT)
+        {
+            self.turn_unavailable(&error, ticket, turn, turn_unavailable);
         }
         let mut observation = changing.then(|| hold::Guard::prepare(self.request_id.as_deref()));
         let operation = if changing {
@@ -1641,11 +1687,23 @@ impl Store {
                 .map(|end| end + self.credited_wait().saturating_sub(initial_credit));
             let deadline =
                 caller_deadline.map_or(attempt_deadline, |end| end.min(attempt_deadline));
-            let head = ticket.as_ref().is_none_or(queue::Ticket::is_head)
-                && turn
+            let head = if *turn_unavailable {
+                true
+            } else if !ticket.as_ref().is_none_or(queue::Ticket::is_head) {
+                false
+            } else {
+                match turn
                     .as_ref()
                     .expect("registered turn")
-                    .ready(Instant::now() + TURN_META_WAIT)?;
+                    .ready(Instant::now() + TURN_META_WAIT)
+                {
+                    Ok(ready) => ready,
+                    Err(error) => {
+                        self.turn_unavailable(&error, ticket, turn, turn_unavailable);
+                        true
+                    }
+                }
+            };
             // SAFETY: flock receives a live file descriptor and a fixed operation.
             let status = if head {
                 unsafe { libc::flock(fd.as_raw_fd(), operation) }
@@ -1664,7 +1722,7 @@ impl Store {
             }
             if status == 0 {
                 let acquired = Instant::now();
-                let acquired_turn = turn.take().expect("registered turn");
+                let acquired_turn = turn.take();
                 drop(ticket.take());
                 let reader = (!changing).then(|| {
                     let sequence = READ_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -1715,7 +1773,7 @@ impl Store {
                     reader,
                     observation,
                     view: Some(view::Guard::acquired(key)),
-                    turn: Some(acquired_turn),
+                    turn: acquired_turn,
                     #[cfg(test)]
                     read_started: (!changing).then_some(acquired),
                 };
@@ -2982,7 +3040,7 @@ impl Store {
         let _lock = if retry {
             self.lock_retry(false, deadline)
         } else {
-            self.lock_attempt(false, deadline, false, &mut None, &mut None)
+            self.lock_attempt(false, deadline, false, &mut None, &mut None, &mut false)
         }
         .map_err(ReadFailure::into_error)?;
         self.read_run(run)?
@@ -3726,7 +3784,7 @@ pub(crate) mod tests {
             super::WRITER_LOCK_WAIT_OVERRIDE
                 .with(|slot| slot.set(Some(Duration::from_millis(120))));
             let mut ticket = None;
-            let result = waiter.lock_attempt(true, None, false, &mut ticket, &mut None);
+            let result = waiter.lock_attempt(true, None, false, &mut ticket, &mut None, &mut false);
             super::WRITER_LOCK_WAIT_OVERRIDE.with(|slot| slot.set(None));
             result
         });
@@ -4224,6 +4282,49 @@ pub(crate) mod tests {
         );
         assert!(!error.detail.contains("no known holder in this process"));
         drop(held);
+    }
+
+    /// ´test:unit:request-turn-malformed-state-keeps-plain-lock-available´
+    #[test]
+    fn request_turn_malformed_state_keeps_plain_lock_available() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        drop(store.fixture_exclusive_lock().expect("create request lock"));
+        let state = PathBuf::from(format!("/proc/self/fd/{}", store.state.as_raw_fd()))
+            .join(super::queue::TURN_STATE);
+        fs::write(state, b"not json").expect("malformed turn state");
+        super::TURN_EVENTS.with(|events| events.borrow_mut().clear());
+        drop(store.lock(false).expect("plain read lock"));
+        drop(store.fixture_exclusive_lock().expect("plain write lock"));
+        let events = super::TURN_EVENTS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|value| {
+            value["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("metadata record"))
+        }));
+    }
+
+    /// ´test:unit:request-turn-wrong-custody-keeps-plain-lock-available´
+    #[test]
+    fn request_turn_wrong_custody_keeps_plain_lock_available() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        drop(store.fixture_exclusive_lock().expect("create request lock"));
+        let state = PathBuf::from(format!("/proc/self/fd/{}", store.state.as_raw_fd()))
+            .join(super::queue::TURN_STATE);
+        fs::set_permissions(state, fs::Permissions::from_mode(0o644))
+            .expect("wrong turn-state mode");
+        super::TURN_EVENTS.with(|events| events.borrow_mut().clear());
+        drop(store.lock(false).expect("plain read lock"));
+        drop(store.fixture_exclusive_lock().expect("plain write lock"));
+        let events = super::TURN_EVENTS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|value| {
+            value["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("owner, mode or size differs"))
+        }));
     }
 
     /// ´test:unit:request-writer-timeout-names-no-known-local-holder´
