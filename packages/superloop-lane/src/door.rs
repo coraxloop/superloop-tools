@@ -9419,6 +9419,94 @@ mod tests {
         }
     }
 
+    /// ´test:unit:door-waiting-readers-and-writer-observation´
+    #[test]
+    #[ignore = "explicit request-store contention measurement"]
+    fn door_waiting_readers_and_writer_observation() {
+        use crate::requests::store::READ_HOLD_WALLS;
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let padding = "x".repeat(1000);
+        let mut rows = Vec::new();
+        for index in 0..1700 {
+            let mut row = waiting("R", &format!("{:x}", index + 1), 3000, Mode::Audit).into_value();
+            row["would_do"]["reason"] = json!(padding);
+            row["class_setting"]["evidence"] = json!(padding);
+            row["loop_setting"]["evidence"] = json!(padding);
+            rows.push(row);
+        }
+        let id = rows[1]["id"].as_str().expect("id").to_owned();
+        let bytes = serde_json::to_vec(&json!({"schema":1,"run":"R","revision":1,"requests":rows}))
+            .expect("run bytes");
+        store
+            .fixture_replace_run_bytes("R", &bytes)
+            .expect("large run");
+        fixture
+            .command(
+                &["triage", "alpha", "R"],
+                br#"[{"id":"R:1","action":"mark","reason":"fixture"}]"#,
+            )
+            .expect("bind provisioned collection");
+        let reader_count = std::env::var("DOOR_MEASURE_READERS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(5);
+        let seconds = std::env::var("DOOR_MEASURE_SECONDS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(30);
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        let barrier = Arc::new(std::sync::Barrier::new(reader_count + 1));
+        let mut readers = Vec::new();
+        for number in 0..reader_count {
+            let home = fixture.home.clone();
+            let id = id.clone();
+            let barrier = Arc::clone(&barrier);
+            readers.push(thread::spawn(move || {
+                let store = Store::open(&home, "alpha", false)
+                    .expect("reader")
+                    .with_request_id(&id);
+                let (stream, _peer) = UnixStream::pair().expect("socket");
+                barrier.wait();
+                let answer = super::wait_answer_controlled(&store, &id, &stream, deadline, None);
+                let walls = READ_HOLD_WALLS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+                let count = walls.len();
+                let total: Duration = walls.iter().sum();
+                let max = walls.iter().max().copied().unwrap_or_default();
+                writeln!(
+                    io::stderr().lock(),
+                    "reader={number} answer={} holds={count} total_hold_ms={} max_hold_ms={}",
+                    match answer {
+                        super::Answer::Deadline(_) => "deadline",
+                        _ => "other",
+                    },
+                    total.as_millis(),
+                    max.as_millis()
+                )
+                .expect("measurement");
+                count
+            }));
+        }
+        barrier.wait();
+        thread::sleep(Duration::from_millis(20));
+        let began = Instant::now();
+        let result = store.fixture_exclusive_lock();
+        let writer_wait = began.elapsed();
+        let acquired = result.is_ok();
+        drop(result);
+        let counts: Vec<_> = readers
+            .into_iter()
+            .map(|reader| reader.join().expect("reader"))
+            .collect();
+        writeln!(
+            io::stderr().lock(),
+            "store_bytes={} reader_counts={counts:?} writer_acquired={acquired} writer_wait_ms={}",
+            bytes.len(),
+            writer_wait.as_millis()
+        )
+        .expect("measurement");
+    }
+
     /// ´test:unit:door-unprovisioned-estate-referral-has-no-effect´
     #[test]
     fn door_unprovisioned_estate_referral_has_no_effect() {

@@ -1,8 +1,36 @@
-//! Process-local arrival order; flock remains the cross-process authority.
+//! Arrival order beside the request lock; flock remains the custody authority.
+//!
+//! The owner-private state directory holds `door-requests-turn.lock` and
+//! `door-requests-turn.json`, both writable only by the loop account. A short
+//! metadata lock assigns tickets across processes. A reader waits behind older
+//! writers; a writer waits behind older readers but never another writer's
+//! intent. This gives both kinds a turn without trusting a crashed process to remove its intent: dead entries
+//! are pruned on the next visit. Every ticket expires after 180 seconds even
+//! if removal fails, and a still-waiting caller renews it between bounded
+//! attempts. This lease covers the 120-second owner-read bound without a
+//! metadata write under the request flock. That flock alone governs records.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fs::{self, File};
+use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use nix::errno::Errno;
+use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
+use nix::sys::stat::{Mode as FileMode, SFlag, fchmod, fstat};
+use serde::{Deserialize, Serialize};
+
+use crate::error::LaneError;
+
+use super::{problem, read_leaf, replace_leaf};
+
+pub(super) const TURN_LOCK: &str = "door-requests-turn.lock";
+pub(super) const TURN_STATE: &str = "door-requests-turn.json";
+const TURN_LIMIT: usize = 262_144;
+const MAX_TICKETS: usize = 1024;
+const TURN_LEASE_MS: u64 = 180_000;
 
 type Key = (u64, u64);
 type Waiters = BTreeMap<Key, VecDeque<Arc<()>>>;
@@ -93,10 +121,281 @@ impl Drop for Ticket<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Access {
+    Read,
+    Write,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    number: u64,
+    access: Access,
+    pid: u32,
+    start: u64,
+    pid_namespace: String,
+    boot: String,
+    expires_ms: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SharedState {
+    schema: u8,
+    next: u64,
+    entries: Vec<Entry>,
+}
+
+impl Default for SharedState {
+    fn default() -> Self {
+        Self {
+            schema: 1,
+            next: 1,
+            entries: Vec::new(),
+        }
+    }
+}
+
+fn turn_error(detail: impl Into<String>) -> LaneError {
+    problem(
+        "requests-record-refusal",
+        format!("request turn: {}", detail.into()),
+    )
+}
+
+fn uptime_ms() -> Result<u64, LaneError> {
+    let time = nix::time::clock_gettime(nix::time::ClockId::CLOCK_BOOTTIME)
+        .map_err(|error| turn_error(error.to_string()))?;
+    let seconds = u64::try_from(time.tv_sec()).map_err(|error| turn_error(error.to_string()))?;
+    let nanos = u64::try_from(time.tv_nsec()).map_err(|error| turn_error(error.to_string()))?;
+    seconds
+        .checked_mul(1000)
+        .and_then(|value| value.checked_add(nanos / 1_000_000))
+        .ok_or_else(|| turn_error("monotonic clock overflow"))
+}
+
+fn boot_id() -> Result<String, LaneError> {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|value| value.trim().to_owned())
+        .map_err(|error| turn_error(format!("boot identity: {error}")))
+}
+
+fn pid_namespace() -> Result<String, LaneError> {
+    fs::read_link("/proc/self/ns/pid")
+        .map(|value| value.to_string_lossy().into_owned())
+        .map_err(|error| turn_error(format!("pid namespace: {error}")))
+}
+
+fn process_start(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(") ")?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+fn live(entry: &Entry, now: u64, boot: &str, namespace: &str) -> bool {
+    entry.expires_ms > now
+        && entry.boot == boot
+        && (entry.pid_namespace != namespace || process_start(entry.pid) == Some(entry.start))
+}
+
+fn open_turn_lock(directory: &OwnedFd, owner: u32) -> Result<File, LaneError> {
+    let open = |flags: OFlag| {
+        let how = OpenHow::new()
+            .flags(flags | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW)
+            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS);
+        let how = if flags.contains(OFlag::O_CREAT) {
+            how.mode(FileMode::from_bits_truncate(0o600))
+        } else {
+            how
+        };
+        openat2(directory, Path::new(TURN_LOCK), how)
+    };
+    let descriptor = match open(OFlag::O_RDWR) {
+        Ok(file) => file,
+        Err(Errno::ENOENT) => match open(OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL) {
+            Ok(file) => {
+                fchmod(&file, FileMode::from_bits_truncate(0o600))
+                    .map_err(|error| turn_error(error.to_string()))?;
+                file
+            }
+            Err(Errno::EEXIST) => {
+                open(OFlag::O_RDWR).map_err(|error| turn_error(format!("{TURN_LOCK}: {error}")))?
+            }
+            Err(error) => return Err(turn_error(format!("{TURN_LOCK}: {error}"))),
+        },
+        Err(error) => return Err(turn_error(format!("{TURN_LOCK}: {error}"))),
+    };
+    let stat = fstat(&descriptor).map_err(|error| turn_error(error.to_string()))?;
+    if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG
+        || stat.st_uid != owner
+        || stat.st_mode & 0o7777 != 0o600
+        || stat.st_nlink != 1
+    {
+        return Err(turn_error(
+            "metadata lock owner, mode or link count differs",
+        ));
+    }
+    Ok(File::from(descriptor))
+}
+
+#[allow(unsafe_code)]
+fn metadata_lock(directory: &OwnedFd, owner: u32, deadline: Instant) -> Result<File, LaneError> {
+    let file = open_turn_lock(directory, owner)?;
+    loop {
+        // SAFETY: the live descriptor and constant operation are valid flock inputs.
+        if unsafe { nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_EX | nix::libc::LOCK_NB) }
+            == 0
+        {
+            return Ok(file);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(turn_error(error.to_string()));
+        }
+        if Instant::now() >= deadline {
+            return Err(turn_error("metadata lock wait reached its bound"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn with_state<R>(
+    directory: &OwnedFd,
+    owner: u32,
+    deadline: Instant,
+    action: impl FnOnce(&mut SharedState, u64) -> Result<(R, bool), LaneError>,
+) -> Result<R, LaneError> {
+    let _lock = metadata_lock(directory, owner, deadline)?;
+    let mut state = read_leaf(directory, TURN_STATE, owner, TURN_LIMIT)?.map_or_else(
+        || Ok(SharedState::default()),
+        |bytes| {
+            serde_json::from_slice::<SharedState>(&bytes)
+                .map_err(|error| turn_error(format!("metadata record: {error}")))
+        },
+    )?;
+    if state.schema != 1
+        || state.entries.len() > MAX_TICKETS
+        || state.entries.iter().any(|entry| entry.number >= state.next)
+    {
+        return Err(turn_error("metadata record fields differ"));
+    }
+    let now = uptime_ms()?;
+    let boot = boot_id()?;
+    let namespace = pid_namespace()?;
+    let count = state.entries.len();
+    state
+        .entries
+        .retain(|entry| live(entry, now, &boot, &namespace));
+    let (result, changed) = action(&mut state, now)?;
+    if changed || state.entries.len() != count {
+        let bytes = serde_json::to_vec(&state)
+            .map_err(|error| turn_error(format!("metadata encode: {error}")))?;
+        replace_leaf(directory, TURN_STATE, &bytes, owner, TURN_LIMIT)?;
+    }
+    Ok(result)
+}
+
+#[derive(Debug)]
+pub(super) struct SharedTicket {
+    directory: OwnedFd,
+    owner: u32,
+    number: u64,
+    access: Access,
+}
+
+impl SharedTicket {
+    pub fn join(
+        directory: &OwnedFd,
+        owner: u32,
+        access: Access,
+        deadline: Instant,
+    ) -> Result<Self, LaneError> {
+        let directory =
+            nix::unistd::dup(directory).map_err(|error| turn_error(error.to_string()))?;
+        let number = with_state(&directory, owner, deadline, |state, now| {
+            if state.entries.len() >= MAX_TICKETS {
+                return Err(turn_error("too many active tickets"));
+            }
+            let number = state.next;
+            state.next = state
+                .next
+                .checked_add(1)
+                .ok_or_else(|| turn_error("ticket counter overflow"))?;
+            state.entries.push(Entry {
+                number,
+                access,
+                pid: std::process::id(),
+                start: process_start(std::process::id())
+                    .ok_or_else(|| turn_error("own process identity absent"))?,
+                pid_namespace: pid_namespace()?,
+                boot: boot_id()?,
+                expires_ms: now.saturating_add(TURN_LEASE_MS),
+            });
+            Ok((number, true))
+        })?;
+        Ok(Self {
+            directory,
+            owner,
+            number,
+            access,
+        })
+    }
+
+    pub fn ready(&self, deadline: Instant) -> Result<bool, LaneError> {
+        with_state(&self.directory, self.owner, deadline, |state, _| {
+            let own = state
+                .entries
+                .iter()
+                .find(|entry| entry.number == self.number)
+                .ok_or_else(|| turn_error("own waiting ticket expired"))?;
+            let older = state.entries.iter().any(|entry| {
+                entry.number < own.number
+                    && match self.access {
+                        Access::Read => entry.access == Access::Write,
+                        Access::Write => entry.access == Access::Read,
+                    }
+            });
+            Ok((!older, false))
+        })
+    }
+
+    pub fn renew_wait(&self, deadline: Instant) -> Result<(), LaneError> {
+        with_state(&self.directory, self.owner, deadline, |state, now| {
+            let own = state
+                .entries
+                .iter_mut()
+                .find(|entry| entry.number == self.number)
+                .ok_or_else(|| turn_error("own waiting ticket expired"))?;
+            own.expires_ms = now.saturating_add(TURN_LEASE_MS);
+            Ok(((), true))
+        })
+    }
+}
+
+impl Drop for SharedTicket {
+    fn drop(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let _removed = with_state(&self.directory, self.owner, deadline, |state, _| {
+            let before = state.entries.len();
+            state.entries.retain(|entry| entry.number != self.number);
+            Ok(((), state.entries.len() != before))
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{Store, tests::Fixture};
     use super::*;
+    use std::io::{BufRead, Read as _, Write as _};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::{Child, Stdio};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::time::Instant;
 
@@ -253,6 +552,194 @@ mod tests {
                 .fixture_exclusive_lock()
                 .expect("expired head cannot wedge successor"),
         );
+    }
+
+    /// ´test:unit:request-reader-defers-to-registered-writer-then-gets-a-turn´
+    #[test]
+    fn request_reader_defers_to_registered_writer_then_gets_a_turn() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        drop(store.fixture_exclusive_lock().expect("create request lock"));
+        let held = store.lock(false).expect("first reader");
+        let (pending, pending_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let (order, order_rx) = mpsc::channel();
+        let writer_store = fixture.store().for_request(Instant::now() + HANG).unwrap();
+        let writer_order = order.clone();
+        let writer = std::thread::spawn(move || {
+            super::super::AFTER_WRITER_LOCK_CONTENTION.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    pending.send(()).expect("pending notification");
+                }));
+            });
+            let guard = writer_store.fixture_exclusive_lock().expect("writer turn");
+            writer_order.send("writer").expect("writer order");
+            receive(&release_rx);
+            drop(guard);
+        });
+        receive(&pending_rx);
+        let (reader_state, state_rx) = mpsc::channel();
+        let reader_store = fixture.store().for_request(Instant::now() + HANG).unwrap();
+        let reader = std::thread::spawn(move || {
+            let defers = reader_state.clone();
+            super::super::BEFORE_READER_LOCK_SLEEP.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    defers.send("deferred").expect("reader state");
+                }));
+            });
+            super::super::AFTER_READER_LOCK_ACQUIRED.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    reader_state.send("acquired").expect("reader state");
+                }));
+            });
+            let guard = reader_store.lock(false).expect("reader turn");
+            order.send("reader").expect("reader order");
+            drop(guard);
+        });
+        assert_eq!(receive(&state_rx), "deferred");
+        drop(held);
+        assert_eq!(receive(&order_rx), "writer");
+        release.send(()).expect("release writer");
+        assert_eq!(receive(&order_rx), "reader");
+        writer.join().expect("writer thread");
+        reader.join().expect("reader thread");
+    }
+
+    /// ´test:unit:shared-writer-process-fixture´
+    #[test]
+    fn shared_writer_process_fixture() {
+        let Some(home) = std::env::var_os("SUPERLOOP_TEST_TURN_HOME") else {
+            return;
+        };
+        let store = Store::open(Path::new(&home), "alpha", true)
+            .expect("child store")
+            .for_request(Instant::now() + HANG)
+            .expect("child deadline");
+        super::super::AFTER_WRITER_LOCK_CONTENTION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|| {
+                writeln!(std::io::stdout().lock(), "writer-pending").expect("pending output");
+            }));
+        });
+        let guard = store.fixture_exclusive_lock().expect("child writer turn");
+        writeln!(std::io::stdout().lock(), "writer-acquired").expect("acquired output");
+        let mut release = [0];
+        std::io::stdin()
+            .read_exact(&mut release)
+            .expect("parent releases writer");
+        drop(guard);
+    }
+
+    fn read_until(reader: &mut impl BufRead, marker: &str) {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(
+                reader.read_line(&mut line).expect("child output"),
+                0,
+                "{marker} absent"
+            );
+            if line.contains(marker) {
+                return;
+            }
+        }
+    }
+
+    fn child_writer(home: &Path) -> (Child, std::io::BufReader<std::process::ChildStdout>) {
+        let mut command = crate::fixture_exec::test_image_command(
+            "requests::store::queue::tests::shared_writer_process_fixture",
+        );
+        let mut child = command
+            .arg("--nocapture")
+            .env("SUPERLOOP_TEST_TURN_HOME", home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("writer process");
+        let mut output = std::io::BufReader::new(child.stdout.take().expect("writer output"));
+        read_until(&mut output, "writer-pending");
+        (child, output)
+    }
+
+    /// ´test:unit:request-turn-orders-reader-after-writer-across-processes´
+    #[test]
+    fn request_turn_orders_reader_after_writer_across_processes() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        drop(store.fixture_exclusive_lock().expect("create request lock"));
+        let held = store.lock(false).expect("first reader");
+        let (mut child, mut output) = child_writer(&fixture.home);
+        let (reader_state, state_rx) = mpsc::channel();
+        let reader_store = fixture.store().for_request(Instant::now() + HANG).unwrap();
+        let reader = std::thread::spawn(move || {
+            let deferred = reader_state.clone();
+            super::super::BEFORE_READER_LOCK_SLEEP.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    deferred.send("deferred").expect("reader state");
+                }));
+            });
+            super::super::AFTER_READER_LOCK_ACQUIRED.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    reader_state.send("acquired").expect("reader state");
+                }));
+            });
+            let _guard = reader_store.lock(false).expect("reader after child writer");
+        });
+        assert_eq!(receive(&state_rx), "deferred");
+        drop(held);
+        read_until(&mut output, "writer-acquired");
+        child
+            .stdin
+            .take()
+            .expect("writer input")
+            .write_all(&[1])
+            .expect("release writer");
+        assert!(child.wait().expect("writer exit").success());
+        assert_eq!(receive(&state_rx), "acquired");
+        reader.join().expect("reader thread");
+    }
+
+    /// ´test:unit:request-turn-discards-a-dead-writer-intent´
+    #[test]
+    fn request_turn_discards_a_dead_writer_intent() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        drop(store.fixture_exclusive_lock().expect("create request lock"));
+        let _held = store.lock(false).expect("first reader");
+        let (mut child, _output) = child_writer(&fixture.home);
+        child.kill().expect("stop waiting writer");
+        child.wait().expect("reap waiting writer");
+        let _next = store.lock(false).expect("dead intent cannot bar a reader");
+    }
+
+    /// ´test:unit:request-turn-never-makes-one-writer-wait-for-another-intent´
+    #[test]
+    fn request_turn_never_makes_one_writer_wait_for_another_intent() {
+        let temp = tempfile::tempdir().expect("fixture directory");
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private fixture");
+        let directory: OwnedFd = File::open(temp.path()).expect("state directory").into();
+        let owner = nix::unistd::Uid::effective().as_raw();
+        let deadline = Instant::now() + HANG;
+        let first = SharedTicket::join(&directory, owner, Access::Write, deadline).unwrap();
+        let next = SharedTicket::join(&directory, owner, Access::Write, deadline).unwrap();
+        assert!(first.ready(deadline).unwrap());
+        assert!(
+            next.ready(deadline).unwrap(),
+            "writer intent bars no writer"
+        );
+        let reader = SharedTicket::join(&directory, owner, Access::Read, deadline).unwrap();
+        assert!(!reader.ready(deadline).unwrap());
+        drop(first);
+        drop(next);
+        assert!(reader.ready(deadline).unwrap());
+        let later_writer = SharedTicket::join(&directory, owner, Access::Write, deadline).unwrap();
+        assert!(
+            !later_writer.ready(deadline).unwrap(),
+            "reader gets its turn"
+        );
+        drop(reader);
+        assert!(later_writer.ready(deadline).unwrap());
     }
 
     /// ´test:unit:request-writer-queue-retains-ticket-across-attempts´

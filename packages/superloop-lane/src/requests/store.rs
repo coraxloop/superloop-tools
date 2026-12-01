@@ -93,6 +93,8 @@ fn writer_lock_wait() -> Duration {
 // readers have an unknown holder; never infer an identity from stale disk data.
 static LOCK_HOLDERS: Mutex<BTreeMap<(u64, u64), String>> = Mutex::new(BTreeMap::new());
 static WRITER_QUEUE: queue::Queue = queue::Queue::new();
+static JOIN_ORDER: Mutex<()> = Mutex::new(());
+const TURN_META_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub(crate) struct StoreLock {
@@ -100,10 +102,17 @@ pub(crate) struct StoreLock {
     holder: Option<(u64, u64)>,
     observation: Option<hold::Guard>,
     view: Option<view::Guard>,
+    _turn: queue::SharedTicket,
+    #[cfg(test)]
+    read_started: Option<Instant>,
 }
 
 impl Drop for StoreLock {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some(started) = self.read_started {
+            READ_HOLD_WALLS.with(|walls| walls.borrow_mut().push(started.elapsed()));
+        }
         drop(self.view.take());
         if let Some(observation) = &mut self.observation {
             observation.releasing();
@@ -309,11 +318,13 @@ pub(super) fn replace_leaf(
         file.write_all(bytes)
             .and_then(|()| {
                 #[cfg(test)]
-                BEFORE_LEAF_SYNC.with(|hook| {
-                    if let Some(action) = hook.borrow_mut().take() {
-                        action();
-                    }
-                });
+                if name != queue::TURN_STATE {
+                    BEFORE_LEAF_SYNC.with(|hook| {
+                        if let Some(action) = hook.borrow_mut().take() {
+                            action();
+                        }
+                    });
+                }
                 file.sync_data()
             })
             .map_err(|error| problem("requests-record-refusal", error.to_string()))?;
@@ -361,6 +372,7 @@ thread_local! {
     static AFTER_READER_LOCK_TIMEOUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static AFTER_READER_LOCK_ACQUIRED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static READ_ACQUISITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static READ_HOLD_WALLS: std::cell::RefCell<Vec<Duration>> = const { std::cell::RefCell::new(Vec::new()) };
     static AFTER_WRITER_POLL: std::cell::RefCell<Option<WriterPollHook>> = const { std::cell::RefCell::new(None) };
     pub(crate) static AFTER_WRITER_LOCK_CONTENTION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static AFTER_WRITER_LOCK_RETRY: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
@@ -1351,6 +1363,7 @@ impl Store {
         deadline: Option<Instant>,
     ) -> Result<StoreLock, ReadFailure> {
         let mut ticket = None;
+        let mut turn = None;
         let started = Instant::now();
         let initial_credit = self.credited_wait();
         let deadline = deadline.map(|end| end + initial_credit);
@@ -1367,7 +1380,7 @@ impl Store {
             }
             let deadline =
                 base_deadline.map(|end| end + self.credited_wait().saturating_sub(initial_credit));
-            let result = self.lock_attempt(changing, deadline, true, &mut ticket);
+            let result = self.lock_attempt(changing, deadline, true, &mut ticket, &mut turn);
             let deadline =
                 base_deadline.map(|end| end + self.credited_wait().saturating_sub(initial_credit));
             match result {
@@ -1414,6 +1427,7 @@ impl Store {
         caller_deadline: Option<Instant>,
         retry: bool,
         ticket: &mut Option<queue::Ticket<'static>>,
+        turn: &mut Option<queue::SharedTicket>,
     ) -> Result<StoreLock, ReadFailure> {
         #[cfg(test)]
         if !changing {
@@ -1499,15 +1513,41 @@ impl Store {
             .into());
         }
         let key = (stat.st_dev, stat.st_ino);
-        if changing {
-            if ticket.as_ref().is_some_and(|held| held.key() != key) {
-                return Err(problem(
-                    "requests-record-refusal",
-                    "request lock identity changed during retry",
-                )
-                .into());
+        let reader_wait = reader_lock_wait();
+        let writer_wait = writer_lock_wait();
+        let attempt_deadline = lock_retry_now() + if changing { writer_wait } else { reader_wait };
+        if changing && ticket.as_ref().is_some_and(|held| held.key() != key) {
+            return Err(problem(
+                "requests-record-refusal",
+                "request lock identity changed during retry",
+            )
+            .into());
+        }
+        if turn.is_none() {
+            // Local writers must enter both queues in the same order. An
+            // interleaved remote reader would otherwise make them wait in a
+            // cycle, one on the reader and the other on its local predecessor.
+            let _join = JOIN_ORDER
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let shared = queue::SharedTicket::join(
+                state,
+                self.owner,
+                if changing {
+                    queue::Access::Write
+                } else {
+                    queue::Access::Read
+                },
+                Instant::now() + TURN_META_WAIT,
+            )?;
+            if changing {
+                *ticket = Some(WRITER_QUEUE.join(key));
             }
-            ticket.get_or_insert_with(|| WRITER_QUEUE.join(key));
+            *turn = Some(shared);
+        } else {
+            turn.as_ref()
+                .expect("registered turn")
+                .renew_wait(Instant::now() + TURN_META_WAIT)?;
         }
         let mut observation = changing.then(|| hold::Guard::prepare(self.request_id.as_deref()));
         let operation = if changing {
@@ -1517,12 +1557,9 @@ impl Store {
         } | libc::LOCK_NB;
         // A full run can make concurrent shared reads last several seconds; the
         // answer writer must remain eligible while bounded waiters back off.
-        let reader_wait = reader_lock_wait();
-        let writer_wait = writer_lock_wait();
         let started = Instant::now();
         let mut contended = false;
         let mut holder = None;
-        let attempt_deadline = lock_retry_now() + if changing { writer_wait } else { reader_wait };
         let initial_credit = self.credited_wait();
         loop {
             if let Some(error) =
@@ -1535,7 +1572,11 @@ impl Store {
                 .map(|end| end + self.credited_wait().saturating_sub(initial_credit));
             let deadline =
                 caller_deadline.map_or(attempt_deadline, |end| end.min(attempt_deadline));
-            let head = ticket.as_ref().is_none_or(queue::Ticket::is_head);
+            let head = ticket.as_ref().is_none_or(queue::Ticket::is_head)
+                && turn
+                    .as_ref()
+                    .expect("registered turn")
+                    .ready(Instant::now() + TURN_META_WAIT)?;
             // SAFETY: flock receives a live file descriptor and a fixed operation.
             let status = if head {
                 unsafe { libc::flock(fd.as_raw_fd(), operation) }
@@ -1554,6 +1595,7 @@ impl Store {
             }
             if status == 0 {
                 let acquired = Instant::now();
+                let acquired_turn = turn.take().expect("registered turn");
                 drop(ticket.take());
                 if contended {
                     self.log_lock_wait(changing, started, "acquired", holder.as_deref());
@@ -1574,6 +1616,9 @@ impl Store {
                     holder: holder_key,
                     observation,
                     view: Some(view::Guard::acquired(key)),
+                    _turn: acquired_turn,
+                    #[cfg(test)]
+                    read_started: (!changing).then_some(acquired),
                 };
                 #[cfg(test)]
                 if changing {
@@ -2809,7 +2854,7 @@ impl Store {
         let _lock = if retry {
             self.lock_retry(false, deadline)
         } else {
-            self.lock_attempt(false, deadline, false, &mut None)
+            self.lock_attempt(false, deadline, false, &mut None, &mut None)
         }
         .map_err(ReadFailure::into_error)?;
         self.read_run(run)?
@@ -3551,7 +3596,7 @@ pub(crate) mod tests {
             super::WRITER_LOCK_WAIT_OVERRIDE
                 .with(|slot| slot.set(Some(Duration::from_millis(120))));
             let mut ticket = None;
-            let result = waiter.lock_attempt(true, None, false, &mut ticket);
+            let result = waiter.lock_attempt(true, None, false, &mut ticket, &mut None);
             super::WRITER_LOCK_WAIT_OVERRIDE.with(|slot| slot.set(None));
             result
         });
@@ -6685,6 +6730,12 @@ pub(crate) mod tests {
                 if entry.file_type().expect("type").is_dir() {
                     result.extend(files(&entry.path()));
                 } else if entry.file_type().expect("type").is_file() {
+                    // A read may take a scheduler ticket; it must not change custody.
+                    if entry.file_name().to_str().is_some_and(|name| {
+                        name == super::queue::TURN_LOCK || name == super::queue::TURN_STATE
+                    }) {
+                        continue;
+                    }
                     result.insert(entry.path(), fs::read(entry.path()).expect("bytes"));
                 }
             }
@@ -6968,7 +7019,7 @@ pub(crate) mod tests {
             sync_rx
                 .recv_timeout(Duration::from_secs(120))
                 .expect("writer reached sync");
-            AFTER_READER_LOCK_CONTENTION.with(|hook| {
+            super::BEFORE_READER_LOCK_SLEEP.with(|hook| {
                 *hook.borrow_mut() =
                     Some(Box::new(move || read_tx.send(()).expect("reader signal")));
             });
@@ -7034,6 +7085,12 @@ pub(crate) mod tests {
                 if kind.is_dir() {
                     result.extend(files(&entry.path()));
                 } else if kind.is_file() {
+                    // A read may take a scheduler ticket; it must not change custody.
+                    if entry.file_name().to_str().is_some_and(|name| {
+                        name == super::queue::TURN_LOCK || name == super::queue::TURN_STATE
+                    }) {
+                        continue;
+                    }
                     result.insert(entry.path(), fs::read(entry.path()).expect("fixture bytes"));
                 }
             }

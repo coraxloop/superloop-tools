@@ -230,9 +230,19 @@ fn finish_reader(
 
 fn bounded_owner_read(mut command: Command) -> Result<Value, LaneError> {
     command.stdin(Stdio::null()).process_group(0);
-    let mut child = command
-        .spawn()
-        .map_err(|error| failure(format!("owner read: {error}")))?;
+    let deadline = Instant::now() + read_deadline();
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(error)
+                if error.raw_os_error() == Some(nix::libc::ETXTBSY)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(failure(format!("owner read: {error}"))),
+        }
+    };
     let stdout = child
         .stdout
         .take()
@@ -249,7 +259,6 @@ fn bounded_owner_read(mut command: Command) -> Result<Value, LaneError> {
         let mut bytes = Vec::new();
         stderr.take(65_537).read_to_end(&mut bytes).map(|_| bytes)
     });
-    let deadline = Instant::now() + read_deadline();
     let mut status = None;
     let mut timed_out = false;
     loop {
@@ -338,12 +347,16 @@ mod tests {
         )
         .expect("fixture helper");
         let client = Client::paths(helper, temp.path().join("registry")).expect("client");
-        READ_DEADLINE_OVERRIDE.with(|value| value.set(Some(Duration::from_millis(100))));
+        READ_DEADLINE_OVERRIDE.with(|value| value.set(Some(Duration::from_secs(2))));
         let result = client.call("--owner-read", "", "alpha", None);
         READ_DEADLINE_OVERRIDE.with(|value| value.set(None));
         let error = result.expect_err("stalled owner read must end");
         assert_eq!(error.kind, "requests-helper-refusal");
-        assert!(error.detail.contains("owner read did not complete"));
+        assert!(
+            error.detail.contains("owner read did not complete"),
+            "{}",
+            error.detail
+        );
         let number = fs::read_to_string(pid)
             .expect("helper recorded pid")
             .parse::<i32>()
