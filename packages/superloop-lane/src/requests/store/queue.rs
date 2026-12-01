@@ -5,16 +5,20 @@
 //! metadata lock assigns tickets across processes. A reader waits behind older
 //! writers; a writer waits behind older readers but never another writer's
 //! intent. This gives both kinds a turn without trusting a crashed process to remove its intent: dead entries
-//! are pruned on the next visit. Every ticket expires after 180 seconds even
-//! if removal fails, and a still-waiting caller renews it between bounded
-//! attempts. This lease covers the 120-second owner-read bound without a
-//! metadata write under the request flock. That flock alone governs records.
+//! are pruned on the next visit. Every ticket expires after ten seconds even
+//! if removal fails; a waiting caller renews before half that lease elapses.
+//! A valid read may outlive its ticket: the request flock still orders access
+//! and the ticket never replaced it. A waiter not scheduled before its lease
+//! expires loses its place in turn order, never its access to the request lock.
+//! The installed service and direct request command do not enter another PID
+//! namespace before opening this store; an externally launched caller may.
 //! If a turn record, process observation, metadata lock or metadata write
 //! fails, the caller reports that reason once and proceeds under flock alone.
 //! A broken turn record never changes the custody checks on the request lock.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
+use std::io::Write as _;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -27,13 +31,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::LaneError;
 
-use super::{problem, read_leaf, replace_leaf};
+use super::{problem, read_leaf, replace_leaf_without_sync};
 
 pub(super) const TURN_LOCK: &str = "door-requests-turn.lock";
 pub(super) const TURN_STATE: &str = "door-requests-turn.json";
 const TURN_LIMIT: usize = 262_144;
 const MAX_TICKETS: usize = 1024;
-const TURN_LEASE_MS: u64 = 180_000;
+const TURN_LEASE_MS: u64 = 10_000;
+const TURN_RENEW_MS: u64 = TURN_LEASE_MS / 2;
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 type Key = (u64, u64);
 type Waiters = BTreeMap<Key, VecDeque<Arc<()>>>;
@@ -299,7 +308,7 @@ fn with_state<R>(
     if changed || state.entries.len() != count {
         let bytes = serde_json::to_vec(&state)
             .map_err(|error| turn_error(format!("metadata encode: {error}")))?;
-        replace_leaf(directory, TURN_STATE, &bytes, owner, TURN_LIMIT)?;
+        replace_leaf_without_sync(directory, TURN_STATE, &bytes, owner, TURN_LIMIT)?;
     }
     Ok(result)
 }
@@ -351,20 +360,25 @@ impl SharedTicket {
     }
 
     pub fn ready(&self, deadline: Instant) -> Result<bool, LaneError> {
-        with_state(&self.directory, self.owner, deadline, |state, _| {
-            let own = state
+        with_state(&self.directory, self.owner, deadline, |state, now| {
+            let index = state
                 .entries
                 .iter()
-                .find(|entry| entry.number == self.number)
+                .position(|entry| entry.number == self.number)
                 .ok_or_else(|| turn_error("own waiting ticket expired"))?;
+            let renew = state.entries[index].expires_ms.saturating_sub(now) <= TURN_RENEW_MS;
+            if renew {
+                state.entries[index].expires_ms = now.saturating_add(TURN_LEASE_MS);
+            }
+            let own_number = state.entries[index].number;
             let older = state.entries.iter().any(|entry| {
-                entry.number < own.number
+                entry.number < own_number
                     && match self.access {
                         Access::Read => entry.access == Access::Write,
                         Access::Write => entry.access == Access::Read,
                     }
             });
-            Ok((!older, false))
+            Ok((!older, renew))
         })
     }
 
@@ -375,20 +389,45 @@ impl SharedTicket {
                 .iter_mut()
                 .find(|entry| entry.number == self.number)
                 .ok_or_else(|| turn_error("own waiting ticket expired"))?;
-            own.expires_ms = now.saturating_add(TURN_LEASE_MS);
-            Ok(((), true))
+            let renew = own.expires_ms.saturating_sub(now) <= TURN_RENEW_MS;
+            if renew {
+                own.expires_ms = now.saturating_add(TURN_LEASE_MS);
+            }
+            Ok(((), renew))
         })
     }
 }
 
 impl Drop for SharedTicket {
     fn drop(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let _removed = with_state(&self.directory, self.owner, deadline, |state, _| {
-            let before = state.entries.len();
-            state.entries.retain(|entry| entry.number != self.number);
-            Ok(((), state.entries.len() != before))
-        });
+        for attempt in 0..3 {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            #[cfg(test)]
+            let refused = FAIL_NEXT_REMOVAL.with(|fault| fault.replace(false));
+            #[cfg(not(test))]
+            let refused = false;
+            let removed = if refused {
+                Err(turn_error("fixture ticket removal refused"))
+            } else {
+                with_state(&self.directory, self.owner, deadline, |state, _| {
+                    let before = state.entries.len();
+                    state.entries.retain(|entry| entry.number != self.number);
+                    Ok(((), state.entries.len() != before))
+                })
+            };
+            match removed {
+                Ok(()) => return,
+                Err(error) if attempt == 2 => {
+                    let report = serde_json::json!({"reason":error.detail,
+                        "action":"ticket expires after ten seconds"});
+                    let _written = writeln!(
+                        std::io::stderr().lock(),
+                        "door-request-turn-unavailable {report}"
+                    );
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
     }
 }
 
@@ -396,7 +435,7 @@ impl Drop for SharedTicket {
 mod tests {
     use super::super::{Store, tests::Fixture};
     use super::*;
-    use std::io::{BufRead, Read as _, Write as _};
+    use std::io::{BufRead, Read as _};
     use std::os::unix::fs::PermissionsExt as _;
     use std::process::{Child, Stdio};
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -713,6 +752,26 @@ mod tests {
         child.kill().expect("stop waiting writer");
         child.wait().expect("reap waiting writer");
         let _next = store.lock(false).expect("dead intent cannot bar a reader");
+    }
+
+    /// ´test:unit:request-turn-removal-retries-before-a-later-writer´
+    #[test]
+    fn request_turn_removal_retries_before_a_later_writer() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        drop(store.fixture_exclusive_lock().expect("create request lock"));
+        let held = store.lock(false).expect("reader ticket");
+        FAIL_NEXT_REMOVAL.with(|fault| fault.set(true));
+        drop(held);
+        let remaining = with_state(
+            &store.state,
+            store.owner,
+            Instant::now() + HANG,
+            |state, _| Ok((state.entries.len(), false)),
+        )
+        .expect("turn state after retry");
+        assert_eq!(remaining, 0, "failed first removal was retried");
+        drop(store.fixture_exclusive_lock().expect("later writer"));
     }
 
     /// ´test:unit:request-turn-never-makes-one-writer-wait-for-another-intent´

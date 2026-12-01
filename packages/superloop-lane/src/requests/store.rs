@@ -364,6 +364,27 @@ pub(super) fn replace_leaf(
     owner: u32,
     limit: usize,
 ) -> Result<(), LaneError> {
+    replace_leaf_inner(parent, name, bytes, owner, limit, true)
+}
+
+pub(super) fn replace_leaf_without_sync(
+    parent: &OwnedFd,
+    name: &str,
+    bytes: &[u8],
+    owner: u32,
+    limit: usize,
+) -> Result<(), LaneError> {
+    replace_leaf_inner(parent, name, bytes, owner, limit, false)
+}
+
+fn replace_leaf_inner(
+    parent: &OwnedFd,
+    name: &str,
+    bytes: &[u8],
+    owner: u32,
+    limit: usize,
+    durable: bool,
+) -> Result<(), LaneError> {
     if bytes.len() > limit {
         return Err(problem(
             "requests-record-refusal",
@@ -384,26 +405,30 @@ pub(super) fn replace_leaf(
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .map_err(|error| problem("requests-record-refusal", error.to_string()))?;
         file.write_all(bytes)
-            .and_then(|()| {
-                #[cfg(test)]
-                if name != queue::TURN_STATE {
-                    BEFORE_LEAF_SYNC.with(|hook| {
-                        if let Some(action) = hook.borrow_mut().take() {
-                            action();
-                        }
-                    });
-                }
-                file.sync_data()
-            })
             .map_err(|error| problem("requests-record-refusal", error.to_string()))?;
+        if durable {
+            #[cfg(test)]
+            if name != queue::TURN_STATE {
+                BEFORE_LEAF_SYNC.with(|hook| {
+                    if let Some(action) = hook.borrow_mut().take() {
+                        action();
+                    }
+                });
+            }
+            file.sync_data()
+                .map_err(|error| problem("requests-record-refusal", error.to_string()))?;
+        }
         renameat(parent, temporary.as_str(), parent, name)
             .map_err(|error| problem("requests-record-refusal", error.to_string()))?;
-        File::from(
-            nix::unistd::dup(parent)
-                .map_err(|error| problem("requests-record-refusal", error.to_string()))?,
-        )
-        .sync_data()
-        .map_err(|error| problem("requests-record-refusal", error.to_string()))
+        if durable {
+            File::from(
+                nix::unistd::dup(parent)
+                    .map_err(|error| problem("requests-record-refusal", error.to_string()))?,
+            )
+            .sync_data()
+            .map_err(|error| problem("requests-record-refusal", error.to_string()))?;
+        }
+        Ok(())
     })();
     if result.is_err() {
         let _removed = unlinkat(parent, temporary.as_str(), UnlinkatFlags::NoRemoveDir);
