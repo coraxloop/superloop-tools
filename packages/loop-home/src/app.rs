@@ -711,7 +711,6 @@ pub(crate) fn ordinary_entry_plan(
     podman: &[String],
     command: &[String],
     locale: (&str, &str),
-    priority_marker: Option<&str>,
 ) -> Result<crate::EntryPlan, LoopError> {
     let settings_path = crate::driver_launch::settings_path(caller_home, &record.name);
     let configured_command;
@@ -731,7 +730,7 @@ pub(crate) fn ordinary_entry_plan(
     } else {
         command
     };
-    Ok(crate::planner::entry_plan_with_marker(
+    Ok(crate::planner::entry_plan_with_host_priority(
         record,
         executable,
         caller_home,
@@ -742,7 +741,6 @@ pub(crate) fn ordinary_entry_plan(
         locale.0,
         locale.1,
         IoMode::Inherit,
-        priority_marker,
     ))
 }
 
@@ -758,7 +756,6 @@ fn execute<R: Runner, W: io::Write>(
     custody: Option<&Custody>,
     podman: &[String],
     locale: (&str, &str),
-    priority_marker: Option<&str>,
     registration: &(Option<u32>, Option<Vec<String>>),
     runner: &mut R,
     output: &mut W,
@@ -776,7 +773,6 @@ fn execute<R: Runner, W: io::Write>(
                 podman,
                 command,
                 locale,
-                priority_marker,
             )?;
             let (status, wall) = run_entry(runner, &plan)?;
             Ok((status, wall, report_file.read()?, None))
@@ -827,7 +823,6 @@ fn execute<R: Runner, W: io::Write>(
                 &command,
                 term,
                 lang,
-                priority_marker,
             );
             let (status, wall) = run_entry(runner, &plan)?;
             Ok((status, wall, report_file.read()?, None))
@@ -836,7 +831,7 @@ fn execute<R: Runner, W: io::Write>(
             kind, arguments, ..
         } => {
             let command = bridge_command(*kind, arguments);
-            let plan = crate::planner::entry_plan_with_marker(
+            let plan = crate::planner::entry_plan_with_host_priority(
                 record,
                 executable,
                 caller_home,
@@ -847,7 +842,6 @@ fn execute<R: Runner, W: io::Write>(
                 term,
                 lang,
                 IoMode::Inherit,
-                priority_marker,
             );
             let (status, wall) = run_entry(runner, &plan)?;
             Ok((status, wall, report_file.read()?, None))
@@ -919,7 +913,7 @@ fn execute<R: Runner, W: io::Write>(
                     LoopError::runtime(format!("verify entry: {}", failure.detail))
                 })?;
             let cleanup = runner
-                .run(&cleanup_probe_plan(record, podman))
+                .run(&cleanup_probe_plan(record, executable, podman))
                 .map_err(|failure| {
                     LoopError::runtime(format!("verify cleanup: {}", failure.detail))
                 })?;
@@ -1085,6 +1079,59 @@ where
             .position(|candidate| word == *candidate)
     });
     if intercepted == Some(0) {
+        if arguments
+            .get(1)
+            .is_some_and(|word| word == "--host-priority")
+        {
+            let [_, _, name, program, tail @ ..] = arguments.as_slice() else {
+                return publish_error(
+                    error,
+                    &LoopError::refusal("host priority needs a loop and command"),
+                );
+            };
+            let Some(name) = name.to_str() else {
+                return publish_error(
+                    error,
+                    &LoopError::refusal("host priority loop is not UTF-8"),
+                );
+            };
+            if let Err(failure) = crate::registry::validate_name(name) {
+                return publish_error(error, &failure);
+            }
+            let marker = priority(name, error);
+            let mut command = Command::new(program);
+            command.args(tail);
+            if let Some(marker) = marker {
+                command.env("HOST_NICENESS_CHAIN", marker);
+            } else {
+                command.env_remove("HOST_NICENESS_CHAIN");
+            }
+            return publish_error(
+                error,
+                &LoopError::runtime(format!("host priority command: {}", command.exec())),
+            );
+        }
+        // The existing relay also corrects a stale marker if an older portal
+        // invocation reaches it directly. The host wrapper above normally
+        // establishes the chain before starting the engine client.
+        if let Ok(raw) = std::env::var("HOST_NICENESS_CHAIN") {
+            let mut fields = raw.split(':');
+            if let (Some("1"), Some(name), Some(_recorded), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+                && crate::registry::validate_name(name).is_ok()
+            {
+                let marker = priority(name, error);
+                // SAFETY: this private entry runs before any thread is started.
+                #[allow(unsafe_code)]
+                unsafe {
+                    if let Some(marker) = marker {
+                        std::env::set_var("HOST_NICENESS_CHAIN", marker);
+                    } else {
+                        std::env::remove_var("HOST_NICENESS_CHAIN");
+                    }
+                }
+            }
+        }
         arguments.remove(0);
         let argv = match strings(arguments) {
             Ok(argv) => argv,
@@ -1167,7 +1214,9 @@ where
         Ok(record) => record,
         Err(failure) => return publish_error(error, &failure),
     };
-    let priority_marker = priority(&record.name, error);
+    if !matches!(invocation.action, Action::Verify { .. }) {
+        drop(priority(&record.name, error));
+    }
     let runs_root = registry.runs_root(&record.name);
     let pinned_run = if let Action::DriverLaunch {
         run,
@@ -1260,7 +1309,6 @@ where
         custody.as_ref(),
         &podman,
         (&term, &lang),
-        priority_marker.as_deref(),
         &registration,
         runner,
         output,

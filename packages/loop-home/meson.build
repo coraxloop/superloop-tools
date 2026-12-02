@@ -121,6 +121,7 @@ dependency_ledger += ['''
 {"kind":"call","site":"packages/loop-home/src/tests/mod.rs:\"/bin/sh\"#4","caller":"loop-home","owner":"LOOPHOME","selector":"\"/bin/sh\"","callee":"external:/bin/sh","lookup":"configured-external","contract":"POSIX shell command execution with the supplied arguments, streams and exit status"}
 {"kind":"call","site":"packages/loop-home/src/app.rs:& lane_bin#1","caller":"loop-home","owner":"LOOPHOME","selector":"& lane_bin","callee":"bin/superloop-lane","lookup":"configured-external","setting":"lane_install_private_dispatch","contract":"Pinned lane executable receives _install-private and the validated forwarded arguments"}
 {"kind":"call","site":"packages/loop-home/src/runner.rs:program#1","caller":"loop-home","owner":"LOOPHOME","selector":"program","callee":"external:loop-home-command-plan","lookup":"configured-external","setting":"RunRequest.argv","contract":"Execute a validated home operation plan; explicit argv, environment, stdin and measured wall/status"}
+{"kind":"call","site":"packages/loop-home/src/app.rs:program#1","caller":"loop-home","owner":"LOOPHOME","selector":"program","callee":"external:loop-home-command-plan","lookup":"configured-external","setting":"private host-priority command argv","contract":"Execute the program supplied to the private host-priority relay after attempting the loop's priority; production entry plans supply their resolved engine and preserve its arguments and status"}
 ''']
 
 dependency_ledger += ['''

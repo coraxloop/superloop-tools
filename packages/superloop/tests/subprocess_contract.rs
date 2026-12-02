@@ -12,6 +12,7 @@
 //! | Termination | 2 | External SIGTERM reaps the private group and closes its pipe within five seconds with a named trailer; private groups retain terminal input |
 //! | Refusal | 7 | Invalid names, nondirectory tiers, non-UTF-8 HOME, planted links, malformed ensure arguments, the owner-only row, and an ensure failure refuse without mounting |
 //! | Driver launch | 6 | Exact positional argv and child status, ordinary command dispatch, byte-stable prelaunch refusals and the side-effect-free interface query |
+//! | Host priority | 2 | The engine-side relay corrects a stale marker, and the host-side relay establishes one from a stale or absent marker |
 
 mod support;
 #[path = "subprocess_contract/termination.rs"]
@@ -21,6 +22,7 @@ use support::SerializedCommand as _;
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::os::unix::process::ExitStatusExt as _;
@@ -36,6 +38,145 @@ use support::TestDir;
 
 fn enter_loop() -> Command {
     Command::new(env!("CARGO_BIN_EXE_superloop"))
+}
+
+/// A host relay started by a portal checks the actual priority before its child.
+/// Below niceness 19, its stale marker must be corrected to the child's value.
+/// At 19, no valid marker can claim a higher value, so the stale case is not
+/// exercised; the marker must still claim no more than the child's niceness.
+///
+/// # Panics
+/// Panics only if the fixture cannot read its niceness, the ceiling note cannot
+/// be written, or the relay gives its child a niceness and marker that disagree
+/// with the applicable case.
+///
+/// ´claim:superloop:host-relay-corrects-stale-entry-priority´
+/// ´test:integration:host-relay-corrects-stale-entry-priority´
+#[test]
+fn host_relay_corrects_stale_entry_priority() {
+    let before = Command::new("/usr/bin/nice")
+        .output_serialized()
+        .expect("read fixture priority");
+    assert!(before.status.success(), "{before:?}");
+    let before = String::from_utf8(before.stdout)
+        .expect("numeric priority")
+        .trim()
+        .parse::<i32>()
+        .expect("numeric priority");
+    let selected = (before + 5).min(19);
+    let directory = TestDir::new("host-priority-relay");
+    let stop = directory.path().join("signals/stop");
+    let output = enter_loop()
+        .args([
+            "_supervise-command",
+            "0",
+            stop.to_str().expect("stop path"),
+            "/bin/sh",
+            "-c",
+            "nice; printf '%s\\n' \"$HOST_NICENESS_CHAIN\"",
+        ])
+        .env("HOST_NICENESS_CHAIN", format!("1:orchestration:{selected}"))
+        .output_serialized()
+        .expect("run host relay");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).expect("relay output");
+    let mut lines = stdout.lines();
+    let actual = lines
+        .next()
+        .expect("child niceness")
+        .parse::<i32>()
+        .expect("numeric child niceness");
+    let marker = lines.next().expect("child marker");
+    assert!(lines.next().is_none(), "one niceness and one marker");
+    if before < 19 {
+        assert_eq!(
+            actual, selected,
+            "child niceness {actual} differs from marker {marker}"
+        );
+        assert_eq!(marker, format!("1:orchestration:{selected}"));
+    } else {
+        writeln!(
+            std::io::stderr(),
+            "stale host priority case not exercised: process stands at niceness ceiling 19"
+        )
+        .expect("ceiling note");
+        let recorded = marker
+            .strip_prefix("1:orchestration:")
+            .expect("canonical child marker")
+            .parse::<i32>()
+            .expect("numeric child marker");
+        assert!(recorded <= actual, "marker exceeds child niceness");
+    }
+}
+
+/// The entry plan's host-side relay establishes the marker before its child.
+/// With headroom it adds the loop's value from an absent or stale marker. At
+/// the ceiling it cannot exercise a raise, but its marker remains truthful.
+///
+/// # Panics
+/// Panics only if the fixture cannot read its niceness, the relay cannot run
+/// its child, or the child reports a niceness and marker that disagree.
+///
+/// ´claim:superloop:host-priority-relay-establishes-entry-priority´
+/// ´test:integration:host-priority-relay-establishes-entry-priority´
+#[test]
+fn host_priority_relay_establishes_entry_priority() {
+    let before = Command::new("/usr/bin/nice")
+        .output_serialized()
+        .expect("read fixture priority");
+    assert!(before.status.success(), "{before:?}");
+    let before = String::from_utf8(before.stdout)
+        .expect("numeric priority")
+        .trim()
+        .parse::<i32>()
+        .expect("numeric priority");
+    let selected = (before + 5).min(19);
+    for (case, stale) in [("stale", true), ("absent", false)] {
+        let mut command = enter_loop();
+        command.args([
+            "_supervise-command",
+            "--host-priority",
+            "orchestration",
+            "/bin/sh",
+            "-c",
+            "nice; printf '%s\\n' \"$HOST_NICENESS_CHAIN\"",
+        ]);
+        if stale {
+            command.env("HOST_NICENESS_CHAIN", format!("1:orchestration:{selected}"));
+        } else {
+            command.env_remove("HOST_NICENESS_CHAIN");
+        }
+        let output = command.output_serialized().expect("run host-side relay");
+        assert!(output.status.success(), "{case}: {output:?}");
+        let stdout = String::from_utf8(output.stdout).expect("relay output");
+        let mut lines = stdout.lines();
+        let actual = lines
+            .next()
+            .expect("child niceness")
+            .parse::<i32>()
+            .expect("numeric child niceness");
+        let marker = lines.next().expect("child marker");
+        assert!(
+            lines.next().is_none(),
+            "{case}: one niceness and one marker"
+        );
+        if before < 19 {
+            assert_eq!(actual, selected, "{case}: child niceness");
+            assert_eq!(marker, format!("1:orchestration:{selected}"), "{case}");
+        } else {
+            writeln!(
+                std::io::stderr(),
+                "{case} host priority case not exercised: process stands at niceness ceiling 19"
+            )
+            .expect("ceiling note");
+            let recorded = marker
+                .strip_prefix("1:orchestration:")
+                .expect("canonical child marker")
+                .parse::<i32>()
+                .expect("numeric child marker");
+            assert!(recorded <= actual, "{case}: marker exceeds child niceness");
+        }
+    }
 }
 
 /// The production entry checks the bound forge directory before executing its client.
@@ -183,6 +324,8 @@ impl Runner for FixturePodmanRunner {
     fn run_entry(&mut self, plan: &loop_home::EntryPlan) -> Result<CommandOutput, RunError> {
         if std::env::var_os("LOOP_HOME_REAL_VERIFY_RELAY").is_some() {
             let mut plan = plan.clone();
+            let engine = fixture_engine_index(&plan.command.argv);
+            plan.command.argv.drain(..engine);
             plan.command.argv[0] = std::env::var("ENTER_LOOP_PODMAN").expect("fixture podman");
             return ProcessRunner.run_entry(&plan);
         }
@@ -198,10 +341,8 @@ impl Runner for FixturePodmanRunner {
             request.label.starts_with("verify-"),
             "verification command must use a trusted PATH"
         );
-        assert!(
-            request.argv[0].starts_with("/usr/") || request.argv[0].starts_with("/bin/"),
-            "fixed system route"
-        );
+        let engine = fixture_engine_index(&request.argv);
+        assert!(request.argv[0].starts_with('/'), "fixed host relay");
         let log = std::env::var_os("ENTER_LOOP_STUB_LOG").expect("fixture log");
         fs::write(
             format!("{}.{}", Path::new(&log).display(), request.label),
@@ -211,12 +352,13 @@ impl Runner for FixturePodmanRunner {
         let stub = std::env::var_os("ENTER_LOOP_PODMAN").expect("fixture podman");
         if std::env::var_os("LOOP_HOME_REAL_VERIFY_RELAY").is_some() {
             let mut request = request.clone();
+            request.argv.drain(..engine);
             request.argv[0] = stub.to_string_lossy().into_owned();
             return loop_home::ProcessRunner.run(&request);
         }
         let started = Instant::now();
         let output = Command::new(stub)
-            .args(&request.argv[1..])
+            .args(&request.argv[engine + 1..])
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .output()
             .map_err(|error| RunError {
@@ -230,6 +372,12 @@ impl Runner for FixturePodmanRunner {
             wall: started.elapsed(),
         })
     }
+}
+
+fn fixture_engine_index(argv: &[String]) -> usize {
+    argv.iter()
+        .position(|word| word.ends_with("/podman") || word == "podman")
+        .expect("fixed container engine")
 }
 
 /// Run a verification through the injected fixture runner in a separate process.
@@ -1639,25 +1787,30 @@ fn verify_invocation_uses_only_fixed_system_programs() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("\"probe\":{\"made\":true"));
     assert!(!marker.exists());
     let entry = fs::read_to_string(format!("{}.verify-entry", log.display())).expect("entry plan");
-    let first = entry.lines().next().expect("resolved container route");
-    assert!(
-        [
-            "/usr/bin/podman",
-            "/bin/podman",
-            "/usr/local/bin/podman",
-            "/usr/bin/flatpak-spawn",
-            "/bin/flatpak-spawn",
-            "/usr/local/bin/flatpak-spawn",
-        ]
-        .contains(&first),
-        "{first}"
-    );
-    if first.ends_with("flatpak-spawn") {
-        assert!(entry.starts_with(&format!(
-            "{first}\n--host\n/usr/bin/podman\nunshare\n/bin/sh\n-c\n"
-        )));
+    let words = entry.lines().collect::<Vec<_>>();
+    let engine = words
+        .iter()
+        .position(|word| word.ends_with("/podman"))
+        .expect("resolved container route");
+    assert_eq!(&words[engine + 1..engine + 4], ["unshare", "/bin/sh", "-c"]);
+    if words[0].ends_with("flatpak-spawn") {
+        assert_eq!(
+            &words[..6],
+            [
+                words[0],
+                "--host",
+                env!("CARGO_BIN_EXE_superloop"),
+                "_supervise-command",
+                "--host-priority",
+                "alpha"
+            ]
+        );
     } else {
-        assert!(entry.starts_with(&format!("{first}\nunshare\n/bin/sh\n-c\n")));
+        assert!(words[0].starts_with('/'), "fixed host relay");
+        assert_eq!(
+            &words[1..4],
+            ["_supervise-command", "--host-priority", "alpha"]
+        );
     }
     for program in [
         "/usr/bin/mktemp",

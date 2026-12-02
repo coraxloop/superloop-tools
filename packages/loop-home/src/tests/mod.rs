@@ -306,7 +306,7 @@ if [ -d "$gpg_dir" ]; then gpg_environment="GNUPGHOME=$gpg_dir"; fi
 mail_group=$(/fixture/superloop _mail-group /caller alpha)
 group_option=--clear-groups
 if [ -n "$mail_group" ]; then group_option=--groups=$mail_group; fi
-exec setpriv --reuid=41001 --regid=41001 "$group_option" env -i HOME="$h" USER=alpha LOGNAME=alpha SHELL=/bin/bash PATH="$h/.local/bin:/usr/local/bin:/usr/bin:/bin:/fixture" TERM=vt100 LANG=C.UTF-8 TMPDIR=/caller/.cache/loops/alpha/tmp XDG_RUNTIME_DIR="$h/.run" XDG_CONFIG_HOME="$h/.config" XDG_CACHE_HOME=/caller/.cache/loops/alpha XDG_DATA_HOME="$h/.local/share" XDG_STATE_HOME="$h/.local/state" ${gpg_environment:+"$gpg_environment"} printf ok"#;
+exec setpriv --reuid=41001 --regid=41001 "$group_option" env -i HOME="$h" USER=alpha LOGNAME=alpha SHELL=/bin/bash PATH="$h/.local/bin:/usr/local/bin:/usr/bin:/bin:/fixture" TERM=vt100 LANG=C.UTF-8 TMPDIR=/caller/.cache/loops/alpha/tmp XDG_RUNTIME_DIR="$h/.run" XDG_CONFIG_HOME="$h/.config" XDG_CACHE_HOME=/caller/.cache/loops/alpha XDG_DATA_HOME="$h/.local/share" XDG_STATE_HOME="$h/.local/state" ${HOST_NICENESS_CHAIN:+HOST_NICENESS_CHAIN=$HOST_NICENESS_CHAIN} ${gpg_environment:+"$gpg_environment"} printf ok"#;
     let expected_outer = r#"set -e
 h=/srv/alpha
 /fixture/superloop ensure-roots 41001 alpha /caller /fixture/report
@@ -346,7 +346,7 @@ if [ -d "$gpg_dir" ]; then gpg_environment="GNUPGHOME=$gpg_dir"; fi
 mail_group=$(/fixture/superloop _mail-group /caller alpha)
 group_option=--clear-groups
 if [ -n "$mail_group" ]; then group_option=--groups=$mail_group; fi
-exec setpriv --reuid=41001 --regid=41001 "$group_option" env -i HOME="$h" USER=alpha LOGNAME=alpha SHELL=/bin/bash PATH="$h/.local/bin:/usr/local/bin:/usr/bin:/bin:/fixture" TERM=vt100 LANG=C.UTF-8 TMPDIR=/caller/.cache/loops/alpha/tmp XDG_RUNTIME_DIR="$h/.run" XDG_CONFIG_HOME="$h/.config" XDG_CACHE_HOME=/caller/.cache/loops/alpha XDG_DATA_HOME="$h/.local/share" XDG_STATE_HOME="$h/.local/state" ${gpg_environment:+"$gpg_environment"} printf ok' sh "$t" "$h" <&9 9<&- &
+exec setpriv --reuid=41001 --regid=41001 "$group_option" env -i HOME="$h" USER=alpha LOGNAME=alpha SHELL=/bin/bash PATH="$h/.local/bin:/usr/local/bin:/usr/bin:/bin:/fixture" TERM=vt100 LANG=C.UTF-8 TMPDIR=/caller/.cache/loops/alpha/tmp XDG_RUNTIME_DIR="$h/.run" XDG_CONFIG_HOME="$h/.config" XDG_CACHE_HOME=/caller/.cache/loops/alpha XDG_DATA_HOME="$h/.local/share" XDG_STATE_HOME="$h/.local/state" ${HOST_NICENESS_CHAIN:+HOST_NICENESS_CHAIN=$HOST_NICENESS_CHAIN} ${gpg_environment:+"$gpg_environment"} printf ok' sh "$t" "$h" <&9 9<&- &
 child=$!
 exec 9<&-
 if [ -n "$signal" ]; then forward "$signal"; fi
@@ -368,11 +368,20 @@ exit "$rc""#;
     assert_eq!(plan.outer_script, expected_outer);
     assert_eq!(
         plan.command.argv,
-        ["podman", "unshare", "sh", "-c"]
-            .into_iter()
-            .map(String::from)
-            .chain([expected_outer])
-            .collect::<Vec<_>>()
+        [
+            "/fixture/superloop",
+            "_supervise-command",
+            "--host-priority",
+            "alpha",
+            "podman",
+            "unshare",
+            "sh",
+            "-c"
+        ]
+        .into_iter()
+        .map(String::from)
+        .chain([expected_outer])
+        .collect::<Vec<_>>()
     );
 }
 
@@ -466,7 +475,7 @@ mount --bind "$t/ssh_config.d" /etc/ssh/ssh_config.d
 mail_group=$(/fixture/superloop _mail-group /caller alpha)
 group_option=--clear-groups
 if [ -n "$mail_group" ]; then group_option=--groups=$mail_group; fi
-exec setpriv --reuid=41001 --regid=41001 "$group_option" env -i HOME="$h" USER=alpha LOGNAME=alpha SHELL=/bin/bash PATH="$h/.local/bin:/usr/local/bin:/usr/bin:/bin:/fixture" TERM=vt100 LANG=C.UTF-8 TMPDIR=/caller/.cache/loops/alpha/tmp XDG_RUNTIME_DIR="$h/.run" XDG_CONFIG_HOME="$h/.config" XDG_CACHE_HOME=/caller/.cache/loops/alpha XDG_DATA_HOME="$h/.local/share" XDG_STATE_HOME="$h/.local/state" GNUPGHOME="$h/.config/custody/gpg" GH_CONFIG_DIR="$h/.config/custody/gh" /bin/sh -c 'if [ ! -x "$HOME/.config/custody" ]; then reason=forge-config-inaccessible; elif [ ! -e "$GH_CONFIG_DIR" ]; then reason=forge-config-absent; elif [ ! -d "$GH_CONFIG_DIR" ]; then reason=forge-config-not-directory; elif [ ! -r "$GH_CONFIG_DIR" ] || [ ! -w "$GH_CONFIG_DIR" ] || [ ! -x "$GH_CONFIG_DIR" ]; then reason=forge-config-inaccessible; else exec "$@"; fi; printf '\''superloop: %s: GH_CONFIG_DIR; run superloop provision LOOP\n'\'' "$reason" >&2; exit 1' forge-entry printf ok"#;
+exec setpriv --reuid=41001 --regid=41001 "$group_option" env -i HOME="$h" USER=alpha LOGNAME=alpha SHELL=/bin/bash PATH="$h/.local/bin:/usr/local/bin:/usr/bin:/bin:/fixture" TERM=vt100 LANG=C.UTF-8 TMPDIR=/caller/.cache/loops/alpha/tmp XDG_RUNTIME_DIR="$h/.run" XDG_CONFIG_HOME="$h/.config" XDG_CACHE_HOME=/caller/.cache/loops/alpha XDG_DATA_HOME="$h/.local/share" XDG_STATE_HOME="$h/.local/state" ${HOST_NICENESS_CHAIN:+HOST_NICENESS_CHAIN=$HOST_NICENESS_CHAIN} GNUPGHOME="$h/.config/custody/gpg" GH_CONFIG_DIR="$h/.config/custody/gh" /bin/sh -c 'if [ ! -x "$HOME/.config/custody" ]; then reason=forge-config-inaccessible; elif [ ! -e "$GH_CONFIG_DIR" ]; then reason=forge-config-absent; elif [ ! -d "$GH_CONFIG_DIR" ]; then reason=forge-config-not-directory; elif [ ! -r "$GH_CONFIG_DIR" ] || [ ! -w "$GH_CONFIG_DIR" ] || [ ! -x "$GH_CONFIG_DIR" ]; then reason=forge-config-inaccessible; else exec "$@"; fi; printf '\''superloop: %s: GH_CONFIG_DIR; run superloop provision LOOP\n'\'' "$reason" >&2; exit 1' forge-entry printf ok"#;
     assert_eq!(plan.inner_script, expected_inner);
     assert!(!plan.inner_script.contains("gpg_dir="));
     let baseline = entry_plan(
@@ -1946,6 +1955,10 @@ fn provision_plan_is_one_exact_ensure_command() {
     assert_eq!(
         plan.command.argv,
         [
+            "/fixture/superloop",
+            "_supervise-command",
+            "--host-priority",
+            "alpha",
             "podman",
             "unshare",
             "sh",
@@ -1965,7 +1978,11 @@ fn provision_plan_is_one_exact_ensure_command() {
 fn verify_json_assembles_from_scripted_runner_output() {
     let record = record("alpha", 41001, "/srv/alpha");
     let entry = verify_probe_plan(&record, None, &[String::from("podman")], "vt100", "C.UTF-8");
-    let cleanup = cleanup_probe_plan(&record, &[String::from("podman")]);
+    let cleanup = cleanup_probe_plan(
+        &record,
+        Path::new("/fixture/superloop"),
+        &[String::from("podman")],
+    );
     let mut runner = ScriptedRunner {
         replies: VecDeque::from([
             Reply {
@@ -1995,7 +2012,7 @@ fn verify_json_assembles_from_scripted_runner_output() {
         verification.to_json(),
         "{\"account_uid\":41001,\"env\":{\"GH_CONFIG_DIR\":\"/srv/alpha/.config/custody/gh\",\"GNUPGHOME\":\"/srv/alpha/.config/custody/gpg\",\"HOME\":\"/srv/alpha\",\"USER\":\"alpha\"},\"groups\":[41001],\"home\":\"/srv/alpha\",\"mounts_left\":0,\"probe\":{\"made\":true},\"registry_drift\":[\"LOOP_UID: env=41002 row=41001\"],\"roots\":[{\"action\":\"create\"},{\"action\":\"correct\"}],\"tmp_left\":0,\"uid\":41001,\"user\":\"alpha\",\"would_correct\":1,\"would_create\":1}"
     );
-    let script = &cleanup.argv[4];
+    let script = &cleanup.argv[8];
     assert!(script.contains(
         "/etc/passwd /etc/group /etc/ssh/ssh_config.d \"$h/.config/custody\" \"$h/.ssh\""
     ));
@@ -3596,7 +3613,6 @@ fn ordinary_entry_fixture(settings_present: bool, words: &[&str]) -> (TestDir, c
         &[String::from("podman")],
         &command,
         ("vt100", "C.UTF-8"),
-        None,
     )
     .expect("ordinary entry plan");
     (directory, plan)
@@ -3703,10 +3719,9 @@ fn driver_launch_plan_forwards_exact_argv() {
         &command,
         "vt100",
         "C.UTF-8",
-        None,
     );
     assert_eq!(
-        &plan.command.argv[5..],
+        &plan.command.argv[9..],
         &[
             "sh",
             "/fixture/driver",
@@ -3728,29 +3743,56 @@ fn driver_launch_plan_forwards_exact_argv() {
 /// ´test:crate:entry-plan-carries-priority-chain´
 #[test]
 fn entry_plan_carries_priority_chain() {
-    let make = |marker| {
-        crate::planner::entry_plan_with_marker(
-            &record("alpha", 41001, "/srv/alpha"),
+    let record = record("alpha", 41001, "/srv/alpha");
+    let make = |podman: Vec<String>| {
+        crate::planner::entry_plan_with_host_priority(
+            &record,
             Path::new("/fixture/superloop"),
             Path::new("/caller"),
             Path::new("/fixture/report"),
             None,
-            &[String::from("podman")],
+            &podman,
             &[String::from("/bin/true")],
             "vt100",
             "C.UTF-8",
             IoMode::Inherit,
-            marker,
         )
     };
-    let present = make(Some("1:alpha:10"));
-    assert!(
-        present
-            .inner_script
-            .contains("HOST_NICENESS_CHAIN=1:alpha:10")
+    let direct = make(vec![String::from("podman")]);
+    assert_eq!(
+        &direct.command.argv[..5],
+        [
+            "/fixture/superloop",
+            "_supervise-command",
+            "--host-priority",
+            "alpha",
+            "podman"
+        ]
     );
-    let absent = make(None);
-    assert!(!absent.inner_script.contains("HOST_NICENESS_CHAIN="));
+    let portal = make(vec![
+        String::from("flatpak-spawn"),
+        String::from("--host"),
+        String::from("podman"),
+    ]);
+    assert_eq!(
+        &portal.command.argv[..7],
+        [
+            "flatpak-spawn",
+            "--host",
+            "/fixture/superloop",
+            "_supervise-command",
+            "--host-priority",
+            "alpha",
+            "podman"
+        ]
+    );
+    for plan in [direct, portal] {
+        assert!(
+            plan.inner_script
+                .contains("${HOST_NICENESS_CHAIN:+HOST_NICENESS_CHAIN=$HOST_NICENESS_CHAIN}")
+        );
+        assert!(!plan.inner_script.contains("HOST_NICENESS_CHAIN=1:alpha"));
+    }
 }
 
 /// ´claim:loophome:driver-launch-refuses-unsafe-settings-and-run-paths´
