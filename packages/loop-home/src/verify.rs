@@ -1,5 +1,7 @@
 use crate::driver_launch::run_paths::pin_runs_root;
-use crate::planner::{CommandSpec, Custody, EntryPlan, IoMode, shell_word, verify_entry_plan};
+use crate::planner::{
+    CommandSpec, Custody, EntryPlan, IoMode, host_priority_prefixed, shell_word, verify_entry_plan,
+};
 use crate::{LoopError, LoopRecord};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -402,10 +404,6 @@ pub fn registry_drift(
     Ok(Some(drift))
 }
 
-fn prefixed(podman: &[String], arguments: impl IntoIterator<Item = String>) -> Vec<String> {
-    podman.iter().cloned().chain(arguments).collect()
-}
-
 pub(crate) fn inspect_roots_plan(
     record: &LoopRecord,
     executable: &Path,
@@ -415,7 +413,9 @@ pub(crate) fn inspect_roots_plan(
 ) -> CommandSpec {
     CommandSpec::new(
         "verify-roots",
-        prefixed(
+        host_priority_prefixed(
+            record,
+            executable,
             podman,
             [
                 String::from("unshare"),
@@ -464,14 +464,20 @@ pub(crate) fn verification_script() -> String {
 
 /// Plan the post-entry leak counters in podman's rootless namespace.
 #[must_use]
-pub fn cleanup_probe_plan(record: &LoopRecord, podman: &[String]) -> CommandSpec {
+pub fn cleanup_probe_plan(
+    record: &LoopRecord,
+    executable: &Path,
+    podman: &[String],
+) -> CommandSpec {
     let script = format!(
         "set -e; h={}; if [ -d \"$h/private\" ]; then h=\"$h/private\"; fi; mounts_left=0; for target in /etc/passwd /etc/group /etc/ssh/ssh_config.d \"$h/.config/custody\" \"$h/.ssh\"; do lines=$(/usr/bin/findmnt -n \"$target\" 2>/dev/null | /usr/bin/wc -l); mounts_left=$((mounts_left + lines)); done; printf 'mounts_left=%s\\n' \"$mounts_left\"; tmp_left=$(/usr/bin/find /tmp -maxdepth 1 -type d -name 'superloop.*' -printf '.\\n' | /usr/bin/wc -l); printf 'tmp_left=%s\\n' \"$tmp_left\"",
         shell_word(&record.home.to_string_lossy()),
     );
     CommandSpec::new(
         "verify-cleanup",
-        prefixed(
+        host_priority_prefixed(
+            record,
+            executable,
             podman,
             [
                 String::from("unshare"),

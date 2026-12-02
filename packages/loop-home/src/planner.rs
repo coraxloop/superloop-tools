@@ -104,8 +104,43 @@ fn home_text(record: &LoopRecord) -> String {
     record.home.to_string_lossy().into_owned()
 }
 
-fn prefixed(podman: &[String], arguments: impl IntoIterator<Item = String>) -> Vec<String> {
-    podman.iter().cloned().chain(arguments).collect()
+/// Apply the existing entry priority on the host before the engine client starts.
+/// The portal starts that client from another process, so the caller's niceness
+/// and marker cannot establish the host chain.
+pub(crate) fn host_priority_prefixed(
+    record: &LoopRecord,
+    executable: &Path,
+    podman: &[String],
+    arguments: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let portal = podman.get(1).is_some_and(|word| word == "--host")
+        && podman.first().is_some_and(|word| {
+            Path::new(word)
+                .file_name()
+                .is_some_and(|name| name == "flatpak-spawn")
+        });
+    let (front, engine): (Vec<String>, &[String]) = if portal {
+        (
+            vec![
+                podman[0].clone(),
+                podman[1].clone(),
+                executable.to_string_lossy().into_owned(),
+            ],
+            &podman[2..],
+        )
+    } else {
+        (vec![executable.to_string_lossy().into_owned()], podman)
+    };
+    front
+        .into_iter()
+        .chain([
+            String::from("_supervise-command"),
+            String::from("--host-priority"),
+            record.name.clone(),
+        ])
+        .chain(engine.iter().cloned())
+        .chain(arguments)
+        .collect()
 }
 
 /// Produce the one-podman entry plan.
@@ -123,7 +158,7 @@ pub fn entry_plan(
     lang: &str,
     io: IoMode,
 ) -> EntryPlan {
-    entry_plan_with_marker(
+    entry_plan_with_host_priority(
         record,
         executable,
         caller_home,
@@ -134,14 +169,13 @@ pub fn entry_plan(
         term,
         lang,
         io,
-        None,
     )
 }
 
-/// Compose an entered session with the marker checked by its host entry.
+/// Compose an entered session whose host relay checks the actual priority.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn entry_plan_with_marker(
+pub(crate) fn entry_plan_with_host_priority(
     record: &LoopRecord,
     executable: &Path,
     caller_home: &Path,
@@ -152,7 +186,6 @@ pub(crate) fn entry_plan_with_marker(
     term: &str,
     lang: &str,
     io: IoMode,
-    priority_marker: Option<&str>,
 ) -> EntryPlan {
     entry_plan_inner(
         record,
@@ -167,7 +200,6 @@ pub(crate) fn entry_plan_with_marker(
         io,
         false,
         true,
-        priority_marker,
     )
 }
 
@@ -198,7 +230,6 @@ pub(crate) fn verify_entry_plan(
         IoMode::Capture,
         false,
         false,
-        None,
     )
 }
 
@@ -215,7 +246,6 @@ pub(crate) fn driver_launch_plan(
     command: &[String],
     term: &str,
     lang: &str,
-    priority_marker: Option<&str>,
 ) -> EntryPlan {
     entry_plan_inner(
         record,
@@ -230,7 +260,6 @@ pub(crate) fn driver_launch_plan(
         IoMode::Inherit,
         true,
         true,
-        priority_marker,
     )
 }
 
@@ -249,7 +278,6 @@ fn entry_plan_inner(
     io: IoMode,
     direct_argv: bool,
     ensure: bool,
-    priority_marker: Option<&str>,
 ) -> EntryPlan {
     let home = home_text(record);
     let custody_step = custody.map_or_else(String::new, |custody| {
@@ -273,9 +301,9 @@ fn entry_plan_inner(
         "${gpg_environment:+\"$gpg_environment\"} ",
         |_| "GNUPGHOME=\"$h/.config/custody/gpg\" GH_CONFIG_DIR=\"$h/.config/custody/gh\" ",
     );
-    let priority_environment = priority_marker.map_or_else(String::new, |marker| {
-        format!("HOST_NICENESS_CHAIN={} ", shell_word(marker))
-    });
+    // The host relay has measured the chain after any portal crossing. Preserve
+    // only its marker through the clean entered environment.
+    let priority_environment = "${HOST_NICENESS_CHAIN:+HOST_NICENESS_CHAIN=$HOST_NICENESS_CHAIN} ";
     let command_line = if direct_argv {
         String::from("\"$@\"")
     } else {
@@ -387,7 +415,9 @@ fn entry_plan_inner(
         single_literal(&inner_script),
         forwarded_argv,
     );
-    let mut argv = prefixed(
+    let mut argv = host_priority_prefixed(
+        record,
+        executable,
         podman,
         [
             String::from("unshare"),
@@ -435,7 +465,9 @@ pub fn provision_plan(
     ProvisionPlan {
         command: CommandSpec::new(
             "provision",
-            prefixed(
+            host_priority_prefixed(
+                record,
+                executable,
                 podman,
                 [
                     String::from("unshare"),
