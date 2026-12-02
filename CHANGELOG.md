@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-02
+
 ### Fixed
 
 - Apply a loop's host niceness in the entry's relay on the host side, after any desktop portal crossing and before the container engine starts, so a command entered from a desktop session's own shell runs at the loop's value and its marker names the niceness actually applied; ordinary entry, the GnuPG and SSH bridges, driver launch, provision and `verify` share that relay, and `verify`'s probe now lists the marker. Compatibility: install `superloop` and `superloop-lane` together, since launch and resume refuse as `entry-version` unless the entry reports the lane's exact version; run each door's verified door step at an idle boundary, which every rebuild of the lane program owes (``rule:superlooplane:door-rebuild-rollout``, of the superloop-lane package); and before its next boxed launch, refresh each pilot installation whose recorded vendor proxy is the deployed file with `superloop-lane install --pilot LOOP --refresh-proxy`, previewed with `--dry-run`, since the proxy's bytes carry the release version. Services need no restart, and nothing on the node changes. Running processes keep their niceness: a session entered from a desktop shell before this release stays at its starting niceness, with a marker that overstates it, until it is entered again, and covered programs started inside it read that marker as stale and add their own value.
@@ -1325,7 +1327,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.15.1...HEAD
+[0.15.1]: https://github.com/coraxloop/superloop-tools/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/coraxloop/superloop-tools/compare/v0.14.3...v0.15.0
 [0.14.3]: https://github.com/coraxloop/superloop-tools/compare/v0.14.2...v0.14.3
 [0.14.2]: https://github.com/coraxloop/superloop-tools/compare/v0.14.1...v0.14.2
