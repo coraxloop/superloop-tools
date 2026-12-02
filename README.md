@@ -8,7 +8,11 @@ These tools are well made and ergonomic in the practical sense: they are designe
 
 **Principle (Time is independent of what grows through use)** · `prin:publictools:time-independent-of-what-grows-through-use`
 
-An operation's time may be linear over a small set that changes by administration, such as the number of mailboxes or of superloops. It does not depend on a thing that grows through use, such as the number of sent messages.
+An operation's time does not depend on a thing that grows through use, such as the number of sent messages, except that non-constant time actions are expected when they are reasonable and standard within the domain of the problem. Linear over small sets that administration changes is fine, as over the number of mailboxes or of superloops.
+
+**Principle (Ceilings have a stated purpose)** · `prin:publictools:ceilings-have-a-stated-purpose`
+
+A ceiling has a stated purpose: the resource, operation or property it protects. Its size and consequence of exhaustion are justified against that purpose. A fixed allowance on accumulated use, without such a reason, is arbitrary; a bound on a named input or on live work is judged by what it protects.
 
 Slice workers start with the contributing guide (`guide:contributing:superloop-tools`) and read the backlog with its priorities register.
 
@@ -32,7 +36,7 @@ The node-mail design records best-effort local delivery, administration through 
 
 The lasting contracts live in ``docs/spec/``; the contributing guide describes the build and verification workflow (`sec:contributing:verification`).
 
-The concurrent request-store concept (`proposal:requeststore:concurrent-custody`) derives proposed custody properties and separates per-request publication from the cross-request decisions needed to replace collection-wide locking.
+The serial request-store record (`rec:requeststore:serial-design`) is the approved design of addressed records, indexes and serialized commits, and the independently buildable helper interface. Its redb design names atomic publication, indexed summaries, bounded read scopes, explicit maintenance and conversion; its engine evidence awaits a rerun of all nine cases on one final binary, and it is not an implemented service or evidence of measured whole-request speed. The concurrent concept (`proposal:requeststore:concurrent-custody`) remains a superseded proposal, not the implementation direction.
 
 ## Versioning · `sec:publictools:versioning`
 

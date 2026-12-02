@@ -1,6 +1,6 @@
 # Collection journal: bounded request work · `proposal:collectionjournal:bounded-request-work`
 
-This staged design makes a request-lock hold cost the rows it touches rather than the collection's history. It separates local optimizations that preserve the format and helper protocol from later protocol, storage, retention and notification changes. Stage descriptions are design requirements, not a claim that every stage or command is implemented; the linked backlog items carry their implementation status.
+This staged design makes a request-lock hold cost the rows it touches rather than the collection's history. It separates local optimizations that preserve the format and helper protocol from later protocol, storage, retention and notification changes. The slices and stage 2 are design requirements; stages 3 to 6 state intended reductions whose storage, transaction and recovery design the serial record completes (`sec:requeststore:serial-outline`). Their sketches are not independent build instructions and do not claim that every stage or command is implemented; the linked backlog items carry their implementation status.
 
 ## Measurement basis · `sec:collectionjournal:measurement-basis`
 
@@ -155,60 +155,28 @@ Implementation status and remaining work: (`prob:door:collection-helper-answers-
 
 The stored format is unchanged; the protocol is replaced. The helper protocol carries answers, not the collection:
 
-- rows by identity, with each row's revision;
+- rows by identity, with each row's opaque content-precondition token (`def:requeststore:helper-preimage-token`);
 - the pending rows;
-- an apply operation on named rows, whose preimage is the named rows' revisions rather than the whole collection, returning only the changed rows and the new collection revision.
+- an apply operation on named rows, whose preimage is the named rows' opaque revision tokens rather than the whole collection, returning only the changed rows and revision tokens; the caller interprets no token as a storage layout or authority.
 
-Owner commits declare their scope (door or gateway). The helper refuses a commit that changes rows outside its scope's kinds, which makes slice B's boundary an enforced rule.
+Owner commits declare their scope (door or gateway). The helper refuses a commit that changes rows outside its scope's kinds, which makes slice B's boundary an enforced rule. Scope does not enlarge the authenticated caller's authority; named preconditions and domain validation still run before the whole batch or none is committed. The build handoff is (`rule:requeststore:helper-interface-stage`); it can be implemented over the existing format before the serial storage design is complete.
 
 - **Reader floor:** helper, door and gateway at the same release. There is no compatibility path before a first release.
 - **Deploy:** install, then refresh every door and restart the gateways in one window, with in-flight requests finished first.
 - **Operator-visible result:** the same command outputs; release lines whose helper phases no longer carry the collection's transport.
-- **Saving alone (after B):** the lane's decode becomes proportional to the answer, which takes about 2 s off each field hold. Triage loses its two whole-collection transports. The helper still parses the whole file once per call.
+- **Saving alone (after B):** the lane's decode becomes proportional to the answer; about 2 s per hold is the decoding cost estimated from the 21 MB measurement baseline (`sec:collectionjournal:measurement-basis`), not a promised saving elsewhere. Triage loses its two whole-collection transports. The helper still parses the whole file once per call: this stage changes transport, not the kind of storage work.
 
 ## Stage 3: per-identity storage · `sec:collectionjournal:stage-3`
 
-Implementation status and remaining work: (`prob:door:collection-journal-becomes-one-file-per-row`). The publication, recovery and crossing model in (`proposal:requeststore:concurrent-custody`) supersedes this stage's global revision, single log and exclusive row creation; the earlier layout below is not the implementation plan. Under the loop's registered permission root, that layout's ``requests.d/`` holds:
+Implementation status and remaining work: (`prob:door:collection-journal-becomes-one-file-per-row`). Addressed records and indexes with serialized commits are the chosen direction (`dec:requeststore:addressed-state-with-serial-commits`), reversing this stage's supersession by (`proposal:requeststore:concurrent-custody`). Neither the earlier serial sketch nor the concurrent protocol is the serial implementation plan.
 
-- one current row per identity, at ``rows/AB/CD/ID.json`` (two hex shard levels, opened by identity, never listed);
-- memberships: ``runs/RUN/ID``, ``pending/ID``, ``claims/ID``, ``approvals/KEY/ID``;
-- a ``revision`` file carrying the format version and the global revision;
-- a write-ahead directory ``wal/`` holding at most the one transaction in flight;
-- dispositions appended to day files, ``dispositions/YYYY-MM-DD.jsonl``.
+The serial record owns the completed layout, transaction, recovery and conversion design (`sec:requeststore:serial-outline`), (`alg:requeststore:serial-commit`), (`alg:requeststore:serial-conversion`). Immutable changed-object packs and copied index paths become visible through one durable head. Conversion excludes every participant and its launch route; old sources remain read-only evidence. The design is unimplemented and supplies no deployment duration or existing migration command.
 
-Operations:
-
-- A filing creates its row with ``O_EXCL`` (deduplication by existence) and its memberships.
-- An owner transaction writes one intent to ``wal/``, replaces the named rows and memberships, bumps the revision and removes the intent.
-- The hook's escalation is a row create; its disposition is a row update plus a day-file append; its approval check is a membership lookup.
-
-Per-row review history is bounded: the current review plus a fixed recent window. Older reviews go to the row's archive.
-
-The alternatives have different costs:
-
-- **Per-run files:** they make a run's rows one file rewritten whole per change.
-- **Appended deltas with a replay:** they need checkpoints of the whole state, which are rewrites in proportion to the population. Per-identity rows give a bounded replay by construction: recovery replays at most the one intent in ``wal/``.
-
-Costs:
-
-- **Start-up:** reading ``revision`` and the intents in ``wal/``.
-- **Memory and registrations** may follow the population: inodes, shard directories and tombstones. Work does not.
-
-**Proposed crossing: one time, per loop, run by the deploy.**
-
-1. Stop the door after its in-flight requests.
-2. Run ``superloop-lane requests migrate-collection LOOP``. It takes the door's lock and the journal's lock, which excludes the hook and the gateway. It reads the one-line journal once (its cost is proportional to the rows and is stated in its report), writes the rows, memberships and dispositions, and writes ``revision`` last as the commit point. It renames ``escalations.jsonl`` to ``escalations.jsonl.migrated-REV``, kept read-only for audit.
-3. Refresh and start the door.
-
-Readers at this release refuse a store without ``revision``, and they refuse a live ``escalations.jsonl`` beside ``requests.d/``.
-
-- **Operator-visible result:** a migration report with rows by kind, memberships, dispositions and wall time; then helper phases in milliseconds.
-- **Deployment requirements:** a per-loop window of a minute or two with lanes idle.
-- **Saving alone (after B and 2):** the collection's share of a hold becomes proportional to the rows the hold touches. A filing's remaining cost is the door's local inventories and its syncs, about a second in the field. Triage becomes proportional to its decisions.
+The intended saving is work on the affected requests and index paths instead of the common collection. Auxiliary run, shape, learned and policy stores must also be addressed before ordinary work meets (`rule:requeststore:ordinary-work-and-history`). Speed and sync costs require the measurements in (`sec:requeststore:serial-work-and-evidence`).
 
 ## Stage 4: retention · `sec:collectionjournal:stage-4`
 
-Implementation status and remaining work: (`prob:door:collection-retires-terminal-rows-to-archive-segments`).
+Implementation status and remaining work: (`prob:door:collection-retires-terminal-rows-to-archive-segments`). The following earlier retention sketch remains a proposal, not the chosen file layout. The serial record uses retained immutable evidence, permanent occupied identities and explicit offline repacking (`alg:requeststore:serial-retirement`); its custody and conversion procedure supersede the sketch's segment and tombstone paths.
 
 Kept hot:
 
@@ -224,7 +192,7 @@ Moved to archive (``archive/YYYY-MM/`` segments, appended, read only by explicit
 
 Never archived: a door row with an active service claim. Retirement completes or withdraws it first, as departed waiters already do (``channel.rs:742-801``). Dispositions stay in their day files, which are the permission learning record. Review references resolve through the retired run's retirement record, which already keeps the run's records.
 
-Run retirement archives that run's rows through ``runs/RUN/`` (the work follows the retired run). The migration archives the existing history once, which also covers the field's 374 retired runs.
+Run retirement archives that run's rows through its per-run membership (the work follows the retired run). The conversion archives the existing history once, which also covers the field's 374 retired runs.
 
 - **Format:** additive to stage 3 (archive and tombstones).
 - **Operator-visible result:** archive counts in retirement reports.
@@ -234,37 +202,39 @@ Run retirement archives that run's rows through ``runs/RUN/`` (the work follows 
 
 Implementation status and remaining work: (`prob:door:door-keeps-a-store-of-its-own-records`).
 
-- One canonical record owns each request; local run records become projections instead of a separately authoritative store. This replaces ``door-requests.json`` rewritten whole per commit (``store.rs:1874``, cap ``MAX_RUN_BYTES`` at ``:49``); the concurrency model is (`proposal:requeststore:concurrent-custody`).
+- One canonical record owns each request; local run records become projections instead of a separately authoritative store. This replaces ``door-requests.json`` rewritten whole per commit (``store.rs:1874``, cap ``MAX_RUN_BYTES`` at ``:49``); the chosen direction is (`dec:requeststore:addressed-state-with-serial-commits`).
 - Shapes and the learned index are maintained by applying the changed record, not derived from every run on every commit (``:1838-1846``, ``repair_shapes`` at ``:1783``).
-- Counts are versioned, possibly lagging projections, not capacity or granting authority; correction-pending authority is carried by the policy root reread after the durable request claim (`sec:requeststore:shared-decisions`).
-- The crossing belongs to the canonical-format release, with the registered root's writers stopped, followed by migration and restart; existing retired evidence stays in place as read-only evidence, and the identities and labels the crossing carries from it are verified (`sec:requeststore:crossing`).
+- Status reads summaries maintained with each change (`rule:requeststore:status-uses-maintained-summaries`). They change in the same head as requests and indexes (`rule:requeststore:serial-auxiliary-state`); neither lagging counts nor the concurrent proposal's post-claim policy reread is adopted here.
+- The crossing belongs to the canonical-format release, with every writer and launch route excluded, followed by conversion and restart; existing sources remain read-only evidence. The serial record gives that procedure (`alg:requeststore:serial-conversion`).
 - **Operator-visible result:** request-sized publication and incremental projection work, measured separately.
-- **Saving:** the last live-population inventories leave the normal mutation path; the canonical commit holds no lock, and its durability sync precedes acknowledgement or effect.
+- **Saving:** the last live-population inventories leave the normal mutation path; commits remain serialized, with the head barrier before acknowledgement or effect (`alg:requeststore:serial-commit`).
 
 ## Stage 6: wake-ups and the policy snapshot · `sec:collectionjournal:stage-6`
 
-Implementation status and remaining work: (`prob:door:door-parts-contend-for-the-request-lock-within-one-request`). The directory watch/read/recheck model in (`sec:requeststore:states-and-views`) supersedes watching a replaced row file; implement notification through that concept.
+Implementation status and remaining work: (`prob:door:door-parts-contend-for-the-request-lock-within-one-request`). The serial record specifies subscription, authority rereading and recovery from missed notices (`alg:requeststore:serial-wait`); the concurrent notification layout is no longer the implementation direction.
 
-- ``wait_answer`` and any waiter on an answer watch that request's row file with inotify instead of polling on a clock. A probe of 2026-11-14 measured a sub-millisecond wake-up with one watch per directory and no idle cost; acceptance repeats that measurement and verifies that idle polling is absent.
-- The policy snapshot stops embedding the learned index whole. At the measurement baseline it rewrites the learned index twice per commit, which is small in the baseline but grows with groups. It is published by parts or referenced by digest. That is a consumer-floor change for execute-command.
+- ``wait_answer`` and other answer waiters use notification followed by authoritative reads instead of idle polling. A stable-directory watch wakes a named query; overflow rechecks authority and a lost watch is re-established or reported unavailable (`alg:requeststore:serial-wait`). A probe of 2026-11-14 measured a sub-millisecond wake-up with one watch per directory and no idle cost; that observation is not acceptance of the unbuilt serial protocol.
+- The policy snapshot stops embedding the learned index whole. At the measurement baseline it rewrites the learned index twice per commit, which is small in the baseline but grows with groups. The serial design publishes separate readable indexed objects without exposing private request custody (`alg:requeststore:serial-policy-export`). That is a coordinated consumer-floor change for execute-command and its adapters.
 
-**Cut order and what each stage alone saves:**
+**Cut order and expected work reduction:**
+
+Row A's figure was measured in the field after its slice (`sec:collectionjournal:slice-a`); rows B and 2 are field estimates from the measurement basis (`sec:collectionjournal:measurement-basis`), B having been measured only on the provisioned fixture (`sec:collectionjournal:slice-b`); none is an end-to-end speed claim for the new store.
 
 |Stage|Saves on its own (field)|
 |-----|------------------------|
 |A|about half of every local hold|
 |B|the rest of the repeated reads (holds of about 6–8 s)|
 |2|about 2 s a hold, and triage's transports|
-|3|the collection's whole cost (a hold of about 1 s)|
+|3|whole-collection work; the serial cost is designed and remains to be measured|
 |4|hot payload storage (identity tombstones still grow)|
-|5|the local inventories (request-sized publication without a commit lock)|
+|5|the local inventories; request-sized changes with serialized commits|
 |6|clock work and the snapshot's growth|
 
 A and B change no format. Stage 2 is the protocol; stage 3 is the storage behind it; 2 and 3 can be designed together and landed in that order.
 
 ## Safe operation before migration · `sec:collectionjournal:safe-operation`
 
-No supported command compacts or prunes the one-line collection journal, with the door either stopped or running. Owner commits refuse a publication that differs from the evaluated transition; no action removes rows. The direct orchestrator path cannot change door rows, and ``rewrite-door`` is a schema migration, not retention. The migration command in stage 3 is proposed, not an existing repair command.
+No supported command compacts or prunes the one-line collection journal, with the door either stopped or running. Owner commits refuse a publication that differs from the evaluated transition; no action removes rows. The direct orchestrator path cannot change door rows, and ``rewrite-door`` is a schema migration, not retention. The conversion in (`alg:requeststore:serial-conversion`) is designed but unbuilt; it is not an existing repair command.
 
 Hand edits can lose service claims, permit an effect twice or strand a waiter, break deduplication and re-escalation identity, lose review and label history, or discard dispositions used for permission learning. Concurrent edits can also leave a torn tail that readers refuse. Stopping the door alone does not make hand pruning safe: the hook and gateway also use the collection, and the semantic losses remain after a clean rewrite.
 
