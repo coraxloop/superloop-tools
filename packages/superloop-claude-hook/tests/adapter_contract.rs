@@ -434,7 +434,7 @@ fn heartbeat_oracle_fixtures() {
             if name == "spec-list-feedback-turn-marker" {
                 assert_eq!(
                     fs::read(fixture.state.join("guard-count-fixture")).expect("turn marker"),
-                    b"0 1"
+                    b"b0 1"
                 );
             }
         }

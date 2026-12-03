@@ -31,11 +31,11 @@ fn every_declared_state_occurs_once_and_is_reachable() {
     }
 }
 
-/// ´test:integration:all-sixteen-verdict-paths-are-explicit-terminal-nodes´
+/// ´test:integration:all-eighteen-verdict-paths-are-explicit-terminal-nodes´
 #[test]
-fn all_sixteen_verdict_paths_are_explicit_terminal_nodes() {
+fn all_eighteen_verdict_paths_are_explicit_terminal_nodes() {
     let (graph, indexes) = nodes();
-    assert_eq!(State::VERDICTS.len(), 16);
+    assert_eq!(State::VERDICTS.len(), 18);
     for verdict in State::VERDICTS {
         assert!(verdict.is_terminal());
         assert_eq!(graph.edges(indexes[&verdict]).count(), 0);
@@ -134,6 +134,8 @@ fn every_nonterminal_has_an_outgoing_edge_and_every_edge_has_a_named_guard() {
             | Guard::LettersNotify
             | Guard::Accepted
             | Guard::InternalError
+            | Guard::OtherInternalError
+            | Guard::LimitExhausted
             | Guard::FlagAbsent
             | Guard::FlagPresent
             | Guard::RetryNeeded
@@ -192,4 +194,21 @@ fn composition_lapse_has_no_letters_block_edge_and_blocks_record_count() {
         assert_eq!(edges[0].weight().effects, [Effect::RecordLettersCount]);
         assert!(graph[edges[0].target()].is_terminal());
     }
+}
+
+/// ´test:integration:cap-failure-has-a-logged-visible-allow-path´
+#[test]
+fn cap_failure_has_a_logged_visible_allow_path() {
+    let (graph, indexes) = nodes();
+    let cap = graph
+        .edges(indexes[&State::FailOpen])
+        .find(|edge| edge.weight().guard == Guard::LimitExhausted)
+        .expect("cap edge");
+    assert_eq!(graph[cap.target()], State::ComposeCap);
+    assert_eq!(cap.weight().effects, [Effect::AppendInternalLog]);
+    assert!(
+        graph
+            .edges(indexes[&State::ComposeCap])
+            .all(|edge| edge.weight().guard != Guard::LettersMayBlock)
+    );
 }

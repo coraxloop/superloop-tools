@@ -124,7 +124,7 @@ enum Role {
 }
 
 impl Observations for NeutralObservations {
-    fn load(&self, path: &Path) -> Result<Vec<Entry>, FailureClass> {
+    fn load(&self, path: &Path, _now: f64) -> Result<Vec<Entry>, FailureClass> {
         let bytes = std::fs::read_to_string(path).map_err(|_| FailureClass::TranscriptRead)?;
         bytes
             .lines()
@@ -133,6 +133,7 @@ impl Observations for NeutralObservations {
                 let item: Observation =
                     serde_json::from_str(line).map_err(|_| FailureClass::TranscriptStructure)?;
                 Ok(Entry {
+                    offset: None,
                     sidechain: item.sidechain,
                     timestamp: item.timestamp,
                     user: matches!(item.role, Role::User),

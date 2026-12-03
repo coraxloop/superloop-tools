@@ -1,6 +1,7 @@
 mod support;
 
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 
 use serde_json::{Value, json};
@@ -17,6 +18,124 @@ fn base() -> Vec<Value> {
 
 fn project_cwd(directory: &TestDir) -> String {
     directory.project("project").to_string_lossy().into_owned()
+}
+
+fn capped_input(directory: &TestDir, user_at_end: bool) -> Vec<u8> {
+    let cwd = project_cwd(directory);
+    directory.enable(&cwd);
+    let transcript = directory.path().join("capped-transcript.jsonl");
+    let mut file = fs::File::create(&transcript).expect("fixture transcript");
+    if !user_at_end {
+        serde_json::to_writer(&mut file, &user("question", 30)).expect("early turn");
+        file.write_all(b"\n").expect("turn newline");
+    }
+    let mut line = serde_json::to_vec(&json!({
+        "type": "assistant",
+        "timestamp": support::ts(30),
+        "message": {"content": "x".repeat(4096)}
+    }))
+    .expect("recent entry");
+    line.push(b'\n');
+    for _ in 0..(16 * 1024 * 1024 / line.len() + 2) {
+        file.write_all(&line).expect("recent entry write");
+    }
+    if user_at_end {
+        serde_json::to_writer(&mut file, &user("question", 30)).expect("late turn");
+        file.write_all(b"\n").expect("turn newline");
+    }
+    drop(file);
+    let payload = TestDir::payload(&transcript, &cwd, "capped");
+    serde_json::to_vec(&payload).expect("payload")
+}
+
+fn capped_stop(
+    directory: &TestDir,
+    user_at_end: bool,
+) -> superloop_claude_hook::heartbeat::HookResult {
+    superloop_claude_hook::heartbeat::fixture_evaluate(
+        &capped_input(directory, user_at_end),
+        &directory.state_dir(),
+        support::NOW,
+        support::NOW,
+    )
+}
+
+/// ´test:integration:cap-before-turn-start-allows-with-person-notice´
+#[test]
+fn cap_before_turn_start_allows_with_person_notice() {
+    let directory = TestDir::new("cap-before-turn");
+    let result = capped_stop(&directory, false);
+    assert_eq!(result.state, State::AllowCapNotice);
+    assert_eq!(result.status, 0);
+    assert_eq!(result.stderr, Vec::<u8>::new());
+    assert!(system_message(&result).contains("16 MiB transcript search bound"));
+    assert!(!directory.state_path("guard-count-capped").exists());
+    assert!(!directory.state_path("guard-warn-capped").exists());
+    let log = fs::read_to_string(directory.state_path("orchestrator.log")).expect("internal log");
+    assert!(log.contains("\"error\":\"TranscriptLimit\""));
+}
+
+/// ´test:integration:cap-with-unsettled-unarmed-search-notifies-each-stop´
+#[test]
+fn cap_with_unsettled_unarmed_search_notifies_each_stop() {
+    let directory = TestDir::new("cap-unarmed-search");
+    let first = capped_stop(&directory, true);
+    let second = capped_stop(&directory, true);
+    assert_eq!(first.state, State::AllowCapNotice);
+    assert_eq!(second.state, State::AllowCapNotice);
+    assert_eq!(first.stdout, second.stdout);
+    assert_eq!(first.status, 0);
+    let log = fs::read_to_string(directory.state_path("orchestrator.log")).expect("internal log");
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.contains("TranscriptLimit"))
+            .count(),
+        2
+    );
+}
+
+/// ´test:integration:cap-with-unread-letters-composes-both-notices´
+#[test]
+fn cap_with_unread_letters_composes_both_notices() {
+    let directory = TestDir::new("cap-with-letters");
+    let result = superloop_claude_hook::heartbeat::fixture_evaluate_with_letters(
+        &capped_input(&directory, false),
+        &directory.state_dir(),
+        support::NOW,
+        b"1\n",
+    );
+    assert_eq!(result.state, State::AllowLettersCap);
+    assert_eq!(result.status, 0);
+    let message = system_message(&result);
+    assert!(message.contains("16 MiB transcript search bound"));
+    assert!(message.contains("No wakeup was confirmed"));
+    assert!(message.contains("You've got mail."));
+    assert!(!directory.state_path("guard-count-capped").exists());
+}
+
+/// ´test:integration:active-stop-retry-uses-the-same-transcript-bound´
+#[test]
+fn active_stop_retry_uses_the_same_transcript_bound() {
+    let directory = TestDir::new("cap-on-retry");
+    let capped: Value =
+        serde_json::from_slice(&capped_input(&directory, false)).expect("capped payload");
+    let replacement =
+        fs::read(directory.path().join("capped-transcript.jsonl")).expect("replacement transcript");
+    let initial = directory.write_transcript("initial.jsonl", &base());
+    let mut payload = capped;
+    payload["transcript_path"] = json!(initial);
+    payload["stop_hook_active"] = json!(true);
+    let result = superloop_claude_hook::heartbeat::fixture_evaluate_with_reload(
+        &serde_json::to_vec(&payload).expect("retry payload"),
+        &directory.state_dir(),
+        support::NOW,
+        support::NOW,
+        &replacement,
+    );
+    assert_eq!(result.state, State::AllowCapNotice);
+    assert_eq!(result.retry_count, 1);
+    assert!(result.path.contains(&State::RetryOnce));
+    assert!(system_message(&result).contains("16 MiB transcript search bound"));
 }
 
 /// ´test:integration:absent-malformed-mismatched-and-negative-counts-recover-as-zero´
@@ -43,7 +162,7 @@ fn absent_malformed_mismatched_and_negative_counts_recover_as_zero() {
         assert_eq!(
             fs::read(directory.state_path("guard-count-count-session"))
                 .expect("read recovered count"),
-            b"0 1",
+            b"b0 1",
             "case {label}"
         );
     }
@@ -59,7 +178,7 @@ fn zero_and_two_counts_block_while_three_and_larger_lapse() {
         (8, State::AllowLapseAlarm),
     ] {
         let directory = TestDir::new(&format!("count-{count}"));
-        directory.write_state("guard-count-count-session", format!("0 {count}"));
+        directory.write_state("guard-count-count-session", format!("b0 {count}"));
         let result = directory.run(
             &base(),
             RunOptions {
@@ -93,11 +212,11 @@ fn warning_absent_blocks_once_and_warning_present_allows_pending_arm() {
     assert_eq!(fresh_result.state, State::BlockViolation);
     assert_eq!(
         fs::read(fresh.state_path("guard-warn-reference-session")).expect("read written warning"),
-        b"0"
+        b"b0"
     );
 
     let warned = TestDir::new("warning-recorded");
-    warned.write_state("guard-warn-reference-session", "0");
+    warned.write_state("guard-warn-reference-session", "b0");
     let warned_result = warned.run(&entries, RunOptions::default());
     assert_silent_allow(&warned_result);
     assert!(
@@ -147,11 +266,11 @@ fn session_counters_are_isolated() {
     ));
     assert_eq!(
         fs::read_to_string(directory.state_path("guard-count-one")).expect("session one"),
-        "0 1"
+        "b0 1"
     );
     assert_eq!(
         fs::read_to_string(directory.state_path("guard-count-two")).expect("session two"),
-        "0 1"
+        "b0 1"
     );
 }
 
@@ -284,7 +403,7 @@ fn malformed_transcript_lines_are_skipped_but_invalid_structure_fails_open() {
 #[test]
 fn fresh_unprompted_lapse_uses_the_sixth_verdict_path() {
     let directory = TestDir::new("fresh-unprompted-lapse");
-    directory.write_state("guard-count-reference-session", "0 3");
+    directory.write_state("guard-count-reference-session", "b0 3");
     let result = directory.run(
         &append(base(), arm(ArmOptions::pending(2_000))),
         RunOptions::default(),
