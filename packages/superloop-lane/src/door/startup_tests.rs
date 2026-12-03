@@ -102,8 +102,8 @@ fn install_fixture(home: &Path) -> (PathBuf, PathBuf, PathBuf) {
         &service,
     )
     .expect("installed executable");
-    // Debug information can exceed the production service's 64 MiB pin limit.
-    // Strip only this disposable copy; validate its resulting bytes normally.
+    // Strip only this disposable copy; the service's 64 MiB pin still applies.
+    // The debug-profile test executable can exceed that limit even after stripping.
     let stripped = Command::new("/usr/bin/strip")
         .arg("--strip-all")
         .arg(&service)

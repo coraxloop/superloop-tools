@@ -41,6 +41,10 @@ owner = "SUPERLOOPLANE"
 target = "EXECUTECOMMAND"
 
 [[may_cite]]
+owner = "SUPERLOOPLANE"
+target = "SUPERLOOPTESTSUPPORT"
+
+[[may_cite]]
 owner = "LANEGATEWAY"
 target = "EXECUTECOMMAND"
 

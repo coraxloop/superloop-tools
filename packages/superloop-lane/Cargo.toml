@@ -30,6 +30,9 @@ tempfile.workspace = true
 [lints]
 workspace = true
 
+[dev-dependencies]
+superloop-test-support.workspace = true
+
 [[bin]]
 name = "superloop-lane"
 path = "src/main.rs"
