@@ -8,7 +8,9 @@ pub const MARKER_ENV: &str = "HOST_NICENESS_CHAIN";
 const MARKER_KEY: &[u8] = b"HOST_NICENESS_CHAIN\0";
 
 /// Apply the host-selected absolute niceness inside an existing container.
+///
 /// The engine client cannot transfer its scheduling priority to an exec there.
+/// The release suite's wrapper fixture repeats this text byte for byte; change its copy with it.
 pub const CONTAINER_PRIORITY_SHELL: &str = "if [ -n \"${SUPERLOOP_NICE_TARGET:-}\" ]; then\n  if ! renice --priority \"$SUPERLOOP_NICE_TARGET\" -p \"$$\" >/dev/null; then\n    printf 'host priority: could not set container niceness %s; continuing\\n' \"$SUPERLOOP_NICE_TARGET\" >&2\n  fi\nfi\n";
 
 /// Whether this program begins an entry or continues an existing entry.

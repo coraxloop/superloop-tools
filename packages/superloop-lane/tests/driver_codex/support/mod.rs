@@ -87,6 +87,8 @@ impl Harness {
         let tools = root.join("bin");
         fs::create_dir_all(&worktree).expect("create synthetic worktree");
         fs::create_dir_all(home.join(".codex")).expect("create synthetic Codex home");
+        fs::create_dir_all(home.join(".config/loops")).expect("create fixture registry directory");
+        fs::write(home.join(".config/loops/registry.toml"), format!("namespace = \"org.superloop-tools.loophome.registry\"\nversion = [1, 0, 0]\nloops = [{{ name = \"alpha\", uid = 41001, launch = \"dev/alpha\", runs_root = \"{}\" }}]\n", repo.join("runs").display())).expect("fixture registry");
         fs::create_dir(&tools).expect("create fake-tool directory");
         fs::write(home.join(".codex/auth.json"), b"oracle-auth\n").expect("write synthetic auth");
         write_executable(
@@ -285,6 +287,22 @@ impl Harness {
         fs::write(run_dir.join(".event-start"), b"0\n").expect("seed prior start");
         fs::write(run_dir.join(".feed-offset"), offset).expect("seed follower offset");
         run_dir
+    }
+
+    /// Register the root selected by a synthetic resumed run.
+    ///
+    /// # Panics
+    /// Panics only if the fixture run has no parent or its registry cannot be written.
+    pub fn register_resume_root(&self, run_dir: &Path) {
+        let runs_root = run_dir.parent().expect("resume root");
+        fs::write(
+            self.home.join(".config/loops/registry.toml"),
+            format!(
+                "namespace = \"org.superloop-tools.loophome.registry\"\nversion = [1, 0, 0]\nloops = [{{ name = \"alpha\", uid = 41001, launch = \"dev/alpha\", runs_root = \"{}\" }}]\n",
+                runs_root.display()
+            ),
+        )
+        .expect("register synthetic resume root");
     }
 }
 

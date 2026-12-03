@@ -19,6 +19,113 @@ const USAGE_DIAGNOSTIC: &[u8] = b"codex-lane: usage_error: invalid command-line 
 const RUNTIME_DIAGNOSTIC: &[u8] = b"codex-lane: runtime_failure: lane execution failed\n";
 const INTERNAL_DIAGNOSTIC: &[u8] = b"codex-lane: internal_failure: unexpected internal failure\n";
 
+/// # Panics
+/// Panics if a missing fixture registry changes the driver's fallback or
+/// prevents the backend from running after its priority warning.
+/// ´test:integration:driver-priority-unresolved-registry-continues´
+#[test]
+fn driver_priority_unresolved_registry_continues() {
+    let harness = Harness::new("priority-registry");
+    fs::remove_file(harness.home().join(".config/loops/registry.toml"))
+        .expect("remove fixture registry");
+    let mut command = harness.command();
+    command.env("ORACLE_EXIT", "0");
+    let result = output(
+        &mut command,
+        &[
+            OsStr::new("-t60"),
+            OsStr::new("-npriority"),
+            OsStr::new("hello"),
+        ],
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stderr,
+        b"host priority: registry unreadable; using unnamed addition\n"
+    );
+    assert_ne!(harness.read("argv"), Vec::<u8>::new());
+
+    let mut inherited = harness.command();
+    inherited
+        .env("HOST_NICENESS_CHAIN", "1:alpha:0")
+        .env("ORACLE_EXIT", "0");
+    let result = output(
+        &mut inherited,
+        &[
+            OsStr::new("-t60"),
+            OsStr::new("-ninherit"),
+            OsStr::new("hello"),
+        ],
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stderr.is_empty(), "{result:?}");
+}
+
+/// # Panics
+/// Panics if a registered driver cannot pass its checked chain marker to the
+/// configured backend child.
+/// ´test:integration:driver-priority-backend-child-inherits-marker´
+#[test]
+fn driver_priority_backend_child_inherits_marker() {
+    let harness = Harness::new("priority-child");
+    let wrapper = harness.root().join("priority-codex");
+    let marker = harness.root().join("backend-marker");
+    fs::write(
+        &wrapper,
+        b"#!/bin/sh\nprintf '%s\\n' \"${HOST_NICENESS_CHAIN:-}\" > \"$ORACLE_MARKER\"\nexec \"$ORACLE_BACKEND\" \"$@\"\n",
+    )
+    .expect("write backend wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
+        .expect("make backend wrapper executable");
+    let mut command = harness.command();
+    harness.configure_backend(&mut command, &wrapper);
+    command
+        .env("ORACLE_MARKER", &marker)
+        .env("ORACLE_BACKEND", harness.root().join("bin/codex"))
+        .env("ORACLE_EXIT", "0");
+    let result = output(
+        &mut command,
+        &[
+            OsStr::new("-t60"),
+            OsStr::new("-npriority"),
+            OsStr::new("hello"),
+        ],
+    );
+    assert!(result.status.success(), "{result:?}");
+    let inherited = fs::read_to_string(marker).expect("backend marker");
+    assert!(inherited.starts_with("1:alpha:"), "{inherited:?}");
+}
+
+/// # Panics
+/// Panics if a resumed run outside the registered root hides its priority
+/// fallback or refuses to continue its backend work.
+/// ´test:integration:driver-priority-unregistered-resume-reports-fallback´
+#[test]
+fn driver_priority_unregistered_resume_reports_fallback() {
+    let harness = Harness::new("priority-unregistered-resume");
+    let run_dir = harness.seed_resume("run", b"0\n");
+    let mut command = harness.resume_command();
+    command.env("ORACLE_EXIT", "0");
+    let result = output(
+        &mut command,
+        &[
+            OsStr::new("-t60"),
+            OsStr::new("-r"),
+            OsStr::new("session-1"),
+            OsStr::new("-d"),
+            run_dir.as_os_str(),
+            OsStr::new("-nwork"),
+            OsStr::new("PROCEED"),
+        ],
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stderr,
+        b"host priority: no matching registry row; using unnamed addition\n"
+    );
+    assert_ne!(harness.read("argv"), Vec::<u8>::new());
+}
+
 /// Missing executable settings refuse before any run directory is allocated.
 /// ´test:integration:codex-configured-selectors-refuse-before-allocation´
 #[test]
@@ -888,6 +995,7 @@ fn a_codex_resume_tolerates_an_unwritable_thread_id_path() {
 fn a_codex_rollback_removes_a_start_with_no_archived_marker() {
     let harness = Harness::new("preparation-no-prior-start");
     let run_dir = harness.seed_resume("run", b"0\n");
+    harness.register_resume_root(&run_dir);
     fs::write(run_dir.join("thread-id.txt"), b"session-1\n").expect("seed run thread id");
     let report = fs::read(run_dir.join("run-report.txt")).expect("read the surviving report");
     let transcript = fs::metadata(run_dir.join("events.jsonl"))
@@ -2554,6 +2662,7 @@ fn usage_error_matrix_returns_two_and_a_final_report() {
 fn retired_pure_resume_refuses_without_creating_home_or_starting_child() {
     let harness = Harness::new("pure-resume");
     let run_dir = harness.seed_resume("run", b"0\n");
+    harness.register_resume_root(&run_dir);
     let result = harness
         .resume_command()
         .args(["-Pt60", "-r", "session-1", "-d"])
@@ -2911,6 +3020,7 @@ fn resume_refusal_names_live_lock() {
 fn resume_recovers_dead_pid_lock_and_archives_crash() {
     let harness = Harness::new("dead-lock");
     let run_dir = harness.seed_resume("run", b"0\n");
+    harness.register_resume_root(&run_dir);
     let lock = run_dir.join(".codex-lane.lock");
     let dead_pid = u32::MAX;
     assert!(!Path::new("/proc").join(dead_pid.to_string()).exists());

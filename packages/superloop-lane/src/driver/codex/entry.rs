@@ -47,6 +47,7 @@ fn run_main(
     );
 
     let directory_error = directory_diagnostic(&arguments);
+    let priority_root = super::super::invocation_runs_root(&arguments);
     let config = match parse_args(arguments) {
         Ok(config) => config,
         Err(error) => {
@@ -104,6 +105,7 @@ fn run_main(
             return ExitCode::from(1);
         }
     };
+    super::super::establish_priority(priority_root.as_deref());
     let result = execute(&config, &prompt);
     if let Some(diagnostic) = result.stderr_diagnostic() {
         publish_resume_diagnostic(diagnostic);

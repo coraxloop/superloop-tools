@@ -1040,7 +1040,7 @@ PRIORITY
   [[ ${#captured[@]} -eq ${#expected_lines[@]} ]] || fail "wrapper changed priority argv line count"
   cmp -s "$TEST_ROOT/runtime.expected" "$TEST_ROOT/runtime.args" || fail "wrapper changed priority argv"
 }
-runtime_env=(env -u CLAUDE_TOOLBOX -u GH_CONFIG_DIR
+runtime_env=(env -u CLAUDE_TOOLBOX -u GH_CONFIG_DIR -u HOST_NICENESS_CHAIN
   "PATH=$TEST_ROOT/runtime-bin:/usr/bin:/bin" "HOME=$FAKE_HOME"
   "RUNTIME_ARGS=$TEST_ROOT/runtime.args" "CLAUDE_CONFIG_DIR=$TEST_ROOT/lane home")
 for wrapper in runtime loop-gh; do
@@ -1067,6 +1067,8 @@ set -e
 printf '%s\n' --host toolbox run -c 'fixture box' env "CLAUDE_CONFIG_DIR=$TEST_ROOT/lane home" \
   "TMPDIR=$TEST_ROOT/temp root" > "$TEST_ROOT/runtime.expected"
 head -n 8 "$TEST_ROOT/runtime.args" | cmp -s "$TEST_ROOT/runtime.expected" - || fail "Claude wrapper changed input argv"
+mapfile -t claude_args < "$TEST_ROOT/runtime.args"
+[[ ${claude_args[8]-} == HOST_NICENESS_CHAIN=1:* ]] || fail "Claude wrapper omitted its chain marker"
 assert_priority_middle 8 claude one 'two words'
 expect_line "$TEST_ROOT/runtime.out" 'runtime stdout' "Claude stdout"
 expect_line "$TEST_ROOT/runtime.err" 'runtime stderr' "Claude stderr"
@@ -1082,5 +1084,23 @@ set -e
 printf '%s\n' --host toolbox run -c 'fixture forge' env "GH_CONFIG_DIR=$TEST_ROOT/forge home" \
   > "$TEST_ROOT/runtime.expected"
 head -n 7 "$TEST_ROOT/runtime.args" | cmp -s "$TEST_ROOT/runtime.expected" - || fail "forge wrapper changed input argv"
+mapfile -t forge_args < "$TEST_ROOT/runtime.args"
+[[ ${forge_args[7]-} == SUPERLOOP_NICE_TARGET=* ]] || fail "forge wrapper added an absent marker"
 assert_priority_middle 7 gh issue list
-pass "forge wrapper preserves the explicit loop configuration" "$start"
+pass "forge wrapper preserves explicit configuration without a marker" "$start"
+
+start=$(date +%s%N)
+forge_marker="1:*:$(nice)"
+set +e
+"${runtime_env[@]}" "HOST_NICENESS_CHAIN=$forge_marker" "CLAUDE_TOOLBOX=fixture forge" "GH_CONFIG_DIR=$TEST_ROOT/forge home" \
+  "${SUPERLOOP_TEST_BINARY:?the suite must bind the built loop binary}" run-bridge gh -- issue list > "$TEST_ROOT/runtime.out" 2> "$TEST_ROOT/runtime.err"
+status=$?
+set -e
+[[ $status -eq 27 ]] || fail "forge wrapper with marker changed exit status"
+printf '%s\n' --host toolbox run -c 'fixture forge' env "GH_CONFIG_DIR=$TEST_ROOT/forge home" \
+  > "$TEST_ROOT/runtime.expected"
+head -n 7 "$TEST_ROOT/runtime.args" | cmp -s "$TEST_ROOT/runtime.expected" - || fail "forge wrapper with marker changed input argv"
+mapfile -t forge_args < "$TEST_ROOT/runtime.args"
+[[ ${forge_args[7]-} == HOST_NICENESS_CHAIN="$forge_marker" ]] || fail "forge wrapper omitted its checked chain marker"
+assert_priority_middle 7 gh issue list
+pass "forge wrapper carries a valid inherited marker" "$start"
