@@ -40,7 +40,7 @@ fn empty_loop() -> (TempDir, std::path::PathBuf) {
     );
     executable(
         &home.join("superloop-lane"),
-        "if [ \"$5\" = --runtime-contract ]; then printf 'boxed-runtime 1\\n'; fi\nexit 0",
+        "if [ \"$5\" = --runtime-contract ]; then\n  if [ \"$4\" = codex ]; then printf 'boxed-runtime 1\\n'; exit 0; fi\n  exit 2\nfi\nexit 0",
     );
     (fixture, entry)
 }

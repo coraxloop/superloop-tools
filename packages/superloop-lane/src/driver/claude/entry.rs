@@ -8,6 +8,13 @@ use super::{
 };
 
 pub fn main(arguments: Vec<std::ffi::OsString>) -> ExitCode {
+    if matches!(arguments.as_slice(), [arg] if arg == "--runtime-contract") {
+        return if io::stdout().lock().write_all(b"boxed-runtime 1\n").is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     install_panic_hook();
     let started = Instant::now();
     let backend = ClaudeBackend::default();
