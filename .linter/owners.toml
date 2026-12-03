@@ -157,6 +157,10 @@ owner = "LANEGATEWAY"
 target = "REQUESTCORE"
 
 [[may_cite]]
+owner = "LANEGATEWAY"
+target = "SUPERLOOPTESTSUPPORT"
+
+[[may_cite]]
 owner = "LANELIFECYCLE"
 target = "ORCHESTRATION"
 

@@ -224,16 +224,17 @@ fn uncertain_claim_channel(state: &Path) -> crate::RequestChannel {
         .expect("SUPERLOOP_TEST_REQUESTS_HELPER names the built helper");
     let helper = PathBuf::from(helper);
     let wrapper = base.join("uncertain-claim-helper");
-    fs::write(
+    superloop_test_support::publish_new(
         &wrapper,
         format!(
             "#!/bin/sh\nif [ \"$1\" = \"--owner-scoped-commit\" ] && [ \"$2\" = \"claim\" ]; then\n  '{}' \"$@\" > /dev/null || exit $?\n  printf '%s\\n' '{{\"class\":\"requests-commit-uncertain\",\"detail\":\"fixture lost reply\"}}' >&2\n  exit 2\nfi\nexec '{}' \"$@\"\n",
             helper.display(),
             helper.display()
-        ),
+        )
+        .as_bytes(),
+        0o700,
     )
     .expect("helper wrapper");
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).expect("wrapper executable");
     crate::RequestChannel::new(wrapper, base.join("registry"), "fixture".into())
         .expect("uncertain claim channel")
 }
@@ -405,15 +406,20 @@ impl GitFixture {
 
     fn write_package_script(&self, name: &str, source: &str) -> String {
         let relative = format!("packages/lane-gateway/{name}");
-        fs::write(self.registration.worktree.join(&relative), source)
-            .expect("run command script is written");
+        superloop_test_support::publish_new(
+            &self.registration.worktree.join(&relative),
+            source.as_bytes(),
+            0o644,
+        )
+        .expect("run command script is written");
         relative
     }
 
     fn runner_config(&self, result_size_limit_bytes: usize) -> (ServeConfig, PathBuf) {
         let runner = self.directory.path().join("runner-stub.sh");
         let record = self.directory.path().join("runner-record.txt");
-        fs::write(&runner, RUNNER_STUB).expect("runner stub is written");
+        superloop_test_support::publish_new(&runner, RUNNER_STUB.as_bytes(), 0o644)
+            .expect("runner stub is written");
         let prefix = vec![
             "/bin/sh".to_owned(),
             runner.to_string_lossy().into_owned(),
@@ -5985,7 +5991,8 @@ cat /proc/$$/stat > "$record.stat"
 wait
 "#
     };
-    fs::write(&script, source).expect("runner process tree script is written");
+    superloop_test_support::publish_new(&script, source.as_bytes(), 0o644)
+        .expect("runner process tree script is written");
     let config = config.with_runner_prefix(vec![
         "/bin/sh".into(),
         script.to_string_lossy().into_owned(),
