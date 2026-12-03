@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Read owner-wide host backend vectors from `~/.config/loops/host-workers.toml` through the entry's settings custody checks, keeping loop driver settings and host backend evidence separately named. An explicit complete host file may be selected for a fixture or exceptional launch. Compatibility: no command reads the file yet, so nothing changes for an installation; the loop's image backend vectors and existing single-source evidence remain unchanged (``dec:publictools:host-worker-launch``).
+
 ### Fixed
 
 - Set a covered worker's host-selected niceness inside an existing Codex runtime container or Claude toolbox before its agent starts, and carry a checked chain marker when one is available; `superloop run-bridge gh` requests its caller's niceness inside its toolbox the same way. An engine exec can start from the container monitor at niceness 0 even when its client stands at 10, as measured for the Codex runtime container; the toolbox routes rest on the same engine path and were not measured. `superloop-runtime run-host` is unchanged and makes no addition of its own. Compatibility: install the updated `superloop-runtime` and `superloop` programs; a newly started worker takes the corrected priority, while an already-running worker keeps its current priority. An adjustment failure, including a container or toolbox without `renice`, is reported and does not stop work (``dec:workercontracts:host-process-niceness``).

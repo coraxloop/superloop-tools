@@ -3618,6 +3618,198 @@ fn ordinary_entry_fixture(settings_present: bool, words: &[&str]) -> (TestDir, c
     (directory, plan)
 }
 
+fn host_settings_fixture() -> (TestDir, PathBuf) {
+    let (directory, _) = ordinary_entry_fixture(true, &["true"]);
+    let path = crate::driver_launch::host_settings_path(&directory.path);
+    fs::write(&path, "backend_argv.codex = [\"/fixture/host-codex\"]\nbackend_argv.claude = [\"/fixture/host-claude\"]\n")
+        .expect("host settings");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("host settings mode");
+    (directory, path)
+}
+
+/// ´claim:loophome:host-settings-default-source-and-evidence´
+/// ´test:crate:host-settings-default-source-and-evidence´
+#[test]
+fn host_settings_default_source_and_evidence() {
+    let (directory, host_path) = host_settings_fixture();
+    let home = &directory.path;
+    let settings = crate::workers_settings::read_host_execution_settings(
+        home,
+        &record("alpha", 41001, "/srv/alpha"),
+        Some(&home.join("runs")),
+        "codex",
+        None,
+    )
+    .expect("host settings source");
+    assert_eq!(settings.backend_argv["codex"], ["/fixture/host-codex"]);
+    assert_ne!(settings.backend_argv["codex"], ["/fixture/codex"]);
+    assert_eq!(settings.driver_argv, ["/fixture/driver", "fixed word"]);
+    let evidence = settings
+        .environment()
+        .into_iter()
+        .find(|word| word.starts_with("LANE_SETTINGS_EVIDENCE="))
+        .expect("evidence");
+    let value: serde_json::Value =
+        serde_json::from_str(evidence.trim_start_matches("LANE_SETTINGS_EVIDENCE="))
+            .expect("json evidence");
+    assert_eq!(
+        value["path"],
+        serde_json::json!(home.join(".config/loops/alpha/workers.toml"))
+    );
+    assert_eq!(value["host_settings_path"], serde_json::json!(host_path));
+    assert_eq!(
+        value["backend_argv"]["codex"],
+        serde_json::json!(["/fixture/host-codex"])
+    );
+}
+
+/// ´claim:loophome:host-settings-explicit-file-does-not-inherit-default´
+/// ´test:crate:host-settings-explicit-file-does-not-inherit-default´
+#[test]
+fn host_settings_explicit_file_does_not_inherit_default() {
+    let (directory, _) = host_settings_fixture();
+    let home = &directory.path;
+    let explicit = home.join(".config/loops/selected.toml");
+    fs::write(
+        &explicit,
+        "backend_argv.claude = [\"/fixture/selected-claude\"]\n",
+    )
+    .expect("explicit file");
+    fs::set_permissions(&explicit, fs::Permissions::from_mode(0o600)).expect("explicit mode");
+    let row = record("alpha", 41001, "/srv/alpha");
+    let root = home.join("runs");
+    let selected = crate::workers_settings::read_host_execution_settings(
+        home,
+        &row,
+        Some(&root),
+        "claude",
+        Some(&explicit),
+    )
+    .expect("selected file");
+    assert_eq!(selected.backend_argv.len(), 1);
+    assert_eq!(
+        selected.backend_argv["claude"],
+        ["/fixture/selected-claude"]
+    );
+    assert_eq!(
+        selected.host_settings_path.as_deref(),
+        Some(explicit.as_path())
+    );
+    let evidence = selected
+        .environment()
+        .into_iter()
+        .find(|word| word.starts_with("LANE_SETTINGS_EVIDENCE="))
+        .expect("explicit evidence");
+    let value: serde_json::Value =
+        serde_json::from_str(evidence.trim_start_matches("LANE_SETTINGS_EVIDENCE="))
+            .expect("json evidence");
+    assert_eq!(
+        value["path"],
+        serde_json::json!(home.join(".config/loops/alpha/workers.toml"))
+    );
+    assert_eq!(value["host_settings_path"], serde_json::json!(explicit));
+    let missing = crate::workers_settings::read_host_execution_settings(
+        home,
+        &row,
+        Some(&root),
+        "codex",
+        Some(&explicit),
+    )
+    .expect_err("no default fallback");
+    assert_eq!(missing.status(), 2);
+    assert!(missing.to_string().contains("backend_argv.codex"));
+    let loop_settings = home.join(".config/loops/alpha/workers.toml");
+    let wrong_file = crate::workers_settings::read_host_execution_settings(
+        home,
+        &row,
+        Some(&root),
+        "codex",
+        Some(&loop_settings),
+    )
+    .expect_err("loop settings cannot be selected as host settings");
+    assert_eq!(wrong_file.status(), 2);
+    assert!(wrong_file.to_string().contains("allow only backend_argv"));
+    assert!(
+        wrong_file
+            .to_string()
+            .contains(loop_settings.to_string_lossy().as_ref())
+    );
+}
+
+/// ´claim:loophome:host-settings-missing-unknown-and-custody-refuse´
+/// ´test:crate:host-settings-missing-unknown-and-custody-refuse´
+#[test]
+fn host_settings_missing_unknown_and_custody_refuse() {
+    let (directory, path) = host_settings_fixture();
+    let home = &directory.path;
+    let row = record("alpha", 41001, "/srv/alpha");
+    let root = home.join("runs");
+    fs::remove_file(&path).expect("remove host file");
+    let missing = crate::workers_settings::read_host_execution_settings(
+        home,
+        &row,
+        Some(&root),
+        "codex",
+        None,
+    )
+    .expect_err("missing host file");
+    assert_eq!(missing.status(), 2);
+    assert!(missing.to_string().contains("ask the owner"));
+    assert!(missing.to_string().contains("host-workers.toml"));
+    fs::write(&path, "backend_argv.other = [\"/fixture/other\"]\n").expect("unknown key");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("restore mode");
+    let unknown = crate::workers_settings::read_host_execution_settings(
+        home,
+        &row,
+        Some(&root),
+        "codex",
+        None,
+    )
+    .expect_err("unknown key");
+    assert_eq!(unknown.status(), 2);
+    assert!(
+        unknown
+            .to_string()
+            .contains("unknown host backend_argv key")
+    );
+    assert!(
+        unknown
+            .to_string()
+            .contains(path.to_string_lossy().as_ref())
+    );
+    fs::write(&path, "backend_argv = \"wrong\"\n").expect("nontable backend map");
+    let nontable = crate::workers_settings::read_host_execution_settings(
+        home,
+        &row,
+        Some(&root),
+        "codex",
+        None,
+    )
+    .expect_err("nontable backend map");
+    assert_eq!(nontable.status(), 2);
+    assert!(
+        nontable
+            .to_string()
+            .contains("backend_argv must be a table")
+    );
+    assert!(
+        nontable
+            .to_string()
+            .contains(path.to_string_lossy().as_ref())
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("unsafe mode");
+    let custody = crate::workers_settings::read_host_execution_settings(
+        home,
+        &row,
+        Some(&root),
+        "codex",
+        None,
+    )
+    .expect_err("unsafe file");
+    assert_eq!(custody.status(), 2);
+    assert!(custody.to_string().contains("mode 0600"));
+}
+
 /// ´claim:loophome:ordinary-entry-with-settings-does-not-intercept-former-mail-words´
 /// ´test:crate:ordinary-entry-with-settings-does-not-intercept-former-mail-words´
 #[test]
