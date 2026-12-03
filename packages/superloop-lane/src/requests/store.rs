@@ -4410,19 +4410,35 @@ pub(crate) mod tests {
         }));
     }
 
+    /// # Panics
+    /// Panics if the fixture reader cannot take its shared lock within the
+    /// distant guard or if the writer timeout reports the wrong holder.
     /// ´test:unit:request-writer-timeout-names-no-known-local-holder´
     #[test]
     fn request_writer_timeout_names_no_known_local_holder() {
+        use std::time::Instant;
+
         let fixture = Fixture::new();
         let store = fixture.store();
         drop(store.fixture_exclusive_lock().expect("create request lock"));
         let path = PathBuf::from(format!("/proc/self/fd/{}", store.state.as_raw_fd()))
             .join(super::LOCK_FILE);
-        let kernel_reader = nix::fcntl::Flock::lock(
-            File::open(path).expect("separate reader descriptor"),
-            nix::fcntl::FlockArg::LockShared,
-        )
-        .expect("separate kernel reader");
+        let mut reader = File::open(path).expect("separate reader descriptor");
+        let started = Instant::now();
+        let kernel_reader = loop {
+            match nix::fcntl::Flock::lock(reader, nix::fcntl::FlockArg::LockSharedNonblock) {
+                Ok(lock) => break lock,
+                Err((returned, nix::errno::Errno::EWOULDBLOCK)) => {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(120),
+                        "separate kernel reader: timed out waiting for shared lock"
+                    );
+                    reader = returned;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err((_, error)) => panic!("separate kernel reader: {error}"),
+            }
+        };
         super::WRITER_LOCK_WAIT_OVERRIDE.with(|bound| bound.set(Some(Duration::from_millis(30))));
         let error = store
             .fixture_exclusive_lock()
