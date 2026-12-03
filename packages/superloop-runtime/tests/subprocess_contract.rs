@@ -87,6 +87,45 @@ fn success(output: &Output) {
 }
 
 /// # Panics
+/// Panics only if the fixture or its priority and continuation assertions fail.
+/// ´test:integration:container-priority-is-set-before-worker-and-failure-continues´
+#[test]
+fn container_priority_is_set_before_worker_and_failure_continues() {
+    let fixture = Fixture::new();
+    let script = format!(
+        "renice() {{ printf 'renice %s\\n' \"$*\" >>\"$FIXTURE/priority.log\"; return \"$REJECT_PRIORITY\"; }}\n{}exec \"$@\"\n",
+        superloop_cli_common::host_priority::CONTAINER_PRIORITY_SHELL
+    );
+    let run = |reject: bool| {
+        Command::new("/bin/bash")
+            .args(["-c", &script, "--"])
+            .args([
+                "/bin/sh",
+                "-c",
+                "printf 'worker\\n' >>\"$FIXTURE/priority.log\"",
+            ])
+            .env("FIXTURE", fixture.0.path())
+            .env("SUPERLOOP_NICE_TARGET", "10")
+            .env("REJECT_PRIORITY", if reject { "1" } else { "0" })
+            .output()
+            .expect("priority entry")
+    };
+    success(&run(false));
+    let refused = run(true);
+    success(&refused);
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("could not set container niceness 10; continuing")
+    );
+    let lines = fs::read_to_string(fixture.0.path().join("priority.log")).expect("priority log");
+    let lines = lines.lines().collect::<Vec<_>>();
+    assert!(lines[0].starts_with("renice --priority 10 -p "));
+    assert_eq!(lines[1], "worker");
+    assert!(lines[2].starts_with("renice --priority 10 -p "));
+    assert_eq!(lines[3], "worker");
+}
+
+/// # Panics
 /// Panics only if fixture setup or the asserted runtime contract fails.
 /// ´test:integration:version-and-usage-do-not-open-runtime-state´
 #[test]
@@ -178,21 +217,35 @@ fn host_escape_and_toolbox_forward_only_declared_environment() {
         .output()
         .expect("toolbox");
     assert_eq!(output.status.code(), Some(17));
+    let toolbox = fixture.calls();
+    let toolbox = toolbox
+        .last()
+        .expect("toolbox argv")
+        .as_array()
+        .expect("argv");
     assert_eq!(
-        fixture.calls().last(),
-        Some(&json!([
-            "--host",
-            "toolbox",
-            "run",
-            "-c",
-            "fixture box",
-            "env",
-            "CLAUDE_CONFIG_DIR=/lane home",
-            "TMPDIR=/disk tmp",
-            "claude",
-            "--version",
-            "two words"
-        ]))
+        &toolbox[..5],
+        &[
+            json!("--host"),
+            json!("toolbox"),
+            json!("run"),
+            json!("-c"),
+            json!("fixture box")
+        ]
+    );
+    assert!(toolbox.contains(&json!("CLAUDE_CONFIG_DIR=/lane home")));
+    assert!(toolbox.contains(&json!("TMPDIR=/disk tmp")));
+    assert!(toolbox.iter().any(|arg| {
+        arg.as_str()
+            .is_some_and(|word| word.starts_with("HOST_NICENESS_CHAIN=1:*:"))
+    }));
+    assert!(toolbox.iter().any(|arg| {
+        arg.as_str()
+            .is_some_and(|word| word.starts_with("SUPERLOOP_NICE_TARGET="))
+    }));
+    assert_eq!(
+        &toolbox[toolbox.len() - 3..],
+        &[json!("claude"), json!("--version"), json!("two words")]
     );
     assert!(
         !fixture.0.path().join(".config/loops").exists(),
@@ -221,6 +274,18 @@ fn container_exec_starts_once_and_preserves_agent_contract() {
     assert_eq!(calls[1], json!(["start", "superloop-runtime"]));
     let args = calls[2].as_array().expect("argv");
     assert!(args.contains(&json!("CODEX_HOME=/lane home")));
+    assert!(args.iter().any(|arg| {
+        arg.as_str()
+            .is_some_and(|word| word.starts_with("HOST_NICENESS_CHAIN=1:*:"))
+    }));
+    assert!(args.iter().any(|arg| {
+        arg.as_str()
+            .is_some_and(|word| word.starts_with("SUPERLOOP_NICE_TARGET="))
+    }));
+    assert!(args.iter().any(|arg| {
+        arg.as_str()
+            .is_some_and(|word| word.contains("renice --priority"))
+    }));
     assert!(args.iter().any(|arg| {
         arg.as_str()
             .is_some_and(|arg| arg.starts_with("CALLER_PID="))

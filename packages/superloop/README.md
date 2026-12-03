@@ -34,7 +34,7 @@ The built-binary acceptance uses `tests/command_door.py` for the public door exe
 
 ## Private dispatch and installation · `sec:superloop:private-dispatch-and-installation`
 
-`account` executes the absolute `SUPERLOOP_ACCOUNT_BIN` with the remaining arguments and preserves streams and status. Meson binds it to the private `account` output; an explicit runtime setting can select another absolute installation. `run-bridge gh -- ARG…` requires `CLAUDE_TOOLBOX` and `GH_CONFIG_DIR`, and forwards arguments through the host portal and that toolbox.
+`account` executes the absolute `SUPERLOOP_ACCOUNT_BIN` with the remaining arguments and preserves streams and status. Meson binds it to the private `account` output; an explicit runtime setting can select another absolute installation. `run-bridge gh -- ARG…` requires `CLAUDE_TOOLBOX` and `GH_CONFIG_DIR`, and forwards arguments through the host portal and that toolbox. The bridge requests its caller's actual niceness inside the toolbox before `gh` starts and carries a checked chain marker when available; failure is reported and the command continues.
 
 Set Meson's `loop_registry` option to the trusted registry at install. Its install script generates `LOOP-gpg` and `LOOP-ssh` in `libexec/superloop`, copies the root's bytes exactly, and reports unchanged copies on a second invocation. `DESTDIR` contains every generated destination. Bridge argv0 dispatch precedes `--version` and ordinary argument parsing.
 

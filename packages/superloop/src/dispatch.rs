@@ -54,14 +54,31 @@ fn gh(args: &[OsString]) -> u8 {
     };
     let mut assignment = OsString::from("GH_CONFIG_DIR=");
     assignment.push(config);
+    let marker = superloop_cli_common::host_priority::inherited_marker();
+    let target = superloop_cli_common::host_priority::current_niceness().ok();
     let args = args.strip_prefix(&[OsString::from("--")]).unwrap_or(args);
+    let mut command = Command::new("flatpak-spawn");
+    command
+        .env_remove("HOST_NICENESS_CHAIN")
+        .env_remove("SUPERLOOP_NICE_TARGET");
+    command
+        .args(["--host", "toolbox", "run", "-c"])
+        .arg(toolbox)
+        .arg("env")
+        .arg(assignment);
+    if let Some(marker) = marker {
+        command.arg(format!("HOST_NICENESS_CHAIN={marker}"));
+    }
+    if let Some(target) = target {
+        command.arg(format!("SUPERLOOP_NICE_TARGET={target}"));
+    }
+    let script = format!(
+        "{}exec \"$@\"\n",
+        superloop_cli_common::host_priority::CONTAINER_PRIORITY_SHELL
+    );
     refuse(
-        Command::new("flatpak-spawn")
-            .args(["--host", "toolbox", "run", "-c"])
-            .arg(toolbox)
-            .arg("env")
-            .arg(assignment)
-            .arg("gh")
+        command
+            .args(["/bin/bash", "-c", &script, "--", "gh"])
             .args(args)
             .exec(),
     )

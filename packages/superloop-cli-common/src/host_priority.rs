@@ -7,6 +7,10 @@ use std::io;
 pub const MARKER_ENV: &str = "HOST_NICENESS_CHAIN";
 const MARKER_KEY: &[u8] = b"HOST_NICENESS_CHAIN\0";
 
+/// Apply the host-selected absolute niceness inside an existing container.
+/// The engine client cannot transfer its scheduling priority to an exec there.
+pub const CONTAINER_PRIORITY_SHELL: &str = "if [ -n \"${SUPERLOOP_NICE_TARGET:-}\" ]; then\n  if ! renice --priority \"$SUPERLOOP_NICE_TARGET\" -p \"$$\" >/dev/null; then\n    printf 'host priority: could not set container niceness %s; continuing\\n' \"$SUPERLOOP_NICE_TARGET\" >&2\n  fi\nfi\n";
+
 /// Whether this program begins an entry or continues an existing entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChainRole {
@@ -58,8 +62,26 @@ fn canonical_marker(raw: Option<&str>, current: i32) -> Option<String> {
 /// Invalid or stale input is omitted so the next covered entry starts a new chain.
 #[must_use]
 pub fn inherited_marker() -> Option<String> {
+    inherited_target().map(|(marker, _)| marker)
+}
+
+/// Return a checked marker and the current host niceness for a container entry.
+/// The target follows the actual process even when it stands above the marker.
+#[must_use]
+pub fn inherited_target() -> Option<(String, i32)> {
     let raw = std::env::var(MARKER_ENV).ok()?;
-    canonical_marker(Some(&raw), current_priority().ok()?)
+    let current = current_priority().ok()?;
+    let marker = canonical_marker(Some(&raw), current)?;
+    Some((marker, current))
+}
+
+/// Read the process's actual niceness even if recording its chain marker failed.
+/// A container entry can still request that value without claiming a marker.
+///
+/// # Errors
+/// Returns the kernel's error when the current scheduling priority cannot be read.
+pub fn current_niceness() -> io::Result<i32> {
+    current_priority()
 }
 
 fn report_failure(delta: i32, error: &io::Error, report: &mut dyn io::Write) {

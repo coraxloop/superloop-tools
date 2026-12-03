@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Set a covered worker's host-selected niceness inside an existing Codex runtime container or Claude toolbox before its agent starts, and carry a checked chain marker when one is available; `superloop run-bridge gh` requests its caller's niceness inside its toolbox the same way. An engine exec can start from the container monitor at niceness 0 even when its client stands at 10, as measured for the Codex runtime container; the toolbox routes rest on the same engine path and were not measured. `superloop-runtime run-host` is unchanged and makes no addition of its own. Compatibility: install the updated `superloop-runtime` and `superloop` programs; a newly started worker takes the corrected priority, while an already-running worker keeps its current priority. An adjustment failure, including a container or toolbox without `renice`, is reported and does not stop work (``dec:workercontracts:host-process-niceness``).
+
 ### Changed
 
 - Bound the heartbeat guard's stop-time transcript search to the current user turn and wakeup evidence, at most 16 MiB. If that bound is exhausted before either is established, the stop is allowed, its distinct limit failure is logged, and the person receives a `systemMessage` on each affected stop; the message does not claim a lapse. Compatibility: stored numeric turn counts and warnings, including marker `0`, reset when the guard first uses byte-position markers; the next state write records the new form, and a rollback resets it again.
