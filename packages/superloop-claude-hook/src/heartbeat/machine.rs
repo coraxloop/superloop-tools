@@ -5,8 +5,11 @@ pub use session_core::heartbeat::{
 };
 use session_core::heartbeat::{Entry, FailureClass, Observations, StopFields, StopInput, Timer};
 use std::fs;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 const FEEDBACK_PREFIX: &str = "Stop hook feedback:";
+/// Length of the transcript's end that the guard reads once a transcript is longer than two such lengths. One hour of a busy session's transcript measured about 4 MiB on 2026-12-03, and the guard looks back 62 minutes and to the current turn's start.
+const TRANSCRIPT_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 const BLOCK_REASON: &str = "HEARTBEAT GUARD: no wakeup is currently armed and the heartbeat toggle is ON. did you use ListAgents, are all your watchers happy? Please set the ScheduleWakeup now (the turn then ends naturally on its result), or - if this turn genuinely ends blocked on the user with nothing in flight - run `superloop heartbeat off` first, then end the turn.";
 
 const UNPROMPTED_MESSAGE: &str = "HEARTBEAT GUARD EXCEPTION (unprompted arm): ScheduleWakeup was armed UNPROMPTED this turn (before any guard block). Protocol: never arm unprompted - work, reply in text, and arm only when this hook prompts (or run `heartbeat off` when genuinely blocked on the user).";
@@ -280,7 +283,8 @@ fn json_block_result(
 }
 
 fn load_entries(path: &Path) -> Result<Vec<Map<String, Value>>, FailureClass> {
-    let source = fs::read_to_string(path).map_err(|_| FailureClass::TranscriptRead)?;
+    let source = read_transcript_window(path, TRANSCRIPT_WINDOW_BYTES)
+        .map_err(|_| FailureClass::TranscriptRead)?;
     let mut entries = Vec::new();
     for line in source
         .lines()
@@ -292,6 +296,32 @@ fn load_entries(path: &Path) -> Result<Vec<Map<String, Value>>, FailureClass> {
         }
     }
     Ok(entries)
+}
+
+/// Reads a transcript whole while it is at most two windows long, and otherwise only its end.
+///
+/// A session's transcript grows with every turn of the session's life, so reading all of it makes each stop cost more than the last (´[TOOLS-prin:publictools:time-independent-of-what-grows-through-use]´). The end that is read starts at the last multiple of `window` that leaves at least one whole window, so it is between one and two windows long, and the line that the start cuts is left out. The start moves only when the transcript grows past another multiple of `window`: between two such moments the same entries keep the same positions in the result, which the per-turn block count and warning record rely on.
+fn read_transcript_window(path: &Path, window: u64) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let start = if window == 0 || size <= window.saturating_mul(2) {
+        0
+    } else {
+        (size - window) / window * window
+    };
+    let mut bytes = Vec::new();
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
+    }
+    file.read_to_end(&mut bytes)?;
+    if start > 0 {
+        let cut = bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(bytes.len(), |newline| newline + 1);
+        bytes.drain(..cut);
+    }
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 fn is_real_user_turn(entry: &Map<String, Value>) -> Result<bool, FailureClass> {
@@ -392,5 +422,63 @@ fn json_truthy(value: Option<&Value>) -> bool {
         Some(Value::String(value)) => !value.is_empty(),
         Some(Value::Array(value)) => !value.is_empty(),
         Some(Value::Object(value)) => !value.is_empty(),
+    }
+}
+
+#[cfg(test)]
+mod transcript_window_tests {
+    use super::read_transcript_window;
+    use std::fs;
+    use std::path::PathBuf;
+
+    const LINE_BYTES: usize = 16;
+
+    fn fixture(name: &str, lines: usize) -> (PathBuf, String) {
+        let path = std::env::temp_dir().join(format!(
+            "heartbeat-transcript-window-{}-{name}.jsonl",
+            std::process::id()
+        ));
+        let source = (0..lines)
+            .map(|line| format!("{{\"line\":{line:06}}}\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        assert_eq!(source.len(), lines * LINE_BYTES);
+        fs::write(&path, &source).expect("transcript fixture");
+        (path, source)
+    }
+
+    /// ´test:unit:short-transcript-is-read-whole´
+    #[test]
+    fn short_transcript_is_read_whole() {
+        let (path, source) = fixture("short", 12);
+        assert_eq!(read_transcript_window(&path, 96).expect("read"), source);
+        assert_eq!(read_transcript_window(&path, 0).expect("read"), source);
+        fs::remove_file(&path).expect("remove fixture");
+    }
+
+    /// ´test:unit:long-transcript-read-is-bounded-and-starts-at-a-line´
+    #[test]
+    fn long_transcript_read_is_bounded_and_starts_at_a_line() {
+        let (path, source) = fixture("long", 1_000);
+        let read = read_transcript_window(&path, 100).expect("read");
+        assert!(read.len() < 200, "{}", read.len());
+        assert!(read.len() + LINE_BYTES >= 100, "{}", read.len());
+        assert!(source.ends_with(&read));
+        assert!(read.starts_with("{\"line\":"));
+        assert_eq!(read.len() % LINE_BYTES, 0);
+        fs::remove_file(&path).expect("remove fixture");
+    }
+
+    /// ´test:unit:growth-within-one-window-keeps-the-start´
+    #[test]
+    fn growth_within_one_window_keeps_the_start() {
+        let (path, source) = fixture("growth", 1_000);
+        let before = read_transcript_window(&path, 160).expect("read");
+        let grown = format!("{source}{{\"line\":999999}}\n");
+        fs::write(&path, &grown).expect("grown fixture");
+        let after = read_transcript_window(&path, 160).expect("read");
+        assert!(after.starts_with(&before));
+        assert_eq!(after.len(), before.len() + LINE_BYTES);
+        fs::remove_file(&path).expect("remove fixture");
     }
 }
