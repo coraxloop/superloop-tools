@@ -166,27 +166,133 @@ fn configured(
 }
 
 fn owner(arguments: &[String]) -> Result<Value, Error> {
-    let (phase, action, loop_name) = match arguments {
-        [phase, flag, name] if phase == "--owner-read" && flag == "--loop" => {
-            (phase.as_str(), "", name)
-        }
-        [phase, action, flag, name]
-            if matches!(phase.as_str(), "--owner-preview" | "--owner-commit")
-                && flag == "--loop" =>
-        {
-            (phase.as_str(), action.as_str(), name)
-        }
-        _ => return Err(failure("owner protocol arguments")),
+    if let [phase, action, flag, loop_name] = arguments
+        && phase == "--owner-query"
+        && matches!(action.as_str(), "status" | "list")
+        && flag == "--loop"
+    {
+        return owner_query(action, loop_name);
+    }
+    if let [phase, action, flag, loop_name] = arguments
+        && matches!(
+            phase.as_str(),
+            "--owner-scoped-preview"
+                | "--owner-scoped-commit"
+                | "--owner-bulk-preview"
+                | "--owner-bulk-commit"
+        )
+        && flag == "--loop"
+    {
+        return owner_scoped(phase, action, loop_name);
+    }
+    if let [phase, flag, loop_name] = arguments
+        && flag == "--loop"
+        && matches!(
+            phase.as_str(),
+            "--owner-rows"
+                | "--owner-pending"
+                | "--owner-door-rows"
+                | "--owner-rewrite-rows"
+                | "--owner-run-rows"
+                | "--owner-gateway-rows"
+                | "--owner-gateway-pending"
+        )
+    {
+        return owner_rows(phase, loop_name);
+    }
+    Err(failure("owner protocol arguments"))
+}
+
+fn owner_rows(phase: &str, loop_name: &str) -> Result<Value, Error> {
+    let (_, directory, root) = configured(loop_name, true)?;
+    let journal = Journal::from_registered_descriptor_for_review(
+        directory,
+        &root,
+        permission_triage::request::Scope::Loop,
+    );
+    if phase == "--owner-pending" {
+        return journal.owner_pending();
+    }
+    if phase == "--owner-rewrite-rows" {
+        return journal.owner_rewrite_rows();
+    }
+    let value: Value = serde_json::from_slice(&read(io::stdin().lock())?).map_err(failure)?;
+    let fields = match phase {
+        "--owner-door-rows" => ["schema", "runs"],
+        "--owner-run-rows" => ["schema", "run"],
+        "--owner-gateway-rows" | "--owner-gateway-pending" => ["schema", "gateway_id"],
+        _ => ["schema", "ids"],
     };
-    let commit = phase == "--owner-commit";
+    if value["schema"] != 1
+        || !value.as_object().is_some_and(|object| {
+            object.len() == fields.len() && fields.iter().all(|field| object.contains_key(*field))
+        })
+    {
+        return Err(failure("named request query fields"));
+    }
+    if phase == "--owner-door-rows" {
+        let runs: Vec<String> = serde_json::from_value(value["runs"].clone()).map_err(failure)?;
+        return journal.owner_door_rows(&runs);
+    }
+    if phase == "--owner-run-rows" {
+        return journal.owner_run_rows(
+            value["run"]
+                .as_str()
+                .ok_or_else(|| failure("run selector"))?,
+        );
+    }
+    if matches!(phase, "--owner-gateway-rows" | "--owner-gateway-pending") {
+        return journal.owner_gateway_rows(
+            value["gateway_id"]
+                .as_str()
+                .ok_or_else(|| failure("gateway selector"))?,
+            loop_name,
+            phase == "--owner-gateway-pending",
+        );
+    }
+    let ids: Vec<String> = serde_json::from_value(value["ids"].clone()).map_err(failure)?;
+    journal.owner_rows(&ids)
+}
+
+fn owner_query(action: &str, loop_name: &str) -> Result<Value, Error> {
+    let (_, directory, root) = configured(loop_name, true)?;
+    let value: Value = serde_json::from_slice(&read(io::stdin().lock())?).map_err(failure)?;
+    if !value.as_object().is_some_and(|object| {
+        object.len() == 2 && object.contains_key("envelope") && object.contains_key("state")
+    }) {
+        return Err(failure("owner query fields"));
+    }
+    let state = value["state"].as_str();
+    if !value["state"].is_null()
+        && (action != "list"
+            || !matches!(
+                state,
+                Some("waiting" | "observed" | "marked" | "adjudicated")
+            ))
+    {
+        return Err(failure("owner query state"));
+    }
+    let bytes = serde_json::to_vec(&value["envelope"]).map_err(failure)?;
+    let journal = Journal::from_registered_descriptor_for_review(
+        directory,
+        &root,
+        permission_triage::request::Scope::Loop,
+    );
+    let mut result = journal.owner_preview(&CallerRole::Unknown, action, &bytes)?["result"].clone();
+    if let Some(state) = state {
+        let rows = result["requests"]
+            .as_array_mut()
+            .ok_or_else(|| failure("owner query rows"))?;
+        rows.retain(|row| row["state"] == state);
+    }
+    Ok(result)
+}
+
+fn owner_scoped(phase: &str, action: &str, loop_name: &str) -> Result<Value, Error> {
+    let commit = matches!(phase, "--owner-scoped-commit" | "--owner-bulk-commit");
+    let bulk = matches!(phase, "--owner-bulk-preview" | "--owner-bulk-commit");
     let (registry, directory, root) = configured(loop_name, !commit)?;
     let scope = permission_triage::request::Scope::Loop;
-    if phase == "--owner-read" {
-        return serde_json::to_value(
-            Journal::from_registered_descriptor_for_review(directory, &root, scope).owner_read()?,
-        )
-        .map_err(failure);
-    }
     let caller = if std::env::var_os("PERMISSION_TRIAGE_REQUEST_CONTEXT").is_some() {
         caller(&registry)?
     } else {
@@ -195,15 +301,18 @@ fn owner(arguments: &[String]) -> Result<Value, Error> {
     let input = read(io::stdin().lock())?;
     let envelope: Value = serde_json::from_slice(&input).map_err(failure)?;
     if envelope["records"].as_array().is_some_and(|rows| {
-        rows.iter().any(|row| {
-            row["kind"] == "gateway-proposal" && row["body"]["loop_name"] != loop_name.as_str()
-        })
+        rows.iter()
+            .any(|row| row["kind"] == "gateway-proposal" && row["body"]["loop_name"] != loop_name)
     }) {
         return Err(failure("gateway filing names another loop"));
     }
     if !commit {
         let journal = Journal::from_registered_descriptor_for_review(directory, &root, scope);
-        return journal.owner_preview(&caller, action, &input);
+        return if bulk {
+            journal.owner_bulk_preview(&caller, action, &input)
+        } else {
+            journal.owner_scoped_preview(&caller, action, &input)
+        };
     }
     let journal = Journal::from_registered_descriptor(
         directory,
@@ -212,7 +321,11 @@ fn owner(arguments: &[String]) -> Result<Value, Error> {
         permission_triage::journal::RootShape::Private,
     )
     .map_err(failure)?;
-    journal.owner_transaction(&caller, action, &input, true)
+    if bulk {
+        journal.owner_bulk_transaction(&caller, action, &input, true)
+    } else {
+        journal.owner_scoped_transaction(&caller, action, &input, true)
+    }
 }
 
 fn caller(registry: &permission_triage::Registry) -> Result<CallerRole, Error> {

@@ -17,6 +17,27 @@ const READER_STOP_GRACE: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 thread_local! { static READ_DEADLINE_OVERRIDE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) }; }
+#[cfg(test)]
+thread_local! { static CALL_PHASES: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) }; }
+
+#[cfg(test)]
+pub(super) fn start_call_count() {
+    CALL_PHASES.with(|phases| phases.replace(Some(Vec::new())));
+}
+
+#[cfg(test)]
+pub(super) fn take_call_phases() -> Vec<String> {
+    CALL_PHASES.with(|phases| phases.borrow_mut().take().unwrap_or_default())
+}
+
+#[cfg(test)]
+fn record_call_phase(phase: &str) {
+    CALL_PHASES.with(|phases| {
+        if let Some(phases) = phases.borrow_mut().as_mut() {
+            phases.push(phase.to_owned());
+        }
+    });
+}
 
 #[cfg(not(test))]
 const fn read_deadline() -> Duration {
@@ -33,6 +54,25 @@ fn read_deadline() -> Duration {
 
 fn failure(detail: impl Into<String>) -> LaneError {
     LaneError::input("requests-helper-refusal", detail)
+}
+
+fn helper_failure(diagnostic: &[u8]) -> LaneError {
+    let parsed = serde_json::from_slice::<Value>(diagnostic).ok();
+    let class = parsed.as_ref().and_then(|value| value["class"].as_str());
+    let detail = parsed
+        .as_ref()
+        .and_then(|value| value["detail"].as_str())
+        .map_or_else(
+            || String::from_utf8_lossy(diagnostic).into_owned(),
+            str::to_owned,
+        );
+    match class {
+        Some("requests-conflict") => LaneError::input("requests-conflict", detail),
+        Some("requests-commit-uncertain") => {
+            LaneError::operation("requests-commit-uncertain", detail)
+        }
+        _ => failure(detail),
+    }
 }
 
 #[derive(Clone)]
@@ -123,14 +163,30 @@ impl Client {
         bytes: Vec<u8>,
     ) -> Result<Value, LaneError> {
         let _observation = super::store::hold::phase(match phase {
-            "--owner-read" => super::store::hold::Phase::HelperRead,
-            "--owner-preview" => super::store::hold::Phase::HelperPreview,
-            "--owner-commit" => super::store::hold::Phase::HelperCommit,
+            "--owner-rows"
+            | "--owner-pending"
+            | "--owner-door-rows"
+            | "--owner-rewrite-rows"
+            | "--owner-run-rows"
+            | "--owner-query" => super::store::hold::Phase::HelperRead,
+            "--owner-scoped-preview" | "--owner-bulk-preview" => {
+                super::store::hold::Phase::HelperPreview
+            }
+            "--owner-scoped-commit" | "--owner-bulk-commit" => {
+                super::store::hold::Phase::HelperCommit
+            }
             _ => super::store::hold::Phase::HelperOther,
         });
         let mut command = Command::new(&self.helper);
         command.arg(phase);
-        if phase != "--owner-read" {
+        if !matches!(
+            phase,
+            "--owner-rows"
+                | "--owner-pending"
+                | "--owner-door-rows"
+                | "--owner-rewrite-rows"
+                | "--owner-run-rows"
+        ) {
             command.arg(action);
         }
         if phase != "--registry-validate" {
@@ -147,8 +203,18 @@ impl Client {
                 bytes.len()
             )));
         }
-        if phase == "--owner-read" {
-            return bounded_owner_read(command);
+        #[cfg(test)]
+        record_call_phase(phase);
+        if matches!(
+            phase,
+            "--owner-rows"
+                | "--owner-pending"
+                | "--owner-door-rows"
+                | "--owner-query"
+                | "--owner-rewrite-rows"
+                | "--owner-run-rows"
+        ) {
+            return bounded_owner_read(command, bytes);
         }
         let mut child = command
             .spawn()
@@ -186,7 +252,7 @@ impl Client {
             .map_err(|error| failure(error.to_string()))?;
         read.map_err(|error| failure(error.to_string()))?;
         if !status?.success() {
-            return Err(failure(String::from_utf8_lossy(&diagnostic).into_owned()));
+            return Err(helper_failure(&diagnostic));
         }
         written.map_err(|error| failure(error.to_string()))?;
         if output.len() as u64 > CAP || diagnostic.len() > 65_536 {
@@ -228,8 +294,14 @@ fn finish_reader(
         .map_err(|error| failure(error.to_string()))
 }
 
-fn bounded_owner_read(mut command: Command) -> Result<Value, LaneError> {
-    command.stdin(Stdio::null()).process_group(0);
+fn bounded_owner_read(mut command: Command, bytes: Vec<u8>) -> Result<Value, LaneError> {
+    command
+        .stdin(if bytes.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .process_group(0);
     let deadline = Instant::now() + read_deadline();
     let mut child = command.spawn().map_err(|error| {
         if error.raw_os_error() == Some(nix::libc::ETXTBSY) {
@@ -238,6 +310,10 @@ fn bounded_owner_read(mut command: Command) -> Result<Value, LaneError> {
             failure(format!("owner read: {error}"))
         }
     })?;
+    let input = child
+        .stdin
+        .take()
+        .map(|mut stdin| std::thread::spawn(move || stdin.write_all(&bytes)));
     let stdout = child
         .stdout
         .take()
@@ -267,6 +343,9 @@ fn bounded_owner_read(mut command: Command) -> Result<Value, LaneError> {
                 Ok(result) => status = result,
                 Err(error) => {
                     stop_owner_read(&mut child);
+                    if let Some(input) = input {
+                        let _input = input.join();
+                    }
                     let _output = finish_reader(output);
                     let _diagnostic = finish_reader(diagnostic);
                     return Err(failure(format!("owner read wait: {error}")));
@@ -278,6 +357,7 @@ fn bounded_owner_read(mut command: Command) -> Result<Value, LaneError> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    let written = input.map(std::thread::JoinHandle::join);
     let output = finish_reader(output)?;
     let diagnostic = finish_reader(diagnostic)?;
     if timed_out {
@@ -288,6 +368,11 @@ fn bounded_owner_read(mut command: Command) -> Result<Value, LaneError> {
     }
     if !status.is_some_and(|value| value.success()) {
         return Err(failure(String::from_utf8_lossy(&diagnostic).into_owned()));
+    }
+    if let Some(written) = written {
+        written
+            .map_err(|_| failure("owner read input worker panicked"))?
+            .map_err(|error| failure(format!("owner read input: {error}")))?;
     }
     if output.len() as u64 > CAP || diagnostic.len() > 65_536 {
         return Err(failure("helper output exceeds cap"));
@@ -326,6 +411,17 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// ´test:unit:scoped-helper-preserves-conflict-and-uncertain-commit-classes´
+    #[test]
+    fn scoped_helper_preserves_conflict_and_uncertain_commit_classes() {
+        let conflict = helper_failure(br#"{"class":"requests-conflict","detail":"changed row"}"#);
+        assert_eq!(conflict.kind, "requests-conflict");
+        let uncertain =
+            helper_failure(br#"{"class":"requests-commit-uncertain","detail":"sync failed"}"#);
+        assert_eq!(uncertain.kind, "requests-commit-uncertain");
+        assert_eq!(uncertain.status, 1);
+    }
+
     /// ´test:unit:owner-read-deadline-stops-helper-and-output-worker´
     #[test]
     fn owner_read_deadline_stops_helper_and_output_worker() {
@@ -353,25 +449,27 @@ mod tests {
             .success()
         );
         let client = Client::paths(helper, temp.path().join("registry")).expect("client");
-        READ_DEADLINE_OVERRIDE.with(|value| value.set(Some(Duration::from_secs(2))));
-        let result = client.call("--owner-read", "", "alpha", None);
-        READ_DEADLINE_OVERRIDE.with(|value| value.set(None));
-        let error = result.expect_err("stalled owner read must end");
-        assert_eq!(error.kind, "requests-helper-refusal");
-        assert!(
-            error.detail.contains("owner read did not complete"),
-            "{}",
-            error.detail
-        );
-        let number = fs::read_to_string(pid)
-            .expect("helper recorded pid")
-            .parse::<i32>()
-            .expect("numeric pid");
-        assert_eq!(
-            nix::sys::signal::kill(nix::unistd::Pid::from_raw(number), None),
-            Err(nix::errno::Errno::ESRCH),
-            "timed-out helper is reaped"
-        );
+        for phase in ["--owner-pending", "--owner-run-rows"] {
+            READ_DEADLINE_OVERRIDE.with(|value| value.set(Some(Duration::from_secs(2))));
+            let result = client.call(phase, "", "alpha", None);
+            READ_DEADLINE_OVERRIDE.with(|value| value.set(None));
+            let error = result.expect_err("stalled owner read must end");
+            assert_eq!(error.kind, "requests-helper-refusal", "{phase}");
+            assert!(
+                error.detail.contains("owner read did not complete"),
+                "{phase}: {}",
+                error.detail
+            );
+            let number = fs::read_to_string(&pid)
+                .expect("helper recorded pid")
+                .parse::<i32>()
+                .expect("numeric pid");
+            assert_eq!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(number), None),
+                Err(nix::errno::Errno::ESRCH),
+                "{phase}: timed-out helper is reaped"
+            );
+        }
     }
 
     /// ´test:unit:owner-read-busy-helper-refuses-without-a-production-retry´
@@ -387,7 +485,7 @@ mod tests {
             .expect("hold helper open for writing");
         let client = Client::paths(helper, temp.path().join("registry")).expect("client");
         READ_DEADLINE_OVERRIDE.with(|value| value.set(Some(Duration::from_secs(2))));
-        let result = client.call("--owner-read", "", "alpha", None);
+        let result = client.call("--owner-pending", "", "alpha", None);
         READ_DEADLINE_OVERRIDE.with(|value| value.set(None));
         let error = result.expect_err("busy helper refuses");
         assert_eq!(error.kind, "requests-helper-refusal");

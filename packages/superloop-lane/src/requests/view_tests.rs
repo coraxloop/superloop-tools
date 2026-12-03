@@ -22,9 +22,9 @@ pub(super) fn capture_service_before(preview: &Value, candidate: &Collection, in
     SERVICE_BOUNDARIES.with(|slot| {
         if slot.borrow().is_some() {
             slot.replace(Some([
-                preview["collection"].clone(),
+                json!({"schema":1,"revision":preview["revision"],"requests":[preview["rows"][0]["record"]]}),
                 serde_json::to_value(candidate).expect("candidate value"),
-                input["publication"].clone(),
+                json!({"schema":1,"revision":preview["revision"],"requests":input["publication"]}),
                 Value::Null,
             ]));
         }
@@ -39,10 +39,10 @@ pub(super) fn capture_service_boundaries(
     SERVICE_BOUNDARIES.with(|slot| {
         if slot.borrow().is_some() {
             slot.replace(Some([
-                preview["collection"].clone(),
+                json!({"schema":1,"revision":preview["revision"],"requests":[preview["rows"][0]["record"]]}),
                 serde_json::to_value(candidate).expect("candidate value"),
-                input["publication"].clone(),
-                reply["collection"].clone(),
+                json!({"schema":1,"revision":preview["revision"],"requests":input["publication"]}),
+                json!({"schema":1,"revision":reply["revision"],"requests":[reply["rows"][0]["record"]]}),
             ]));
         }
     });
@@ -98,6 +98,154 @@ fn seed() -> (Fixture, Store, Client) {
         .expect("bind real owner helper");
     let client = store.bound_client().unwrap().unwrap();
     (fixture, store, client)
+}
+
+/// ´test:unit:held-door-rows-supply-tokens-without-a-second-named-query´
+#[test]
+fn held_door_rows_supply_tokens_without_a_second_named_query() {
+    if !publication_tests::in_namespace() {
+        return;
+    }
+    let (_fixture, store, client) = seed();
+    let guard = store
+        .write_lock("fixture_token_view")
+        .expect("request lock");
+    client::start_call_count();
+    let view = store.channel_owner_read(&client).expect("door rows");
+    let known = common_id("alpha", "R:bb");
+    assert!(view.requests.iter().any(|row| row.id == known));
+    assert!(
+        store
+            .channel_named(&client, &known)
+            .expect("cached row")
+            .is_some()
+    );
+    let absent = "c".repeat(64);
+    assert!(
+        store
+            .channel_named(&client, &absent)
+            .expect("missing row")
+            .is_none()
+    );
+    assert_eq!(
+        client::take_call_phases(),
+        ["--owner-door-rows", "--owner-rows"]
+    );
+    drop(guard);
+    client::start_call_count();
+    store
+        .collection_legacy_review("R:bb")
+        .expect("review uses preview tokens");
+    let phases = client::take_call_phases();
+    assert!(phases.contains(&"--owner-scoped-preview".to_owned()));
+    assert!(phases.contains(&"--owner-scoped-commit".to_owned()));
+    assert!(!phases.contains(&"--owner-rows".to_owned()));
+}
+
+/// ´test:unit:scoped-owner-command-completes-departed-row-outside-named-batch´
+#[test]
+fn scoped_owner_command_completes_departed_row_outside_named_batch() {
+    if !publication_tests::in_namespace() {
+        return;
+    }
+    let (fixture, store, client) = seed();
+    fixture
+        .command(
+            &["triage", "alpha", "R"],
+            br#"[{"id":"R:aa","action":"adjudicate","treatment":"allow","reason":"fixture"}]"#,
+        )
+        .expect("first row awaits service");
+    let id = common_id("alpha", "R:aa");
+    {
+        let _guard = store.write_lock("fixture_departed").expect("request lock");
+        store
+            .channel_service_locked(
+                &client,
+                "withdraw",
+                &json!({"schema":1,"id":id}),
+                None,
+                None,
+            )
+            .expect("first waiter departed");
+    }
+    let pending = client
+        .call(
+            "--owner-rows",
+            "",
+            "alpha",
+            Some(&json!({"schema":1,"ids":[id]})),
+        )
+        .expect("departed row");
+    assert_eq!(pending["rows"][0]["record"]["state"], "service-pending");
+    assert_eq!(pending["rows"][0]["record"]["waiter_gone"], true);
+    fixture
+        .command(
+            &["triage", "alpha", "R"],
+            br#"[{"id":"R:bb","action":"adjudicate","treatment":"allow","reason":"fixture"}]"#,
+        )
+        .expect("different named row commits");
+    let completed = client
+        .call(
+            "--owner-rows",
+            "",
+            "alpha",
+            Some(&json!({"schema":1,"ids":[id]})),
+        )
+        .expect("departed completion");
+    assert_eq!(completed["rows"][0]["record"]["state"], "completed");
+    assert_eq!(
+        completed["rows"][0]["record"]["service_result"]["reason"],
+        "waiter-gone"
+    );
+}
+
+/// ´test:unit:changing-owner-command-works-with-more-than-scoped-limit-live-doors´
+#[test]
+fn changing_owner_command_works_with_more_than_scoped_limit_live_doors() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !publication_tests::in_namespace() {
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let store = publication_tests::provision(&fixture);
+    let third = fixture.home.join("runs/.launch-T");
+    std::fs::create_dir(&third).expect("third run");
+    std::fs::set_permissions(&third, std::fs::Permissions::from_mode(0o700))
+        .expect("third run mode");
+    for (run, count) in [("R", 2048), ("S", 2048), ("T", 1)] {
+        let rows = (0..count)
+            .map(|number| {
+                crate::requests::tests::waiting(
+                    run,
+                    &format!("{number:04x}"),
+                    3000,
+                    crate::requests::Mode::Audit,
+                )
+            })
+            .collect::<Vec<_>>();
+        store
+            .commit_run(run, None, 1, &rows)
+            .expect("production run writer");
+    }
+    fixture
+        .command(
+            &["triage", "alpha", "R"],
+            br#"[{"id":"R:0000","action":"mark","reason":"fixture"}]"#,
+        )
+        .expect("one addressed row is admitted");
+    let client = store.bound_client().expect("binding").expect("client");
+    let id = common_id("alpha", "R:0000");
+    let row = client
+        .call(
+            "--owner-rows",
+            "",
+            "alpha",
+            Some(&json!({"schema":1,"ids":[id]})),
+        )
+        .expect("named owner row");
+    assert_eq!(row["rows"][0]["record"]["state"], "marked");
 }
 
 fn seed_compute(reason: &str) -> (Fixture, Store, Client) {
@@ -196,6 +344,22 @@ fn collection_row<'a>(collection: &'a Value, id: &str) -> &'a Value {
         .expect("compute request")
 }
 
+fn selected_collection(collection: &Value, id: &str) -> Value {
+    json!({"schema":1,"revision":collection["revision"],"requests":[collection_row(collection, id)]})
+}
+
+fn current_named_collection(client: &Client, id: &str) -> Value {
+    let reply = client
+        .call(
+            "--owner-rows",
+            "",
+            "alpha",
+            Some(&json!({"schema":1,"ids":[id]})),
+        )
+        .expect("named owner row");
+    json!({"schema":1,"revision":reply["revision"],"requests":[reply["rows"][0]["record"]]})
+}
+
 fn same_value(path: &str, left: &Value, right: &Value) {
     assert!(
         first_value_difference(path, left, right).is_none(),
@@ -291,6 +455,7 @@ fn measure_compute_case(case: &ComputeCase) {
             "claim",
             &json!({"schema":1,"id":id,"claim":"fixture-compute"}),
             None,
+            None,
         )
         .expect("claim through owner");
     let mut record = store.request("R:aa").expect("local compute record");
@@ -301,7 +466,8 @@ fn measure_compute_case(case: &ComputeCase) {
     let document = json!({"schema":1,"id":id,"claim":"fixture-compute","result":effect});
     SERVICE_BOUNDARIES.with(|slot| slot.replace(Some(std::array::from_fn(|_| Value::Null))));
     let _reset = Reset;
-    let completion = store.channel_service_locked(&client, "complete", &document, Some(&record));
+    let completion =
+        store.channel_service_locked(&client, "complete", &document, Some(&record), None);
     let [preview, candidate, submitted, reply] =
         SERVICE_BOUNDARIES.with(|slot| slot.borrow_mut().take().expect("service boundaries"));
     let encoded = serde_json::to_vec(&submitted).expect("client publication encoding");
@@ -312,9 +478,7 @@ fn measure_compute_case(case: &ComputeCase) {
         completion.is_ok(),
         "completion={completion:?}; boundary={boundary_diff:?}"
     );
-    let stored = client
-        .call("--owner-read", "", "alpha", None)
-        .expect("stored collection");
+    let stored = current_named_collection(&client, &id);
     let preview_row = collection_row(&preview, &id);
     let candidate_row = collection_row(&candidate, &id);
     same_value(
@@ -334,7 +498,128 @@ fn measure_compute_case(case: &ComputeCase) {
     );
     same_value("candidate -> submitted", &candidate, &submitted);
     same_value("submitted -> reply", &submitted, &reply);
-    same_value("reply -> stored", &reply, &stored);
+    same_value(
+        "reply -> stored",
+        &reply,
+        &selected_collection(&stored, &id),
+    );
+}
+
+/// ´test:unit:service-claim-rereads-durable-row-after-scoped-conflict´
+#[test]
+fn service_claim_rereads_durable_row_after_scoped_conflict() {
+    if !publication_tests::in_namespace() {
+        return;
+    }
+    let (_fixture, store, client) = seed_compute("fixture claim");
+    let id = common_id("alpha", "R:aa");
+    store
+        .collection_command(
+            "triage",
+            Some(&json!({"schema":1,"items":[{"id":id,
+                "decision":{"answer":{"outcome":"allow"},"reason":"fixture"}}]})),
+            None,
+            false,
+        )
+        .expect("triage through owner");
+    let other = client.clone();
+    let other_id = id.clone();
+    let _reset = Reset;
+    COMMIT_INPUT.with(|slot| {
+        slot.replace(Some(Box::new(move |_input| {
+            let named = other
+                .call(
+                    "--owner-rows",
+                    "",
+                    "alpha",
+                    Some(&json!({"schema":1,"ids":[other_id]})),
+                )
+                .expect("named row");
+            other
+                .call(
+                    "--owner-scoped-commit",
+                    "claim",
+                    "alpha",
+                    Some(&json!({"schema":1,
+                        "scope":{"kinds":["door-before-effect"],"operations":["claim"]},
+                        "preimages":[{"id":other_id,"token":named["rows"][0]["token"]}],
+                        "records":[],"document":{"schema":1,"id":other_id,"claim":"same-claim"},
+                        "id":null,"pending":false,"now_ns":request_core::now_ns().expect("clock"),
+                        "publication":null})),
+                )
+                .expect("other claim commits first");
+        })));
+    });
+    let result = store
+        .channel_service_locked(
+            &client,
+            "claim",
+            &json!({"schema":1,"id":id,"claim":"same-claim"}),
+            None,
+            None,
+        )
+        .expect("durable matching claim is recognized");
+    assert_eq!(result["claimed"], false);
+}
+
+/// ´test:unit:held-door-token-refuses-a-stale-claim-after-another-helper-commit´
+#[test]
+fn held_door_token_refuses_a_stale_claim_after_another_helper_commit() {
+    if !publication_tests::in_namespace() {
+        return;
+    }
+    let (_fixture, store, client) = seed_compute("fixture held token");
+    let id = common_id("alpha", "R:aa");
+    store
+        .collection_command(
+            "triage",
+            Some(&json!({"schema":1,"items":[{"id":id,
+                "decision":{"answer":{"outcome":"allow"},"reason":"fixture"}}]})),
+            None,
+            false,
+        )
+        .expect("triage through owner");
+    let key = store.channel_view_key().expect("request lock identity");
+    let _held = super::super::view::Guard::acquired(key);
+    store.channel_owner_read(&client).expect("held door answer");
+    let token = super::super::view::token(key, &id).expect("held row token");
+    let claim = |value: &str| {
+        json!({"schema":1,
+            "scope":{"kinds":["door-before-effect"],"operations":["claim"]},
+            "preimages":[{"id":id,"token":token}],"records":[],
+            "document":{"schema":1,"id":id,"claim":value},
+            "id":null,"pending":false,
+            "now_ns":request_core::now_ns().expect("clock"),"publication":null})
+    };
+    client
+        .call(
+            "--owner-scoped-commit",
+            "claim",
+            "alpha",
+            Some(&claim("first-claim")),
+        )
+        .expect("another helper changes the row");
+    let refusal = client
+        .call(
+            "--owner-scoped-commit",
+            "claim",
+            "alpha",
+            Some(&claim("stale-claim")),
+        )
+        .expect_err("held token is stale");
+    assert_eq!(refusal.kind, "requests-conflict");
+    let observed = client
+        .call(
+            "--owner-rows",
+            "",
+            "alpha",
+            Some(&json!({"schema":1,"ids":[id]})),
+        )
+        .expect("fresh named answer");
+    assert_eq!(
+        observed["rows"][0]["record"]["service_claim"],
+        "first-claim"
+    );
 }
 
 fn measure_record_only_float_change(mixed: bool) {
@@ -354,6 +639,7 @@ fn measure_record_only_float_change(mixed: bool) {
             &client,
             "claim",
             &json!({"schema":1,"id":id,"claim":"fixture-record-only"}),
+            None,
             None,
         )
         .expect("claim through owner");
@@ -381,7 +667,7 @@ fn measure_record_only_float_change(mixed: bool) {
         let wanted = id.clone();
         COMMIT_INPUT.with(|slot| {
             slot.replace(Some(Box::new(move |input| {
-                let row = input["publication"]["requests"]
+                let row = input["publication"]
                     .as_array_mut()
                     .expect("published rows")
                     .iter_mut()
@@ -393,13 +679,16 @@ fn measure_record_only_float_change(mixed: bool) {
         });
     }
     SERVICE_BOUNDARIES.with(|slot| slot.replace(Some(std::array::from_fn(|_| Value::Null))));
-    let completion = store.channel_service_locked(&client, "complete", &document, Some(&record));
+    let completion =
+        store.channel_service_locked(&client, "complete", &document, Some(&record), None);
     let [preview, candidate, submitted, reply] =
         SERVICE_BOUNDARIES.with(|slot| slot.borrow_mut().take().expect("service boundaries"));
-    let stored = client
-        .call("--owner-read", "", "alpha", None)
-        .expect("committed owner collection");
-    same_value("reply -> stored", &reply, &stored);
+    let stored = current_named_collection(&client, &id);
+    same_value(
+        "reply -> stored",
+        &reply,
+        &selected_collection(&stored, &id),
+    );
     assert_record_only_publication(
         [&preview, &candidate, &submitted, &reply],
         &id,
@@ -539,6 +828,15 @@ fn duration_measurements() -> Vec<f64> {
     measurements
 }
 
+fn differing_bits(before: &[u64], after: &[u64]) -> Vec<(usize, u64, u64)> {
+    before
+        .iter()
+        .zip(after)
+        .enumerate()
+        .filter_map(|(index, (&old, &new))| (old != new).then_some((index, old, new)))
+        .collect()
+}
+
 /// ´test:unit:owner-service-reply-preserves-duration-measurement-bits´
 #[test]
 fn owner_service_reply_preserves_duration_measurement_bits() {
@@ -562,6 +860,7 @@ fn owner_service_reply_preserves_duration_measurement_bits() {
             "claim",
             &json!({"schema":1,"id":id,"claim":"fixture-measurement"}),
             None,
+            None,
         )
         .expect("claim through owner");
     let measurements = duration_measurements();
@@ -571,23 +870,24 @@ fn owner_service_reply_preserves_duration_measurement_bits() {
         .collect::<Vec<_>>();
     let document = json!({"schema":1,"id":id,"claim":"fixture-measurement",
         "result":{"effect":{"compute_wall_seconds":measurements}}});
-    let mut input = envelope(
-        &[],
-        Some(&document),
-        None,
-        false,
-        request_core::now_ns().expect("fixture clock"),
-    );
+    let mut input = json!({"schema":1,
+        "scope":{"kinds":["door-before-effect"],"operations":["complete"]},
+        "preimages":[{"id":id,"token":null}],"records":[],"document":document,
+        "id":null,"pending":false,"now_ns":request_core::now_ns().expect("fixture clock"),
+        "publication":null});
     let preview = client
-        .call("--owner-preview", "complete", "alpha", Some(&input))
+        .call("--owner-scoped-preview", "complete", "alpha", Some(&input))
         .expect("preview through helper");
-    let next = decode(preview["collection"].clone()).expect("preview collection");
-    input["expected"] = preview["before"].clone();
-    input["publication"] = serde_json::to_value(&next).expect("publication value");
+    let next = decode(json!({"schema":1,"revision":preview["revision"],
+        "requests":[preview["rows"][0]["record"]]}))
+    .expect("preview row");
+    input["preimages"] = preview["before_tokens"].clone();
     let committed = client
-        .call("--owner-commit", "complete", "alpha", Some(&input))
+        .call("--owner-scoped-commit", "complete", "alpha", Some(&input))
         .expect("commit through helper");
-    let returned = decode(committed["collection"].clone()).expect("returned collection");
+    let returned = decode(json!({"schema":1,"revision":committed["revision"],
+        "requests":[committed["rows"][0]["record"]]}))
+    .expect("returned row");
     let submitted = next
         .requests
         .iter()
@@ -607,25 +907,16 @@ fn owner_service_reply_preserves_duration_measurement_bits() {
         .as_array()
         .expect("returned measurements");
     assert_eq!(submitted.len(), received.len());
-    let preview_differences = original_bits
+    let submitted_bits = submitted
         .iter()
-        .zip(submitted)
-        .enumerate()
-        .filter_map(|(index, (before, after))| {
-            let after = after.as_f64().expect("preview float").to_bits();
-            (*before != after).then_some((index, *before, after))
-        })
+        .map(|value| value.as_f64().expect("submitted float").to_bits())
         .collect::<Vec<_>>();
-    let differences = submitted
+    let received_bits = received
         .iter()
-        .zip(received)
-        .enumerate()
-        .filter_map(|(index, (before, after))| {
-            let before = before.as_f64().expect("submitted float").to_bits();
-            let after = after.as_f64().expect("returned float").to_bits();
-            (before != after).then_some((index, before, after))
-        })
+        .map(|value| value.as_f64().expect("returned float").to_bits())
         .collect::<Vec<_>>();
+    let preview_differences = differing_bits(&original_bits, &submitted_bits);
+    let differences = differing_bits(&submitted_bits, &received_bits);
     let preview_first = preview_differences.first().map(|(index, before, after)| {
         format!("effect.compute_wall_seconds[{index}]: {before:016x} -> {after:016x}")
     });
@@ -666,6 +957,7 @@ fn status_names_incomplete_attempt_after_successful_owner_commit() {
             "claim",
             &json!({"schema":1,"id":id,"claim":"fixture-status"}),
             None,
+            None,
         )
         .expect("claim through owner");
     let document = json!({"schema":1,"id":id,"claim":"fixture-status",
@@ -674,18 +966,16 @@ fn status_names_incomplete_attempt_after_successful_owner_commit() {
     let _reset = Reset;
     REPLY.with(|slot| {
         slot.replace(Some(Box::new(move |reply| {
-            let rows = reply["collection"]["requests"]
-                .as_array_mut()
-                .expect("owner rows");
+            let rows = reply["rows"].as_array_mut().expect("owner rows");
             let row = rows
                 .iter_mut()
                 .find(|row| row["id"] == wanted)
                 .expect("request");
-            row["service_result"] = json!({"reason":"changed"});
+            row["record"]["service_result"] = json!({"reason":"changed"});
         })));
     });
     let error = store
-        .channel_service_locked(&client, "complete", &document, None)
+        .channel_service_locked(&client, "complete", &document, None, None)
         .expect_err("changed publication reply");
     assert_eq!(error.kind, "requests-channel-refusal");
     assert_eq!(error.detail, "service publication reply differs");
@@ -751,7 +1041,11 @@ fn collection_view_triage_refreshes_before_claim() {
     COMMITTED.with(|slot| {
         slot.replace(Some(Box::new(move |store| {
             let key = store.channel_view_key().unwrap();
-            let committed = super::super::view::get(key).expect("commit replaces the held view");
+            assert!(
+                super::super::view::get(key).is_none(),
+                "a scoped commit clears its partial held view"
+            );
+            let committed = store.channel_owner_read(&client).expect("fresh door rows");
             let row = committed
                 .requests
                 .iter()
@@ -768,6 +1062,7 @@ fn collection_view_triage_refreshes_before_claim() {
                     &client,
                     "claim",
                     &json!({"schema":1,"id":wanted,"claim":"fixture-held-claim"}),
+                    None,
                     None,
                 )
                 .unwrap();
@@ -847,23 +1142,20 @@ fn collection_view_permission_append_stays_live_at_commit() {
             .iter()
             .filter(|row| row.kind == "permission-case")
             .count(),
-        1
+        0
     );
     let before = projection(&store);
-    let id = common_id("alpha", "R:aa");
-    let mut input = envelope(
-        &[],
-        Some(&json!({"schema":1,"items":[{
-        "id":id,"mark_for_review":true}]})),
-        None,
-        false,
-        request_core::now_ns().unwrap(),
-    );
+    let id = common_id("alpha", "R:bb");
+    let mut input = json!({"schema":1,
+        "scope":{"kinds":["door-before-effect"],"operations":["review"]},
+        "preimages":[{"id":id,"token":null}],"records":[],"document":null,
+        "id":id,"pending":false,"now_ns":request_core::now_ns().unwrap(),
+        "publication":null});
     let preview = client
-        .call("--owner-preview", "triage", "alpha", Some(&input))
+        .call("--owner-scoped-preview", "review", "alpha", Some(&input))
         .unwrap();
-    input["expected"] = preview["before"].clone();
-    // No publication is supplied: only the helper's fresh evaluated transition can be written.
+    input["preimages"] = preview["before_tokens"].clone();
+    // The helper evaluates the named transition and retains concurrent permission lines.
     let legacy = append_permission(&client, "permission-during-hold");
     assert!(Arc::ptr_eq(
         &first,
@@ -875,64 +1167,47 @@ fn collection_view_permission_append_stays_live_at_commit() {
         "permission append leaves door projection identical"
     );
     assert_fresh_projection(&store, &client, &before);
-    let error = client
-        .call("--owner-commit", "triage", "alpha", Some(&input))
-        .unwrap_err();
-    let refusal: Value = serde_json::from_str(&error.detail).expect("helper refusal envelope");
-    assert_eq!(refusal["class"], "requests-conflict");
-    assert_eq!(refusal["detail"], "preview preimage changed");
+    let committed = client
+        .call("--owner-scoped-commit", "review", "alpha", Some(&input))
+        .unwrap();
+    assert_eq!(committed["rows"][0]["record"]["state"], "marked");
+    let permission_id = request_core::request_id(b"permission-during-hold");
+    let retained = client
+        .call(
+            "--owner-rows",
+            "",
+            "alpha",
+            Some(&json!({"schema":1,"ids":[permission_id]})),
+        )
+        .expect("production reader keeps appended permission");
+    assert_eq!(retained["rows"][0]["record"]["kind"], "permission-case");
+    assert_eq!(retained["rows"][0]["record"]["state"], "filed");
+    assert_eq!(
+        retained["rows"][0]["record"]["body"]["event_id"],
+        "permission-during-hold"
+    );
     let path = client
         .registry
         .parent()
         .unwrap()
         .join("permission-state/escalations.jsonl");
-    assert!(
-        std::fs::read(&path).unwrap().ends_with(&legacy),
-        "conflict preserves appended bytes"
-    );
-    let fresh = client
-        .call(
-            "--owner-preview",
-            "triage",
-            "alpha",
-            Some(&envelope(
-                &[],
-                input["document"].as_object().map(|_| &input["document"]),
-                None,
-                false,
-                request_core::now_ns().unwrap(),
-            )),
-        )
-        .unwrap();
-    input["expected"] = fresh["before"].clone();
-    let committed = client
-        .call("--owner-commit", "triage", "alpha", Some(&input))
-        .unwrap();
-    let next = decode(committed["collection"].clone()).unwrap();
     assert_eq!(
-        next.requests
-            .iter()
-            .filter(|row| row.kind == "permission-case")
-            .count(),
-        2
-    );
-    assert!(
         std::fs::read(&path)
             .unwrap()
             .windows(legacy.len())
-            .any(|part| part == legacy)
+            .filter(|part| *part == legacy)
+            .count(),
+        1,
+        "named commit preserves the appended permission exactly once"
     );
-    // This explicit owner call is the test's writer; production's commit path performs this update.
-    store.channel_committed(next);
+    drop(guard);
+    let latest = store.channel_owner_read(&client).unwrap();
     assert!(
-        store
-            .channel_owner_read(&client)
-            .unwrap()
+        latest
             .requests
             .iter()
             .any(|row| row.id == id && row.state == State::Marked)
     );
-    drop(guard);
     publish_with_permission_append(&store, &client, &id);
 }
 
@@ -1020,40 +1295,35 @@ fn collection_view_next_hold_sees_owner_change() {
     }
     let (_fixture, store, client) = seed();
     shared_views(&store, &client);
-    let id = common_id("alpha", "R:aa");
-    {
+    // The scoped triage in seed publishes R:bb, not the untouched local R:aa.
+    let id = common_id("alpha", "R:bb");
+    let first_review = {
         let _guard = store.write_lock("view_before_owner").unwrap();
         let first = store.channel_owner_read(&client).unwrap();
-        assert_eq!(
-            first
-                .requests
-                .iter()
-                .find(|row| row.id == id)
-                .unwrap()
-                .state,
-            State::Filed
-        );
-    }
+        let row = first.requests.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.state, State::Marked);
+        row.review.as_ref().map(|review| review.review_id.clone())
+    };
     // The helper is another process; do not call the lane's view-refresh path.
-    let mut input = envelope(
-        &[],
-        Some(&json!({"schema":1,"items":[{"id":id,"mark_for_review":true}]})),
-        None,
-        false,
-        request_core::now_ns().unwrap(),
-    );
+    let mut input = json!({"schema":1,
+        "scope":{"kinds":["door-before-effect"],"operations":["review"]},
+        "preimages":[{"id":id,"token":null}],"records":[],"document":null,
+        "id":id,"pending":false,"now_ns":request_core::now_ns().unwrap(),
+        "publication":null});
     let preview = client
-        .call("--owner-preview", "triage", "alpha", Some(&input))
+        .call("--owner-scoped-preview", "review", "alpha", Some(&input))
         .unwrap();
-    input["expected"] = preview["before"].clone();
+    input["preimages"] = preview["before_tokens"].clone();
     client
-        .call("--owner-commit", "triage", "alpha", Some(&input))
+        .call("--owner-scoped-commit", "review", "alpha", Some(&input))
         .unwrap();
     let _guard = store.write_lock("view_after_owner").unwrap();
     let next = store.channel_owner_read(&client).unwrap();
-    assert_eq!(
-        next.requests.iter().find(|row| row.id == id).unwrap().state,
-        State::Marked
+    let row = next.requests.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(row.state, State::Marked);
+    assert_ne!(
+        row.review.as_ref().map(|review| &review.review_id),
+        first_review.as_ref()
     );
 }
 
@@ -1071,7 +1341,17 @@ fn projection(store: &Store) -> Vec<u8> {
 }
 
 fn assert_fresh_projection(store: &Store, client: &Client, expected: &[u8]) {
-    let fresh = decode(client.call("--owner-read", "", "alpha", None).unwrap()).unwrap();
+    let selected = client
+        .call(
+            "--owner-door-rows",
+            "",
+            "alpha",
+            Some(&json!({"schema":1,"runs":["R"]})),
+        )
+        .unwrap();
+    let fresh = decode(json!({"schema":1,"revision":selected["revision"],
+        "requests":selected["rows"]}))
+    .unwrap();
     let mut records = store.read_run("R").unwrap().2;
     store.channel_project(&mut records, Some(&fresh)).unwrap();
     let values = records.iter().map(RequestRecord::value).collect::<Vec<_>>();
@@ -1093,12 +1373,13 @@ fn publish_with_permission_append(store: &Store, client: &Client, id: &str) {
         "real production command published the review"
     );
     assert!(READ.with(|slot| slot.borrow().is_none()), "read hook ran");
-    let current = decode(client.call("--owner-read", "", "alpha", None).unwrap()).unwrap();
+    let current = client.call("--owner-pending", "", "alpha", None).unwrap();
     assert_eq!(
-        current
-            .requests
+        current["rows"]
+            .as_array()
+            .unwrap()
             .iter()
-            .filter(|row| row.kind == "permission-case")
+            .filter(|row| row["record"]["kind"] == "permission-case")
             .count(),
         3,
         "publication must use the helper's live collection, never the held copy"
@@ -1127,7 +1408,7 @@ fn shared_views(store: &Store, client: &Client) {
             .iter()
             .filter(|row| row.kind == "permission-case")
             .count(),
-        1
+        0
     );
     drop(second_guard);
     assert!(Arc::ptr_eq(

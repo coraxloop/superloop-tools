@@ -1,7 +1,7 @@
 //! Exact-path transport to the calling loop's private request journal.
 
 use crate::GatewayError;
-use request_core::{Collection, Request};
+use request_core::Request;
 use serde_json::{Value, json};
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
@@ -10,6 +10,19 @@ use std::process::{Command, Stdio};
 use request_core::OWNER_INPUT_CAP as CAP;
 fn failure(detail: impl Into<String>) -> GatewayError {
     GatewayError::RequestChannel(detail.into())
+}
+
+fn is_commit_conflict(error: &GatewayError) -> bool {
+    let GatewayError::RequestChannel(detail) = error else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(detail) else {
+        return false;
+    };
+    matches!(
+        value["class"].as_str(),
+        Some("requests-conflict" | "requests-commit-uncertain")
+    )
 }
 
 /// An explicit executable and registry binding, never an estate-wide journal.
@@ -57,9 +70,23 @@ impl RequestChannel {
         &self.loop_name
     }
 
-    pub(crate) fn read(&self) -> Result<Collection, GatewayError> {
-        serde_json::from_value(self.call("--owner-read", "", &self.loop_name, None)?)
-            .map_err(|error| failure(error.to_string()))
+    pub(crate) fn gateway_rows(
+        &self,
+        gateway_id: &str,
+        pending_only: bool,
+    ) -> Result<Vec<Request>, GatewayError> {
+        let reply = self.call(
+            if pending_only {
+                "--owner-gateway-pending"
+            } else {
+                "--owner-gateway-rows"
+            },
+            "",
+            &self.loop_name,
+            Some(&json!({"schema":1,"gateway_id":gateway_id})),
+        )?;
+        serde_json::from_value(reply["rows"].clone())
+            .map_err(|error| failure(format!("gateway rows: {error}")))
     }
 
     pub(crate) fn change(
@@ -68,13 +95,69 @@ impl RequestChannel {
         records: &[Request],
         document: Option<Value>,
     ) -> Result<Value, GatewayError> {
-        let mut input = json!({"schema":1,"records":records,"document":null,"id":null,
+        let document = document.unwrap_or(Value::Null);
+        let ids = if action == "file" {
+            records.iter().map(|row| row.id.clone()).collect::<Vec<_>>()
+        } else {
+            vec![
+                document["id"]
+                    .as_str()
+                    .ok_or_else(|| failure("gateway change identity absent"))?
+                    .to_owned(),
+            ]
+        };
+        let preimages = ids
+            .iter()
+            .map(|id| json!({"id":id,"token":null}))
+            .collect::<Vec<_>>();
+        let mut input = json!({"schema":1,"scope":{"kinds":["gateway-proposal"],"operations":[action]},
+            "preimages":preimages,"records":records,"document":document,"id":null,
             "pending":false,"now_ns":request_core::now_ns().map_err(|error| failure(error.to_string()))?,
-            "expected":null,"publication":null});
-        input["document"] = document.unwrap_or(Value::Null);
-        let preview = self.call("--owner-preview", action, &self.loop_name, Some(&input))?;
-        input["expected"] = preview["before"].clone();
-        self.call("--owner-commit", action, &self.loop_name, Some(&input))
+            "publication":null});
+        let preview = self.call(
+            "--owner-scoped-preview",
+            action,
+            &self.loop_name,
+            Some(&input),
+        )?;
+        input["preimages"] = preview["before_tokens"].clone();
+        match self.call(
+            "--owner-scoped-commit",
+            action,
+            &self.loop_name,
+            Some(&input),
+        ) {
+            Ok(reply) => Ok(reply),
+            Err(error) if is_commit_conflict(&error) => {
+                let observed = self.call(
+                    "--owner-rows",
+                    "",
+                    &self.loop_name,
+                    Some(&json!({"schema":1,"ids":ids})),
+                );
+                let Ok(observed) = observed else {
+                    return Err(error);
+                };
+                let row = &observed["rows"][0]["record"];
+                let applied = match action {
+                    "file" => records.first().is_some_and(|record| {
+                        serde_json::to_value(record).is_ok_and(|value| row == &value)
+                    }),
+                    "claim" => row["service_claim"] == input["document"]["claim"],
+                    "complete" => {
+                        row["service_claim"] == input["document"]["claim"]
+                            && row["service_result"] == input["document"]["result"]
+                    }
+                    "withdraw" => row["waiter_gone"] == true,
+                    _ => false,
+                };
+                if applied {
+                    return Ok(json!({"schema":1,"rows":observed["rows"],"result":null}));
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
     }
     pub(super) fn call(
         &self,
@@ -85,7 +168,7 @@ impl RequestChannel {
     ) -> Result<Value, GatewayError> {
         let mut command = Command::new(&self.helper);
         command.arg(phase);
-        if phase != "--owner-read" {
+        if matches!(phase, "--owner-scoped-preview" | "--owner-scoped-commit") {
             command.arg(action);
         }
         command

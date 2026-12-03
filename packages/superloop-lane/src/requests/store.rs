@@ -994,7 +994,8 @@ impl Store {
                     self.write_lock("retirement_guard")?
                 })
             };
-        let rows = match openat2(
+        let collection = self.channel_run_rows(run)?;
+        let mut rows = match openat2(
             &self.runs,
             format!(".launch-{run}").as_str(),
             OpenHow::new()
@@ -1004,11 +1005,26 @@ impl Store {
             Err(Errno::ENOENT) => Vec::new(),
             Err(error) => return Err(problem("requests-record-refusal", error.to_string())),
             Ok(custody) => {
-                let collection = self.channel_read()?;
-                self.read_run_from_custody(run, &custody, collection.as_deref())?
+                self.read_run_from_custody(run, &custody, collection.as_ref())?
                     .2
             }
         };
+        if let Some(collection) = &collection {
+            let local_ids = rows
+                .iter()
+                .map(|row| row.id().to_owned())
+                .collect::<HashSet<_>>();
+            for row in &collection.requests {
+                let record = channel::source(row)?;
+                if !local_ids.contains(record.id()) {
+                    let projected_at =
+                        request_core::utc_time(request_core::now_ns().map_err(|error| {
+                            problem("requests-record-refusal", error.to_string())
+                        })?);
+                    rows.push(channel::project(&record, row, &projected_at)?);
+                }
+            }
+        }
         let ledger = self.read_modes()?;
         let mut waiting = Vec::new();
         let mut corrections = Vec::new();
@@ -2053,6 +2069,31 @@ impl Store {
         collection: Option<&request_core::Collection>,
     ) -> Result<Vec<(String, u64, Vec<RequestRecord>)>, LaneError> {
         let _phase = hold::inventory();
+        let names = self.run_names()?;
+        let mut runs = Vec::new();
+        let mut candidate_found = false;
+        let index = collection.map(Self::channel_projection_index);
+        for run in names {
+            let (_, revision, requests) = self.read_run_with_index(&run, index.as_ref())?;
+            if let Some((wanted, next_revision, next_requests)) = candidate
+                && run == wanted
+            {
+                candidate_found = true;
+                runs.push((run, next_revision, next_requests.to_vec()));
+            } else if revision > 0 {
+                runs.push((run, revision, requests));
+            }
+        }
+        if let Some((run, revision, requests)) = candidate
+            && !candidate_found
+        {
+            runs.push((run.to_owned(), revision, requests.to_vec()));
+        }
+        runs.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(runs)
+    }
+
+    fn run_names(&self) -> Result<Vec<String>, LaneError> {
         let mut directory = Dir::openat(
             &self.runs,
             ".",
@@ -2061,8 +2102,6 @@ impl Store {
         )
         .map_err(|error| problem("requests-record-refusal", error.to_string()))?;
         let mut runs = Vec::new();
-        let mut candidate_found = false;
-        let index = collection.map(Self::channel_projection_index);
         for entry in directory.iter() {
             let entry =
                 entry.map_err(|error| problem("requests-record-refusal", error.to_string()))?;
@@ -2078,15 +2117,7 @@ impl Store {
                     "custody name is invalid",
                 ));
             }
-            let (_, revision, requests) = self.read_run_with_index(run, index.as_ref())?;
-            if let Some((wanted, next_revision, next_requests)) = candidate
-                && run == wanted
-            {
-                candidate_found = true;
-                runs.push((run.to_owned(), next_revision, next_requests.to_vec()));
-            } else if revision > 0 {
-                runs.push((run.to_owned(), revision, requests));
-            }
+            runs.push(run.to_owned());
             if runs.len() > MAX_RUNS {
                 return Err(problem(
                     "requests-store-full",
@@ -2094,12 +2125,7 @@ impl Store {
                 ));
             }
         }
-        if let Some((run, revision, requests)) = candidate
-            && !candidate_found
-        {
-            runs.push((run.to_owned(), revision, requests.to_vec()));
-        }
-        runs.sort_by(|a, b| a.0.cmp(&b.0));
+        runs.sort();
         Ok(runs)
     }
 
@@ -4394,7 +4420,7 @@ pub(crate) mod tests {
             .join(super::LOCK_FILE);
         let kernel_reader = nix::fcntl::Flock::lock(
             File::open(path).expect("separate reader descriptor"),
-            nix::fcntl::FlockArg::LockSharedNonblock,
+            nix::fcntl::FlockArg::LockShared,
         )
         .expect("separate kernel reader");
         super::WRITER_LOCK_WAIT_OVERRIDE.with(|bound| bound.set(Some(Duration::from_millis(30))));
@@ -4691,6 +4717,82 @@ pub(crate) mod tests {
             store.request("R:1a").expect("completed").value()["state"],
             "observed"
         );
+    }
+
+    /// ´test:unit:retirement-inspects-complete-selected-run-after-local-row-departs´
+    #[test]
+    fn retirement_inspects_complete_selected_run_after_local_row_departs() {
+        let fixture = Fixture::new();
+        fixture.set_floor("allow");
+        let store = fixture.store();
+        store.ensure_first_mode("fixture").expect("mode snapshot");
+        store
+            .file(fixture_request_with_mode(
+                &store,
+                "R",
+                "1a",
+                3000,
+                Mode::Allow,
+                "undecided",
+            ))
+            .expect("file local row");
+        fixture
+            .command(
+                &["triage", "alpha", "R"],
+                br#"[{"id":"R:1a","action":"mark","reason":"fixture"}]"#,
+            )
+            .expect("publish marked row through helper");
+        let path = fixture.run_file("R");
+        let mut local: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).expect("local run")).expect("JSON");
+        local["requests"] = json!([]);
+        fs::write(&path, serde_json::to_vec(&local).expect("empty run")).expect("empty local run");
+        let runs = File::open(&fixture.runs).expect("runs");
+        let refusal = super::channel::with_test_client(
+            super::test_helper::binary(),
+            &fixture.permission_registry,
+            || store.retirement_guard("R", &runs, true),
+        )
+        .expect_err("last common row blocks retirement");
+        assert_eq!(refusal.kind, "retire-requests-pending");
+        assert!(refusal.detail.contains("R:1a"));
+    }
+
+    /// ´test:unit:retirement-projects-common-decision-for-row-missing-locally´
+    #[test]
+    fn retirement_projects_common_decision_for_row_missing_locally() {
+        let fixture = Fixture::new();
+        fixture.set_floor("allow");
+        let store = fixture.store();
+        store.ensure_first_mode("fixture").expect("mode snapshot");
+        store
+            .file(fixture_request_with_mode(
+                &store,
+                "R",
+                "1a",
+                3000,
+                Mode::Allow,
+                "undecided",
+            ))
+            .expect("file local row");
+        fixture
+            .command(
+                &["triage", "alpha", "R"],
+                br#"[{"id":"R:1a","action":"adjudicate","treatment":"allow","reason":"fixture"}]"#,
+            )
+            .expect("publish common decision");
+        let path = fixture.run_file("R");
+        let mut local: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).expect("local run")).expect("JSON");
+        local["requests"] = json!([]);
+        fs::write(&path, serde_json::to_vec(&local).expect("empty run")).expect("empty local run");
+        let runs = File::open(&fixture.runs).expect("runs");
+        super::channel::with_test_client(
+            super::test_helper::binary(),
+            &fixture.permission_registry,
+            || store.retirement_guard("R", &runs, true),
+        )
+        .expect("common decision clears missing local wait");
     }
 
     /// ´test:unit:publication-recovery-skips-live-and-completes-abandoned-effects´
@@ -5037,7 +5139,9 @@ pub(crate) mod tests {
             assert_eq!(error.kind, "requests-rewrite-refusal");
             assert_eq!(
                 error.detail,
-                format!("collection=alpha commit input bytes={bytes} exceeds cap={cap}")
+                format!(
+                    "collection=alpha selected=1 commit input bytes={bytes} exceeds cap={cap}; this atomic rewrite cannot fit the helper-stage envelope; do not retry its pieces as an equivalent; no row changed"
+                )
             );
             assert_eq!(fs::read(fixture.run_file("R")).expect("custody"), before);
             assert_eq!(fs::read_to_string(&journal).expect("helper"), old_journal);
@@ -5097,7 +5201,9 @@ pub(crate) mod tests {
             assert_eq!(error.kind, "requests-rewrite-refusal");
             assert_eq!(
                 error.detail,
-                format!("collection=alpha commit input bytes={bytes} exceeds cap={cap}")
+                format!(
+                    "collection=alpha selected=1 commit input bytes={bytes} exceeds cap={cap}; this atomic rewrite cannot fit the helper-stage envelope; do not retry its pieces as an equivalent; no row changed"
+                )
             );
             assert_eq!(fs::read(fixture.run_file("R")).expect("custody"), custody);
             assert_eq!(fs::read_to_string(&helper).expect("helper"), old_helper);
@@ -5181,6 +5287,35 @@ pub(crate) mod tests {
         assert_eq!(fs::read(&journal).expect("no-op helper"), after);
     }
 
+    /// ´test:unit:rewrite-resumes-after-helper-publication-with-original-plan´
+    #[test]
+    fn rewrite_resumes_after_helper_publication_with_original_plan() {
+        let (fixture, _before, _journal, _old_journal) = rewrite_helper_fixture();
+        let store = fixture.store();
+        let preview = store.rewrite(None).expect("complete preview");
+        let pending = json!({"schema":1,"phase":"pending","digest":preview["preview_sha256"],"plan":preview["plan"]});
+        super::replace_leaf(
+            &store.state,
+            "door-rewrite.json",
+            &serde_json::to_vec(&pending).expect("pending"),
+            store.owner,
+            super::rewrite::PLAN_LIMIT,
+        )
+        .expect("pending journal");
+        let channel = &preview["plan"]["channel"];
+        let input = store
+            .rewrite_channel_input(channel, request_core::OWNER_INPUT_CAP)
+            .expect("bulk input");
+        store
+            .rewrite_channel_apply(channel, input)
+            .expect("helper half published");
+        let resumed = store.rewrite(None).expect("resume preview");
+        assert_eq!(resumed["preview_sha256"], preview["preview_sha256"]);
+        store
+            .rewrite(preview["preview_sha256"].as_str())
+            .expect("resume with original approval");
+    }
+
     fn refresh_helper_preview(
         store: &Store,
         journal: &Path,
@@ -5195,26 +5330,17 @@ pub(crate) mod tests {
             .map(|line| serde_json::from_str(line).expect("journal row"))
             .collect();
         let collection = &mut entries.last_mut().expect("last snapshot")["collection"];
-        let gateway = request_core::Request::filed(
-            "b".repeat(64),
-            "gateway-proposal".into(),
-            json!({"schema":1,"loop_name":"alpha","gateway_id":"c".repeat(64),
-        "registration_digest":"d".repeat(64),"proposal":{"schema":1,"lane":"fixture",
-        "seq":1,"argv":["true"],"reason":"fixture","queued_unix_ms":1,"timeout_seconds":1}}),
-            "worker".into(),
-            "R".into(),
-            1,
-        );
-        collection["requests"]
-            .as_array_mut()
-            .expect("requests")
-            .push(serde_json::to_value(&gateway).expect("gateway"));
+        let changed_filed_ns = collection["requests"][0]["filed_ns"]
+            .as_u64()
+            .expect("filing instant")
+            + 1;
+        collection["requests"][0]["filed_ns"] = json!(changed_filed_ns);
         collection["revision"] = json!(collection["revision"].as_u64().expect("revision") + 1);
         let mut arrived = String::new();
         for row in entries {
             writeln!(arrived, "{row}").expect("fixture journal row");
         }
-        fs::write(journal, &arrived).expect("helper arrival after custody publication");
+        fs::write(journal, &arrived).expect("selected row changed after custody publication");
         let custody_before_retry = fs::read(path).expect("partial custody");
         assert_eq!(
             store
@@ -5235,12 +5361,8 @@ pub(crate) mod tests {
         assert_ne!(resumed["preview_sha256"], preview["preview_sha256"]);
         assert_eq!(resumed["plan"]["files"], preview["plan"]["files"]);
         assert_eq!(
-            resumed["plan"]["channel"]["after"]["requests"]
-                .as_array()
-                .expect("target requests")
-                .last()
-                .expect("gateway"),
-            &serde_json::to_value(gateway).expect("unchanged gateway")
+            resumed["plan"]["channel"]["after"][0]["filed_ns"],
+            changed_filed_ns
         );
         resumed
     }
@@ -5909,6 +6031,47 @@ pub(crate) mod tests {
             writer
                 .learned_judgement("git", "git-upload", "git:upload")
                 .expect("rebuilt labels")
+                .0["decision"],
+            "allow"
+        );
+    }
+
+    /// ´test:unit:rebuild-projects-common-label-for-retired-custody´
+    #[test]
+    fn rebuild_projects_common_label_for_retired_custody() {
+        if !super::publication_tests::in_namespace() {
+            return;
+        }
+        let fixture = Fixture::new();
+        let store = super::publication_tests::provision(&fixture);
+        store
+            .file(waiting("R", "aa", 3000, Mode::Audit))
+            .expect("production filing");
+        let filed = store.read_run("R").expect("filed custody").2;
+        fixture
+            .command(
+                &["triage", "alpha", "R"],
+                br#"[{"id":"R:aa","action":"adjudicate","treatment":"allow","reason":"fixture"}]"#,
+            )
+            .expect("common label");
+        let retired = fixture.runs.join(".retired-R-custody");
+        fs::rename(fixture.runs.join(".launch-R"), &retired).expect("retired custody");
+        let record = retired.join(RUN_FILE);
+        fs::write(
+            &record,
+            super::encode_run("R", 1, &filed).expect("filed bytes"),
+        )
+        .expect("older local custody");
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).expect("record mode");
+        fixture.configure_door();
+        let report = fixture
+            .command(&["rebuild-index", "alpha"], b"")
+            .expect("rebuild with retired custody");
+        assert_eq!(report["state"], "current");
+        assert_eq!(
+            store
+                .learned_judgement("git", "git-upload", "git:upload")
+                .expect("projected common label")
                 .0["decision"],
             "allow"
         );

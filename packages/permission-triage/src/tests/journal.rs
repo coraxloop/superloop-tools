@@ -1380,14 +1380,13 @@ fn request_collection_and_legacy_dispositions_share_one_commit() {
         "run".to_owned(),
         1,
     );
-    let mixed = json!({"schema":1,"records":[door],"document":{"schema":1,"items":[{"id":door_id,"mark_for_review":true},{"id":id,"mark_for_review":true}]},"id":null,"pending":false,"now_ns":100,"expected":null,"publication":null});
+    let mixed = json!({"schema":1,"records":[door],"document":{"schema":1,"items":[{"id":door_id,"mark_for_review":true},{"id":id,"mark_for_review":true}]},"id":null,"pending":false,"now_ns":100});
     assert!(
         journal
             .owner_transaction(
                 &crate::CallerRole::Unknown,
                 "triage",
-                &serde_json::to_vec(&mixed).expect("mixed batch"),
-                false
+                &serde_json::to_vec(&mixed).expect("mixed batch")
             )
             .is_err()
     );
@@ -1400,11 +1399,22 @@ fn request_collection_and_legacy_dispositions_share_one_commit() {
             &caller,
             "triage",
             &serde_json::to_vec(&mixed).expect("mixed batch"),
-            false,
         )
         .expect("authorized mixed preview");
     assert_eq!(mixed_preview["result"]["marked"], 2);
     assert_eq!(journal.read().expect("preview unchanged"), original);
+    let mut obsolete_commit = mixed;
+    obsolete_commit["expected"] = mixed_preview["before"].clone();
+    obsolete_commit["publication"] = mixed_preview["collection"].clone();
+    let refusal = journal
+        .owner_transaction(
+            &caller,
+            "triage",
+            &serde_json::to_vec(&obsolete_commit).expect("obsolete envelope"),
+        )
+        .expect_err("whole-collection commit envelope is closed");
+    assert_eq!(refusal.detail, "owner envelope fields");
+    assert_eq!(journal.read().expect("refused unchanged"), original);
     journal
         .requests(&caller, "triage", Some(&mark), None, false)
         .expect("marked");
@@ -1511,102 +1521,4 @@ fn registered_journal_read_rejects_a_foreign_owner() {
         );
     }
     assert_eq!(fs::read_dir(root).expect("unchanged root").count(), 0);
-}
-
-/// ´test:crate:owner-door-rewrite-preserves-permission-and-supervisory-state´
-#[test]
-fn owner_door_rewrite_preserves_permission_and_supervisory_state() {
-    let (directory, _, _) = fixture_with_escalation("door-rewrite");
-    let journal =
-        Journal::from_registered_root(&directory.state_root(), Scope::Loop).expect("journal");
-    let id = "d".repeat(64);
-    let door = request_core::Request::filed(
-        id.clone(),
-        "door-after-effect".into(),
-        json!({"source_id":"R:1a","record":{"id":"R:1a","schema":4}}),
-        "worker".into(),
-        "R".into(),
-        1,
-    );
-    let mut seed = json!({"schema":1,"records":[door],"document":{"schema":1,"items":[{"id":id,"mark_for_review":true}]},"id":null,"pending":false,"now_ns":100,"expected":null,"publication":null});
-    let preview = journal
-        .owner_transaction(
-            &crate::CallerRole::Unknown,
-            "triage",
-            &serde_json::to_vec(&seed).expect("seed"),
-            false,
-        )
-        .expect("seed preview");
-    seed["expected"] = preview["before"].clone();
-    let saved = journal
-        .owner_transaction(
-            &crate::CallerRole::Unknown,
-            "triage",
-            &serde_json::to_vec(&seed).expect("seed"),
-            true,
-        )
-        .expect("seed commit")["collection"]
-        .clone();
-    let before = journal.read().expect("bytes");
-    let mut input = json!({"schema":1,"records":[],"document":null,"id":null,"pending":false,"now_ns":100,"expected":null,"publication":null});
-    let preview = journal
-        .owner_transaction(
-            &crate::CallerRole::Unknown,
-            "rewrite-door",
-            &serde_json::to_vec(&input).expect("input"),
-            false,
-        )
-        .expect("preview");
-    assert_eq!(journal.read().expect("preview bytes"), before);
-    let mut target = preview["collection"].clone();
-    let row = target["requests"]
-        .as_array_mut()
-        .expect("rows")
-        .iter_mut()
-        .find(|row| row["id"] == id)
-        .expect("door");
-    row["body"]["record"]["schema"] = json!(5);
-    row["body"]["record"]["agent_observations"] = Value::Null;
-    input["expected"] = saved;
-    input["publication"] = target.clone();
-    for kind in ["door-after-effect", "permission-case"] {
-        let mut bad = input.clone();
-        let row = bad["publication"]["requests"]
-            .as_array_mut()
-            .expect("rows")
-            .iter_mut()
-            .find(|row| row["kind"] == kind)
-            .expect("kind");
-        row["worker"] = json!("changed");
-        assert!(
-            journal
-                .owner_transaction(
-                    &crate::CallerRole::Unknown,
-                    "rewrite-door",
-                    &serde_json::to_vec(&bad).expect("bad"),
-                    true
-                )
-                .is_err()
-        );
-        assert_eq!(journal.read().expect("refused bytes"), before);
-    }
-    let result = journal
-        .owner_transaction(
-            &crate::CallerRole::Unknown,
-            "rewrite-door",
-            &serde_json::to_vec(&input).expect("input"),
-            true,
-        )
-        .expect("commit");
-    assert_eq!(result["collection"], target);
-    let refusal = journal
-        .owner_transaction(
-            &crate::CallerRole::Unknown,
-            "rewrite-door",
-            &serde_json::to_vec(&input).expect("stale"),
-            true,
-        )
-        .expect_err("stale helper preimage");
-    assert_eq!(refusal.class, "requests-conflict");
-    assert_eq!(refusal.detail, "preview preimage changed");
 }

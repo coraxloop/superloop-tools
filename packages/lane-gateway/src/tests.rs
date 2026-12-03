@@ -130,6 +130,8 @@
 //! | [`gateway_common_decision_executes_once_across_claim_and_restart`] |  | — |
 //! | [`gateway_check_and_status_leave_missing_and_existing_state_unchanged`] |  | — |
 //! | [`gateway_common_refusals_and_withdrawal_publish_one_terminal_result`] |  | — |
+//! | [`gateway_decided_withdrawal_completes_unclaimed_common_row`] |  | — |
+//! | [`gateway_decided_withdrawal_completes_claimed_common_row`] |  | — |
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -211,6 +213,29 @@ fn configured_gateway(state: impl Into<PathBuf>) -> Gateway {
     Gateway::new(state).with_request_channel(
         crate::RequestChannel::new(helper, registry, "fixture".into()).expect("request binding"),
     )
+}
+
+fn uncertain_claim_channel(state: &Path) -> crate::RequestChannel {
+    let base = state
+        .parent()
+        .expect("gateway parent")
+        .join("request-owner");
+    let helper = std::env::var_os("SUPERLOOP_TEST_REQUESTS_HELPER")
+        .expect("SUPERLOOP_TEST_REQUESTS_HELPER names the built helper");
+    let helper = PathBuf::from(helper);
+    let wrapper = base.join("uncertain-claim-helper");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--owner-scoped-commit\" ] && [ \"$2\" = \"claim\" ]; then\n  '{}' \"$@\" > /dev/null || exit $?\n  printf '%s\\n' '{{\"class\":\"requests-commit-uncertain\",\"detail\":\"fixture lost reply\"}}' >&2\n  exit 2\nfi\nexec '{}' \"$@\"\n",
+            helper.display(),
+            helper.display()
+        ),
+    )
+    .expect("helper wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).expect("wrapper executable");
+    crate::RequestChannel::new(wrapper, base.join("registry"), "fixture".into())
+        .expect("uncertain claim channel")
 }
 
 struct Fixture {
@@ -6796,16 +6821,13 @@ fn gateway_common_decision_executes_once_across_claim_and_restart() {
         .gateway
         .common_proposal_id("lane-031", 2)
         .expect("id");
-    fixture
-        .gateway
-        .request_channel()
-        .expect("channel")
+    uncertain_claim_channel(fixture.gateway.state_dir())
         .change(
             "claim",
             &[],
             Some(serde_json::json!({"schema":1,"id":id,"claim":id})),
         )
-        .expect("claim before restart");
+        .expect("uncertain claim is reconciled from the named row");
     let restarted = configured_gateway(fixture.gateway.state_dir());
     restarted
         .service_common_proposals(&config)
@@ -6825,6 +6847,18 @@ fn gateway_common_decision_executes_once_across_claim_and_restart() {
         b"exact argument\n"
     );
     let rows = restarted.common_proposals().expect("common result");
+    let gateway_id = rows[0].body["gateway_id"]
+        .as_str()
+        .expect("gateway identity");
+    assert!(
+        restarted
+            .request_channel()
+            .expect("channel")
+            .gateway_rows(gateway_id, true)
+            .expect("pending common rows")
+            .is_empty(),
+        "service selection excludes completed history"
+    );
     let budget: serde_json::Value = serde_json::from_slice(
         &fs::read(
             restarted
@@ -6982,4 +7016,99 @@ fn gateway_common_refusals_and_withdrawal_publish_one_terminal_result() {
         matches!(&row.event, AuditEvent::Result { result } if result.seq == Some(5) && result.verdict == ResultVerdict::Withdrawn)
     }).count();
     assert_eq!(results, 1);
+}
+
+/// ´test:unit:gateway-decided-withdrawal-completes-unclaimed-common-row´
+#[test]
+fn gateway_decided_withdrawal_completes_unclaimed_common_row() {
+    let fixture = GitFixture::registered();
+    let (config, _) = fixture.runner_config(1024 * 1024);
+    fixture
+        .gateway
+        .process_request("lane-031", r#"{"schema":1,"seq":1,"op":"push"}"#, &config)
+        .expect("snapshot");
+    let restarted = configured_gateway(fixture.gateway.state_dir());
+    fixture.gateway.process_request("lane-031", r#"{"schema":1,"seq":2,"op":"propose","argv":["/bin/false"],"reason":"decided withdrawal fixture"}"#, &config).expect("file decided withdrawal target");
+    decide_common(&fixture.gateway, 2, &serde_json::json!({"outcome":"deny"}));
+    let decided_id = fixture
+        .gateway
+        .common_proposal_id("lane-031", 2)
+        .expect("decided id");
+    fixture
+        .gateway
+        .request_channel()
+        .expect("channel")
+        .change(
+            "withdraw",
+            &[],
+            Some(serde_json::json!({"schema":1,"id":decided_id})),
+        )
+        .expect("decided departure before claim");
+    restarted
+        .service_common_proposals(&config)
+        .expect("recover unclaimed departure");
+    let rows = restarted.common_proposals().expect("common withdrawal");
+    let departed = rows
+        .iter()
+        .find(|row| row.id == decided_id)
+        .expect("departed row");
+    assert_eq!(departed.state, request_core::State::Completed);
+    assert_eq!(
+        departed.service_claim.as_deref(),
+        Some(format!("departed:{decided_id}").as_str())
+    );
+}
+
+/// ´test:unit:gateway-decided-withdrawal-completes-claimed-common-row´
+#[test]
+fn gateway_decided_withdrawal_completes_claimed_common_row() {
+    let fixture = GitFixture::registered();
+    let (config, _) = fixture.runner_config(1024 * 1024);
+    fixture
+        .gateway
+        .process_request("lane-031", r#"{"schema":1,"seq":1,"op":"push"}"#, &config)
+        .expect("snapshot");
+    let restarted = configured_gateway(fixture.gateway.state_dir());
+    fixture.gateway.process_request("lane-031", r#"{"schema":1,"seq":2,"op":"propose","argv":["/bin/false"],"reason":"claimed withdrawal fixture"}"#, &config).expect("file claimed withdrawal target");
+    decide_common(&fixture.gateway, 2, &serde_json::json!({"outcome":"deny"}));
+    let claimed_id = fixture
+        .gateway
+        .common_proposal_id("lane-031", 2)
+        .expect("claimed id");
+    fixture
+        .gateway
+        .request_channel()
+        .expect("channel")
+        .change(
+            "claim",
+            &[],
+            Some(serde_json::json!({"schema":1,"id":claimed_id,"claim":"prior-claim"})),
+        )
+        .expect("claim before departure");
+    fixture
+        .gateway
+        .request_channel()
+        .expect("channel")
+        .change(
+            "withdraw",
+            &[],
+            Some(serde_json::json!({"schema":1,"id":claimed_id})),
+        )
+        .expect("depart after claim");
+    restarted
+        .service_common_proposals(&config)
+        .expect("recover claimed departure");
+    let rows = restarted
+        .common_proposals()
+        .expect("claimed common withdrawal");
+    let departed = rows
+        .iter()
+        .find(|row| row.id == claimed_id)
+        .expect("claimed departed row");
+    assert_eq!(departed.state, request_core::State::Completed);
+    assert_eq!(departed.service_claim.as_deref(), Some("prior-claim"));
+    assert_eq!(
+        departed.service_result.as_ref().expect("withdrawn result")["verdict"],
+        "withdrawn"
+    );
 }

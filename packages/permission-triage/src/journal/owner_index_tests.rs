@@ -84,31 +84,6 @@ fn owner_index_merge_matches_linear_shuffled_inputs() {
     }
 }
 
-/// ´test:unit:owner-index-publication-matches-linear-shuffled-inputs´
-#[test]
-fn owner_index_publication_matches_linear_shuffled_inputs() {
-    for seed in 0..32 {
-        let mut rows = (1..9).map(door).collect::<Vec<_>>();
-        shuffle(&mut rows, seed);
-        let next = collected(rows);
-        for variant in 0..5 {
-            let mut candidate = next.clone();
-            match variant {
-                0 => candidate.requests[3].body["record"]["payload"] = json!("projected"),
-                1 => candidate.requests[3].id = "f".repeat(64),
-                2 => candidate.requests[3].body["source_id"] = json!("different"),
-                3 => candidate.requests.reverse(),
-                _ => candidate.requests[3].body["extra"] = json!(true),
-            }
-            assert_eq!(
-                outcome(publication(&next, &candidate)),
-                outcome(linear_publication(&next, &candidate)),
-                "{seed}/{variant}"
-            );
-        }
-    }
-}
-
 fn authority_fixture() -> (Journal, CallerRole) {
     let root = std::path::Path::new("/fixture-state");
     let mut journal = Journal::from_state_root(root);
@@ -309,33 +284,6 @@ fn linear_merge(collection: &mut Collection, records: Vec<Request>) -> Result<()
         }
     }
     Ok(())
-}
-
-fn linear_publication(next: &Collection, candidate: &Collection) -> Result<Collection, Error> {
-    let mut comparison = candidate.clone();
-    for row in &mut comparison.requests {
-        if matches!(
-            row.kind.as_str(),
-            "door-before-effect" | "door-after-effect"
-        ) {
-            let source = next
-                .requests
-                .iter()
-                .find(|source| source.id == row.id)
-                .ok_or_else(|| Error::new("requests-conflict", &row.id))?;
-            if row.body.get("source_id") != source.body.get("source_id") {
-                return Err(Error::new("requests-conflict", &row.id));
-            }
-            row.body = source.body.clone();
-        }
-    }
-    if comparison != *next {
-        return Err(failure(
-            "owner publication changes the evaluated transition",
-        ));
-    }
-    candidate.validate(&kinds())?;
-    Ok(candidate.clone())
 }
 
 fn linear_gateway_authority(

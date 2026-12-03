@@ -418,7 +418,7 @@ impl Gateway {
         &self,
         proposal: &ParkedProposal,
         limit: usize,
-    ) -> Result<(), GatewayError> {
+    ) -> Result<OperationResult, GatewayError> {
         let _lock = self.lock_lane(&proposal.lane)?;
         let registration = self.load_registration(&proposal.lane)?;
         if !self.resolution_exists(&proposal.lane, proposal.seq)? {
@@ -434,7 +434,20 @@ impl Gateway {
                 },
             )?;
         }
-        self.reconcile_terminal_proposal(&registration, proposal, limit)
+        self.reconcile_terminal_proposal(&registration, proposal, limit)?;
+        self.audit_records(&proposal.lane)?
+            .into_iter()
+            .find_map(|record| match record.event {
+                AuditEvent::Result { result }
+                    if result.seq == Some(proposal.seq)
+                        && result.operation == Some(Operation::Propose)
+                        && result.verdict == ResultVerdict::Withdrawn =>
+                {
+                    Some(*result)
+                }
+                _ => None,
+            })
+            .ok_or(GatewayError::CorruptState("withdrawal_result"))
     }
 
     fn reconcile_withdrawal(

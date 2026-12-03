@@ -255,8 +255,10 @@ impl Store {
         .map_err(|e| problem("requests-learned-index", e.to_string()))?;
         let mut index = json!({"schema":1,"groups":{}});
         let mut seen = BTreeMap::new();
-        let collection = self.channel_read()?;
-        let projection = collection.as_deref().map(Self::channel_projection_index);
+        // Index rebuild explicitly scans retired custody too. Its common
+        // projection must cover those runs, not only the live door inventory.
+        let collection = self.channel_history_rows()?;
+        let projection = collection.as_ref().map(Self::channel_projection_index);
         for entry in directory.iter() {
             let entry = entry.map_err(|e| problem("requests-learned-index", e.to_string()))?;
             let Ok(name) = entry.file_name().to_str() else {
@@ -409,12 +411,18 @@ impl Store {
                     "rewrite channel binding changed",
                 ));
             }
-            if current["before"] != plan["channel"]["before"]
-                && current["before"] != plan["channel"]["after"]
-            {
-                // Preserve the custody plan, but require renewed approval for
-                // helper arrivals after an interrupted publication.
-                plan["channel"] = current;
+            if current["before"] != plan["channel"]["before"] {
+                let current_records = current["before"]
+                    .as_array()
+                    .ok_or_else(|| problem("requests-channel-refusal", "rewrite rows absent"))?
+                    .iter()
+                    .map(|row| row["record"].clone())
+                    .collect::<Vec<_>>();
+                if Value::Array(current_records) != plan["channel"]["after"] {
+                    // Preserve the custody plan, but require renewed approval
+                    // for helper arrivals after an interrupted publication.
+                    plan["channel"] = current;
+                }
             }
         }
         let previous_targets: Vec<_> = plan["files"]

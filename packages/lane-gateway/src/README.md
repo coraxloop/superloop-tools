@@ -149,3 +149,5 @@ The supervision seam always stops and joins an initialized publisher, and marks 
 |(`test:unit:gateway-common-decision-executes-once-across-claim-and-restart`)||—|
 |(`test:unit:gateway-check-and-status-leave-missing-and-existing-state-unchanged`)||—|
 |(`test:unit:gateway-common-refusals-and-withdrawal-publish-one-terminal-result`)||—|
+|(`test:unit:gateway-decided-withdrawal-completes-unclaimed-common-row`)||—|
+|(`test:unit:gateway-decided-withdrawal-completes-claimed-common-row`)||—|
