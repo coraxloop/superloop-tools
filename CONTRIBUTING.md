@@ -30,7 +30,7 @@ The adopted contract sources below carry the repository's Invariant-kind stateme
 
 |Document|Place of the invariant mints|
 |--------|----------------------------|
-|``docs/design/request-store-serial.md``|(`inv:requeststore:stored-object-integrity`), (`inv:requeststore:filing-run-is-immutable`)|
+|``docs/design/request-store-serial.md``|(`inv:requeststore:stored-object-integrity`), (`inv:requeststore:filing-run-is-immutable`), (`inv:requeststore:program-selection-lock-order`), (`inv:requeststore:selection-lifetime-exclusion`)|
 |``docs/spec/deployment.md``|(`sec:deployment:installation`)|
 |``docs/spec/linter-conformance.md``|(`sec:conformance:linter-frontier`)|
 |``docs/spec/output.md``|(`sec:output:agent-text-mode`)|
