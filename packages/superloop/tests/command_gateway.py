@@ -127,11 +127,13 @@ def request(seq,op,**fields):
     temporary=path.with_suffix('.tmp');record(temporary,dict(schema=1,seq=seq,op=op,**fields));temporary.replace(path)
     return wait_result(seq,op!='propose')
 def owner(action,document):
-    value=dict(schema=1,records=[],document=document,id=None,pending=False,now_ns=time.time_ns(),expected=None,publication=None)
-    preview=json.loads(run([bins/'requests-helper','--owner-preview',action,'--loop','fixture'],value,env=env).stdout)
-    value['expected']=preview['before']
-    return json.loads(run([bins/'requests-helper','--owner-commit',action,'--loop','fixture'],value,env=env).stdout)
-def rows(): return json.loads(run([bins/'requests-helper','--owner-read','--loop','fixture'],env=env).stdout)['requests']
+    value=dict(schema=1,scope=dict(kinds=['gateway-proposal'],operations=[action]),preimages=[dict(id=document['id'],token=None)],records=[],document=document,id=None,pending=False,now_ns=time.time_ns(),publication=None)
+    preview=json.loads(run([bins/'requests-helper','--owner-scoped-preview',action,'--loop','fixture'],value,env=env).stdout)
+    value['preimages']=preview['before_tokens']
+    return json.loads(run([bins/'requests-helper','--owner-scoped-commit',action,'--loop','fixture'],value,env=env).stdout)
+def rows():
+    gateway_id=hashlib.sha256(os.fsencode(str((root/'state').absolute()))).hexdigest()
+    return json.loads(run([bins/'requests-helper','--owner-gateway-rows','--loop','fixture'],dict(schema=1,gateway_id=gateway_id),env=env).stdout)['rows']
 def row(seq): return next(r for r in rows() if r['body']['proposal']['seq']==seq)
 def answer(seq,outcome,**extra):
     document=dict(schema=1,items=[dict(id=row(seq)['id'],decision=dict(answer=dict(outcome=outcome,**extra),reason='fixture reviewed answer'))])

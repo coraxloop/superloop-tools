@@ -2219,6 +2219,18 @@ mod tests {
     }
 
     fn file(path: &std::path::Path, bytes: &[u8], mode: u32) {
+        if mode & 0o111 != 0 {
+            match fs::symlink_metadata(path) {
+                Ok(_) => superloop_test_support::modify_existing(path, bytes, mode)
+                    .expect("replace executable fixture"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    superloop_test_support::publish_new(path, bytes, mode)
+                        .expect("publish executable fixture");
+                }
+                Err(error) => panic!("inspect executable fixture: {error}"),
+            }
+            return;
+        }
         fs::write(path, bytes).expect("fixture file");
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("fixture file mode");
     }
@@ -2437,8 +2449,7 @@ mod tests {
         directory(&runs, 0o700);
         file(&home.join(".config/loops/registry.toml"), format!("namespace = \"org.superloop-tools.loophome.registry\"\nversion = [1, 0, 0]\nloops = [{{ name = \"alpha\", uid = 41001, launch = \"src\", runs_root = \"{}\" }}]\n", runs.display()).as_bytes(), 0o600);
         let runtime = home.join("recorded-runtime");
-        crate::fixture_exec::write_executable(&runtime, b"#!/bin/sh\nexit 0\n")
-            .expect("recorded program");
+        file(&runtime, b"#!/bin/sh\nexit 0\n", 0o700);
         let record = json!({"schema":1,"loop":"alpha","run":"R","phase":"started","worker_uid":3000,"launcher_pid":u32::MAX,"launcher_start":1,"plan":{"runtime_argv":[runtime]}});
         crate::launch::publish_reservation(&crate::launch::reservation_path(&runs, "R"), &record)
             .expect("reservation");
@@ -2925,6 +2936,7 @@ mod tests {
         )
         .expect_err("non-file source");
         assert_eq!(error.kind, "install-door-source");
+        // The stub is not started here; its write-only descriptor tests refusal of an unreadable source.
         let write_only = fs::OpenOptions::new()
             .write(true)
             .open(&stub)
@@ -3168,11 +3180,11 @@ mod tests {
             directory(&runs, 0o700);
             file(&home.join(".config/loops/registry.toml"), format!("namespace = \"org.superloop-tools.loophome.registry\"\nversion = [1, 0, 0]\nloops = [{{ name = \"alpha\", uid = 41001, launch = \"src\", runs_root = \"{}\" }}]\n", runs.display()).as_bytes(), 0o600);
             let runtime = home.join("runtime-fixture");
-            crate::fixture_exec::write_executable(
+            file(
                 &runtime,
                 b"#!/bin/sh\n[ \"$1\" = ps ] || exit 9\nprintf 'running\\n'\n",
-            )
-            .expect("fixture executable");
+                0o700,
+            );
             let record = json!({"schema":1,"loop":"alpha","run":"R","phase":"started","worker_uid":worker,"launcher_pid":u32::MAX,"launcher_start":1,"plan":{"runtime_argv":[home.join("absent-recorded-program")]}});
             crate::launch::publish_reservation(
                 &crate::launch::reservation_path(&runs, "R"),
@@ -3206,8 +3218,7 @@ mod tests {
                 run_with(home, &request, &stub, &service, Some(group)).expect_err("busy detail");
             assert!(busy.detail.contains("container alive, launcher gone"));
             drop(held);
-            crate::fixture_exec::write_executable(&runtime, b"#!/bin/sh\nexit 9\n")
-                .expect("unknown runtime");
+            file(&runtime, b"#!/bin/sh\nexit 9\n", 0o700);
             let unknown = run_with(home, &request, &stub, &service, Some(group))
                 .expect_err("unknown container blocks change");
             assert!(unknown.detail.contains("container unknown, launcher gone"));
@@ -3222,8 +3233,7 @@ mod tests {
                     .contains("container unknown, launcher gone")
             );
             request.dry_run = false;
-            crate::fixture_exec::write_executable(&runtime, b"#!/bin/sh\nprintf 'exited\\n'\n")
-                .expect("exited runtime");
+            file(&runtime, b"#!/bin/sh\nprintf 'exited\\n'\n", 0o700);
             request.dry_run = true;
             let exited = run_with(home, &request, &stub, &service, Some(group))
                 .expect("exited storage is not live");
@@ -3250,11 +3260,11 @@ mod tests {
             directory(&runs, 0o700);
             file(&home.join(".config/loops/registry.toml"), format!("namespace = \"org.superloop-tools.loophome.registry\"\nversion = [1, 0, 0]\nloops = [{{ name = \"alpha\", uid = 41001, launch = \"src\", runs_root = \"{}\" }}]\n", runs.display()).as_bytes(), 0o600);
             let runtime = home.join("runtime-fixture");
-            crate::fixture_exec::write_executable(
+            file(
                 &runtime,
                 b"#!/bin/sh\n[ \"$1\" = ps ] || exit 9\nexit 0\n",
-            )
-            .expect("absent container");
+                0o700,
+            );
             let record = json!({"schema":1,"loop":"alpha","run":"R","phase":"failed","worker_uid":worker,"plan":{"runtime_argv":[runtime]},"pre_driver_failure":"launch: before driver","settlement_uncertain":false,"observer_state":"not-started","helper_spawn_state":"not-started","driver_end":{"state":"not-started"},"helper_end":{"state":"not-started"},"observer_end":{"state":"not-started","socket":{"state":"not-applicable"}}});
             let path = crate::launch::reservation_path(&runs, "R");
             let mut request = DoorRequest {
@@ -3289,8 +3299,7 @@ mod tests {
             }
             crate::launch::publish_reservation(&path, &record)
                 .expect("terminal pre-driver failure");
-            crate::fixture_exec::write_executable(&runtime, b"#!/bin/sh\nprintf 'running\\n'\n")
-                .expect("present container");
+            file(&runtime, b"#!/bin/sh\nprintf 'running\\n'\n", 0o700);
             request.dry_run = false;
             let refused = run_with(home, &request, &stub, &service, Some(group))
                 .expect_err("present container still blocks");
@@ -3299,8 +3308,7 @@ mod tests {
                 refused.detail,
                 "run R (failed; container alive, launcher gone)"
             );
-            crate::fixture_exec::write_executable(&runtime, b"#!/bin/sh\nexit 0\n")
-                .expect("absent container");
+            file(&runtime, b"#!/bin/sh\nexit 0\n", 0o700);
             request.dry_run = true;
             let preview =
                 run_with(home, &request, &stub, &service, Some(group)).expect("terminal preview");
@@ -3805,8 +3813,8 @@ mod tests {
             restored_directory["actions"],
             absent_directory_preview["actions"]
         );
-        fs::write(&stub, b"#!/bin/sh\nexit 124\n").expect("rebuilt stub fixture");
-        fs::write(&service, b"#!/bin/sh\nexit 124\n").expect("rebuilt service fixture");
+        file(&stub, b"#!/bin/sh\nexit 124\n", 0o750);
+        file(&service, b"#!/bin/sh\nexit 124\n", 0o750);
         request.dry_run = true;
         let rebuilt_preview =
             run_with(home, &request, &stub, &service, Some(group)).expect("rebuilt preview");

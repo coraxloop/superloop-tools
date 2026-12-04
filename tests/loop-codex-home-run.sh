@@ -1010,7 +1010,37 @@ printf 'runtime stderr\n' >&2
 exit 27
 RUNTIME
 chmod +x "$TEST_ROOT/runtime-bin/flatpak-spawn"
-runtime_env=(env -u CLAUDE_TOOLBOX -u GH_CONFIG_DIR
+assert_priority_middle() {
+  local prefix_count=$1
+  shift
+  local -a captured=() marker=() expected_lines=()
+  mapfile -t captured < "$TEST_ROOT/runtime.args"
+  local offset=$prefix_count
+  if [[ ${captured[$offset]-} == HOST_NICENESS_CHAIN=* ]]; then
+    [[ ${captured[$offset]} =~ ^HOST_NICENESS_CHAIN=1:[a-z0-9*-]+:-?[0-9]+$ ]] || fail "wrapper changed chain marker"
+    marker=("${captured[$offset]}")
+    ((offset += 1))
+  fi
+  local target=${captured[$offset]-}
+  [[ $target =~ ^SUPERLOOP_NICE_TARGET=-?[0-9]+$ ]] || fail "wrapper omitted numeric priority target"
+  local priority_shell priority_script
+  # This copies superloop_cli_common::host_priority::CONTAINER_PRIORITY_SHELL byte for byte,
+  # so a change to the product's shell is made here with it.
+  priority_shell=$(cat <<'PRIORITY'
+if [ -n "${SUPERLOOP_NICE_TARGET:-}" ]; then
+  if ! renice --priority "$SUPERLOOP_NICE_TARGET" -p "$$" >/dev/null; then
+    printf 'host priority: could not set container niceness %s; continuing\n' "$SUPERLOOP_NICE_TARGET" >&2
+  fi
+fi
+PRIORITY
+)
+  printf -v priority_script '%s\nexec "$@"\n' "$priority_shell"
+  printf '%s\n' "${marker[@]}" "$target" /bin/bash -c "$priority_script" -- "$@" >> "$TEST_ROOT/runtime.expected"
+  mapfile -t expected_lines < "$TEST_ROOT/runtime.expected"
+  [[ ${#captured[@]} -eq ${#expected_lines[@]} ]] || fail "wrapper changed priority argv line count"
+  cmp -s "$TEST_ROOT/runtime.expected" "$TEST_ROOT/runtime.args" || fail "wrapper changed priority argv"
+}
+runtime_env=(env -u CLAUDE_TOOLBOX -u GH_CONFIG_DIR -u HOST_NICENESS_CHAIN
   "PATH=$TEST_ROOT/runtime-bin:/usr/bin:/bin" "HOME=$FAKE_HOME"
   "RUNTIME_ARGS=$TEST_ROOT/runtime.args" "CLAUDE_CONFIG_DIR=$TEST_ROOT/lane home")
 for wrapper in runtime loop-gh; do
@@ -1035,8 +1065,11 @@ status=$?
 set -e
 [[ $status -eq 27 ]] || fail "Claude wrapper changed exit status"
 printf '%s\n' --host toolbox run -c 'fixture box' env "CLAUDE_CONFIG_DIR=$TEST_ROOT/lane home" \
-  "TMPDIR=$TEST_ROOT/temp root" claude one 'two words' > "$TEST_ROOT/runtime.expected"
-cmp -s "$TEST_ROOT/runtime.expected" "$TEST_ROOT/runtime.args" || fail "Claude wrapper changed argv"
+  "TMPDIR=$TEST_ROOT/temp root" > "$TEST_ROOT/runtime.expected"
+head -n 8 "$TEST_ROOT/runtime.args" | cmp -s "$TEST_ROOT/runtime.expected" - || fail "Claude wrapper changed input argv"
+mapfile -t claude_args < "$TEST_ROOT/runtime.args"
+[[ ${claude_args[8]-} == HOST_NICENESS_CHAIN=1:* ]] || fail "Claude wrapper omitted its chain marker"
+assert_priority_middle 8 claude one 'two words'
 expect_line "$TEST_ROOT/runtime.out" 'runtime stdout' "Claude stdout"
 expect_line "$TEST_ROOT/runtime.err" 'runtime stderr' "Claude stderr"
 pass "Claude wrapper preserves explicitly selected inputs, streams and status" "$start"
@@ -1049,6 +1082,25 @@ status=$?
 set -e
 [[ $status -eq 27 ]] || fail "forge wrapper changed exit status"
 printf '%s\n' --host toolbox run -c 'fixture forge' env "GH_CONFIG_DIR=$TEST_ROOT/forge home" \
-  gh issue list > "$TEST_ROOT/runtime.expected"
-cmp -s "$TEST_ROOT/runtime.expected" "$TEST_ROOT/runtime.args" || fail "forge wrapper changed argv"
-pass "forge wrapper preserves the explicit loop configuration" "$start"
+  > "$TEST_ROOT/runtime.expected"
+head -n 7 "$TEST_ROOT/runtime.args" | cmp -s "$TEST_ROOT/runtime.expected" - || fail "forge wrapper changed input argv"
+mapfile -t forge_args < "$TEST_ROOT/runtime.args"
+[[ ${forge_args[7]-} == SUPERLOOP_NICE_TARGET=* ]] || fail "forge wrapper added an absent marker"
+assert_priority_middle 7 gh issue list
+pass "forge wrapper preserves explicit configuration without a marker" "$start"
+
+start=$(date +%s%N)
+forge_marker="1:*:$(nice)"
+set +e
+"${runtime_env[@]}" "HOST_NICENESS_CHAIN=$forge_marker" "CLAUDE_TOOLBOX=fixture forge" "GH_CONFIG_DIR=$TEST_ROOT/forge home" \
+  "${SUPERLOOP_TEST_BINARY:?the suite must bind the built loop binary}" run-bridge gh -- issue list > "$TEST_ROOT/runtime.out" 2> "$TEST_ROOT/runtime.err"
+status=$?
+set -e
+[[ $status -eq 27 ]] || fail "forge wrapper with marker changed exit status"
+printf '%s\n' --host toolbox run -c 'fixture forge' env "GH_CONFIG_DIR=$TEST_ROOT/forge home" \
+  > "$TEST_ROOT/runtime.expected"
+head -n 7 "$TEST_ROOT/runtime.args" | cmp -s "$TEST_ROOT/runtime.expected" - || fail "forge wrapper with marker changed input argv"
+mapfile -t forge_args < "$TEST_ROOT/runtime.args"
+[[ ${forge_args[7]-} == HOST_NICENESS_CHAIN="$forge_marker" ]] || fail "forge wrapper omitted its checked chain marker"
+assert_priority_middle 7 gh issue list
+pass "forge wrapper carries a valid inherited marker" "$start"

@@ -126,12 +126,32 @@ fn replace(mut command: Command) -> Result<()> {
     Err(format!("runtime exec: {}", command.exec()))
 }
 
+fn worker_priority() -> (Option<String>, Option<i32>) {
+    // SAFETY: execution reaches this point before starting threads or children.
+    #[allow(unsafe_code)]
+    unsafe {
+        superloop_cli_common::host_priority::apply(
+            None,
+            superloop_cli_common::host_priority::ChainRole::Descendant,
+            &mut std::io::stderr().lock(),
+        );
+    }
+    (
+        superloop_cli_common::host_priority::inherited_marker(),
+        superloop_cli_common::host_priority::current_niceness().ok(),
+    )
+}
+
 pub fn execute(args: &[OsString]) -> Result<()> {
     let real = agent()?;
     let home = home()?;
     let cwd = env::current_dir().map_err(|error| format!("current directory: {error}"))?;
+    let priority = worker_priority();
     ensure_started()?;
     let mut command = engine_args(&["exec", "-i"])?;
+    command
+        .env_remove("HOST_NICENESS_CHAIN")
+        .env_remove("SUPERLOOP_NICE_TARGET");
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
         command.arg("-t");
     }
@@ -150,8 +170,23 @@ pub fn execute(args: &[OsString]) -> Result<()> {
             command.arg("-e").arg(env_pair(name, &value));
         }
     }
+    if let Some(marker) = priority.0 {
+        command
+            .arg("-e")
+            .arg(env_pair("HOST_NICENESS_CHAIN", OsStr::new(&marker)));
+    }
+    if let Some(target) = priority.1 {
+        command
+            .arg("-e")
+            .arg(format!("SUPERLOOP_NICE_TARGET={target}"));
+    }
+    let script = format!(
+        "{}{}",
+        superloop_cli_common::host_priority::CONTAINER_PRIORITY_SHELL,
+        WATCHDOG
+    );
     command
-        .args([CONTAINER, "/bin/bash", "-c", WATCHDOG, "--"])
+        .args([CONTAINER, "/bin/bash", "-c", &script, "--"])
         .arg(real)
         .args(args);
     replace(command)
@@ -201,14 +236,29 @@ pub fn run_toolbox(args: &[OsString]) -> Result<()> {
         Some(path) => path,
         None => home()?.join(".cache/tmp").into(),
     };
+    let priority = worker_priority();
     let mut command = Command::new(portal());
+    command
+        .env_remove("HOST_NICENESS_CHAIN")
+        .env_remove("SUPERLOOP_NICE_TARGET");
     command
         .args(["--host", "toolbox", "run", "-c"])
         .arg(toolbox)
         .arg("env")
         .arg(env_pair("CLAUDE_CONFIG_DIR", &config))
-        .arg(env_pair("TMPDIR", &temporary))
-        .arg("claude")
+        .arg(env_pair("TMPDIR", &temporary));
+    if let Some(marker) = priority.0 {
+        command.arg(env_pair("HOST_NICENESS_CHAIN", OsStr::new(&marker)));
+    }
+    if let Some(target) = priority.1 {
+        command.arg(format!("SUPERLOOP_NICE_TARGET={target}"));
+    }
+    let script = format!(
+        "{}exec \"$@\"\n",
+        superloop_cli_common::host_priority::CONTAINER_PRIORITY_SHELL
+    );
+    command
+        .args(["/bin/bash", "-c", &script, "--", "claude"])
         .args(args);
     replace(command)
 }

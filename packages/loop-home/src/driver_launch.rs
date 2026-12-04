@@ -109,10 +109,26 @@ pub fn settings_path(caller_home: &Path, name: &str) -> PathBuf {
         .join("workers.toml")
 }
 
-fn pin_settings_parent(path: &Path, owner: u32) -> Result<OwnedFd, LoopError> {
+pub fn host_settings_path(caller_home: &Path) -> PathBuf {
+    caller_home.join(".config/loops/host-workers.toml")
+}
+
+fn missing_host_settings(path: &Path) -> LoopError {
+    LoopError::refusal(format!(
+        "owner host settings {} is missing; ask the owner to supply the host settings file",
+        one_line_path(path)
+    ))
+}
+
+fn pin_settings_parent(
+    path: &Path,
+    owner: u32,
+    kind: &str,
+    host_path: Option<&Path>,
+) -> Result<OwnedFd, LoopError> {
     if !path.is_absolute() {
         return Err(LoopError::refusal(format!(
-            "workers settings directory is not absolute: {}",
+            "{kind} directory is not absolute: {}",
             one_line_path(path)
         )));
     }
@@ -121,17 +137,14 @@ fn pin_settings_parent(path: &Path, owner: u32) -> Result<OwnedFd, LoopError> {
         OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|error| {
-        LoopError::refusal(format!("could not open workers settings root: {error}"))
-    })?;
-    let mut previous = fstat(&fd).map_err(|error| {
-        LoopError::refusal(format!("could not inspect workers settings root: {error}"))
-    })?;
+    .map_err(|error| LoopError::refusal(format!("could not open {kind} root: {error}")))?;
+    let mut previous = fstat(&fd)
+        .map_err(|error| LoopError::refusal(format!("could not inspect {kind} root: {error}")))?;
     let mut prefix = PathBuf::from("/");
     for component in path.components().skip(1) {
         let Component::Normal(name) = component else {
             return Err(LoopError::refusal(format!(
-                "workers settings directory has a dotted component: {}",
+                "{kind} directory has a dotted component: {}",
                 one_line_path(path)
             )));
         };
@@ -140,14 +153,19 @@ fn pin_settings_parent(path: &Path, owner: u32) -> Result<OwnedFd, LoopError> {
             .flags(OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
             .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH);
         let next = openat2(&fd, name, how).map_err(|error| {
+            if error == nix::errno::Errno::ENOENT
+                && let Some(host_path) = host_path
+            {
+                return missing_host_settings(host_path);
+            }
             LoopError::refusal(format!(
-                "could not open workers settings directory {}: {error}",
+                "could not open {kind} directory {}: {error}",
                 one_line_path(&prefix)
             ))
         })?;
         let stat = fstat(&next).map_err(|error| {
             LoopError::refusal(format!(
-                "could not inspect workers settings directory {}: {error}",
+                "could not inspect {kind} directory {}: {error}",
                 one_line_path(&prefix)
             ))
         })?;
@@ -158,7 +176,7 @@ fn pin_settings_parent(path: &Path, owner: u32) -> Result<OwnedFd, LoopError> {
                     || (stat.st_uid != 0 && stat.st_uid != 65534 && stat.st_uid != owner)))
         {
             return Err(LoopError::refusal(format!(
-                "workers settings have a replaceable ancestor: {}",
+                "{kind} have a replaceable ancestor: {}",
                 one_line_path(&prefix)
             )));
         }
@@ -169,7 +187,7 @@ fn pin_settings_parent(path: &Path, owner: u32) -> Result<OwnedFd, LoopError> {
         || previous.st_mode & 0o7777 != crate::mail::acl::preserved_mode(&fd, 0o700)
     {
         return Err(LoopError::refusal(format!(
-            "workers settings directory must be owner-owned at mode 0700: {}",
+            "{kind} directory must be owner-owned at mode 0700: {}",
             one_line_path(path)
         )));
     }
@@ -177,40 +195,51 @@ fn pin_settings_parent(path: &Path, owner: u32) -> Result<OwnedFd, LoopError> {
 }
 
 pub fn read_driver_setting(path: &Path, owner: u32) -> Result<String, LoopError> {
+    read_setting(path, owner, "workers settings", false)
+}
+
+pub fn read_host_setting(path: &Path, owner: u32) -> Result<String, LoopError> {
+    read_setting(path, owner, "owner host settings", true)
+}
+
+fn read_setting(path: &Path, owner: u32, kind: &str, host: bool) -> Result<String, LoopError> {
     let parent = path
         .parent()
-        .ok_or_else(|| LoopError::refusal("workers settings has no parent"))?;
-    let pinned_parent = pin_settings_parent(parent, owner)?;
+        .ok_or_else(|| LoopError::refusal(format!("{kind} has no parent")))?;
+    let pinned_parent = pin_settings_parent(parent, owner, kind, host.then_some(path))?;
     let name = path
         .file_name()
-        .ok_or_else(|| LoopError::refusal("workers settings has no name"))?;
+        .ok_or_else(|| LoopError::refusal(format!("{kind} has no name")))?;
     let how = OpenHow::new()
         .flags(OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)
         .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH);
     let file = File::from(openat2(&pinned_parent, name, how).map_err(|error| {
+        if host && error == nix::errno::Errno::ENOENT {
+            return missing_host_settings(path);
+        }
         if error == nix::errno::Errno::ENOENT
             && fs::symlink_metadata(parent.join("box.toml")).is_ok()
         {
             return LoopError::refusal(format!(
-                "workers settings {} is missing; rename box.toml to workers.toml",
+                "{kind} {} is missing; rename box.toml to workers.toml",
                 one_line_path(path)
             ));
         }
         LoopError::refusal(format!(
-            "could not read workers settings {}: {}",
+            "could not read {kind} {}: {}",
             one_line_path(path),
             std::io::Error::from_raw_os_error(error as i32)
         ))
     })?);
     let metadata = file.metadata().map_err(|error| {
         LoopError::refusal(format!(
-            "could not inspect workers settings {}: {error}",
+            "could not inspect {kind} {}: {error}",
             one_line_path(path)
         ))
     })?;
     if !metadata.is_file() {
         return Err(LoopError::refusal(format!(
-            "workers settings is not a regular file: {}",
+            "{kind} is not a regular file: {}",
             one_line_path(path)
         )));
     }
@@ -218,13 +247,13 @@ pub fn read_driver_setting(path: &Path, owner: u32) -> Result<String, LoopError>
         || metadata.mode() & 0o7777 != crate::mail::acl::preserved_mode(&file, 0o600)
     {
         return Err(LoopError::refusal(format!(
-            "workers settings must be owner-owned at mode 0600: {}",
+            "{kind} must be owner-owned at mode 0600: {}",
             one_line_path(path)
         )));
     }
     if metadata.len() > 65_536 {
         return Err(LoopError::refusal(format!(
-            "workers settings exceeds 65536 bytes: {}",
+            "{kind} exceeds 65536 bytes: {}",
             one_line_path(path)
         )));
     }
@@ -233,13 +262,13 @@ pub fn read_driver_setting(path: &Path, owner: u32) -> Result<String, LoopError>
         .read_to_string(&mut source)
         .map_err(|error| {
             LoopError::refusal(format!(
-                "could not read workers settings {}: {error}",
+                "could not read {kind} {}: {error}",
                 one_line_path(path)
             ))
         })?;
     if source.len() > 65_536 {
         return Err(LoopError::refusal(format!(
-            "workers settings exceeds 65536 bytes: {}",
+            "{kind} exceeds 65536 bytes: {}",
             one_line_path(path)
         )));
     }

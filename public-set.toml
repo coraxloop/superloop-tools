@@ -69,6 +69,12 @@ pattern = "docs/backlog.md"
 pattern = "docs/design/node-mail.md"
 
 [[include.rows]]
+pattern = "docs/design/host-worker-launch.md"
+
+[[include.rows]]
+pattern = "docs/design/request-store-serial.md"
+
+[[include.rows]]
 pattern = "docs/design/scope-floor-location-and-expansion.md"
 
 [[include.rows]]

@@ -35,6 +35,7 @@ execute-command.workspace = true
 superloop-cli-common.workspace = true
 loop-home = { workspace = true }
 request-core.workspace = true
+sha2.workspace = true
 serde = { workspace = true }
 nix.workspace = true
 serde_json = { workspace = true }

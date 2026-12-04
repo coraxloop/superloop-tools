@@ -1,5 +1,6 @@
 //! A door-only projection view scoped to one thread's held request lock.
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use request_core::Collection;
@@ -9,6 +10,7 @@ struct Slot {
     key: Key,
     active: bool,
     collection: Option<Arc<Collection>>,
+    tokens: BTreeMap<String, String>,
 }
 thread_local! {
     static ACTIVE: RefCell<Vec<Weak<Mutex<Slot>>>> = const { RefCell::new(Vec::new()) };
@@ -31,6 +33,7 @@ impl Guard {
             key,
             active: true,
             collection: None,
+            tokens: BTreeMap::new(),
         }));
         ACTIVE.with(|active| {
             let mut active = active.borrow_mut();
@@ -48,6 +51,7 @@ impl Drop for Guard {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         slot.active = false;
         slot.collection = None;
+        slot.tokens.clear();
     }
 }
 
@@ -68,11 +72,29 @@ pub(super) fn get(key: Key) -> Option<Arc<Collection>> {
     current(key)?.lock().ok()?.collection.clone()
 }
 
+pub(super) fn token(key: Key, id: &str) -> Option<String> {
+    current(key)?.lock().ok()?.tokens.get(id).cloned()
+}
+
 pub(super) fn replace(key: Key, collection: Option<Arc<Collection>>) {
     if let Some(slot) = current(key)
         && let Ok(mut slot) = slot.lock()
     {
         slot.collection = collection;
+        slot.tokens.clear();
+    }
+}
+
+pub(super) fn replace_with_tokens(
+    key: Key,
+    collection: Arc<Collection>,
+    tokens: BTreeMap<String, String>,
+) {
+    if let Some(slot) = current(key)
+        && let Ok(mut slot) = slot.lock()
+    {
+        slot.collection = Some(collection);
+        slot.tokens = tokens;
     }
 }
 

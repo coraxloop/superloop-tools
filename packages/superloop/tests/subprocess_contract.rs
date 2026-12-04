@@ -874,6 +874,7 @@ fn driver_launch_forwards_argv_and_child_status() {
             vec!["/usr/bin/codex".to_owned()],
         )]),
         path: root.join(".config/loops/alpha/workers.toml"),
+        host_settings_path: None,
     };
     assert!(recorded.ends_with(&format!(
         "\nsh\n/usr/bin/env\nLANE_BOXED_RUNTIME=1\nLANE_RUNS_ROOT={}\nLANE_RUN_DIR={}\n{}\n{}\n--backend\ncodex\n--fixed\nfixed argument\na b\n$(touch nope)\ndriver-launch\n",

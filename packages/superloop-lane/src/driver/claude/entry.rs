@@ -8,6 +8,13 @@ use super::{
 };
 
 pub fn main(arguments: Vec<std::ffi::OsString>) -> ExitCode {
+    if matches!(arguments.as_slice(), [arg] if arg == "--runtime-contract") {
+        return if io::stdout().lock().write_all(b"boxed-runtime 1\n").is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     install_panic_hook();
     let started = Instant::now();
     let backend = ClaudeBackend::default();
@@ -33,6 +40,7 @@ fn run_main(
     backend: &ClaudeBackend,
     arguments: Vec<std::ffi::OsString>,
 ) -> ExitCode {
+    let priority_root = super::super::invocation_runs_root(&arguments);
     let (config, backend) = match parse_args(arguments) {
         Ok(config) => config,
         Err(error) => {
@@ -80,6 +88,7 @@ fn run_main(
             return ExitCode::from(1);
         }
     };
+    super::super::establish_priority(priority_root.as_deref());
     let result = execute(&backend, &config, &prompt);
     if let Some(diagnostic) = result.stderr_diagnostic() {
         publish_resume_diagnostic(diagnostic);

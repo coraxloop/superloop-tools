@@ -1579,6 +1579,7 @@ fn assert_claude_dry_run(
     fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o440)).expect("manifest mode");
     let first = run(home, request).expect_err("installed pin refuses before admission");
     assert_eq!(first.kind, "template-pin", "{first:?}");
+    fs::remove_file(home.join("driver-contract-calls")).expect("first preview query");
     fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o640)).expect("manifest edit");
     fs::write(
         &manifest_path,
@@ -1588,6 +1589,10 @@ fn assert_claude_dry_run(
     fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o440)).expect("manifest mode");
     let complete = run(home, request).expect_err("closed gate follows complete preview");
     assert_eq!(complete.kind, "backend-unavailable", "{complete:?}");
+    assert_eq!(
+        fs::read(home.join("driver-contract-calls")).expect("selected driver query"),
+        b"claude\n"
+    );
     assert!(
         complete.detail.contains("checked at the act"),
         "{complete:?}"
@@ -1600,7 +1605,7 @@ fn assert_claude_dry_run(
     assert!(
         complete
             .detail
-            .contains("Claude driver contract is checked on launch")
+            .contains("Claude driver contract checked; runtime admission remains closed")
     );
     let marker = source_dir.join(".boxed-refresh-mode");
     fs::write(&marker, b"refresh\n").expect("cutover request");
@@ -1688,7 +1693,10 @@ fn full_launch_preview_fixture(claude_preview: bool) {
     );
     executable(
         &driver,
-        "#!/bin/sh\nif [ \"$5\" = --runtime-contract ]; then\n  if [ \"$4\" = codex ]; then printf 'boxed-runtime 1\\n'; exit 0; fi\n  exit 2\nfi\nexit 0\n",
+        &format!(
+            "#!/bin/sh\nif [ \"$5\" = --runtime-contract ]; then\n  printf '%s\\n' \"$4\" >> '{}'\n  case \"$4\" in codex|claude) printf 'boxed-runtime 1\\n'; exit 0;; *) exit 2;; esac\nfi\nexit 0\n",
+            home.join("driver-contract-calls").display()
+        ),
     );
     executable(&lane_bin, "#!/bin/sh\nexit 0\n");
     executable(&home.join("proxy-fixture"), "#!/bin/sh\nexit 0\n");
@@ -2677,7 +2685,7 @@ fn proxy_refresh_preserves_live_helper_pins() {
     );
     executable(
         &driver,
-        "#!/bin/sh\nif [ \"$5\" = --runtime-contract ]; then printf 'boxed-runtime 1\\n'; fi\nexit 0\n",
+        "#!/bin/sh\nif [ \"$5\" = --runtime-contract ]; then\n  if [ \"$4\" = codex ]; then printf 'boxed-runtime 1\\n'; exit 0; fi\n  exit 2\nfi\nexit 0\n",
     );
     executable(&lane_bin, "#!/bin/sh\nexit 0\n");
     executable(&home.join("proxy-fixture"), "#!/bin/sh\nexit 0\n");

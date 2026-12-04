@@ -656,7 +656,7 @@ mod tests {
             second
         );
         let output = std::process::Command::new(super::super::store::test_helper::binary())
-            .args(["--owner-read", "--loop", "alpha"])
+            .args(["--owner-pending", "--loop", "alpha"])
             .env("PERMISSION_TRIAGE_LOOP_REGISTRY", &registry)
             .output()
             .expect("private dispatcher");

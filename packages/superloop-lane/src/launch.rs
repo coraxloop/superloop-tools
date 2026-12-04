@@ -858,7 +858,7 @@ fn preview_claude_backend_gate(owner_home: &Path, loop_name: &str) -> Result<(),
     crate::settings::BoxBackend::Claude.require_runtime().map_err(|mut error| {
         std::fmt::Write::write_fmt(
             &mut error.detail,
-            format_args!("; all read-only launch preview checks passed; runtime admission remains closed; source custody {custody}; Claude driver contract is checked on launch"),
+            format_args!("; all read-only launch preview checks passed; Claude driver contract checked; runtime admission remains closed; source custody {custody}"),
         )
         .expect("writing to a String cannot fail");
         error
@@ -4219,24 +4219,15 @@ fn run_with_program(
     crate::pinned::owner_executable(Path::new(&podman_word), Uid::effective().as_raw())?;
     crate::pinned::owner_executable(entry, caller.0)?;
     executable(driver, "lane driver")?;
-    let deferred_claude_contract =
-        request.dry_run && selected_backend == crate::settings::BoxBackend::Claude;
-    let driver_contract = if deferred_claude_contract {
-        checks_on_launch.push("Claude driver boxed-runtime contract");
-        "checked on launch"
-    } else {
-        driver_runtime_contract(
-            driver,
-            owner_home,
-            &environment,
-            selected_backend,
-            request.dry_run,
-        )?
-    };
+    let driver_contract = driver_runtime_contract(
+        driver,
+        owner_home,
+        &environment,
+        selected_backend,
+        request.dry_run,
+    )?;
     let driver_sha256 = sha256(driver)?;
-    if !deferred_claude_contract {
-        checks.push("driver boxed-runtime contract");
-    }
+    checks.push("driver boxed-runtime contract");
     checks.push("entry deployment and boxed interface version");
     let report = image_report(owner_home, &request.loop_name, selected_backend)?;
     if report["image_digest"] != image {
@@ -10118,23 +10109,28 @@ mod tests {
         fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o700))
             .expect("protected fixture parent");
         let driver = fixture.path().join("driver");
-        for (script, accepted) in [
-            ("#!/bin/sh\nprintf 'boxed-runtime 0\\n'\n", false),
-            ("#!/bin/sh\nexit 0\n", false),
-            ("#!/bin/sh\nprintf 'boxed-runtime 1\\n'\n", true),
+        for (backend, preview) in [
+            (crate::settings::BoxBackend::Codex, false),
+            (crate::settings::BoxBackend::Claude, true),
         ] {
-            crate::fixture_exec::write_executable(&driver, script.as_bytes())
-                .expect("closed and synced driver stub");
-            let result = driver_runtime_contract(
-                &driver,
-                fixture.path(),
-                &BTreeMap::new(),
-                crate::settings::BoxBackend::Codex,
-                false,
-            );
-            assert_eq!(result.is_ok(), accepted, "{script}: {result:?}");
-            if !accepted {
-                assert_eq!(result.expect_err("old contract").kind, "driver-contract");
+            for (script, accepted) in [
+                ("#!/bin/sh\nprintf 'boxed-runtime 0\\n'\n", false),
+                ("#!/bin/sh\nexit 0\n", false),
+                ("#!/bin/sh\nprintf 'boxed-runtime 1\\n'\n", true),
+            ] {
+                crate::fixture_exec::write_executable(&driver, script.as_bytes())
+                    .expect("closed and synced driver stub");
+                let result = driver_runtime_contract(
+                    &driver,
+                    fixture.path(),
+                    &BTreeMap::new(),
+                    backend,
+                    preview,
+                );
+                assert_eq!(result.is_ok(), accepted, "{backend:?} {script}: {result:?}");
+                if !accepted {
+                    assert_eq!(result.expect_err("old contract").kind, "driver-contract");
+                }
             }
         }
     }

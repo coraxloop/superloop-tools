@@ -280,19 +280,22 @@ pub struct ExecutionSettings {
     pub backend_argv: std::collections::BTreeMap<String, Vec<String>>,
     /// The trusted file that supplied these values.
     pub path: PathBuf,
+    /// Host source for backend vectors, when separate from the loop settings.
+    pub host_settings_path: Option<PathBuf>,
 }
 
 impl ExecutionSettings {
     /// Carry selected values across the entry's clean environment boundary.
     #[must_use]
     pub fn environment(&self) -> Vec<String> {
+        let mut evidence = serde_json::json!({"path": self.path, "driver_argv": self.driver_argv, "backend_argv": self.backend_argv});
+        if let Some(path) = &self.host_settings_path {
+            evidence["host_settings_path"] = serde_json::json!(path);
+        }
         vec![
             format!("LANE_DRIVER_ARGV={}", serde_json::json!(self.driver_argv)),
             format!("LANE_BACKEND_ARGV={}", serde_json::json!(self.backend_argv)),
-            format!(
-                "LANE_SETTINGS_EVIDENCE={}",
-                serde_json::json!({"path": self.path, "driver_argv": self.driver_argv, "backend_argv": self.backend_argv})
-            ),
+            format!("LANE_SETTINGS_EVIDENCE={}", evidence),
         ]
     }
 }
@@ -340,7 +343,94 @@ pub fn read_execution_settings(
         driver_argv,
         backend_argv,
         path,
+        host_settings_path: None,
     })
+}
+
+/// Read loop driver settings and one complete owner host backend file.
+///
+/// # Errors
+/// Refuses unsafe custody, malformed host grammar, or an absent selected backend.
+pub fn read_host_execution_settings(
+    caller_home: &Path,
+    row: &LoopRecord,
+    granted_root: Option<&Path>,
+    backend: &str,
+    explicit_path: Option<&Path>,
+) -> Result<ExecutionSettings, LoopError> {
+    crate::driver_launch::DriverBackend::parse(backend)?;
+    let path = explicit_path.map_or_else(
+        || crate::driver_launch::host_settings_path(caller_home),
+        Path::to_path_buf,
+    );
+    let mut settings = read_execution_settings(caller_home, row, granted_root, None)?;
+    let source =
+        crate::driver_launch::read_host_setting(&path, nix::unistd::Uid::effective().as_raw())?;
+    let table = validate_host_backend_settings(&source, &path)?;
+    if !table.contains_key(backend) {
+        return Err(refusal(
+            "missing-setting",
+            format!(
+                "backend_argv.{backend} is absent from owner host settings {}",
+                path.display()
+            ),
+        ));
+    }
+    settings.backend_argv = table;
+    settings.host_settings_path = Some(path);
+    Ok(settings)
+}
+
+fn validate_host_backend_settings(
+    source: &str,
+    path: &Path,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, LoopError> {
+    let value: toml::Value = toml::from_str(source).map_err(|_| {
+        refusal(
+            "settings-toml",
+            format!("{}: malformed TOML", path.display()),
+        )
+    })?;
+    let table = value
+        .as_table()
+        .ok_or_else(|| refusal("bad-setting", "host settings must be a table"))?;
+    if table.len() != 1 || !table.contains_key("backend_argv") {
+        return Err(refusal(
+            "bad-setting",
+            format!(
+                "owner host settings {} allow only backend_argv",
+                path.display()
+            ),
+        ));
+    }
+    let backends = table
+        .get("backend_argv")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| {
+            refusal(
+                "bad-setting",
+                format!(
+                    "backend_argv must be a table in owner host settings {}",
+                    path.display()
+                ),
+            )
+        })?;
+    backends
+        .iter()
+        .map(|(name, value)| {
+            if name != "codex" && name != "claude" {
+                return Err(refusal(
+                    "bad-setting",
+                    format!(
+                        "unknown host backend_argv key: {name} in owner host settings {}",
+                        path.display()
+                    ),
+                ));
+            }
+            executable_argv(Some(value), &format!("backend_argv.{name}"))
+                .map(|argv| (name.clone(), argv))
+        })
+        .collect()
 }
 
 fn positive(table: &toml::Table, key: &str) -> bool {

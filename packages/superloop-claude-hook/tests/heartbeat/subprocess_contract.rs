@@ -548,7 +548,7 @@ fn off_and_armed_allows_are_silent_at_zero() {
 
     let armed = TestDir::new("contract-armed");
     enable_fixture(&armed);
-    armed.write_state("guard-warn-armed", "0");
+    armed.write_state("guard-warn-armed", "b0");
     let armed_output = run_hook(&armed, &payload(&armed, &future_unprompted_arm(), "armed"));
     assert_eq!(armed_output.status.code(), Some(0));
     assert_eq!(armed_output.stdout, [] as [u8; 0]);
@@ -559,7 +559,7 @@ fn off_and_armed_allows_are_silent_at_zero() {
 fn lapse_allow_is_one_hook_json_object_on_stdout() {
     let directory = TestDir::new("contract-lapse");
     enable_fixture(&directory);
-    directory.write_state("guard-count-lapse", "0 3");
+    directory.write_state("guard-count-lapse", "b0 3");
     let output = run_hook(
         &directory,
         &payload(&directory, &[user("question", 30)], "lapse"),
@@ -568,6 +568,40 @@ fn lapse_allow_is_one_hook_json_object_on_stdout() {
     assert_eq!(output.stderr, [] as [u8; 0]);
     let response: Value = serde_json::from_slice(&output.stdout).expect("lapse hook JSON");
     assert!(response["systemMessage"].as_str().is_some());
+    assert!(!output.stdout.ends_with(b"\n"));
+}
+
+/// Contract case: `transcript-bound-allow-is-one-hook-json-object-on-stdout`.
+fn transcript_bound_allow_is_one_hook_json_object_on_stdout() {
+    let directory = TestDir::new("contract-transcript-bound");
+    enable_fixture(&directory);
+    let input = payload(&directory, &[user("question", 30)], "bound");
+    let request: Value = serde_json::from_slice(&input).expect("bound payload");
+    let transcript = request["transcript_path"]
+        .as_str()
+        .expect("bound transcript path");
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(transcript)
+        .expect("open bound transcript");
+    let record = serde_json::to_vec(&json!({
+        "type": "assistant", "timestamp": support::ts(30),
+        "message": {"role": "assistant", "content": "x".repeat(4096)}
+    }))
+    .expect("bound record");
+    for _ in 0..(16 * 1024 * 1024 / (record.len() + 1) + 2) {
+        file.write_all(&record).expect("append bound record");
+        file.write_all(b"\n").expect("append record separator");
+    }
+    drop(file);
+
+    let output = run_hook(&directory, &input);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stderr, [] as [u8; 0]);
+    let response: Value = serde_json::from_slice(&output.stdout).expect("bound hook JSON");
+    let message = response["systemMessage"].as_str().expect("bound notice");
+    assert!(message.contains("16 MiB transcript search bound"));
+    assert!(message.contains("No wakeup was confirmed"));
     assert!(!output.stdout.ends_with(b"\n"));
 }
 
@@ -1136,6 +1170,7 @@ fn main() {
     correction_block_is_agent_directed_stderr_not_user_json();
     off_and_armed_allows_are_silent_at_zero();
     lapse_allow_is_one_hook_json_object_on_stdout();
+    transcript_bound_allow_is_one_hook_json_object_on_stdout();
     malformed_events_refuse_and_unavailable_decision_inputs_fail_open();
     debug_panic_hook_is_replaced_before_argument_handling();
     injected_panic_leaves_an_oversized_payload_write_without_a_reader();

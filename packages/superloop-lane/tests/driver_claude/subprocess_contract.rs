@@ -2,6 +2,50 @@
 
 mod support;
 
+/// Both installed backend entries answer the reserved query before setup.
+/// # Panics
+/// Panics only if the built entry fails the reserved query or writes into the empty home.
+/// ´test:integration:installed-backends-answer-runtime-contract-before-setup´
+#[test]
+fn installed_backends_answer_runtime_contract_before_setup() {
+    let root = tempfile::tempdir().expect("empty private fixture");
+    let home = root.path().join("absent-home");
+    for backend in ["claude", "codex"] {
+        let query = Command::new(env!("CARGO_BIN_EXE_superloop-lane"))
+            .args([
+                "driver",
+                "start",
+                "--backend",
+                backend,
+                "--runtime-contract",
+            ])
+            .env_clear()
+            .env("HOME", &home)
+            .output()
+            .expect("installed driver query");
+        assert_eq!(query.status.code(), Some(0), "{backend}: {query:?}");
+        assert_eq!(query.stdout, b"boxed-runtime 1\n", "{backend}");
+        assert!(query.stderr.is_empty(), "{backend}: {query:?}");
+
+        let extra = Command::new(env!("CARGO_BIN_EXE_superloop-lane"))
+            .args([
+                "driver",
+                "start",
+                "--backend",
+                backend,
+                "--runtime-contract",
+                "--extra",
+            ])
+            .env_clear()
+            .env("HOME", &home)
+            .output()
+            .expect("non-query arguments");
+        assert_ne!(extra.status.code(), Some(0), "{backend}: {extra:?}");
+        assert_ne!(extra.stdout, b"boxed-runtime 1\n", "{backend}");
+    }
+    assert!(!home.exists(), "query or refusal allocated a home");
+}
+
 /// A suspended resumed step keeps its thread, step identity and saved duty.
 /// # Panics
 /// Panics only if fixture setup fails or the production resume loses its duty.

@@ -72,11 +72,17 @@ impl Gateway {
     }
 
     pub(crate) fn common_proposals(&self) -> Result<Vec<CommonRequest>, GatewayError> {
+        self.selected_common_proposals(false)
+    }
+
+    fn selected_common_proposals(
+        &self,
+        pending_only: bool,
+    ) -> Result<Vec<CommonRequest>, GatewayError> {
         let identity = self.gateway_identity()?;
         let channel = self.request_channel()?;
         Ok(channel
-            .read()?
-            .requests
+            .gateway_rows(&identity, pending_only)?
             .into_iter()
             .filter(|row| {
                 row.kind == "gateway-proposal"
@@ -146,7 +152,7 @@ impl Gateway {
         &self,
         config: &ServeConfig,
     ) -> Result<(), GatewayError> {
-        for row in self.common_proposals()? {
+        for row in self.selected_common_proposals(true)? {
             let mut custody = CommonProposalCustody {
                 gateway: self,
                 config,
@@ -292,8 +298,37 @@ impl ProposalCustody for CommonProposalCustody<'_> {
     fn withdraw(&mut self) -> Result<(), GatewayError> {
         let proposal = serde_json::from_value(self.row.body["proposal"].clone())
             .map_err(|error| failure(error.to_string()))?;
+        let result = self
+            .gateway
+            .recover_common_withdrawal(&proposal, self.config.result_size_limit_bytes())?;
+        if self.current.state != State::ServicePending {
+            return Ok(());
+        }
+        if self.current.service_claim.is_none() {
+            let claim = format!("departed:{}", self.row.id);
+            let claimed = self.gateway.request_channel()?.change(
+                "claim",
+                &[],
+                Some(json!({"schema":1,"id":self.row.id,"claim":claim})),
+            )?;
+            let saved = claimed["rows"]
+                .as_array()
+                .and_then(|rows| rows.first())
+                .map(|row| &row["record"])
+                .ok_or_else(|| failure("departed proposal claim absent"))?;
+            self.current = serde_json::from_value(saved.clone())
+                .map_err(|error| failure(format!("departed proposal claim absent: {error}")))?;
+            if self.current.state == State::Completed {
+                return Ok(());
+            }
+        }
+        let claim = self
+            .current
+            .service_claim
+            .as_deref()
+            .ok_or_else(|| failure("departed proposal claim absent"))?;
         self.gateway
-            .recover_common_withdrawal(&proposal, self.config.result_size_limit_bytes())
+            .complete_common_proposal(&self.row.id, claim, &result)
     }
 
     fn claim(&mut self) -> Result<ServiceObservation, GatewayError> {
@@ -307,13 +342,18 @@ impl ProposalCustody for CommonProposalCustody<'_> {
             &[],
             Some(json!({"schema":1,"id":self.row.id,"claim":claim})),
         )?;
-        let saved: request_core::Collection = serde_json::from_value(claimed["collection"].clone())
-            .map_err(|error| failure(error.to_string()))?;
-        self.current = saved
-            .requests
-            .into_iter()
-            .find(|current| current.id == self.row.id)
+        let saved = claimed["rows"]
+            .as_array()
+            .and_then(|rows| rows.first())
+            .map(|row| &row["record"])
+            .or_else(|| {
+                claimed["before_rows"]
+                    .as_array()
+                    .and_then(|rows| rows.first())
+            })
             .ok_or_else(|| failure("claimed proposal absent"))?;
+        self.current = serde_json::from_value(saved.clone())
+            .map_err(|error| failure(format!("claimed proposal absent: {error}")))?;
         self.proposal = Some(proposal);
         self.claim = Some(claim);
         Ok(observation(&self.current))

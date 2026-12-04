@@ -41,6 +41,10 @@ owner = "SUPERLOOPLANE"
 target = "EXECUTECOMMAND"
 
 [[may_cite]]
+owner = "SUPERLOOPLANE"
+target = "SUPERLOOPTESTSUPPORT"
+
+[[may_cite]]
 owner = "LANEGATEWAY"
 target = "EXECUTECOMMAND"
 
@@ -151,6 +155,10 @@ target = "SUPERLOOPCLICOMMON"
 [[may_cite]]
 owner = "LANEGATEWAY"
 target = "REQUESTCORE"
+
+[[may_cite]]
+owner = "LANEGATEWAY"
+target = "SUPERLOOPTESTSUPPORT"
 
 [[may_cite]]
 owner = "LANELIFECYCLE"

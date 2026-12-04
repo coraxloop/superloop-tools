@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::{LaneError, RequestRecord, Store, problem, read_leaf, replace_leaf};
 use client::Client;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -101,7 +101,7 @@ fn common_id(loop_name: &str, source: &str) -> String {
     request_core::request_id(format!("door\0{loop_name}\0{source}").as_bytes())
 }
 
-fn source(row: &Request) -> Result<RequestRecord, LaneError> {
+pub(super) fn source(row: &Request) -> Result<RequestRecord, LaneError> {
     RequestRecord::decode(row.body["record"].clone())
 }
 
@@ -131,7 +131,11 @@ fn same_execution_effect(left: &Value, right: &Value) -> bool {
     left == right
 }
 
-fn project(record: &RequestRecord, row: &Request, at: &str) -> Result<RequestRecord, LaneError> {
+pub(super) fn project(
+    record: &RequestRecord,
+    row: &Request,
+    at: &str,
+) -> Result<RequestRecord, LaneError> {
     check_source(record, &source(row)?)?;
     if !record.value()["label"].is_null() && row.decision.is_none() {
         return Err(problem("requests-source-conflict", record.id()));
@@ -246,7 +250,48 @@ fn envelope(
     pending: bool,
     now: u64,
 ) -> Value {
-    json!({"schema":1,"records":doors,"document":document,"id":id,"pending":pending,"now_ns":now,"expected":null,"publication":null})
+    json!({"schema":1,"records":doors,"document":document,"id":id,"pending":pending,"now_ns":now})
+}
+
+fn addressed_ids(id: Option<&str>, document: Option<&Value>) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    if let Some(id) = id {
+        ids.insert(id.to_owned());
+    }
+    if let Some(document) = document {
+        if let Some(id) = document["id"].as_str() {
+            ids.insert(id.to_owned());
+        }
+        if let Some(items) = document["items"].as_array() {
+            ids.extend(
+                items
+                    .iter()
+                    .filter_map(|item| item["id"].as_str().map(str::to_owned)),
+            );
+        }
+    }
+    ids
+}
+
+fn selected_command_doors(
+    collection: &Collection,
+    doors: Vec<Request>,
+    addressed: &BTreeSet<String>,
+) -> Vec<Request> {
+    let saved = Store::channel_projection_index(collection);
+    doors
+        .into_iter()
+        .filter(|row| {
+            addressed.contains(&row.id)
+                || saved
+                    .get(row.id.as_str())
+                    .is_some_and(|prior| prior.body != row.body)
+        })
+        .collect()
+}
+
+fn departed_door_waiter(row: &Request) -> bool {
+    row.kind == "door-before-effect" && row.waiter_gone && row.state == State::ServicePending
 }
 
 fn project_changes(
@@ -279,6 +324,74 @@ fn project_changes(
     Ok(changed)
 }
 
+fn uncertain_named_observation(
+    preimages: &[Value],
+    preview_rows: &[Value],
+    intended: &Collection,
+    reread: &Value,
+) -> Result<&'static str, LaneError> {
+    let rows = reread["rows"]
+        .as_array()
+        .ok_or_else(|| core("named-row reread rows absent"))?;
+    if rows.len() != preimages.len() {
+        return Err(core("named-row reread count differs"));
+    }
+    let observed = rows
+        .iter()
+        .map(|row| {
+            Ok((
+                row["id"]
+                    .as_str()
+                    .ok_or_else(|| core("named-row reread identity absent"))?,
+                row,
+            ))
+        })
+        .collect::<Result<std::collections::BTreeMap<_, _>, LaneError>>()?;
+    let preview = preview_rows
+        .iter()
+        .filter_map(|row| row["id"].as_str().map(|id| (id, row)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let intended = intended
+        .requests
+        .iter()
+        .map(|row| (row.id.as_str(), row))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut before_matches = true;
+    let mut preview_matches = true;
+    let mut submitted_matches = true;
+    for preimage in preimages {
+        let id = preimage["id"]
+            .as_str()
+            .ok_or_else(|| core("named preimage identity absent"))?;
+        let row = observed
+            .get(id)
+            .ok_or_else(|| core("named-row reread identity differs"))?;
+        before_matches &= row["token"] == preimage["token"];
+        preview_matches &= &row["token"]
+            == preview
+                .get(id)
+                .map_or(&preimage["token"], |answer| &answer["token"]);
+        submitted_matches &= row["record"]
+            == intended
+                .get(id)
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(core)?
+                .unwrap_or(Value::Null);
+    }
+    Ok(if before_matches && submitted_matches {
+        "named rows match both preimages and submitted result; the outcome is indistinguishable"
+    } else if submitted_matches {
+        "named rows match the submitted result"
+    } else if before_matches {
+        "named rows match the preimages; the submitted result is not observed"
+    } else if preview_matches {
+        "named rows match the helper preview but not the projected result"
+    } else {
+        "named rows are mixed or changed beyond the preview"
+    })
+}
+
 impl Store {
     pub(super) fn channel_bound(&self) -> Result<bool, LaneError> {
         Ok(self.bound_client()?.is_some())
@@ -302,34 +415,43 @@ impl Store {
         let Some(client) = self.bound_client()? else {
             return Ok(Value::Null);
         };
-        let before = client.call("--owner-read", "", &self.loop_name, None)?;
-        let mut after: Collection = serde_json::from_value(before.clone()).map_err(core)?;
+        let before =
+            client.call("--owner-rewrite-rows", "", &self.loop_name, None)?["rows"].clone();
+        let rows = before
+            .as_array()
+            .ok_or_else(|| core("rewrite rows absent"))?;
+        let mut after = Vec::with_capacity(rows.len());
         let mut changed = 0;
-        for row in &mut after.requests {
-            if matches!(
-                row.kind.as_str(),
-                "door-before-effect" | "door-after-effect"
-            ) {
-                let converted = super::rewrite::convert_record(&row.body["record"])?;
-                if converted.value()["loop"] != self.loop_name {
-                    return Err(core("rewrite channel loop differs"));
-                }
-                if converted.value() != &row.body["record"] {
-                    changed += 1;
-                }
-                row.body["record"] = converted.into_value();
+        for answer in rows {
+            let mut row = answer["record"].clone();
+            let converted = super::rewrite::convert_record(&row["body"]["record"])?;
+            if converted.value()["loop"] != self.loop_name {
+                return Err(core("rewrite channel loop differs"));
+            }
+            if converted.value() != &row["body"]["record"] {
+                changed += 1;
+            }
+            row["body"]["record"] = converted.into_value();
+            after.push(row);
+        }
+        let plan = json!({"binding":client.value(&self.loop_name),"before":before,"after":after,"changed":changed});
+        if changed != 0 {
+            let input = self.rewrite_channel_input(&plan, request_core::OWNER_INPUT_CAP)?;
+            let preview = client.call_bytes(
+                "--owner-bulk-preview",
+                "rewrite-door",
+                &self.loop_name,
+                input,
+            )?;
+            if preview["selection"] != plan["before"]
+                || preview["rows"]
+                    .as_array()
+                    .is_none_or(|rows| rows.len() != changed)
+            {
+                return Err(core("bulk rewrite preview differs from selected rows"));
             }
         }
-        after.validate(&kinds()).map_err(core)?;
-        if changed > 0 {
-            after.revision = after
-                .revision
-                .checked_add(1)
-                .ok_or_else(|| core("revision exhausted"))?;
-        }
-        Ok(
-            json!({"binding":client.value(&self.loop_name),"before":before,"after":after,"changed":changed}),
-        )
+        Ok(plan)
     }
 
     pub(super) fn rewrite_channel_check(&self, plan: &Value) -> Result<(), LaneError> {
@@ -345,8 +467,15 @@ impl Store {
         if client.value(&self.loop_name) != plan["binding"] {
             return Err(core("rewrite channel binding changed"));
         }
-        let current = client.call("--owner-read", "", &self.loop_name, None)?;
-        if current != plan["before"] && current != plan["after"] {
+        let current =
+            client.call("--owner-rewrite-rows", "", &self.loop_name, None)?["rows"].clone();
+        let current_records = current
+            .as_array()
+            .ok_or_else(|| core("rewrite rows absent"))?
+            .iter()
+            .map(|row| row["record"].clone())
+            .collect::<Vec<_>>();
+        if current != plan["before"] && Value::Array(current_records) != plan["after"] {
             return Err(core("rewrite channel preimage changed"));
         }
         Ok(())
@@ -360,7 +489,6 @@ impl Store {
         if plan.is_null() || plan["changed"] == 0 {
             return Ok(Vec::new());
         }
-        let _validated = decode(plan["after"].clone())?;
         let mut input = envelope(
             &[],
             None,
@@ -368,15 +496,24 @@ impl Store {
             false,
             request_core::now_ns().map_err(core)?,
         );
-        input["expected"] = plan["before"].clone();
+        input["scope"] = json!({"kinds":["door-before-effect","door-after-effect"],"operations":["rewrite-door"]});
+        input["preimages"] = Value::Array(
+            plan["before"]
+                .as_array()
+                .ok_or_else(|| core("rewrite preimages absent"))?
+                .iter()
+                .map(|row| json!({"id":row["id"],"token":row["token"]}))
+                .collect(),
+        );
         input["publication"] = plan["after"].clone();
         let bytes = serde_json::to_vec(&input).map_err(core)?;
         if bytes.len() as u64 > cap {
             return Err(problem(
                 "requests-rewrite-refusal",
                 format!(
-                    "collection={} commit input bytes={} exceeds cap={cap}",
+                    "collection={} selected={} commit input bytes={} exceeds cap={cap}; this atomic rewrite cannot fit the helper-stage envelope; do not retry its pieces as an equivalent; no row changed",
                     self.loop_name,
+                    plan["before"].as_array().map_or(0, Vec::len),
                     bytes.len()
                 ),
             ));
@@ -394,17 +531,39 @@ impl Store {
             return Ok(());
         }
         let client = Client::decode(&plan["binding"], &self.loop_name)?;
-        if client.call("--owner-read", "", &self.loop_name, None)? == plan["after"] {
+        let current = client.call("--owner-rewrite-rows", "", &self.loop_name, None)?;
+        if Value::Array(
+            current["rows"]
+                .as_array()
+                .ok_or_else(|| core("rewrite rows absent"))?
+                .iter()
+                .map(|row| row["record"].clone())
+                .collect::<Vec<_>>(),
+        ) == plan["after"]
+        {
             return Ok(());
         }
         if let Some(key) = self.channel_view_key() {
             super::view::replace(key, None);
         }
-        let result = client.call_bytes("--owner-commit", "rewrite-door", &self.loop_name, input)?;
-        if result["collection"] != plan["after"] {
+        client.call_bytes(
+            "--owner-bulk-commit",
+            "rewrite-door",
+            &self.loop_name,
+            input,
+        )?;
+        let result = client.call("--owner-rewrite-rows", "", &self.loop_name, None)?;
+        if Value::Array(
+            result["rows"]
+                .as_array()
+                .ok_or_else(|| core("rewrite rows absent"))?
+                .iter()
+                .map(|row| row["record"].clone())
+                .collect::<Vec<_>>(),
+        ) != plan["after"]
+        {
             return Err(core("rewrite channel publication differs"));
         }
-        self.channel_committed(decode(result["collection"].clone())?);
         Ok(())
     }
 
@@ -482,41 +641,148 @@ impl Store {
         Some((stat.st_dev, stat.st_ino))
     }
 
-    // Only door-row questions may use this view. Permission and gateway answers
-    // and every publication preimage still come from the helper's live evaluation.
+    // Only door-row questions may use this view. Its tokens were returned by
+    // the helper with those rows under this request-lock hold; permission and
+    // gateway answers still come from the helper's live evaluation.
     fn channel_owner_read(&self, client: &Client) -> Result<Arc<Collection>, LaneError> {
         let key = self.channel_view_key();
         if let Some(collection) = key.and_then(super::view::get) {
             return Ok(collection);
         }
-        let collection = Arc::new(decode(client.call(
-            "--owner-read",
+        let reply = client.call(
+            "--owner-door-rows",
             "",
             &self.loop_name,
-            None,
-        )?)?);
+            Some(&json!({"schema":1,"runs":self.run_names()?})),
+        )?;
+        let rows = reply["rows"]
+            .as_array()
+            .ok_or_else(|| core("door helper rows absent"))?;
+        let tokens = reply["tokens"]
+            .as_array()
+            .ok_or_else(|| core("door helper tokens absent"))?;
+        if tokens.len() != rows.len() {
+            return Err(core("door helper token count differs"));
+        }
+        let tokens = rows
+            .iter()
+            .zip(tokens)
+            .map(|(row, token)| {
+                Ok((
+                    row["id"]
+                        .as_str()
+                        .ok_or_else(|| core("door helper identity absent"))?
+                        .to_owned(),
+                    token
+                        .as_str()
+                        .ok_or_else(|| core("door helper token absent"))?
+                        .to_owned(),
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>, LaneError>>()?;
+        let collection = Arc::new(decode(json!({
+            "schema":1,"revision":reply["revision"],"requests":reply["rows"]
+        }))?);
         if let Some(key) = key {
-            super::view::replace(key, Some(collection.clone()));
+            super::view::replace_with_tokens(key, collection.clone(), tokens);
         }
         #[cfg(test)]
         view_tests::after_read(client);
         Ok(collection)
     }
 
-    fn channel_committed(&self, collection: Collection) -> Arc<Collection> {
-        let collection = Arc::new(collection);
-        if let Some(key) = self.channel_view_key() {
-            super::view::replace(key, Some(collection.clone()));
-            #[cfg(test)]
-            view_tests::after_commit(self);
+    fn channel_named(
+        &self,
+        client: &Client,
+        id: &str,
+    ) -> Result<Option<(Request, String)>, LaneError> {
+        if let Some(key) = self.channel_view_key()
+            && let Some(token) = super::view::token(key, id)
+            && let Some(collection) = super::view::get(key)
+            && let Some(row) = collection.requests.iter().find(|row| row.id == id)
+        {
+            return Ok(Some((row.clone(), token)));
         }
-        collection
+        let reply = client.call(
+            "--owner-rows",
+            "",
+            &self.loop_name,
+            Some(&json!({"schema":1,"ids":[id]})),
+        )?;
+        if reply["rows"].as_array().is_none_or(|rows| rows.len() != 1)
+            || reply["rows"][0]["id"] != id
+        {
+            return Err(core("named helper answer differs"));
+        }
+        if reply["rows"][0]["record"].is_null() {
+            return Ok(None);
+        }
+        let token = reply["rows"][0]["token"]
+            .as_str()
+            .ok_or_else(|| core("named helper token absent"))?
+            .to_owned();
+        let collection = decode(json!({
+            "schema":1,"revision":reply["revision"],
+            "requests":[reply["rows"][0]["record"]]
+        }))?;
+        Ok(collection
+            .requests
+            .into_iter()
+            .next()
+            .map(|row| (row, token)))
     }
 
     pub(super) fn channel_read(&self) -> Result<Option<Arc<Collection>>, LaneError> {
         self.bound_client()?
             .map(|client| self.channel_owner_read(&client))
             .transpose()
+    }
+
+    pub(super) fn channel_run_rows(&self, run: &str) -> Result<Option<Collection>, LaneError> {
+        let Some(client) = self.bound_client()? else {
+            return Ok(None);
+        };
+        let reply = client.call(
+            "--owner-run-rows",
+            "",
+            &self.loop_name,
+            Some(&json!({"schema":1,"run":run})),
+        )?;
+        let rows = reply["rows"]
+            .as_array()
+            .ok_or_else(|| core("complete run selection absent"))?;
+        if reply["complete"] != true || reply["selected"] != rows.len() {
+            return Err(core("run selection is incomplete"));
+        }
+        let collection = decode(json!({
+            "schema":1,"revision":reply["revision"],"requests":rows
+        }))?;
+        if collection.requests.iter().any(|row| row.run != run) {
+            return Err(core("run selection includes another run"));
+        }
+        Ok(Some(collection))
+    }
+
+    pub(super) fn channel_history_rows(&self) -> Result<Option<Collection>, LaneError> {
+        let Some(client) = self.bound_client()? else {
+            return Ok(None);
+        };
+        let reply = client.call("--owner-rewrite-rows", "", &self.loop_name, None)?;
+        let rows = reply["rows"]
+            .as_array()
+            .ok_or_else(|| core("history door selection absent"))?;
+        let collection = decode(json!({
+            "schema":1,"revision":reply["revision"],
+            "requests":rows.iter().map(|row| row["record"].clone()).collect::<Vec<_>>()
+        }))?;
+        if collection
+            .requests
+            .iter()
+            .any(|row| !row.kind.starts_with("door-"))
+        {
+            return Err(core("history selection includes a foreign kind"));
+        }
+        Ok(Some(collection))
     }
 
     #[cfg(test)]
@@ -611,7 +877,9 @@ impl Store {
         id: Option<&str>,
         pending: bool,
     ) -> Result<Value, LaneError> {
-        self.collection_command_with_read(action, document, id, pending, |result, _| Ok(result))
+        self.collection_command_with_read(action, document, id, pending, None, |result, _| {
+            Ok(result)
+        })
     }
 
     #[allow(clippy::too_many_lines)]
@@ -621,6 +889,7 @@ impl Store {
         document: Option<&Value>,
         id: Option<&str>,
         pending: bool,
+        state: Option<&str>,
         render: impl FnOnce(Value, (Vec<RequestRecord>, Value, bool)) -> Result<Value, LaneError>,
     ) -> Result<Value, LaneError> {
         let changing = !matches!(action, "status" | "list");
@@ -646,19 +915,26 @@ impl Store {
             .as_ref()
             .map(|_| self.all_runs_with_collection(None, Some(&collection)))
             .transpose()?;
-        let doors = runs
+        let mut doors = runs
             .as_ref()
             .map(|runs| {
                 self.channel_doors(&collection, runs, !changing && pending && action == "list")
             })
             .transpose()?
             .unwrap_or_default();
+        let addressed = addressed_ids(id, document);
+        if changing {
+            doors = selected_command_doors(&collection, doors, &addressed);
+        }
         let now = request_core::now_ns().map_err(core)?;
         let mut input = envelope(&doors, document, id, pending, now);
-        let preview = client.call("--owner-preview", action, &self.loop_name, Some(&input))?;
-        let before = decode(preview["before"].clone())?;
-        let mut next = decode(preview["collection"].clone())?;
         if !changing {
+            let result = client.call(
+                "--owner-query",
+                action,
+                &self.loop_name,
+                Some(&json!({"envelope":input,"state":state})),
+            )?;
             let snapshot = runs.map_or_else(
                 || {
                     initial.ok_or_else(|| {
@@ -671,8 +947,75 @@ impl Store {
                 |runs| self.list_with_status_from_runs(&runs),
             )?;
             drop(guard);
-            return render(preview["result"].clone(), snapshot);
+            return render(result, snapshot);
         }
+        let mut ids = doors
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        ids.extend(addressed);
+        let preimages = ids
+            .iter()
+            .map(|id| json!({"id":id,"token":null}))
+            .collect::<Vec<_>>();
+        // The owner command's purpose declares its allowed kinds. Rows found
+        // in one answer cannot grant a wider scope or remove a kind that the
+        // command may address on this invocation.
+        let scope_kinds = match action {
+            "triage" | "review" | "adjudicate" => kinds()
+                .iter()
+                .map(|kind| kind.name.to_owned())
+                .collect::<std::collections::BTreeSet<_>>(),
+            _ => return Err(core("unsupported changing owner command")),
+        };
+        input = json!({
+            "schema":1,
+            "scope":{"kinds":scope_kinds,"operations":[action]},
+            "preimages":preimages,
+            "records":doors,"document":document,"id":id,"pending":pending,
+            "now_ns":now,"publication":null
+        });
+        let preview = client.call(
+            "--owner-scoped-preview",
+            action,
+            &self.loop_name,
+            Some(&input),
+        )?;
+        let saved_tokens = preview["before_tokens"]
+            .as_array()
+            .ok_or_else(|| core("scoped preview tokens absent"))?;
+        if saved_tokens.len() != preimages.len()
+            || saved_tokens
+                .iter()
+                .zip(&preimages)
+                .any(|(saved, expected)| saved["id"] != expected["id"])
+        {
+            return Err(core("scoped preview preimages differ"));
+        }
+        input["preimages"] = Value::Array(
+            saved_tokens
+                .iter()
+                .map(|saved| json!({"id":saved["id"],"token":saved["token"]}))
+                .collect(),
+        );
+        let before = decode(json!({
+            "schema":1,"revision":preview["revision"],"requests":preview["before_rows"]
+        }))?;
+        let mut next = before.clone();
+        let preview_rows = preview["rows"]
+            .as_array()
+            .ok_or_else(|| core("scoped preview rows absent"))?;
+        for answer in preview_rows {
+            let row: Request = serde_json::from_value(answer["record"].clone()).map_err(core)?;
+            if let Some(saved) = next.requests.iter_mut().find(|saved| saved.id == row.id) {
+                *saved = row;
+            } else {
+                next.requests.push(row);
+            }
+        }
+        next.revision = preview["revision"]
+            .as_u64()
+            .ok_or_else(|| core("scoped revision absent"))?;
         let at = request_core::utc_time(now);
         let changed = project_changes(&before, &mut next, &at)?;
         self.preflight_correction_modes(&changed)?;
@@ -699,23 +1042,114 @@ impl Store {
                 4096,
             )?;
         }
-        input["expected"] = serde_json::to_value(&before).map_err(core)?;
-        input["publication"] = serde_json::to_value(&next).map_err(core)?;
+        let projected = next
+            .requests
+            .iter()
+            .filter(|row| {
+                row.kind.starts_with("door-")
+                    && before
+                        .requests
+                        .iter()
+                        .find(|saved| saved.id == row.id)
+                        .is_some_and(|saved| saved.body != row.body)
+            })
+            .collect::<Vec<_>>();
+        if !projected.is_empty() {
+            input["publication"] = serde_json::to_value(&projected).map_err(core)?;
+        }
         if let Some(key) = self.channel_view_key() {
             super::view::replace(key, None);
         }
-        let committed = client.call("--owner-commit", action, &self.loop_name, Some(&input))?;
-        if decode(committed["collection"].clone())? != next {
+        let committed = client.call(
+            "--owner-scoped-commit",
+            action,
+            &self.loop_name,
+            Some(&input),
+        );
+        let committed = match committed {
+            Ok(committed) => committed,
+            Err(error) if error.kind == "requests-commit-uncertain" => {
+                // A failed post-publication sync can still leave the batch durable.
+                // Observe the named rows, then report uncertainty without a retry.
+                let observed = client.call(
+                    "--owner-rows",
+                    "",
+                    &self.loop_name,
+                    Some(&json!({"schema":1,"ids":ids})),
+                );
+                let detail = match observed {
+                    Ok(reply) => match uncertain_named_observation(
+                        input["preimages"]
+                            .as_array()
+                            .ok_or_else(|| core("scoped preimages absent"))?,
+                        preview_rows,
+                        &next,
+                        &reply,
+                    ) {
+                        Ok(observation) => format!(
+                            "{}; reread {} named rows: {observation}; inspect durable state before retry",
+                            error.detail,
+                            reply["rows"].as_array().map_or(0, Vec::len)
+                        ),
+                        Err(read_error) => format!(
+                            "{}; named-row reread could not be compared: {}; inspect durable state before retry",
+                            error.detail, read_error.detail
+                        ),
+                    },
+                    Err(read_error) => format!(
+                        "{}; named-row reread failed: {}; inspect durable state before retry",
+                        error.detail, read_error.detail
+                    ),
+                };
+                return Err(LaneError::operation("requests-commit-uncertain", detail));
+            }
+            Err(error) => return Err(error),
+        };
+        let committed_rows = committed["rows"]
+            .as_array()
+            .ok_or_else(|| core("scoped commit rows absent"))?;
+        let mut expected = preview_rows
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>();
+        expected.extend(projected.iter().map(|row| row.id.clone()));
+        let mut actual = std::collections::BTreeSet::new();
+        for answer in committed_rows {
+            let id = answer["id"]
+                .as_str()
+                .ok_or_else(|| core("scoped commit identity absent"))?;
+            let candidate = next
+                .requests
+                .iter()
+                .find(|row| row.id == id)
+                .ok_or_else(|| core("scoped commit row differs"))?;
+            if answer["record"] != serde_json::to_value(candidate).map_err(core)?
+                || !actual.insert(id.to_owned())
+            {
+                return Err(core("scoped commit row differs"));
+            }
+        }
+        if committed["result"] != preview["result"] || actual != expected {
             return Err(core(
                 "committed helper reply differs; inspect durable state before retry",
             ));
         }
-        let next = self.channel_committed(next);
+        next.revision = committed["revision"]
+            .as_u64()
+            .ok_or_else(|| core("scoped commit revision absent"))?;
+        // A scoped answer contains only named rows. It must not become the
+        // next hold's collection view, which would hide unrelated live rows.
+        if let Some(key) = self.channel_view_key() {
+            super::view::replace(key, None);
+        }
+        #[cfg(test)]
+        view_tests::after_commit(self);
         self.channel_mirror_report(&next);
         if !changed.is_empty() {
             self.channel_maintenance(&changed, prior_index, &before);
         }
-        self.channel_complete_departed(&client, &next);
+        self.channel_complete_departed(&client);
         if matches!(action, "review" | "adjudicate") {
             let id = committed["result"]["id"]
                 .as_str()
@@ -731,14 +1165,37 @@ impl Store {
         Ok(committed["result"].clone())
     }
 
-    fn channel_complete_departed(&self, client: &Client, collection: &Collection) {
+    fn channel_complete_departed(&self, client: &Client) {
+        let pending = client
+            .call("--owner-pending", "", &self.loop_name, None)
+            .and_then(|answer| {
+                let rows = answer["rows"]
+                    .as_array()
+                    .ok_or_else(|| core("pending helper rows absent"))?;
+                decode(json!({
+                    "schema":1,"revision":answer["revision"],
+                    "requests":rows.iter().map(|row| row["record"].clone()).collect::<Vec<_>>()
+                }))
+            });
+        let collection = match pending {
+            Ok(collection) => collection,
+            Err(error) => {
+                use std::io::Write as _;
+                let _reported = writeln!(
+                    std::io::stderr().lock(),
+                    "requests committed; departed waiter selection: {}",
+                    error.line()
+                );
+                return;
+            }
+        };
         for row in &collection.requests {
-            if row.waiter_gone
-                && row.state == State::ServicePending
+            if departed_door_waiter(row)
                 && let Err(error) = self.channel_service_locked(
                     client,
                     "claim",
                     &json!({"schema":1,"id":row.id,"claim":format!("departed:{}", row.id)}),
+                    None,
                     None,
                 )
             {
@@ -840,34 +1297,118 @@ impl Store {
         Ok(())
     }
 
+    fn service_after_conflict(
+        &self,
+        client: &Client,
+        id: &str,
+        action: &str,
+        document: &Value,
+        record: Option<&RequestRecord>,
+        error: LaneError,
+    ) -> Result<Value, LaneError> {
+        if !matches!(
+            error.kind,
+            "requests-conflict" | "requests-commit-uncertain"
+        ) {
+            return Err(error);
+        }
+        // A stale token does not establish that a service action did not run.
+        let Some((current, _)) = self.channel_named(client, id)? else {
+            return Err(error);
+        };
+        let body_agrees = record.is_none_or(|record| &current.body["record"] == record.value());
+        let applied = match action {
+            "claim" => current.service_claim.as_deref() == document["claim"].as_str(),
+            "complete" => {
+                current.service_claim.as_deref() == document["claim"].as_str()
+                    && current.service_result.as_ref() == document.get("result")
+                    && body_agrees
+            }
+            "withdraw" => current.waiter_gone && body_agrees,
+            _ => false,
+        };
+        if !applied {
+            return Err(error);
+        }
+        self.channel_mirror_report(&Collection {
+            schema: 1,
+            revision: 0,
+            requests: vec![current],
+        });
+        Ok(match action {
+            "claim" => json!({"claimed":false}),
+            "complete" => json!({"completed":true}),
+            "withdraw" => json!({"waiter_gone":true}),
+            _ => Value::Null,
+        })
+    }
+
     fn channel_service_locked(
         &self,
         client: &Client,
         action: &str,
         document: &Value,
         record: Option<&RequestRecord>,
+        named: Option<(&Request, &str)>,
     ) -> Result<Value, LaneError> {
-        let mut input = envelope(
-            &[],
-            Some(document),
-            None,
-            false,
-            request_core::now_ns().map_err(core)?,
+        let id = document["id"]
+            .as_str()
+            .ok_or_else(|| core("service document id absent"))?;
+        let owned;
+        let (saved, token) = if let Some((row, token)) = named {
+            (row, token)
+        } else {
+            owned = self
+                .channel_named(client, id)?
+                .ok_or_else(|| core("service request disappeared"))?;
+            (&owned.0, owned.1.as_str())
+        };
+        let mut input = json!({
+            "schema":1,
+            "scope":{"kinds":["door-before-effect"],"operations":[action]},
+            "preimages":[{"id":id,"token":token}],
+            "records":[],"document":document,"id":null,"pending":false,
+            "now_ns":request_core::now_ns().map_err(core)?,"publication":null
+        });
+        let preview = client.call(
+            "--owner-scoped-preview",
+            action,
+            &self.loop_name,
+            Some(&input),
         );
-        let preview = client.call("--owner-preview", action, &self.loop_name, Some(&input))?;
-        let mut next = decode(preview["collection"].clone())?;
+        let preview = match preview {
+            Ok(preview) => preview,
+            Err(error) => {
+                return self.service_after_conflict(client, id, action, document, record, error);
+            }
+        };
+        let candidate = if preview["rows"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            preview["rows"][0]["record"].clone()
+        } else {
+            serde_json::to_value(saved).map_err(core)?
+        };
+        let mut next = decode(json!({
+            "schema":1,"revision":preview["revision"],"requests":[candidate]
+        }))?;
         if let Some(record) = record {
             let row = next
                 .requests
-                .iter_mut()
-                .find(|row| row.id == common_id(&self.loop_name, record.id()))
+                .first_mut()
                 .ok_or_else(|| core("service request disappeared"))?;
             check_source(record, &source(row)?)?;
             row.body["record"] = record.value().clone();
+            input["publication"] = json!([row]);
         }
         next.validate(&kinds()).map_err(core)?;
-        input["expected"] = preview["before"].clone();
-        input["publication"] = serde_json::to_value(&next).map_err(core)?;
+        let candidate = serde_json::to_value(
+            next.requests
+                .first()
+                .ok_or_else(|| core("service request disappeared"))?,
+        )
+        .map_err(core)?;
         #[cfg(test)]
         view_tests::capture_service_before(&preview, &next, &input);
         #[cfg(test)]
@@ -875,17 +1416,32 @@ impl Store {
         if let Some(key) = self.channel_view_key() {
             super::view::replace(key, None);
         }
-        let committed = client.call("--owner-commit", action, &self.loop_name, Some(&input))?;
+        let committed = client.call(
+            "--owner-scoped-commit",
+            action,
+            &self.loop_name,
+            Some(&input),
+        );
+        let committed = match committed {
+            Ok(committed) => committed,
+            Err(error) => {
+                return self.service_after_conflict(client, id, action, document, record, error);
+            }
+        };
         #[cfg(test)]
         let mut committed = committed;
         #[cfg(test)]
         view_tests::after_reply(&mut committed);
         #[cfg(test)]
         view_tests::capture_service_boundaries(&preview, &next, &input, &committed);
-        if decode(committed["collection"].clone())? != next {
+        if committed["result"] != preview["result"]
+            || (committed["rows"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+                && committed["rows"][0]["record"] != candidate)
+        {
             return Err(core("service publication reply differs"));
         }
-        let next = self.channel_committed(next);
         self.channel_mirror_report(&next);
         Ok(committed["result"].clone())
     }
@@ -904,16 +1460,16 @@ impl Store {
         let Some(client) = self.bound_client()? else {
             return Ok(true);
         };
-        let collection = self.channel_owner_read(&client)?;
         let id = common_id(&self.loop_name, source_id);
-        if !collection.requests.iter().any(|row| row.id == id) {
+        let Some((row, token)) = self.channel_named(&client, &id)? else {
             return Ok(true);
-        }
+        };
         let result = self.channel_service_locked(
             &client,
             "claim",
             &json!({"schema":1,"id":id,"claim":format!("door:{source_id}")}),
             None,
+            Some((&row, &token)),
         )?;
         result["claimed"]
             .as_bool()
@@ -928,16 +1484,20 @@ impl Store {
         let Some(client) = self.bound_client()? else {
             return Ok(None);
         };
-        let collection = self.channel_owner_read(&client)?;
         let id = common_id(&self.loop_name, source_id);
-        let Some(row) = collection.requests.iter().find(|row| row.id == id) else {
+        let Some((row, token)) = self.channel_named(&client, &id)? else {
             return Ok(None);
         };
         if row.kind != "door-before-effect" {
             return Ok(None);
         }
+        let selected = Collection {
+            schema: 1,
+            revision: 0,
+            requests: vec![row.clone()],
+        };
         let mut record = self
-            .read_run_with_channel(&row.run, Some(&collection))?
+            .read_run_with_channel(&row.run, Some(&selected))?
             .2
             .into_iter()
             .find(|record| record.id() == source_id)
@@ -975,12 +1535,19 @@ impl Store {
                 json!({"schema":1,"id":id,"claim":claim,"result":effect}),
             )
         };
-        self.channel_service_locked(&client, action, &document, Some(&record))?;
+        self.channel_service_locked(
+            &client,
+            action,
+            &document,
+            Some(&record),
+            Some((&row, &token)),
+        )?;
         if action == "withdraw" && row.state == State::ServicePending {
             self.channel_service_locked(
                 &client,
                 "claim",
                 &json!({"schema":1,"id":id,"claim":format!("departed:{id}")}),
+                None,
                 None,
             )?;
         }
@@ -991,6 +1558,148 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ´test:unit:uncertain-commit-reread-distinguishes-preimage-preview-and-submission´
+    #[test]
+    fn uncertain_commit_reread_distinguishes_preimage_preview_and_submission() {
+        let before = Request::filed(
+            "a".repeat(64),
+            "door-before-effect".to_owned(),
+            json!({"source_id":"run:one","record":{"id":"run:one"}}),
+            "worker".to_owned(),
+            "run".to_owned(),
+            1,
+        );
+        let mut after = before.clone();
+        after.state = State::Marked;
+        let intended = Collection {
+            schema: 1,
+            revision: 2,
+            requests: vec![after.clone()],
+        };
+        let preimages = vec![json!({"id":before.id,"token":"before"})];
+        let preview = vec![json!({"id":after.id,"token":"preview"})];
+        let observed = |token: &str, record: &Request| json!({"rows":[{"id":record.id,"token":token,"record":record}]});
+        assert!(
+            uncertain_named_observation(
+                &preimages,
+                &preview,
+                &intended,
+                &observed("before", &before)
+            )
+            .expect("preimage")
+            .contains("submitted result is not observed")
+        );
+        assert!(
+            uncertain_named_observation(
+                &preimages,
+                &preview,
+                &intended,
+                &observed("preview", &after)
+            )
+            .expect("submitted")
+            .contains("match the submitted result")
+        );
+        assert!(
+            uncertain_named_observation(
+                &preimages,
+                &preview,
+                &intended,
+                &observed("other", &before)
+            )
+            .expect("mixed")
+            .contains("mixed or changed")
+        );
+        let mut projected = after.clone();
+        projected.body["record"]["projected"] = json!(true);
+        let projected_intent = Collection {
+            schema: 1,
+            revision: 2,
+            requests: vec![projected],
+        };
+        assert!(
+            uncertain_named_observation(
+                &preimages,
+                &preview,
+                &projected_intent,
+                &observed("preview", &after)
+            )
+            .expect("preview before projection")
+            .contains("not the projected result")
+        );
+        let unchanged = Collection {
+            schema: 1,
+            revision: 2,
+            requests: vec![before.clone()],
+        };
+        assert!(
+            uncertain_named_observation(&preimages, &[], &unchanged, &observed("before", &before))
+                .expect("indistinguishable")
+                .contains("indistinguishable")
+        );
+    }
+
+    /// ´test:unit:departed-sweep-selects-door-waiters-only´
+    #[test]
+    fn departed_sweep_selects_door_waiters_only() {
+        let mut door = Request::filed(
+            "a".repeat(64),
+            "door-before-effect".to_owned(),
+            json!({"source_id":"run:one","record":{"id":"run:one"}}),
+            "worker".to_owned(),
+            "run".to_owned(),
+            1,
+        );
+        door.waiter_gone = true;
+        door.state = State::ServicePending;
+        let mut gateway = door.clone();
+        gateway.id = "b".repeat(64);
+        gateway.kind = "gateway-proposal".to_owned();
+        let pending = Collection {
+            schema: 1,
+            revision: 1,
+            requests: vec![door.clone(), gateway],
+        };
+        let selected = pending
+            .requests
+            .iter()
+            .filter(|row| departed_door_waiter(row))
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(selected, vec![door.id.as_str()]);
+    }
+
+    /// ´test:unit:changing-command-selects-addressed-and-republished-doors´
+    #[test]
+    fn changing_command_selects_addressed_and_republished_doors() {
+        let rows = (0..4097)
+            .map(|number| {
+                Request::filed(
+                    format!("{number:064x}"),
+                    "door-before-effect".to_owned(),
+                    json!({"source_id":format!("run:{number}"),"record":{"id":format!("run:{number}")}}),
+                    "worker".to_owned(),
+                    "run".to_owned(),
+                    number,
+                )
+            })
+            .collect::<Vec<_>>();
+        let saved = Collection {
+            schema: 1,
+            revision: 1,
+            requests: rows.clone(),
+        };
+        let mut current = rows;
+        current[4096].body["record"]["changed"] = json!(true);
+        let addressed = BTreeSet::from([current[1].id.clone()]);
+        let selected = selected_command_doors(&saved, current, &addressed);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(
+            selected[0].id,
+            addressed.first().expect("addressed id").as_str()
+        );
+        assert_eq!(selected[1].id, format!("{:064x}", 4096));
+    }
 
     fn linear_project_changes(
         before: &Collection,

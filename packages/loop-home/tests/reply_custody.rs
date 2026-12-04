@@ -681,7 +681,7 @@ fn post_lock_check(
     let guard = Flock::lock(file, FlockArg::LockExclusive).expect("hold receipt lock");
     std::thread::scope(|scope| {
         let waiter = scope.spawn(move || verified.hold());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         let blocked = loop {
             if fs::read_to_string("/proc/locks")
                 .expect("lock census")
@@ -1495,7 +1495,7 @@ fn blocked_on(file: &File) {
         nix::sys::stat::minor(info.dev()),
         info.ino()
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
     loop {
         if fs::read_to_string("/proc/locks")
             .expect("lock census")

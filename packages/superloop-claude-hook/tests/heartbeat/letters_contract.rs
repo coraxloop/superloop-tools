@@ -367,7 +367,7 @@ fn every_composed_verdict_is_a_reached_graph_terminal() {
         }
         f.dir.write_transcript("transcript.jsonl", &entries);
         f.dir
-            .write_state("guard-count-fixture", format!("0 {count}"));
+            .write_state("guard-count-fixture", format!("b0 {count}"));
         let mut payload: Value = serde_json::from_slice(&f.payload).expect("payload");
         payload["stop_hook_active"] = json!(continuation);
         let result = superloop_claude_hook::heartbeat::fixture_evaluate_with_letters(

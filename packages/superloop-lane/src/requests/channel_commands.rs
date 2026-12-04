@@ -115,50 +115,57 @@ fn read(
     pending: bool,
     state: Option<&str>,
 ) -> Result<Value, LaneError> {
-    store.collection_command_with_read(action, None, None, pending, |mut result, snapshot| {
-        let (mut records, shapes, shape_stale) = snapshot;
-        if pending && action == "list" {
-            let ids = result["requests"].as_array().ok_or_else(|| {
-                LaneError::input("requests-channel-refusal", "pending owner rows absent")
-            })?;
-            let ids = ids
-                .iter()
-                .filter_map(|row| row["id"].as_str())
-                .collect::<std::collections::HashSet<_>>();
-            records.retain(|row| ids.contains(store.collection_id(row.id()).as_str()));
-        }
-        if let Some(state) = state {
-            records.retain(|row| row.value()["state"] == state);
-            return super::list_response(store, loop_name, &records, shape_stale);
-        }
-        result["loop"] = json!(loop_name);
-        result["shape_record"] = json!(if shape_stale { "stale" } else { "current" });
-        result["schema"] = json!(2);
-        let native = super::list_response(store, loop_name, &records, shape_stale)?;
-        result["decisions"] = native["decisions"].clone();
-        result["request_endings"] = native["request_endings"].clone();
-        result["door_judgements"] = native["door_judgements"].clone();
-        result["preflight_refusals"] = json!(
-            records
-                .iter()
-                .filter(|row| row.value()["state"] == "preflight-refused")
-                .map(crate::requests::RequestRecord::value)
-                .collect::<Vec<_>>()
-        );
-        if action == "status" {
-            result["incomplete_attempt"] = store.incomplete_attempt()?;
-            result["unpublished_effects"] = json!(
+    store.collection_command_with_read(
+        action,
+        None,
+        None,
+        pending,
+        state,
+        |mut result, snapshot| {
+            let (mut records, shapes, shape_stale) = snapshot;
+            if pending && action == "list" {
+                let ids = result["requests"].as_array().ok_or_else(|| {
+                    LaneError::input("requests-channel-refusal", "pending owner rows absent")
+                })?;
+                let ids = ids
+                    .iter()
+                    .filter_map(|row| row["id"].as_str())
+                    .collect::<std::collections::HashSet<_>>();
+                records.retain(|row| ids.contains(store.collection_id(row.id()).as_str()));
+            }
+            if let Some(state) = state {
+                records.retain(|row| row.value()["state"] == state);
+                return super::list_response(store, loop_name, &records, shape_stale);
+            }
+            result["loop"] = json!(loop_name);
+            result["shape_record"] = json!(if shape_stale { "stale" } else { "current" });
+            result["schema"] = json!(2);
+            let native = super::list_response(store, loop_name, &records, shape_stale)?;
+            result["decisions"] = native["decisions"].clone();
+            result["request_endings"] = native["request_endings"].clone();
+            result["door_judgements"] = native["door_judgements"].clone();
+            result["preflight_refusals"] = json!(
                 records
                     .iter()
-                    .filter(|row| row.publication_pending())
-                    .map(|row| store.unpublished_status(row))
+                    .filter(|row| row.value()["state"] == "preflight-refused")
+                    .map(crate::requests::RequestRecord::value)
                     .collect::<Vec<_>>()
             );
-            result["door_floor"] = json!(store.floor().as_str());
-            result["shape_path"] = json!(store.shape_path());
-            result["shapes"] = shapes;
-            result["learned_index"] = store.learned_status();
-        }
-        Ok(result)
-    })
+            if action == "status" {
+                result["incomplete_attempt"] = store.incomplete_attempt()?;
+                result["unpublished_effects"] = json!(
+                    records
+                        .iter()
+                        .filter(|row| row.publication_pending())
+                        .map(|row| store.unpublished_status(row))
+                        .collect::<Vec<_>>()
+                );
+                result["door_floor"] = json!(store.floor().as_str());
+                result["shape_path"] = json!(store.shape_path());
+                result["shapes"] = shapes;
+                result["learned_index"] = store.learned_status();
+            }
+            Ok(result)
+        },
+    )
 }

@@ -276,7 +276,7 @@ fn p17_prompt_cap_blocks_first_three_evaluations() {
     assert_eq!(
         std::fs::read_to_string(directory.state_path(&count_path(session)))
             .expect("read prompt counter"),
-        "0 3"
+        "b0 3"
     );
 }
 
@@ -361,7 +361,7 @@ fn p21_unprompted_correction_fires_once_per_turn() {
     assert_eq!(
         std::fs::read_to_string(directory.state_path(&warning_path(session)))
             .expect("read warning marker"),
-        "0"
+        "b0"
     );
 }
 

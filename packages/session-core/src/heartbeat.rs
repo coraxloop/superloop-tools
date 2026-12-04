@@ -51,12 +51,14 @@ pub enum State {
     ComposeViolationAndPrompt,
     ComposeLapse,
     ComposeLapseAndViolation,
+    ComposeCap,
     AllowLettersFeedback,
     BlockPromptFeedback,
     BlockViolationFeedback,
     BlockViolationAndPromptFeedback,
     AllowLettersLapse,
     AllowLettersLapseAndViolation,
+    AllowLettersCap,
     BlockLetters,
     BlockLettersAndPrompt,
     BlockLettersAndViolation,
@@ -67,11 +69,12 @@ pub enum State {
     BlockViolationAndPrompt,
     AllowLapseAlarm,
     AllowLapseAndViolationAlarm,
+    AllowCapNotice,
 }
 
 impl State {
     /// Complete state inventory used by graph verification.
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 42] = [
         Self::Entry,
         Self::Letters,
         Self::LettersEmpty,
@@ -95,12 +98,14 @@ impl State {
         Self::ComposeViolationAndPrompt,
         Self::ComposeLapse,
         Self::ComposeLapseAndViolation,
+        Self::ComposeCap,
         Self::AllowLettersFeedback,
         Self::BlockPromptFeedback,
         Self::BlockViolationFeedback,
         Self::BlockViolationAndPromptFeedback,
         Self::AllowLettersLapse,
         Self::AllowLettersLapseAndViolation,
+        Self::AllowLettersCap,
         Self::BlockLetters,
         Self::BlockLettersAndPrompt,
         Self::BlockLettersAndViolation,
@@ -111,22 +116,25 @@ impl State {
         Self::BlockViolationAndPrompt,
         Self::AllowLapseAlarm,
         Self::AllowLapseAndViolationAlarm,
+        Self::AllowCapNotice,
     ];
 
     /// All heartbeat and composed process-adapter verdict paths.
-    pub const VERDICTS: [Self; 16] = [
+    pub const VERDICTS: [Self; 18] = [
         Self::AllowSilent,
         Self::BlockPrompt,
         Self::BlockViolation,
         Self::BlockViolationAndPrompt,
         Self::AllowLapseAlarm,
         Self::AllowLapseAndViolationAlarm,
+        Self::AllowCapNotice,
         Self::AllowLettersFeedback,
         Self::BlockPromptFeedback,
         Self::BlockViolationFeedback,
         Self::BlockViolationAndPromptFeedback,
         Self::AllowLettersLapse,
         Self::AllowLettersLapseAndViolation,
+        Self::AllowLettersCap,
         Self::BlockLetters,
         Self::BlockLettersAndPrompt,
         Self::BlockLettersAndViolation,
@@ -152,6 +160,8 @@ pub enum Guard {
     LettersMayBlock,
     LettersNotify,
     InternalError,
+    OtherInternalError,
+    LimitExhausted,
     FlagAbsent,
     FlagPresent,
     RetryNeeded,
@@ -357,7 +367,13 @@ pub fn heartbeat_graph() -> DiGraph<State, Transition> {
     add(
         State::FailOpen,
         State::AllowSilent,
-        Guard::InternalError,
+        Guard::OtherInternalError,
+        &[Effect::AppendInternalLog],
+    );
+    add(
+        State::FailOpen,
+        State::AllowCapNotice,
+        Guard::LimitExhausted,
         &[Effect::AppendInternalLog],
     );
     add(State::FailOpen, State::AllowSilent, Guard::Always, &[]);
@@ -398,6 +414,12 @@ pub fn heartbeat_graph() -> DiGraph<State, Transition> {
             State::AllowLapseAndViolationAlarm,
             State::ComposeLapseAndViolation,
             State::AllowLettersLapseAndViolation,
+            None,
+        ),
+        (
+            State::AllowCapNotice,
+            State::ComposeCap,
+            State::AllowLettersCap,
             None,
         ),
     ];
@@ -450,6 +472,7 @@ pub enum FailureClass {
     StateRead,
     StateWrite,
     TranscriptRead,
+    TranscriptLimit,
     TranscriptStructure,
     Panic,
     LettersListingFailed,
@@ -464,6 +487,7 @@ impl FailureClass {
             Self::StateRead => "StateRead",
             Self::StateWrite => "StateWrite",
             Self::TranscriptRead => "TranscriptRead",
+            Self::TranscriptLimit => "TranscriptLimit",
             Self::TranscriptStructure => "TranscriptStructure",
             Self::Panic => "Panic",
             Self::LettersListingFailed => "LettersListingFailed",
@@ -582,6 +606,8 @@ pub struct Timer {
 pub type Completion = (Result<String, FailureClass>, bool);
 
 pub struct Entry {
+    /// Stable byte position of this record's first byte, when supplied by the reader.
+    pub offset: Option<u64>,
     pub sidechain: bool,
     pub timestamp: Option<f64>,
     pub user: bool,
@@ -596,7 +622,7 @@ pub struct Entry {
 pub trait Observations {
     /// # Errors
     /// Returns the classified failure when the transcript cannot be read.
-    fn load(&self, path: &Path) -> Result<Vec<Entry>, FailureClass>;
+    fn load(&self, path: &Path, now: f64) -> Result<Vec<Entry>, FailureClass>;
     fn letters(&self, cwd: &str, home: &Path) -> crate::letters::Listing;
 }
 
@@ -684,7 +710,8 @@ impl<'a> Context<'a> {
             | State::ComposeViolation
             | State::ComposeViolationAndPrompt
             | State::ComposeLapse
-            | State::ComposeLapseAndViolation => {
+            | State::ComposeLapseAndViolation
+            | State::ComposeCap => {
                 self.failure.take();
                 self.letters_may_block = false;
                 Ok(())
@@ -718,7 +745,9 @@ impl<'a> Context<'a> {
         if !self.timing.now.is_finite() {
             return Err(FailureClass::Clock);
         }
-        self.entries = self.observations.load(&self.transcript_path)?;
+        self.entries = self
+            .observations
+            .load(&self.transcript_path, self.timing.now)?;
         self.armed = heartbeat_armed(&self.entries, self.timing.now)?;
         Ok(())
     }
@@ -737,7 +766,7 @@ impl<'a> Context<'a> {
 
     fn prepare_resolution(&mut self) -> Result<(), FailureClass> {
         let index = last_user_turn_index(&self.entries)?;
-        self.marker = index.map_or_else(|| String::from("None"), |value| value.to_string());
+        self.marker = turn_marker(&self.entries, index);
         self.count = read_count(self.state_dir, self.session_key(), &self.marker)?;
         self.warned = read_warning(self.state_dir, self.session_key(), &self.marker)?;
         let violated = unprompted_arm_in_turn(&self.entries)?;
@@ -769,6 +798,13 @@ impl<'a> Context<'a> {
                     && !self.letters_may_block
             }
             Guard::InternalError => self.failure.is_some(),
+            Guard::OtherInternalError => {
+                self.failure.is_some()
+                    && !matches!(self.failure, Some(FailureClass::TranscriptLimit))
+            }
+            Guard::LimitExhausted => {
+                matches!(self.failure, Some(FailureClass::TranscriptLimit))
+            }
             Guard::FlagAbsent => self.failure.is_none() && self.flag == FlagState::Absent,
             Guard::FlagPresent => self.failure.is_none() && self.flag == FlagState::Present,
             Guard::RetryNeeded => {
@@ -957,6 +993,18 @@ const fn silent_result(state: State, path: Vec<State>, retry_count: u8) -> Evalu
 }
 
 fn heartbeat_armed(entries: &[Entry], now: f64) -> Result<bool, FailureClass> {
+    Ok(heartbeat_armed_window(entries, now, true)?.unwrap_or(false))
+}
+
+/// Returns `None` when a suffix cannot yet settle the timer search.
+///
+/// # Errors
+/// Returns a transcript structure failure when an inspected timer or result is malformed.
+pub fn heartbeat_armed_window(
+    entries: &[Entry],
+    now: f64,
+    reached_start: bool,
+) -> Result<Option<bool>, FailureClass> {
     let mut results = HashMap::<String, (bool, Option<f64>)>::new();
     for entry in entries.iter().rev() {
         if entry.sidechain {
@@ -964,7 +1012,7 @@ fn heartbeat_armed(entries: &[Entry], now: f64) -> Result<bool, FailureClass> {
         }
         let stamp = entry.timestamp;
         if stamp.is_some_and(|value| now - value > SEARCH_HORIZON_SECONDS) {
-            return Ok(false);
+            return Ok(Some(false));
         }
         if entry.user {
             for (id, success) in entry.results.as_ref().map_err(|error| *error)? {
@@ -981,7 +1029,7 @@ fn heartbeat_armed(entries: &[Entry], now: f64) -> Result<bool, FailureClass> {
                 };
                 let (stop, delay) = timer.parameters?;
                 if stop {
-                    return Ok(false);
+                    return Ok(Some(false));
                 }
                 let Some(delay) = delay.filter(|delay| delay.is_finite()) else {
                     continue;
@@ -989,14 +1037,15 @@ fn heartbeat_armed(entries: &[Entry], now: f64) -> Result<bool, FailureClass> {
                 let Some(scheduled_at) = result_stamp.or(stamp) else {
                     continue;
                 };
-                return Ok(now
-                    < scheduled_at
+                return Ok(Some(
+                    now < scheduled_at
                         + delay.clamp(MIN_DELAY_SECONDS, MAX_DELAY_SECONDS)
-                        + SCHEDULE_SLACK_SECONDS);
+                        + SCHEDULE_SLACK_SECONDS,
+                ));
             }
         }
     }
-    Ok(false)
+    Ok(reached_start.then_some(false))
 }
 
 fn unprompted_arm_in_turn(entries: &[Entry]) -> Result<bool, FailureClass> {
@@ -1036,7 +1085,11 @@ fn unprompted_arm_in_turn(entries: &[Entry]) -> Result<bool, FailureClass> {
     Ok(false)
 }
 
-fn last_user_turn_index(entries: &[Entry]) -> Result<Option<usize>, FailureClass> {
+/// Locate the last real user turn among loaded records.
+///
+/// # Errors
+/// Returns a transcript structure failure when an inspected user record is malformed.
+pub fn last_user_turn_index(entries: &[Entry]) -> Result<Option<usize>, FailureClass> {
     let mut index = None;
     for (candidate, entry) in entries.iter().enumerate() {
         if entry.real_user? {
@@ -1044,6 +1097,19 @@ fn last_user_turn_index(entries: &[Entry]) -> Result<Option<usize>, FailureClass
         }
     }
     Ok(index)
+}
+
+/// Byte markers stay fixed as the suffix moves. A stored numeric index for any
+/// turn mismatches at upgrade; count and warning start fresh on the next write.
+fn turn_marker(entries: &[Entry], index: Option<usize>) -> String {
+    index.map_or_else(
+        || String::from("None"),
+        |value| {
+            entries[value]
+                .offset
+                .map_or_else(|| value.to_string(), |offset| format!("b{offset}"))
+        },
+    )
 }
 
 /// State file name of the arm prompt marker for one session.
@@ -1264,4 +1330,67 @@ const fn days_from_civil(mut year: i64, month: i64, day: i64) -> i64 {
     let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::{Entry, read_count, read_warning, turn_marker};
+    use std::fs;
+
+    fn user(offset: Option<u64>) -> Entry {
+        Entry {
+            offset,
+            sidechain: false,
+            timestamp: None,
+            user: true,
+            assistant: false,
+            real_user: Ok(true),
+            feedback: Ok(false),
+            results: Ok(Vec::new()),
+            timers: Ok(Vec::new()),
+        }
+    }
+
+    /// ´test:unit:marker-uses-absolute-record-position-when-available´
+    #[test]
+    fn marker_uses_absolute_record_position_when_available() {
+        let entries = [user(Some(12_345))];
+        assert_eq!(turn_marker(&entries, Some(0)), "b12345");
+        let first = [user(Some(0))];
+        assert_eq!(turn_marker(&first, Some(0)), "b0");
+    }
+
+    /// ´test:unit:legacy-and-no-turn-markers-remain-defined´
+    #[test]
+    fn legacy_and_no_turn_markers_remain_defined() {
+        let entries = [user(None)];
+        assert_eq!(turn_marker(&entries, Some(0)), "0");
+        assert_eq!(turn_marker(&entries, None), "None");
+    }
+
+    /// ´test:unit:old-numeric-state-resets-when-byte-marker-first-appears´
+    #[test]
+    fn old_numeric_state_resets_when_byte_marker_first_appears() {
+        let state =
+            std::env::temp_dir().join(format!("heartbeat-marker-migration-{}", std::process::id()));
+        fs::create_dir_all(&state).expect("state directory");
+        fs::write(state.join("guard-count-migration"), "0 2").expect("old count");
+        fs::write(state.join("guard-warn-migration"), "0").expect("old warning");
+        assert_eq!(
+            read_count(&state, "migration", "0").expect("old count read"),
+            2
+        );
+        assert!(read_warning(&state, "migration", "0").expect("old warning read"));
+        assert_eq!(
+            read_count(&state, "migration", "b0").expect("new first count"),
+            0
+        );
+        assert!(!read_warning(&state, "migration", "b0").expect("new first warning"));
+        assert_eq!(
+            read_count(&state, "migration", "b123").expect("new count read"),
+            0
+        );
+        assert!(!read_warning(&state, "migration", "b123").expect("new warning read"));
+        fs::remove_dir_all(state).expect("remove fixture");
+    }
 }

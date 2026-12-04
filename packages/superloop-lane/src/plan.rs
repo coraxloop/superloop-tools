@@ -1131,6 +1131,13 @@ pub(crate) fn box_gate(document: &Value) -> Result<Value, LaneError> {
             .ok_or_else(|| LaneError::input("box-gate", format!("environment {key} is absent")))?;
         permitted.extend(["-e".into(), format!("{key}={value}")]);
     }
+    // The launcher supplies only a checked marker in the cleared engine-client
+    // environment. Podman copies it at execution time; a saved plan pins the
+    // variable name rather than a marker from an earlier process.
+    permitted.extend([
+        "-e".into(),
+        superloop_cli_common::host_priority::MARKER_ENV.into(),
+    ]);
     if document["mail"].is_object() {
         permitted.extend(["-e".into(), "SUPERLOOP_MAIL=/mail".into()]);
     }
@@ -2139,6 +2146,10 @@ impl Plan {
                 env.get(key).copied().unwrap_or_default()
             ));
         }
+        args.extend([
+            "-e".into(),
+            superloop_cli_common::host_priority::MARKER_ENV.into(),
+        ]);
         args.extend(
             [
                 "--workdir",
@@ -2370,6 +2381,36 @@ pub(crate) fn fixture_workspace_snapshot() -> Value {
 
 #[cfg(test)]
 mod tests {
+
+    /// The fixed plan selects only the checked launch marker from the engine
+    /// client's cleared environment, without pinning a prior marker value.
+    /// ´test:unit:box-plan-selects-checked-priority-chain´
+    #[test]
+    fn box_plan_selects_checked_priority_chain() {
+        let mut document: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/plan.json")).expect("plan");
+        let words = document["runtime_argv"]
+            .as_array_mut()
+            .expect("runtime words");
+        let pair = [
+            serde_json::json!("-e"),
+            serde_json::json!(superloop_cli_common::host_priority::MARKER_ENV),
+        ];
+        let positions = words
+            .windows(2)
+            .enumerate()
+            .filter_map(|(index, window)| (window == pair).then_some(index))
+            .collect::<Vec<_>>();
+        assert_eq!(positions.len(), 1);
+        assert!(document["environment"][superloop_cli_common::host_priority::MARKER_ENV].is_null());
+        super::box_gate(&document).expect("checked marker selector");
+        document["runtime_argv"]
+            .as_array_mut()
+            .expect("runtime words")
+            .drain(positions[0]..positions[0] + 2);
+        let refusal = super::box_gate(&document).expect_err("marker selector omitted");
+        assert_eq!(refusal.kind, "box-gate");
+    }
 
     /// ´test:unit:workspace-retention-validates-before-changing-the-plan´
     #[test]
