@@ -871,7 +871,40 @@ mod tests {
         write
             .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &marked))
             .expect("history");
-        assert!(write.commit().is_err());
+        let error = write
+            .commit()
+            .expect_err("missing pending membership refuses");
+        assert_eq!(error.class, "request-store-conflict");
+        assert_eq!(
+            error.detail,
+            format!("pending membership absent for final state: {id}")
+        );
+        assert_eq!(opened.generation(), Ok(1));
+    }
+
+    /// ´test:unit:prior-pending-membership-cannot-remain´
+    #[test]
+    fn prior_pending_membership_cannot_remain() {
+        let (_temp, opened, id, filed) = filed_fixture();
+        let marked = current(&id, "marked", 1);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, Some(&filed), &marked)
+            .expect("marked");
+        write
+            .set_pending("permission-case", "marked", 1, &id, true)
+            .expect("marked pending");
+        write
+            .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &marked))
+            .expect("history");
+        let error = write
+            .commit()
+            .expect_err("prior pending membership refuses");
+        assert_eq!(error.class, "request-store-conflict");
+        assert_eq!(
+            error.detail,
+            format!("prior pending membership remains: {id}")
+        );
         assert_eq!(opened.generation(), Ok(1));
     }
 
@@ -894,7 +927,14 @@ mod tests {
         write
             .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &final_filed))
             .expect("history");
-        assert!(write.commit().is_err());
+        let error = write
+            .commit()
+            .expect_err("mismatched pending membership refuses");
+        assert_eq!(error.class, "request-store-conflict");
+        assert_eq!(
+            error.detail,
+            format!("pending membership differs from final state: {id}")
+        );
         assert_eq!(opened.generation(), Ok(1));
     }
 

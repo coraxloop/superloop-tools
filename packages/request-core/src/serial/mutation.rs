@@ -627,14 +627,16 @@ impl Mutation<'_> {
             if let Some(key) = &expected
                 && self.row(key)?.is_none()
             {
-                return Err(conflict("pending membership absent for final state"));
+                return Err(conflict(format!(
+                    "pending membership absent for final state: {id}"
+                )));
             }
             if let Some(Some(before)) = self.previous_requests.get(id)
                 && let Some(previous_key) = pending_key(before)?
                 && expected.as_ref() != Some(&previous_key)
                 && self.row(&previous_key)?.is_some()
             {
-                return Err(conflict("prior pending membership remains"));
+                return Err(conflict(format!("prior pending membership remains: {id}")));
             }
         }
         for encoded in &self.touched_pending {
@@ -647,7 +649,9 @@ impl Mutation<'_> {
                 .row(&current_key)?
                 .ok_or_else(|| Error::new("request-store-integrity", "pending owner absent"))?;
             if pending_key(&current)?.as_ref() != Some(&key) && self.row(&key)?.is_some() {
-                return Err(conflict("pending membership differs from final state"));
+                return Err(conflict(format!(
+                    "pending membership differs from final state: {id}"
+                )));
             }
         }
         for encoded in &self.touched_run_members {
