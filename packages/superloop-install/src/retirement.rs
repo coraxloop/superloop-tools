@@ -90,12 +90,15 @@ pub struct RetainedSetArgs<'a> {
     pub lock_timeout: Duration,
 }
 
-/// Evidence for one verified retained set; the inventory digest is its directory name.
+/// Evidence for staged bytes; this report does not authorize serving the set.
 #[derive(Debug, Serialize)]
 pub struct RetainedSetReport {
     pub schema: u32,
     pub repository: String,
     pub source_commit: String,
+    /// Full SHA-256 of the parsed inventory re-encoded as compact JSON in
+    /// declaration field order, with no domain prefix or length framing.
+    /// This is a directory handle, not an independently trusted binding.
     pub inventory_sha256: String,
     pub retained_directory: PathBuf,
     pub file_count: usize,
@@ -103,6 +106,8 @@ pub struct RetainedSetReport {
     pub store_format: String,
     pub protocol: String,
     pub runtime_prerequisites: Vec<String>,
+    pub runtime_prerequisites_verified: bool,
+    pub serving_status: &'static str,
     pub outcome: &'static str,
 }
 
@@ -154,21 +159,33 @@ pub fn stage_retained_set(args: &RetainedSetArgs<'_>) -> Result<RetainedSetRepor
     if actual != expected.files {
         return Err("staged closure differs from reviewed inventory".into());
     }
+    // The directory handle hashes this exact compact serde encoding, not the
+    // pretty-printed reviewed file. No domain separator or length is added.
     let encoded = serde_json::to_vec(&expected).map_err(|error| error.to_string())?;
     let identity = filesystem::digest(&encoded);
     let retained = filesystem::directory(args.retained_root)?;
     let _guard = filesystem::maintenance_guard(&retained, args.lock_timeout)?;
     let destination = args.retained_root.join(&identity);
-    let outcome =
-        if let Some(existing) = filesystem::optional_directory(&retained, Path::new(&identity))? {
-            if filesystem::inventory(&existing, Path::new(""))? != expected.files {
-                return Err("published retained set differs from reviewed inventory".into());
-            }
-            "verified-existing"
-        } else {
-            filesystem::publish_retained_copy(&retained, &staged, &expected.files, &identity)?;
-            "installed"
-        };
+    let outcome = if let Some(existing) =
+        filesystem::optional_directory(&retained, Path::new(&identity))?
+    {
+        let observed = filesystem::inventory(&existing, Path::new("")).map_err(|error| {
+                format!(
+                    "retained set {} cannot be verified: {error}; ask the deployment owner to restore it from reviewed evidence under maintenance",
+                    destination.display()
+                )
+            })?;
+        if observed != expected.files {
+            return Err(format!(
+                "retained set {} differs from its reviewed inventory; ask the deployment owner to restore it from reviewed evidence under maintenance",
+                destination.display()
+            ));
+        }
+        "verified-existing"
+    } else {
+        filesystem::publish_retained_copy(&retained, &staged, &expected.files, &identity)?;
+        "staged"
+    };
     let report = RetainedSetReport {
         schema: 1,
         repository: expected.repository,
@@ -180,6 +197,8 @@ pub fn stage_retained_set(args: &RetainedSetArgs<'_>) -> Result<RetainedSetRepor
         store_format: args.store_format.into(),
         protocol: args.protocol.into(),
         runtime_prerequisites: args.runtime_prerequisites.to_vec(),
+        runtime_prerequisites_verified: false,
+        serving_status: "preparation-only",
         outcome,
     };
     filesystem::publish(args.report, &report)?;
@@ -632,7 +651,9 @@ mod retained_tests {
         let first = fixture
             .stage(Duration::from_secs(1))
             .expect("stage second set");
-        assert_eq!(first.outcome, "installed");
+        assert_eq!(first.outcome, "staged");
+        assert!(!first.runtime_prerequisites_verified);
+        assert_eq!(first.serving_status, "preparation-only");
         assert_eq!(first.file_count, 9);
         assert_eq!(
             fs::read(first.retained_directory.join("bin/hook")).expect("hook"),
@@ -676,7 +697,10 @@ mod retained_tests {
         let fixture = Fixture::new();
         fixture.inventory();
         fixture.write("source/opt/tools/data", b"changed", 0o600);
-        assert!(fixture.stage(Duration::from_secs(1)).is_err());
+        let changed = fixture
+            .stage(Duration::from_secs(1))
+            .expect_err("changed bytes");
+        assert!(changed.contains("staged closure differs from reviewed inventory"));
         assert_eq!(fs::read_dir(fixture.path("sets")).expect("sets").count(), 0);
 
         let fixture = Fixture::new();
@@ -687,7 +711,10 @@ mod retained_tests {
             fixture.path("source/opt/tools/data"),
         )
         .expect("unsafe source link");
-        assert!(fixture.stage(Duration::from_secs(1)).is_err());
+        let linked = fixture
+            .stage(Duration::from_secs(1))
+            .expect_err("linked source");
+        assert!(linked.contains("staged inventory refuses links"));
         assert_eq!(fs::read_dir(fixture.path("sets")).expect("sets").count(), 0);
     }
 
@@ -711,7 +738,89 @@ mod retained_tests {
                 .stage(Duration::from_secs(1))
                 .expect("released")
                 .outcome,
-            "installed"
+            "staged"
         );
+    }
+
+    /// # Panics
+    /// Panics only if the isolated fixture or damaged-set refusal fails.
+    /// ´test:unit:damaged-retained-set-names-restoration-boundary´
+    #[test]
+    fn damaged_retained_set_names_restoration_boundary() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let set = fixture.stage(Duration::from_secs(1)).expect("stage set");
+        fs::write(set.retained_directory.join("data"), b"damaged").expect("damage fixture");
+        let error = fixture
+            .stage(Duration::from_secs(1))
+            .expect_err("damaged set");
+        assert!(error.contains(&set.retained_directory.display().to_string()));
+        assert!(error.contains("restore it from reviewed evidence under maintenance"));
+    }
+
+    /// # Panics
+    /// Panics only if the isolated fixture or refused-copy cleanup fails.
+    /// ´test:unit:failed-retained-copy-removes-private-sibling´
+    #[test]
+    fn failed_retained_copy_removes_private_sibling() {
+        let fixture = Fixture::new();
+        let source = filesystem::directory(&fixture.path("source/opt/tools")).expect("source");
+        let retained = filesystem::directory(&fixture.path("sets")).expect("retained");
+        let mut entries = filesystem::inventory(&source, Path::new("")).expect("source inventory");
+        entries[1].sha256 = "0".repeat(64);
+        let error = filesystem::publish_retained_copy(&retained, &source, &entries, "candidate")
+            .expect_err("second copy refused");
+        assert!(error.contains("reviewed digest or mode differs"));
+        assert!(
+            fs::read_dir(fixture.path("sets"))
+                .expect("retained root")
+                .next()
+                .is_none()
+        );
+    }
+
+    /// # Panics
+    /// Panics only if the isolated fixture or invocation refusal fails.
+    /// ´test:unit:nonexecutable-invocation-refuses-before-publication´
+    #[test]
+    fn nonexecutable_invocation_refuses_before_publication() {
+        let fixture = Fixture::new();
+        fixture.write("source/opt/tools/bin/hook", b"second hook", 0o600);
+        fixture.inventory();
+        let error = fixture
+            .stage(Duration::from_secs(1))
+            .expect_err("nonexecutable hook");
+        assert!(error.contains("invocation executable absent from reviewed inventory: bin/hook"));
+        assert!(
+            fs::read_dir(fixture.path("sets"))
+                .expect("retained root")
+                .next()
+                .is_none()
+        );
+    }
+
+    /// # Panics
+    /// Panics only if the isolated fixture or maintenance-lock mode fails.
+    /// ´test:unit:maintenance-lock-has-exact-mode-and-refuses-existing-wrong-mode´
+    #[test]
+    fn maintenance_lock_has_exact_mode_and_refuses_existing_wrong_mode() {
+        let fixture = Fixture::new();
+        let root = filesystem::directory(&fixture.path("sets")).expect("retained root");
+        let guard = filesystem::maintenance_guard(&root, Duration::from_secs(1))
+            .expect("maintenance guard");
+        let lock = fixture.path("sets/.installation-maintenance.lock");
+        assert_eq!(
+            fs::metadata(&lock)
+                .expect("lock metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        drop(guard);
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).expect("wrong mode");
+        let error = filesystem::maintenance_guard(&root, Duration::from_secs(1))
+            .expect_err("wrong-mode refusal");
+        assert!(error.contains("must have mode 0644"));
     }
 }

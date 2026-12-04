@@ -1,5 +1,6 @@
 use std::fs::{self, File, Metadata};
 use std::io::{Read as _, Seek as _, Write as _};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Component, Path};
@@ -71,21 +72,46 @@ pub(super) fn optional_directory(parent: &File, name: &Path) -> Result<Option<Fi
 pub(super) fn maintenance_guard(root: &File, timeout: Duration) -> Result<Flock<File>> {
     owned_directory(root)?;
     let name = ".installation-maintenance.lock";
-    let descriptor = openat(
+    let (descriptor, created) = match openat(
         root,
         name,
-        OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
         Mode::from_bits_truncate(0o644),
-    )
-    .map_err(|cause| error("open installation maintenance lock", cause))?;
+    ) {
+        Ok(descriptor) => (descriptor, true),
+        Err(Errno::EEXIST) => (
+            openat(
+                root,
+                name,
+                OFlag::O_RDWR | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|cause| error("open installation maintenance lock", cause))?,
+            false,
+        ),
+        Err(cause) => return Err(error("create installation maintenance lock", cause)),
+    };
     let mut file = File::from(descriptor);
-    if owned_file(&file)?.mode() & 0o777 != 0o644 {
-        return Err("installation maintenance lock must have mode 0644".into());
-    }
     let start = Instant::now();
     loop {
         match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
-            Ok(guard) => return Ok(guard),
+            Ok(guard) => {
+                if created {
+                    guard
+                        .set_permissions(fs::Permissions::from_mode(0o644))
+                        .map_err(|cause| error("set installation maintenance lock mode", cause))?;
+                    guard
+                        .sync_all()
+                        .map_err(|cause| error("sync installation maintenance lock", cause))?;
+                    root.sync_all().map_err(|cause| {
+                        error("sync installation maintenance lock parent", cause)
+                    })?;
+                }
+                if owned_file(&guard)?.mode() & 0o777 != 0o644 {
+                    return Err("installation maintenance lock must have mode 0644".into());
+                }
+                return Ok(guard);
+            }
             Err((returned, Errno::EWOULDBLOCK)) => {
                 if start.elapsed() >= timeout {
                     return Err("installation maintenance lock timed out".into());
@@ -181,27 +207,44 @@ pub(super) fn publish_retained_copy(
     let temporary = format!(".retained-{}-{stamp}", std::process::id());
     mkdirat(root, temporary.as_str(), Mode::S_IRWXU)
         .map_err(|cause| error("create retained staging directory", cause))?;
-    let staged = directory_child(root, Path::new(&temporary))
-        .map_err(|cause| error("open retained staging directory", cause))?;
-    for entry in entries {
-        copy_entry(source, &staged, entry)?;
+    let mut published = false;
+    let result = (|| {
+        let staged = directory_child(root, Path::new(&temporary))
+            .map_err(|cause| error("open retained staging directory", cause))?;
+        for entry in entries {
+            copy_entry(source, &staged, entry)?;
+        }
+        if inventory(&staged, Path::new(""))? != entries {
+            return Err("copied retained inventory differs from reviewed source".into());
+        }
+        staged
+            .sync_all()
+            .map_err(|cause| error("sync retained staging", cause))?;
+        renameat2(
+            root,
+            temporary.as_str(),
+            root,
+            identity,
+            RenameFlags::RENAME_NOREPLACE,
+        )
+        .map_err(|cause| error("publish retained directory", cause))?;
+        published = true;
+        root.sync_all()
+            .map_err(|cause| error("sync retained root", cause))?;
+        Ok(())
+    })();
+    if let Err(cause) = result {
+        if published {
+            return Err(cause);
+        }
+        let held_path = format!("/proc/self/fd/{}/{}", root.as_raw_fd(), temporary);
+        fs::remove_dir_all(&held_path).map_err(|cleanup| {
+            format!("{cause}; remove incomplete retained sibling {temporary}: {cleanup}")
+        })?;
+        root.sync_all()
+            .map_err(|cleanup| error("sync removed retained sibling", cleanup))?;
+        return Err(cause);
     }
-    if inventory(&staged, Path::new(""))? != entries {
-        return Err("copied retained inventory differs from reviewed source".into());
-    }
-    staged
-        .sync_all()
-        .map_err(|cause| error("sync retained staging", cause))?;
-    renameat2(
-        root,
-        temporary.as_str(),
-        root,
-        identity,
-        RenameFlags::RENAME_NOREPLACE,
-    )
-    .map_err(|cause| error("publish retained directory", cause))?;
-    root.sync_all()
-        .map_err(|cause| error("sync retained root", cause))?;
     Ok(())
 }
 
@@ -361,11 +404,11 @@ pub(super) fn inventory(root: &File, relative_root: &Path) -> Result<Vec<Entry>>
             .map_err(|cause| error("inspect staged entry", cause))?;
         let kind = nix::sys::stat::SFlag::from_bits_truncate(info.st_mode);
         let destination = relative_root.join(&name);
-        if kind.contains(nix::sys::stat::SFlag::S_IFDIR) {
+        if kind == nix::sys::stat::SFlag::S_IFDIR {
             let child = directory_child(root, Path::new(&name))
                 .map_err(|cause| error("open staged subdirectory", cause))?;
             result.extend(inventory(&child, &destination)?);
-        } else if kind.contains(nix::sys::stat::SFlag::S_IFREG) {
+        } else if kind == nix::sys::stat::SFlag::S_IFREG {
             let file = optional_file(root, Path::new(&name))?.ok_or("staged file disappeared")?;
             let sha256 = file_digest(&file)?;
             result.push(Entry {
