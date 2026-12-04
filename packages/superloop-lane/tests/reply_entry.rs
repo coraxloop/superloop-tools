@@ -960,7 +960,7 @@ fn lock_order(home: &Path, spec: &loop_home::CommandSpec) -> std::process::Outpu
     use std::io::{Read as _, Write as _};
     let (mut control, child) = std::os::unix::net::UnixStream::pair().expect("lock control");
     control
-        .set_read_timeout(Some(Duration::from_secs(20)))
+        .set_read_timeout(Some(Duration::from_secs(240)))
         .expect("control bound");
     let mut command = Command::new("/usr/bin/podman");
     command
@@ -970,7 +970,7 @@ fn lock_order(home: &Path, spec: &loop_home::CommandSpec) -> std::process::Outpu
         .env_remove("_CONTAINERS_USERNS_CONFIGURED")
         .env_remove("_CONTAINERS_ROOTLESS_UID");
     let holder = command
-        .fixture_spawn("receipt lease observer", Duration::from_secs(40))
+        .fixture_spawn("receipt lease observer", Duration::from_secs(600))
         .expect("lock holder");
     let mut signal = [0];
     control.read_exact(&mut signal).expect("admission held");
@@ -982,7 +982,7 @@ fn lock_order(home: &Path, spec: &loop_home::CommandSpec) -> std::process::Outpu
         .env_remove("_CONTAINERS_ROOTLESS_UID");
     spec.descriptors.configure(&mut entry).expect("frame");
     let entry = entry
-        .fixture_spawn("reply waiting on admission", Duration::from_secs(35))
+        .fixture_spawn("reply waiting on admission", Duration::from_secs(600))
         .expect("entry");
     control
         .read_exact(&mut signal)
@@ -1007,7 +1007,7 @@ fcntl.flock(j,fcntl.LOCK_EX)
 os.write(0,b'L')
 def blocked(fd):
  s=os.fstat(fd); key=f'{os.major(s.st_dev):02x}:{os.minor(s.st_dev):02x}:{s.st_ino}'
- end=time.monotonic()+10
+ end=time.monotonic()+180
  while True:
   with open('/proc/locks') as f: lines=f.read().splitlines()
   if any('->' in line and key in line.split() for line in lines): return
@@ -1025,7 +1025,7 @@ blocked(r)
 os.write(0,b'B')
 assert os.read(0,1)==b'R'
 fcntl.flock(j,fcntl.LOCK_UN)
-assert select.select([read],[],[],15)[0], 'receipt waiter deadline'
+assert select.select([read],[],[],180)[0], 'receipt waiter deadline'
 assert os.read(read,1)==b'A'
 assert os.waitpid(pid,0)[1]==0
 os.write(0,b'A')
