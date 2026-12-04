@@ -265,12 +265,14 @@ pub fn open_read_only(root: &File) -> Result<ReadOpened, Error> {
     })
 }
 
-/// Create one empty schema-1 store under an excluded, caller-validated root.
+/// Create one empty schema-1 store under a caller-excluded root.
 ///
-/// Conversion owns the exclusion and the decision to make this store live. A
-/// disposable fixture uses this same creation path. This function checks
-/// custody and refuses an occupied store name; it grants no conversion authority.
-/// It does not repair or remove a partially created store after an error.
+/// The caller must hold conversion's exclusion and decide when to make the
+/// store live; this library checks custody but cannot verify that exclusion.
+/// A disposable fixture uses the same creation path. A stopped creation may
+/// leave a partial `store` that both ordinary open and this initializer refuse.
+/// The caller discards its preparation root after such a failure; this function
+/// neither repairs nor removes it.
 ///
 /// # Errors
 /// Refuses unsafe custody, an existing store, unknown kinds, entropy, I/O,
@@ -298,7 +300,13 @@ fn initialize_with_identity(
 ) -> Result<Opened, Error> {
     checked_root(root)?;
     let rows = super::initial::initial_rows(identity, kinds, domains)?;
-    mkdirat(root, "store", Mode::from_bits_truncate(0o700)).map_err(unavailable)?;
+    mkdirat(root, "store", Mode::from_bits_truncate(0o700)).map_err(|error| {
+        if error == nix::errno::Errno::EEXIST {
+            unavailable("store already exists")
+        } else {
+            unavailable(error)
+        }
+    })?;
     let store = held_directory(root, "store")?;
     store
         .set_permissions(std::fs::Permissions::from_mode(0o700))
@@ -532,8 +540,46 @@ pub(super) mod tests {
                 "{name} custody mode"
             );
         }
-        assert!(initialize_empty(&root, &kinds, &FixtureDomains).is_err());
+        let error = initialize_empty(&root, &kinds, &FixtureDomains)
+            .err()
+            .expect("occupied store refuses");
+        assert_eq!(error.class, "request-store-unavailable");
+        assert_eq!(error.detail, "store already exists");
         assert_eq!(open(&root).expect("store retained").identity(), identity);
+    }
+
+    /// ´test:unit:partial-store-initialization-refuses-without-replacement´
+    #[test]
+    fn partial_store_initialization_refuses_without_replacement() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        let partial = temp.path().join("store");
+        fs::create_dir(&partial).expect("interrupted store directory");
+        fs::write(partial.join("sentinel"), b"prior bytes").expect("prior partial bytes");
+        let root = File::open(temp.path()).expect("root descriptor");
+        let error = initialize_empty(&root, &["permission-case"], &FixtureDomains)
+            .err()
+            .expect("partial store refuses creation");
+        assert_eq!(error.class, "request-store-unavailable");
+        assert_eq!(error.detail, "store already exists");
+        assert!(
+            open(&root).is_err(),
+            "ordinary open cannot repair a partial store"
+        );
+        assert_eq!(
+            fs::read(partial.join("sentinel")).expect("partial bytes retained"),
+            b"prior bytes"
+        );
+        assert!(!partial.join("format").exists());
+        assert!(!partial.join("data.redb").exists());
+    }
+
+    /// ´test:unit:ordinary-open-of-absent-store-creates-nothing´
+    #[test]
+    fn ordinary_open_of_absent_store_creates_nothing() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        let root = File::open(temp.path()).expect("root descriptor");
+        assert!(open(&root).is_err());
+        assert!(!temp.path().join("store").exists());
     }
 
     /// ´test:unit:read-only-opening-sees-a-peer-commit-without-write-authority´
