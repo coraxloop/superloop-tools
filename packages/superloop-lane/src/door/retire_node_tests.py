@@ -369,8 +369,9 @@ def holding_compute():
         rows = []
         while time.monotonic() < deadline:
             rows = Path("/proc/locks").read_text().splitlines()
-            # Use one snapshot: lock numbers can change between reads, and the
-            # kernel's device can differ from st_dev on btrfs subvolumes.
+            # One read is not a snapshot: the paged kernel table can repeat or
+            # omit a row as locks change. Read again if the holder is missing;
+            # its device can also differ from st_dev on btrfs subvolumes.
             holders = []
             for row in rows:
                 fields = row.split()
@@ -378,8 +379,10 @@ def holding_compute():
                         and fields[4] == str(os.getpid()) and fields[6:] == ["0", "EOF"]
                         and fields[5].rsplit(":", 1)[-1] == str(lock.st_ino)):
                     holders.append(fields)
-            assert len(holders) <= 1, f"ambiguous compute lock holder: {holders}"
+            distinct_holders = {tuple(fields[1:]) for fields in holders}
+            assert len(distinct_holders) <= 1, f"ambiguous compute lock holder: {holders}"
             holder = holders[0] if holders else None
+            holder_numbers = {fields[0] for fields in holders}
             for row in rows:
                 fields = row.split()
                 # Waiters add an arrow after the lock number, unlike holders:
@@ -387,7 +390,7 @@ def holding_compute():
                 if (len(fields) != 9 or fields[1:5] != ["->", "FLOCK", "ADVISORY", "WRITE"]
                         or fields[5] != str(retirement_pid) or fields[7:] != ["0", "EOF"]):
                     continue
-                if holder is not None and (fields[0], fields[6]) == (holder[0], holder[5]):
+                if holder is not None and fields[0] in holder_numbers and fields[6] == holder[5]:
                     waiter = row
                     break
             if waiter is not None:

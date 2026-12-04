@@ -2963,9 +2963,18 @@ pub(crate) mod rollback {
                 .recv_timeout(Duration::from_secs(30))
                 .expect("callback entry event");
             let metadata = lock.metadata().expect("held lock identity");
-            let locks = fs::read_to_string("/proc/locks").expect("kernel holder census");
-            let key = kernel_holder_key(&locks, std::process::id(), metadata.ino())
-                .expect("this process's kernel holder identity");
+            let holder_deadline = std::time::Instant::now() + Duration::from_secs(180);
+            let key = loop {
+                let locks = fs::read_to_string("/proc/locks").expect("kernel holder census");
+                if let Some(key) = kernel_holder_key(&locks, std::process::id(), metadata.ino()) {
+                    break key.to_owned();
+                }
+                assert!(
+                    std::time::Instant::now() < holder_deadline,
+                    "this process's kernel holder identity was never visible"
+                );
+                std::thread::yield_now();
+            };
             let deadline = std::time::Instant::now() + Duration::from_secs(180);
             let blocked = loop {
                 let locks = fs::read_to_string("/proc/locks").expect("kernel lock census");
