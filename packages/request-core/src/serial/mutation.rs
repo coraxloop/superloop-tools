@@ -118,6 +118,8 @@ fn logical_bytes(value: &Value) -> Result<u64, Error> {
         .ok_or_else(|| conflict("logical charge absent"))
 }
 
+type SummaryChargeDeltas = (BTreeMap<String, i128>, BTreeMap<String, i128>);
+
 fn add_named_delta(
     deltas: &mut BTreeMap<String, i128>,
     name: &str,
@@ -266,6 +268,7 @@ impl Opened {
             previous_requests: BTreeMap::new(),
             previous_classes: BTreeMap::new(),
             request_charge_delta: BTreeMap::new(),
+            event_charge_delta: BTreeMap::new(),
             kind_count_before: BTreeMap::new(),
             run_summary_before: BTreeMap::new(),
             class_summary_before: BTreeMap::new(),
@@ -275,6 +278,9 @@ impl Opened {
             touched_pending: BTreeSet::new(),
             touched_run_members: BTreeSet::new(),
             touched_operations: BTreeSet::new(),
+            #[cfg(test)]
+            accessed_keys: std::cell::RefCell::new(Vec::new()),
+            preparation: Preparation::Unrequested,
             dirty: false,
             poisoned: false,
         })
@@ -285,13 +291,14 @@ impl Opened {
 pub struct Mutation<'a> {
     transaction: WriteTransaction,
     identity: &'a str,
-    domains: &'a dyn NestedSchemas,
+    pub(super) domains: &'a dyn NestedSchemas,
     _lock: Flock<File>,
     charge_delta: i128,
     touched_requests: BTreeSet<String>,
     previous_requests: BTreeMap<String, Option<Value>>,
     previous_classes: BTreeMap<String, Option<String>>,
     request_charge_delta: BTreeMap<String, i128>,
+    pub(super) event_charge_delta: BTreeMap<String, i128>,
     kind_count_before: BTreeMap<(String, String), u64>,
     run_summary_before: BTreeMap<String, Option<Value>>,
     class_summary_before: BTreeMap<String, Option<Value>>,
@@ -301,12 +308,31 @@ pub struct Mutation<'a> {
     touched_pending: BTreeSet<Vec<u8>>,
     touched_run_members: BTreeSet<Vec<u8>>,
     touched_operations: BTreeSet<String>,
+    #[cfg(test)]
+    accessed_keys: std::cell::RefCell<Vec<Key>>,
+    preparation: Preparation,
     dirty: bool,
     poisoned: bool,
 }
 
+/// Owned byte totals prepared from one write transaction.
+pub struct PreparedTotals {
+    /// Final charges of requests changed by this transaction.
+    pub requests: BTreeMap<String, u64>,
+    /// Final charges of affected runs.
+    pub runs: BTreeMap<String, u64>,
+}
+
+enum Preparation {
+    Unrequested,
+    Valid,
+    Invalid,
+}
+
 impl Mutation<'_> {
     pub(super) fn row(&self, key: &Key) -> Result<Option<Value>, Error> {
+        #[cfg(test)]
+        self.accessed_keys.borrow_mut().push(key.clone());
         let table = self
             .transaction
             .open_table(definition(key.table()))
@@ -325,6 +351,11 @@ impl Mutation<'_> {
                 )
             })
             .transpose()
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_accessed_keys(&self) -> Vec<Key> {
+        std::mem::take(&mut *self.accessed_keys.borrow_mut())
     }
 
     /// Read one checked row from this transaction's current state.
@@ -503,6 +534,7 @@ impl Mutation<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)] // One replacement records all affected keys and charge deltas atomically.
     fn replace_checked(
         &mut self,
         key: &Key,
@@ -544,6 +576,17 @@ impl Mutation<'_> {
                     .ok_or_else(|| unavailable("request charge overflow"))
             })
             .transpose()?;
+        let next_event_delta = request_id
+            .as_ref()
+            .map(|id| {
+                self.event_charge_delta
+                    .get(id)
+                    .copied()
+                    .unwrap_or(0)
+                    .checked_add(i128::from(new_charge) - i128::from(old_charge))
+                    .ok_or_else(|| unavailable("event charge overflow"))
+            })
+            .transpose()?;
         self.remember_summary_before(key, before)?;
         let mut table = self
             .transaction
@@ -558,8 +601,19 @@ impl Mutation<'_> {
             table.remove(encoded.as_slice()).map_err(unavailable)?;
         }
         self.charge_delta = charge_delta;
+        if matches!(self.preparation, Preparation::Valid)
+            && (matches!(
+                key.table(),
+                Table::Requests | Table::History | Table::Payloads | Table::Runs
+            ) || matches!(key.fields.first(), Some(Field::String(family)) if key.table() == Table::Policy && family == "class"))
+        {
+            self.preparation = Preparation::Invalid;
+        }
         if let (Some(id), Some(delta)) = (request_id.as_ref(), next_request_delta) {
             self.request_charge_delta.insert(id.clone(), delta);
+        }
+        if let (Some(id), Some(delta)) = (request_id.as_ref(), next_event_delta) {
+            self.event_charge_delta.insert(id.clone(), delta);
         }
         if matches!(
             key.table(),
@@ -1049,7 +1103,7 @@ impl Mutation<'_> {
         Ok(())
     }
 
-    fn check_request_charges(&self) -> Result<(), Error> {
+    fn charge_deltas(&self) -> Result<SummaryChargeDeltas, Error> {
         let mut run_deltas = BTreeMap::new();
         let mut class_deltas = BTreeMap::new();
         for (id, delta) in &self.request_charge_delta {
@@ -1081,6 +1135,11 @@ impl Mutation<'_> {
                 add_named_delta(&mut class_deltas, &class, i128::from(expected))?;
             }
         }
+        Ok((run_deltas, class_deltas))
+    }
+
+    fn check_request_charges(&self) -> Result<(), Error> {
+        let (mut run_deltas, mut class_deltas) = self.charge_deltas()?;
         for name in self.run_summary_before.keys() {
             run_deltas.entry(name.clone()).or_insert(0);
         }
@@ -1103,6 +1162,88 @@ impl Mutation<'_> {
             self.check_summary_charge(&key, self.class_summary_before.get(name), *delta)?;
         }
         Ok(())
+    }
+
+    fn fill_summary_charge(
+        &mut self,
+        key: &Key,
+        before: Option<&Option<Value>>,
+        delta: i128,
+    ) -> Result<u64, Error> {
+        let final_value = self
+            .row(key)?
+            .ok_or_else(|| Error::new("request-store-integrity", "charge summary absent"))?;
+        let baseline = match before {
+            Some(Some(value)) => i128::from(logical_bytes(value)?),
+            Some(None) => 0,
+            None => i128::from(logical_bytes(&final_value)?),
+        };
+        let total = baseline
+            .checked_add(delta)
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or_else(|| unavailable("summary charge overflow or underflow"))?;
+        if logical_bytes(&final_value)? != total {
+            let mut filled = final_value.clone();
+            filled["logical_bytes"] = Value::from(total);
+            self.replace(key, Some(&final_value), Some(&filled))?;
+        }
+        Ok(total)
+    }
+
+    fn fill_totals(&mut self) -> Result<PreparedTotals, Error> {
+        let (mut run_deltas, mut class_deltas) = self.charge_deltas()?;
+        for name in self.run_summary_before.keys() {
+            run_deltas.entry(name.clone()).or_insert(0);
+        }
+        for name in self.class_summary_before.keys() {
+            class_deltas.entry(name.clone()).or_insert(0);
+        }
+        let mut runs = BTreeMap::new();
+        for (name, delta) in run_deltas {
+            let key = Key::new(Table::Runs, vec![Field::String(name.clone())])?;
+            let before = self.run_summary_before.get(&name).cloned();
+            let total = self.fill_summary_charge(&key, before.as_ref(), delta)?;
+            runs.insert(name, total);
+        }
+        for (name, delta) in class_deltas {
+            let key = Key::new(
+                Table::Policy,
+                vec![
+                    Field::String("class".into()),
+                    Field::String(name.clone()),
+                    Field::String(String::new()),
+                ],
+            )?;
+            let before = self.class_summary_before.get(&name).cloned();
+            self.fill_summary_charge(&key, before.as_ref(), delta)?;
+        }
+        self.check_request_charges()?;
+        let mut requests = BTreeMap::new();
+        for id in self.request_charge_delta.keys() {
+            let key = Key::new(Table::Requests, vec![Field::String(id.clone())])?;
+            let value = self
+                .row(&key)?
+                .ok_or_else(|| Error::new("request-store-integrity", "charged request absent"))?;
+            requests.insert(id.clone(), logical_bytes(&value)?);
+        }
+        Ok(PreparedTotals { requests, runs })
+    }
+
+    /// Finalize derived byte totals and return owned totals for admission checks.
+    ///
+    /// A later write invalidates this view; call again before commit after changing
+    /// the transaction. A refused admission drops the transaction without publication.
+    ///
+    /// # Errors
+    /// Refuses incomplete or inconsistent staged rows, damaged prior accounting,
+    /// or arithmetic overflow.
+    pub fn prepare_totals(&mut self) -> Result<PreparedTotals, Error> {
+        self.preparation = Preparation::Invalid;
+        self.guarded(|this| {
+            let totals = this.fill_totals()?;
+            this.preparation = Preparation::Valid;
+            Ok(totals)
+        })
     }
 
     /// Replace the latest attempt for one phase, after checking its old value.
@@ -1134,9 +1275,14 @@ impl Mutation<'_> {
     /// # Errors
     /// Refuses damaged metadata, overflow or an engine failure. A commit error
     /// has uncertain durability and must be resolved from its operation identity.
-    pub fn commit(self) -> Result<u64, Error> {
+    pub fn commit(mut self) -> Result<u64, Error> {
         if self.poisoned {
             return Err(conflict("transaction contains a refused change"));
+        }
+        if matches!(self.preparation, Preparation::Invalid) {
+            return Err(conflict(
+                "prepared byte totals invalidated by a later write",
+            ));
         }
         let generation_key = metadata_key("generation")?;
         let before = self
@@ -1152,11 +1298,14 @@ impl Mutation<'_> {
         }
         self.check_filing_runs()?;
         self.check_review_identities()?;
-        self.check_current_references()?;
         self.check_changed_context()?;
+        self.check_current_references()?;
         self.check_final_memberships()?;
         self.check_final_counts()?;
         self.check_final_operations()?;
+        if matches!(self.preparation, Preparation::Unrequested) {
+            self.fill_totals()?;
+        }
         self.check_request_charges()?;
         let next_generation = Value::from(generation);
         let generation_delta = i128::from(entry_charge(&generation_key, &next_generation)?)

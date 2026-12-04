@@ -25,8 +25,9 @@ fn conflict(detail: impl Into<String>) -> Error {
 impl Mutation<'_> {
     /// Change one addressed current row after checking its preimage.
     ///
-    /// The caller supplies the authorized domain transition. Related history,
-    /// memberships and summaries are changed in this same transaction.
+    /// The caller supplies the authorized domain transition. A well-formed
+    /// proposed charge is ignored; the engine fills it from changed entries.
+    /// Related history, memberships and summaries share this transaction.
     ///
     /// # Errors
     /// Refuses an occupied identity, changed preimage, invalid value or I/O.
@@ -38,11 +39,23 @@ impl Mutation<'_> {
     ) -> Result<(), Error> {
         self.guarded(|this| {
             let key = Key::new(Table::Requests, vec![name(id)])?;
-            this.replace(&key, before, Some(next))
+            super::schema::validate_value(&key, next, this.domains)?;
+            let prior_total = before
+                .map(|value| {
+                    value["logical_bytes"]
+                        .as_u64()
+                        .ok_or_else(|| conflict("prior request charge absent"))
+                })
+                .transpose()?
+                .unwrap_or(0);
+            let mut domain = next.clone();
+            domain["logical_bytes"] = Value::from(prior_total);
+            this.replace(&key, before, Some(&domain))
         })
     }
 
     /// Append the next immutable history entry for the current request.
+    /// Its snapshot receives the request charge as of this event.
     ///
     /// # Errors
     /// Refuses a missing current row, a nonsequential ordinal, an occupied
@@ -63,7 +76,25 @@ impl Mutation<'_> {
                     .ok_or_else(|| missing(Table::History))?;
             }
             let key = Key::new(Table::History, vec![name(id), Field::Unsigned(ordinal)])?;
-            this.replace(&key, None, Some(event))
+            super::schema::validate_value(&key, event, this.domains)?;
+            let prior_total = current["logical_bytes"]
+                .as_u64()
+                .ok_or_else(|| conflict("staged request charge absent"))?;
+            let event_delta = this.event_charge_delta.get(id).copied().unwrap_or(0);
+            let history_charge = super::entry_charge(&key, event)?;
+            let total = i128::from(prior_total)
+                .checked_add(event_delta)
+                .and_then(|sum| sum.checked_add(i128::from(history_charge)))
+                .and_then(|sum| u64::try_from(sum).ok())
+                .ok_or_else(|| conflict("request charge overflow or underflow"))?;
+            let mut final_current = current.clone();
+            final_current["logical_bytes"] = Value::from(total);
+            let mut final_event = event.clone();
+            final_event["current"]["logical_bytes"] = Value::from(total);
+            this.replace(&current_key, Some(&current), Some(&final_current))?;
+            this.replace(&key, None, Some(&final_event))?;
+            this.event_charge_delta.insert(id.to_owned(), 0);
+            Ok(())
         })
     }
 
@@ -170,6 +201,7 @@ impl Mutation<'_> {
     }
 
     /// Change a run's checked lifecycle and maintained summary row.
+    /// Its proposed byte total is ignored and derived before commit.
     ///
     /// # Errors
     /// Refuses changed, damaged or invalid rows and engine failures.
@@ -181,7 +213,18 @@ impl Mutation<'_> {
     ) -> Result<(), Error> {
         self.guarded(|this| {
             let key = Key::new(Table::Runs, vec![name(run)])?;
-            this.replace(&key, before, Some(next))
+            super::schema::validate_value(&key, next, this.domains)?;
+            let prior_total = before
+                .map(|value| {
+                    value["logical_bytes"]
+                        .as_u64()
+                        .ok_or_else(|| conflict("prior run charge absent"))
+                })
+                .transpose()?
+                .unwrap_or(0);
+            let mut domain = next.clone();
+            domain["logical_bytes"] = Value::from(prior_total);
+            this.replace(&key, before, Some(&domain))
         })
     }
 
@@ -387,6 +430,7 @@ impl Mutation<'_> {
     }
 
     /// Change one class summary under its stable name.
+    /// Its proposed byte total is ignored and derived before commit.
     ///
     /// # Errors
     /// Refuses changed, damaged or invalid summary values.
@@ -398,7 +442,18 @@ impl Mutation<'_> {
     ) -> Result<(), Error> {
         self.guarded(|this| {
             let key = Key::new(Table::Policy, vec![name("class"), name(class), name("")])?;
-            this.replace(&key, before, Some(next))
+            super::schema::validate_value(&key, next, this.domains)?;
+            let prior_total = before
+                .map(|value| {
+                    value["logical_bytes"]
+                        .as_u64()
+                        .ok_or_else(|| conflict("prior class charge absent"))
+                })
+                .transpose()?
+                .unwrap_or(0);
+            let mut domain = next.clone();
+            domain["logical_bytes"] = Value::from(prior_total);
+            this.replace(&key, before, Some(&domain))
         })
     }
 
@@ -689,6 +744,37 @@ mod tests {
         (temp, opened, id, filed)
     }
 
+    /// ´test:unit:malformed-proposed-charges-refuse-before-staging´
+    #[test]
+    fn malformed_proposed_charges_refuse_before_staging() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let opened = open(&root).expect("fixture open");
+        let id = "0".repeat(64);
+        let mut malformed = current(&id, "filed", 0);
+        malformed["logical_bytes"] = json!("wrong");
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        let error = write
+            .set_current(&id, None, &malformed)
+            .expect_err("malformed current total");
+        assert_eq!(error.class, "request-store-schema");
+        drop(write);
+
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, None, &current(&id, "filed", 0))
+            .expect("valid current");
+        let error = write
+            .append_history(&id, 0, &history(&"1".repeat(32), None, &malformed))
+            .expect_err("malformed history snapshot total");
+        assert_eq!(error.class, "request-store-schema");
+        drop(write);
+        assert_eq!(opened.generation(), Ok(0));
+        let key = Key::new(Table::Requests, vec![name(&id)]).expect("request key");
+        assert_eq!(opened.row(&key, &FixtureDomains), Ok(None));
+    }
+
     /// ´test:unit:filing-run-move-refuses-whole-batch´
     #[allow(clippy::too_many_lines)] // The two members and their unchanged durable rows are one atomic refusal.
     #[test]
@@ -837,8 +923,13 @@ mod tests {
         write
             .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &later))
             .expect("later history");
+        let current_key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+        let staged = write
+            .checked_row(&current_key)
+            .expect("checked staged current")
+            .expect("staged current");
         write
-            .set_current(&id, Some(&later), &filed)
+            .set_current(&id, Some(&staged), &filed)
             .expect("restore prior current");
         let error = write.commit().expect_err("history after final tip refuses");
         assert_eq!(error.class, "request-store-conflict");
@@ -921,8 +1012,13 @@ mod tests {
         write
             .set_pending("permission-case", "marked", 1, &id, true)
             .expect("marked pending");
+        let current_key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+        let staged = write
+            .checked_row(&current_key)
+            .expect("checked staged current")
+            .expect("staged current");
         write
-            .set_current(&id, Some(&marked), &final_filed)
+            .set_current(&id, Some(&staged), &final_filed)
             .expect("filed again");
         write
             .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &final_filed))
@@ -1507,8 +1603,13 @@ mod tests {
         write
             .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &marked))
             .expect("first review event");
+        let current_key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+        let staged = write
+            .checked_row(&current_key)
+            .expect("checked staged current")
+            .expect("staged current");
         write
-            .set_current(&id, Some(&marked), &carried)
+            .set_current(&id, Some(&staged), &carried)
             .expect("carried current");
         write
             .append_history(&id, 2, &history(&"3".repeat(32), Some(1), &carried))
@@ -1830,6 +1931,20 @@ mod tests {
                 .iter()
                 .all(|key| { !key.fields.iter().any(|field| field == &name(&unrelated)) })
         );
+        drop(write.take_accessed_keys());
+        write.prepare_totals().expect("affected charge preparation");
+        let charge_reads = write.take_accessed_keys();
+        assert!(
+            charge_reads
+                .iter()
+                .any(|key| key.table() == Table::Requests)
+        );
+        assert!(charge_reads.iter().all(|key| key.table() != Table::History));
+        assert!(
+            charge_reads
+                .iter()
+                .all(|key| !key.fields.iter().any(|field| field == &name(&unrelated)))
+        );
         assert_eq!(write.commit(), Ok(3));
     }
 
@@ -2086,7 +2201,11 @@ mod tests {
             .add_payload(&id, "body/0", &payload)
             .expect("retained payload");
         write
-            .set_current(&id, None, &charged_current)
+            .set_current(&id, None, &{
+                let mut proposed = charged_current.clone();
+                proposed["logical_bytes"] = json!(7);
+                proposed
+            })
             .expect("charged current");
         write
             .append_history(&id, 0, &charged_history)
@@ -2095,15 +2214,28 @@ mod tests {
             .set_pending("door-before-effect", "filed", 1, &id, true)
             .expect("retained pending");
         write.add_run_member("run", &id).expect("run member");
-        write.set_run("run", None, &run).expect("run charge");
         write
-            .set_class_summary("first", None, &class)
+            .set_run("run", None, &{
+                let mut proposed = run.clone();
+                proposed["logical_bytes"] = json!(7);
+                proposed
+            })
+            .expect("run charge");
+        write
+            .set_class_summary("first", None, &{
+                let mut proposed = class.clone();
+                proposed["logical_bytes"] = json!(7);
+                proposed
+            })
             .expect("first class charge");
         assert_eq!(write.adjust_live_count(1), Ok(1));
         assert_eq!(
             write.adjust_kind_count("door-before-effect", "filed", 1),
             Ok(1)
         );
+        let prepared = write.prepare_totals().expect("prepared admission totals");
+        assert_eq!(prepared.requests.get(&id), Some(&request_charge));
+        assert_eq!(prepared.runs.get("run"), Some(&request_charge));
         assert_eq!(write.commit(), Ok(1));
         let capacity = Key::new(Table::Policy, vec![name("capacity"), name(""), name("")])
             .expect("capacity key");
@@ -2134,14 +2266,20 @@ mod tests {
                 .expect("run row")["logical_bytes"],
             request_charge
         );
-        let mut wrong_run = run.clone();
-        wrong_run["logical_bytes"] = json!(request_charge + 1);
+        let mut wrong_before = charged_current.clone();
+        wrong_before["logical_bytes"] = json!(7);
         let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
-        write
-            .set_run("run", Some(&run), &wrong_run)
-            .expect("structurally valid charge");
-        assert!(write.commit().is_err());
+        let error = write
+            .set_current(&id, Some(&wrong_before), &charged_current)
+            .expect_err("the prior total remains an exact precondition");
+        assert_eq!(error.class, "request-store-conflict");
+        drop(write);
+        let mut malformed_run = run.clone();
+        malformed_run["logical_bytes"] = json!("wrong");
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        assert!(write.set_run("run", Some(&run), &malformed_run).is_err());
         assert_eq!(opened.generation(), Ok(1));
+        drop(write);
 
         // The validated body names the new class; retained entries stay charged.
         let mut first_after = class.clone();
@@ -2238,6 +2376,16 @@ mod tests {
                 .expect("capacity row")["live"],
             0
         );
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write.prepare_totals().expect("empty prepared view");
+        write
+            .add_payload(&id, "body/2", &json!({"class":"second"}))
+            .expect("new charge after preparation");
+        let error = write
+            .commit()
+            .expect_err("later charge invalidates admission view");
+        assert_eq!(error.class, "request-store-conflict");
+        assert_eq!(opened.generation(), Ok(3));
     }
 
     /// ´test:unit:approval-and-unresolved-memberships-change-atomically´
