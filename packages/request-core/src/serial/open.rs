@@ -161,7 +161,7 @@ impl ReadOpened {
     /// # Errors
     /// Refuses a damaged or unavailable metadata row.
     pub fn generation(&self) -> Result<u64, Error> {
-        super::read::observe_read("generation", None, || {
+        super::read::observe_read("generation", None, |_| {
             checked_generation(&self.database, &self.identity)
         })
     }
@@ -178,7 +178,7 @@ impl Opened {
     /// # Errors
     /// Refuses a damaged or unavailable metadata row.
     pub fn generation(&self) -> Result<u64, Error> {
-        super::read::observe_read("generation", None, || {
+        super::read::observe_read("generation", None, |_| {
             checked_generation(&self.database, &self.identity)
         })
     }
@@ -264,34 +264,36 @@ fn open_held(store: &File) -> Result<Opened, Error> {
 }
 
 fn checked_metadata(database: &impl ReadableDatabase, identity: &str) -> Result<(), Error> {
-    let read = database.begin_read().map_err(unavailable)?;
-    let table = read.open_table(METADATA).map_err(unavailable)?;
-    for name in [
-        "identity",
-        "generation",
-        "approval-order",
-        "policy-manifest",
-    ] {
-        let key = Key::new(Table::Metadata, vec![super::Field::String(name.into())])
+    super::read::observe_read("open metadata", None, |_| {
+        let read = database.begin_read().map_err(unavailable)?;
+        let table = read.open_table(METADATA).map_err(unavailable)?;
+        for name in [
+            "identity",
+            "generation",
+            "approval-order",
+            "policy-manifest",
+        ] {
+            let key = Key::new(Table::Metadata, vec![super::Field::String(name.into())])
+                .map_err(unavailable)?;
+            let encoded = key.encode();
+            let guard = table
+                .get(encoded.as_slice())
+                .map_err(unavailable)?
+                .ok_or_else(|| unavailable(format!("{name} metadata absent")))?;
+            let value = checked(
+                identity,
+                Table::Metadata,
+                &encoded,
+                guard.value(),
+                &MetadataOnly,
+            )
             .map_err(unavailable)?;
-        let encoded = key.encode();
-        let guard = table
-            .get(encoded.as_slice())
-            .map_err(unavailable)?
-            .ok_or_else(|| unavailable(format!("{name} metadata absent")))?;
-        let value = checked(
-            identity,
-            Table::Metadata,
-            &encoded,
-            guard.value(),
-            &MetadataOnly,
-        )
-        .map_err(unavailable)?;
-        if name == "identity" && value != json!({"schema":1,"store":identity}) {
-            return Err(unavailable("identity metadata mismatch"));
+            if name == "identity" && value != json!({"schema":1,"store":identity}) {
+                return Err(unavailable("identity metadata mismatch"));
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -494,6 +496,10 @@ pub(super) mod tests {
             .err()
             .expect("read-only opening cannot repair an interrupted write");
         assert_eq!(error.class, "request-store-unavailable");
+        assert!(
+            error.detail.to_ascii_lowercase().contains("repair"),
+            "recovery refusal must name the repair: {error}"
+        );
     }
 
     /// ´test:unit:commit-lock-deadline-refuses-before-write-transaction´
@@ -507,17 +513,38 @@ pub(super) mod tests {
         let held = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive)
             .expect("held application lock");
         let mut checks = 0;
+        let mut waits = Vec::new();
+        let poll_interval = Duration::from_millis(7);
         let error = writer
-            .begin_mutation_with_deadline(&FixtureDomains, Instant::now(), |_| {
-                checks += 1;
-                checks >= 3
-            })
+            .begin_mutation_with_deadline(
+                &FixtureDomains,
+                Instant::now() + Duration::from_secs(5),
+                poll_interval,
+                |_| {
+                    checks += 1;
+                    checks >= 3
+                },
+                |duration| waits.push(duration),
+            )
             .err()
             .expect("expired contention refuses");
         assert_eq!(error.class, "request-store-unavailable");
         assert_eq!(error.detail, "commit lock deadline");
         assert_eq!(checks, 3);
+        assert_eq!(waits, [poll_interval]);
         drop(held);
+        let invalid = writer
+            .begin_mutation_until(
+                &FixtureDomains,
+                Instant::now() + Duration::from_secs(5),
+                Duration::ZERO,
+            )
+            .err()
+            .expect("zero polling interval refuses");
+        assert_eq!(
+            invalid.detail,
+            "commit lock polling interval must be nonzero"
+        );
         assert_eq!(writer.generation(), Ok(0));
     }
 

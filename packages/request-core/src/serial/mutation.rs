@@ -3,10 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::os::unix::fs::MetadataExt as _;
-use std::time::Instant;
-
-#[cfg(test)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, Flock, FlockArg};
@@ -107,31 +104,34 @@ impl Opened {
     /// # Errors
     /// Refuses engine I/O, a damaged selected row or invalid domain content.
     pub fn row(&self, key: &Key, domains: &dyn NestedSchemas) -> Result<Option<Value>, Error> {
-        let read = self.database.begin_read().map_err(unavailable)?;
-        let table = match read.open_table(definition(key.table())) {
-            Ok(table) => table,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(error) => return Err(unavailable(error)),
-        };
-        let encoded = key.encode();
-        table
-            .get(encoded.as_slice())
-            .map_err(unavailable)?
-            .map(|guard| {
-                checked(
-                    &self.identity,
-                    key.table(),
-                    &encoded,
-                    guard.value(),
-                    domains,
-                )
-            })
-            .transpose()
+        super::read::observe_read("row", None, |_| {
+            let read = self.database.begin_read().map_err(unavailable)?;
+            let table = match read.open_table(definition(key.table())) {
+                Ok(table) => table,
+                Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+                Err(error) => return Err(unavailable(error)),
+            };
+            let encoded = key.encode();
+            table
+                .get(encoded.as_slice())
+                .map_err(unavailable)?
+                .map(|guard| {
+                    checked(
+                        &self.identity,
+                        key.table(),
+                        &encoded,
+                        guard.value(),
+                        domains,
+                    )
+                })
+                .transpose()
+        })
     }
 
     /// Begin one write under the held store's stable application lock.
     ///
-    /// The caller holds its outer domain guards and supplies a monotonic deadline.
+    /// The caller holds its outer domain guards and supplies a monotonic deadline
+    /// and a nonzero polling interval. The interval trades CPU use for wake latency.
     ///
     /// # Errors
     /// Refuses an expired lock wait, absent or replaced lock, unsafe custody or engine failure.
@@ -139,8 +139,15 @@ impl Opened {
         &'a self,
         domains: &'a dyn NestedSchemas,
         due: Instant,
+        poll_interval: Duration,
     ) -> Result<Mutation<'a>, Error> {
-        self.begin_mutation_with_deadline(domains, due, |due| Instant::now() >= due)
+        self.begin_mutation_with_deadline(
+            domains,
+            due,
+            poll_interval,
+            |due| Instant::now() >= due,
+            std::thread::sleep,
+        )
     }
 
     #[cfg(test)]
@@ -148,15 +155,24 @@ impl Opened {
         &'a self,
         domains: &'a dyn NestedSchemas,
     ) -> Result<Mutation<'a>, Error> {
-        self.begin_mutation_until(domains, Instant::now() + Duration::from_secs(120))
+        self.begin_mutation_until(
+            domains,
+            Instant::now() + Duration::from_secs(120),
+            Duration::from_millis(1),
+        )
     }
 
     pub(super) fn begin_mutation_with_deadline<'a>(
         &'a self,
         domains: &'a dyn NestedSchemas,
         due: Instant,
+        poll_interval: Duration,
         mut expired: impl FnMut(Instant) -> bool,
+        mut wait: impl FnMut(Duration),
     ) -> Result<Mutation<'a>, Error> {
+        if poll_interval.is_zero() {
+            return Err(unavailable("commit lock polling interval must be nonzero"));
+        }
         if expired(due) {
             return Err(unavailable("commit lock deadline"));
         }
@@ -169,7 +185,7 @@ impl Opened {
                 Ok(lock) => break lock,
                 Err((returned, Errno::EWOULDBLOCK)) => {
                     file = returned;
-                    std::thread::yield_now();
+                    wait(poll_interval.min(due.saturating_duration_since(Instant::now())));
                 }
                 Err((_, error)) => return Err(unavailable(error)),
             }
@@ -573,17 +589,28 @@ impl Mutation<'_> {
         Ok(())
     }
 
+    fn check_filing_runs(&self) -> Result<(), Error> {
+        for (id, prior) in &self.previous_requests {
+            let Some(before) = prior else {
+                continue;
+            };
+            let key = Key::new(Table::Requests, vec![Field::String(id.clone())])?;
+            let current = self.row(&key)?.ok_or_else(|| {
+                Error::new("request-store-integrity", "changed current row absent")
+            })?;
+            if before["run"] != current["run"] {
+                return Err(conflict(format!("filing run changed: {id}")));
+            }
+        }
+        Ok(())
+    }
+
     fn check_final_memberships(&self) -> Result<(), Error> {
         for id in &self.touched_requests {
             let current_key = Key::new(Table::Requests, vec![Field::String(id.clone())])?;
             let current = self.row(&current_key)?.ok_or_else(|| {
                 Error::new("request-store-integrity", "changed current row absent")
             })?;
-            if let Some(Some(before)) = self.previous_requests.get(id)
-                && before["run"] != current["run"]
-            {
-                return Err(conflict("filing run changed"));
-            }
             let run = current["run"]
                 .as_str()
                 .ok_or_else(|| conflict("request run absent"))?;
@@ -592,7 +619,9 @@ impl Mutation<'_> {
                 vec![Field::String(run.to_owned()), Field::String(id.clone())],
             )?;
             if self.row(&run_member)?.is_none() {
-                return Err(conflict("run membership absent for final request"));
+                return Err(conflict(format!(
+                    "run membership absent for final request: {id}"
+                )));
             }
             let expected = pending_key(&current)?;
             if let Some(key) = &expected
@@ -631,7 +660,9 @@ impl Mutation<'_> {
                 .row(&current_key)?
                 .ok_or_else(|| Error::new("request-store-integrity", "run member owner absent"))?;
             if self.row(&key)?.is_some() && current["run"].as_str() != Some(run.as_str()) {
-                return Err(conflict("run membership differs from final request"));
+                return Err(conflict(format!(
+                    "run membership differs from final request: {id}"
+                )));
             }
         }
         Ok(())
@@ -788,7 +819,9 @@ impl Mutation<'_> {
                 .row(&key)?
                 .ok_or_else(|| Error::new("request-store-integrity", "changed history absent"))?;
             if event["current"]["run"] != current["run"] {
-                return Err(conflict("history filing run differs from final request"));
+                return Err(conflict(format!(
+                    "history filing run differs from final request: {id}"
+                )));
             }
             let role = event["current"]["body"]
                 .as_str()
@@ -933,6 +966,7 @@ impl Mutation<'_> {
             self.transaction.abort().map_err(unavailable)?;
             return Ok(generation);
         }
+        self.check_filing_runs()?;
         self.check_current_references()?;
         self.check_changed_context()?;
         self.check_final_memberships()?;

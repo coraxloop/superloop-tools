@@ -1,5 +1,6 @@
 //! Owned reads from short snapshots of a descriptor-held read-only database.
 
+use std::cell::Cell;
 use std::ops::Bound;
 use std::time::{Duration, Instant};
 
@@ -36,21 +37,34 @@ fn unavailable(detail: impl std::fmt::Display) -> Error {
     Error::new("request-store-unavailable", detail.to_string())
 }
 
+#[derive(Default)]
+pub(super) struct ReadDeadlineObservation(Cell<bool>);
+
+impl ReadDeadlineObservation {
+    fn check(&self, expired: bool) -> bool {
+        if expired {
+            self.0.set(true);
+        }
+        expired
+    }
+
+    const fn reached(&self) -> bool {
+        self.0.get()
+    }
+}
+
 pub(super) fn observe_read<T>(
     operation: &'static str,
     due: Option<Instant>,
-    action: impl FnOnce() -> Result<T, Error>,
+    action: impl FnOnce(&ReadDeadlineObservation) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let process = std::process::id();
     let started = Instant::now();
     tracing::info!(operation, process, start = ?started, "request store read started");
-    let result = action();
+    let deadline = ReadDeadlineObservation::default();
+    let result = action(&deadline);
     let ended = Instant::now();
-    if result
-        .as_ref()
-        .is_err_and(|error| error.detail == "read deadline")
-        || due.is_some_and(|due| ended > due)
-    {
+    if deadline.reached() || due.is_some_and(|due| ended > due) {
         tracing::warn!(operation, process, start = ?started, end = ?ended,
             "request store read deadline overrun");
     }
@@ -326,8 +340,12 @@ impl ReadOpened {
         due: Instant,
         operation: impl FnOnce(&ReadScope<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        observe_read("scope", Some(bounded_due(due)), || {
-            self.with_scope_with_deadline(due, |due| Instant::now() >= due, operation)
+        observe_read("scope", Some(bounded_due(due)), |deadline| {
+            self.with_scope_with_deadline(
+                due,
+                |due| deadline.check(Instant::now() >= due),
+                operation,
+            )
         })
     }
 
@@ -363,8 +381,10 @@ impl ReadOpened {
         nested: &dyn NestedSchemas,
         due: Instant,
     ) -> Result<Option<CheckedRequest>, Error> {
-        observe_read("request", Some(bounded_due(due)), || {
-            self.request_with_deadline(id, kinds, nested, due, |due| Instant::now() >= due)
+        observe_read("request", Some(bounded_due(due)), |deadline| {
+            self.request_with_deadline(id, kinds, nested, due, |due| {
+                deadline.check(Instant::now() >= due)
+            })
         })
     }
 
@@ -410,14 +430,14 @@ impl ReadOpened {
         nested: &dyn NestedSchemas,
         due: Instant,
     ) -> Result<RequestPage, Error> {
-        observe_read("requests page", Some(bounded_due(due)), || {
+        observe_read("requests page", Some(bounded_due(due)), |deadline| {
             self.requests_page_bounded(
                 prefix,
                 after,
                 kinds,
                 nested,
                 due,
-                PageBudget::new(PAGE_ROWS, |due| Instant::now() >= due),
+                PageBudget::new(PAGE_ROWS, |due| deadline.check(Instant::now() >= due)),
             )
         })
     }
@@ -454,14 +474,14 @@ impl ReadOpened {
         nested: &dyn NestedSchemas,
         due: Instant,
     ) -> Result<IndexPage, Error> {
-        observe_read("index page", Some(bounded_due(due)), || {
+        observe_read("index page", Some(bounded_due(due)), |deadline| {
             self.index_page_bounded(
                 prefix,
                 after,
                 kinds,
                 nested,
                 due,
-                PageBudget::new(PAGE_ROWS, |due| Instant::now() >= due),
+                PageBudget::new(PAGE_ROWS, |due| deadline.check(Instant::now() >= due)),
             )
         })
     }
@@ -603,9 +623,9 @@ impl ReadOpened {
         nested: &dyn NestedSchemas,
         due: Instant,
     ) -> Result<HistoryPage, Error> {
-        observe_read("history page", Some(bounded_due(due)), || {
+        observe_read("history page", Some(bounded_due(due)), |deadline| {
             self.history_page_with_deadline(id, after, kinds, nested, due, |due| {
-                Instant::now() >= due
+                deadline.check(Instant::now() >= due)
             })
         })
     }
@@ -759,6 +779,13 @@ mod tests {
             .with_writer(move || CapturedReadEvents(Arc::clone(&output)))
             .finish();
         tracing::subscriber::with_default(subscriber, || {
+            let writer = open(&root).expect("writer");
+            let key = Key::new(Table::Metadata, vec![Field::String("generation".into())])
+                .expect("generation key");
+            assert_eq!(
+                writer.row(&key, &super::super::open::tests::FixtureDomains),
+                Ok(Some(json!(0)))
+            );
             assert_eq!(reader.generation(), Ok(0));
             assert_eq!(
                 reader
@@ -772,10 +799,36 @@ mod tests {
             .expect("utf-8 diagnostics");
         assert!(lines.contains("generation"));
         assert!(lines.contains("scope"));
+        assert!(lines.contains("open metadata"));
+        assert!(lines.contains("operation=\"row\""));
         assert!(lines.contains("request store read started"));
         assert!(lines.contains("request store read ended"));
         assert!(lines.contains("request store read deadline overrun"));
         assert!(lines.contains(&format!("process={}", std::process::id())));
+    }
+
+    /// ´test:unit:read-diagnostics-do-not-treat-error-text-as-deadline´
+    #[test]
+    fn read_diagnostics_do_not_treat_error_text_as_deadline() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::clone(&events);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || CapturedReadEvents(Arc::clone(&output)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let error = observe_read::<()>(
+                "unrelated refusal",
+                Some(Instant::now() + Duration::from_secs(5)),
+                |_| Err(unavailable("read deadline")),
+            )
+            .expect_err("unrelated refusal");
+            assert_eq!(error.detail, "read deadline");
+        });
+        let lines = String::from_utf8(events.lock().expect("event buffer").clone())
+            .expect("utf-8 diagnostics");
+        assert!(!lines.contains("request store read deadline overrun"));
     }
 
     fn body(value: &Value) -> bool {

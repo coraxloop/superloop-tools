@@ -705,6 +705,15 @@ mod tests {
         let prior_run = json!({"state":"live","custody":".launch-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":filed["logical_bytes"]});
         let remaining_run = json!({"state":"live","custody":".launch-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":second_charge});
         let next_run = json!({"state":"live","custody":".launch-run2","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":moved_charge});
+        let capacity = Key::new(Table::Policy, vec![name("capacity"), name(""), name("")])
+            .expect("capacity key");
+        let count = Key::new(
+            Table::Policy,
+            vec![name("counts"), name("permission-case"), name("filed")],
+        )
+        .expect("kind and state key");
+        let capacity_before = opened.row(&capacity, &FixtureDomains).expect("capacity");
+        let count_before = opened.row(&count, &FixtureDomains).expect("count");
 
         let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
         write
@@ -741,6 +750,7 @@ mod tests {
             .expect("second kind count");
         let error = write.commit().expect_err("filing run move refuses batch");
         assert_eq!(error.class, "request-store-conflict");
+        assert_eq!(error.detail, format!("filing run changed: {id}"));
 
         let first_key = Key::new(Table::Requests, vec![name(&id)]).expect("first key");
         let second_key = Key::new(Table::Requests, vec![name(&second_id)]).expect("second key");
@@ -753,6 +763,16 @@ mod tests {
             Key::new(Table::RunMembers, vec![name("run2"), name(&id)]).expect("moved member key");
         let second_member = Key::new(Table::RunMembers, vec![name("run"), name(&second_id)])
             .expect("second member key");
+        let second_pending = Key::new(
+            Table::Pending,
+            vec![
+                name("permission-case"),
+                name("filed"),
+                Field::Unsigned(1),
+                name(&second_id),
+            ],
+        )
+        .expect("second pending key");
         let old_run = Key::new(Table::Runs, vec![name("run")]).expect("old run key");
         let new_run = Key::new(Table::Runs, vec![name("run2")]).expect("new run key");
         assert_eq!(opened.row(&first_key, &FixtureDomains), Ok(Some(filed)));
@@ -761,8 +781,11 @@ mod tests {
         assert_eq!(opened.row(&second_history_key, &FixtureDomains), Ok(None));
         assert_eq!(opened.row(&moved_member, &FixtureDomains), Ok(None));
         assert_eq!(opened.row(&second_member, &FixtureDomains), Ok(None));
+        assert_eq!(opened.row(&second_pending, &FixtureDomains), Ok(None));
         assert_eq!(opened.row(&old_run, &FixtureDomains), Ok(Some(prior_run)));
         assert_eq!(opened.row(&new_run, &FixtureDomains), Ok(None));
+        assert_eq!(opened.row(&capacity, &FixtureDomains), Ok(capacity_before));
+        assert_eq!(opened.row(&count, &FixtureDomains), Ok(count_before));
         assert_eq!(opened.generation(), Ok(1));
     }
 

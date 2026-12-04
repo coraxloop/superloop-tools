@@ -43,7 +43,7 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 pulldown-cmark-to-cmark = { path = "packages/pulldown-cmark-to-cmark" }
 regex = "1"
-redb = { version = "5", default-features = false, features = ["std"] }
+redb = { version = "=5.0.0", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"
