@@ -1384,15 +1384,21 @@ mod tests {
         );
     }
 
-    /// ´test:unit:review-identity-binds-first-history-and-cannot-be-reused´
-    #[test]
-    fn review_identity_binds_first_history_and_cannot_be_reused() {
+    fn reviewed_fixture_at(
+        review_at: u64,
+    ) -> (
+        tempfile::TempDir,
+        super::super::Opened,
+        String,
+        Value,
+        Value,
+    ) {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
         let root = File::open(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
         let id = "0".repeat(64);
-        let review = crate::review::next(&id, 100, &[]).expect("valid review");
+        let review = crate::review::next(&id, review_at, &[]).expect("valid review");
         let mut marked = current(&id, "marked", 0);
         marked["review"] = serde_json::to_value(&review).expect("review value");
         let operation = "1".repeat(32);
@@ -1414,22 +1420,40 @@ mod tests {
         write
             .add_review_id(&id, &review.review_id, 0)
             .expect("review identity");
-        write
-            .set_run("run", None, &json!({"state":"live","custody":".launch-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":charge}))
-            .expect("run charge");
+        let run = json!({"state":"live","custody":".launch-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":charge});
+        write.set_run("run", None, &run).expect("run charge");
         assert_eq!(
             write.adjust_kind_count("permission-case", "marked", 1),
             Ok(1)
         );
         assert_eq!(write.commit(), Ok(1));
-        let key = Key::new(Table::ReviewIds, vec![name(&id), name(&review.review_id)])
-            .expect("review key");
+        (temp, opened, id, marked, run)
+    }
+
+    fn reviewed_fixture() -> (
+        tempfile::TempDir,
+        super::super::Opened,
+        String,
+        Value,
+        Value,
+    ) {
+        reviewed_fixture_at(100)
+    }
+
+    /// ´test:unit:new-review-commits-with-first-identity´
+    #[test]
+    fn new_review_commits_with_first_identity() {
+        let (_temp, opened, id, marked, _) = reviewed_fixture();
+        let review_id = marked["review"]["review_id"]
+            .as_str()
+            .expect("review identity");
+        let key = Key::new(Table::ReviewIds, vec![name(&id), name(review_id)]).expect("review key");
         assert_eq!(
             opened.row(&key, &FixtureDomains),
             Ok(Some(json!({"ordinal":0})))
         );
         let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
-        assert!(write.add_review_id(&id, &review.review_id, 0).is_err());
+        assert!(write.add_review_id(&id, review_id, 0).is_err());
         assert!(write.commit().is_err());
         let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
         assert!(write.add_review_id(&id, "ffffffff", 1).is_err());
@@ -1438,6 +1462,415 @@ mod tests {
             opened.row(&key, &FixtureDomains),
             Ok(Some(json!({"ordinal":0})))
         );
+    }
+
+    /// ´test:unit:missing-wrong-or-reused-review-identity-aborts-batch´
+    #[test]
+    fn missing_wrong_or_reused_review_identity_aborts_batch() {
+        let (_temp, opened, id, filed) = filed_fixture();
+        let review = crate::review::next(&id, 100, &[]).expect("new review");
+        let mut marked = current(&id, "marked", 1);
+        marked["review"] = serde_json::to_value(&review).expect("review value");
+        let attempt_key = Key::new(
+            Table::Policy,
+            vec![name("attempt"), name("incomplete"), name("")],
+        )
+        .expect("preceding member key");
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_attempt("incomplete", &Value::Null, &json!({"phase":"incomplete","run":"run","reason":"repair","rollback":"not-required","at_unix_ns":1}))
+            .expect("valid preceding member");
+        write
+            .set_current(&id, Some(&filed), &marked)
+            .expect("reviewed current");
+        write
+            .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &marked))
+            .expect("first review event");
+        let error = write.commit().expect_err("omitted identity refuses batch");
+        assert_eq!(error.class, "request-store-conflict");
+        assert_eq!(
+            error.detail,
+            format!("review identity binding absent: {id}")
+        );
+        assert_eq!(
+            opened.row(&attempt_key, &FixtureDomains),
+            Ok(Some(Value::Null))
+        );
+        assert_eq!(opened.generation(), Ok(1));
+
+        let mut carried = marked.clone();
+        carried["history_tip"] = json!(2);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, Some(&filed), &marked)
+            .expect("first reviewed current");
+        write
+            .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &marked))
+            .expect("first review event");
+        write
+            .set_current(&id, Some(&marked), &carried)
+            .expect("carried current");
+        write
+            .append_history(&id, 2, &history(&"3".repeat(32), Some(1), &carried))
+            .expect("carried review event");
+        write
+            .add_review_id(&id, &review.review_id, 2)
+            .expect("later event matches review");
+        let error = write.commit().expect_err("wrong first ordinal refuses");
+        assert_eq!(error.class, "request-store-conflict");
+        assert_eq!(
+            error.detail,
+            format!("review identity binding differs: {id}")
+        );
+        assert_eq!(opened.generation(), Ok(1));
+
+        let (_temp, opened, id, marked, _) = reviewed_fixture();
+        let review_id = marked["review"]["review_id"]
+            .as_str()
+            .expect("review identity");
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        assert!(write.add_review_id(&id, review_id, 0).is_err());
+        assert!(write.commit().is_err());
+        assert_eq!(opened.generation(), Ok(1));
+
+        // These distinct valid instants collide in the eight-digit review identifier.
+        let (_temp, opened, id, first, _) = reviewed_fixture_at(4_339);
+        let changed_review = crate::review::next(&id, 126_641, &[]).expect("colliding review");
+        assert_eq!(first["review"]["review_id"], changed_review.review_id);
+        let mut changed = first.clone();
+        changed["history_tip"] = json!(1);
+        changed["review"] = serde_json::to_value(changed_review).expect("review value");
+        charged_transition(&first, &mut changed, &"4".repeat(32));
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, Some(&first), &changed)
+            .expect("changed review current");
+        write
+            .append_history(&id, 1, &history(&"4".repeat(32), Some(0), &changed))
+            .expect("changed review event");
+        let error = write
+            .commit()
+            .expect_err("same identity changed value refuses");
+        assert_eq!(error.class, "request-store-conflict");
+        assert_eq!(
+            error.detail,
+            format!("review value changed under identity: {id}")
+        );
+        assert_eq!(opened.generation(), Ok(1));
+    }
+
+    /// ´test:unit:carried-review-needs-no-new-identity´
+    #[test]
+    fn carried_review_needs_no_new_identity() {
+        let (_temp, opened, id, marked, run) = reviewed_fixture();
+        let mut decided = current(&id, "triage-decided", 1);
+        decided["review"] = marked["review"].clone();
+        let charge = charged_transition(&marked, &mut decided, &"2".repeat(32));
+        let mut next_run = run.clone();
+        next_run["pending"] = json!(0);
+        next_run["logical_bytes"] = json!(charge);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, Some(&marked), &decided)
+            .expect("decided current");
+        write
+            .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &decided))
+            .expect("carried review event");
+        write
+            .set_pending("permission-case", "marked", 1, &id, false)
+            .expect("remove pending member");
+        write
+            .adjust_kind_count("permission-case", "marked", -1)
+            .expect("marked count");
+        write
+            .adjust_kind_count("permission-case", "triage-decided", 1)
+            .expect("decided count");
+        write
+            .set_run("run", Some(&run), &next_run)
+            .expect("run charge");
+        assert_eq!(write.commit(), Ok(2));
+        let key = Key::new(Table::Requests, vec![name(&id)]).expect("request key");
+        assert_eq!(opened.row(&key, &FixtureDomains), Ok(Some(decided)));
+    }
+
+    /// ´test:unit:intermediate-review-clear-refuses-even-after-later-review´
+    #[test]
+    fn intermediate_review_clear_refuses_even_after_later_review() {
+        let (_temp, opened, id, filed) = filed_fixture();
+        let review = crate::review::next(&id, 100, &[]).expect("first review");
+        let mut first = current(&id, "marked", 1);
+        first["review"] = serde_json::to_value(&review).expect("first review value");
+        charged_transition(&filed, &mut first, &"2".repeat(32));
+        let mut second = first.clone();
+        second["history_tip"] = json!(2);
+        second["review"] = Value::Null;
+        charged_transition(&first, &mut second, &"3".repeat(32));
+        let next_review = crate::review::next(&id, 200, &[review]).expect("later review");
+        let mut third = second.clone();
+        third["history_tip"] = json!(3);
+        third["review"] = serde_json::to_value(&next_review).expect("later review value");
+        charged_transition(&second, &mut third, &"4".repeat(32));
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, Some(&filed), &first)
+            .expect("first current");
+        write
+            .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &first))
+            .expect("first event");
+        write
+            .add_review_id(
+                &id,
+                first["review"]["review_id"].as_str().expect("first id"),
+                1,
+            )
+            .expect("first identity");
+        write
+            .set_current(&id, Some(&first), &second)
+            .expect("cleared current");
+        write
+            .append_history(&id, 2, &history(&"3".repeat(32), Some(1), &second))
+            .expect("clearing event");
+        write
+            .set_current(&id, Some(&second), &third)
+            .expect("later current");
+        write
+            .append_history(&id, 3, &history(&"4".repeat(32), Some(2), &third))
+            .expect("later event");
+        write
+            .add_review_id(
+                &id,
+                third["review"]["review_id"].as_str().expect("later id"),
+                3,
+            )
+            .expect("later identity");
+        let error = write.commit().expect_err("intermediate clear refuses");
+        assert_eq!(error.class, "request-store-conflict");
+        assert_eq!(error.detail, format!("review cleared: {id}"));
+        assert_eq!(opened.generation(), Ok(1));
+    }
+
+    /// ´test:unit:intermediate-review-reuse-refuses-whole-batch´
+    #[test]
+    fn intermediate_review_reuse_refuses_whole_batch() {
+        let (_temp, opened, id, filed) = filed_fixture();
+        let first_review = crate::review::next(&id, 100, &[]).expect("first review");
+        let later_review = crate::review::next(&id, 200, std::slice::from_ref(&first_review))
+            .expect("later review");
+        let mut first = current(&id, "marked", 1);
+        first["review"] = serde_json::to_value(&first_review).expect("first review value");
+        charged_transition(&filed, &mut first, &"2".repeat(32));
+        let mut second = first.clone();
+        second["history_tip"] = json!(2);
+        second["review"] = serde_json::to_value(&later_review).expect("later review value");
+        charged_transition(&first, &mut second, &"3".repeat(32));
+        let mut third = second.clone();
+        third["history_tip"] = json!(3);
+        third["review"] = first["review"].clone();
+        charged_transition(&second, &mut third, &"4".repeat(32));
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, Some(&filed), &first)
+            .expect("first current");
+        write
+            .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &first))
+            .expect("first event");
+        write
+            .add_review_id(&id, &first_review.review_id, 1)
+            .expect("first identity");
+        write
+            .set_current(&id, Some(&first), &second)
+            .expect("later current");
+        write
+            .append_history(&id, 2, &history(&"3".repeat(32), Some(1), &second))
+            .expect("later event");
+        write
+            .add_review_id(&id, &later_review.review_id, 2)
+            .expect("later identity");
+        write
+            .set_current(&id, Some(&second), &third)
+            .expect("reused current");
+        write
+            .append_history(&id, 3, &history(&"4".repeat(32), Some(2), &third))
+            .expect("reused event");
+        let error = write.commit().expect_err("reused review refuses batch");
+        assert_eq!(error.class, "request-store-conflict");
+        assert_eq!(
+            error.detail,
+            format!("review instant did not advance: {id}")
+        );
+        assert_eq!(opened.generation(), Ok(1));
+    }
+
+    /// ´test:unit:review-clear-refuses-but-reviewless-mark-before-first-review-commits´
+    #[test]
+    fn review_clear_refuses_but_reviewless_mark_before_first_review_commits() {
+        let (_temp, opened, id, marked, _) = reviewed_fixture();
+        let mut cleared = marked.clone();
+        cleared["history_tip"] = json!(1);
+        cleared["review"] = Value::Null;
+        charged_transition(&marked, &mut cleared, &"2".repeat(32));
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, Some(&marked), &cleared)
+            .expect("cleared current");
+        write
+            .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &cleared))
+            .expect("clearing event");
+        let error = write.commit().expect_err("committed review cannot clear");
+        assert_eq!(error.class, "request-store-conflict");
+        assert_eq!(error.detail, format!("review cleared: {id}"));
+        assert_eq!(opened.generation(), Ok(1));
+
+        let (_temp, opened, id, filed) = filed_fixture();
+        let mut reviewless = current(&id, "marked", 1);
+        let charge = charged_transition(&filed, &mut reviewless, &"2".repeat(32));
+        let prior_run = json!({"state":"live","custody":".launch-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":filed["logical_bytes"]});
+        let next_run = json!({"state":"live","custody":".launch-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":charge});
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, Some(&filed), &reviewless)
+            .expect("reviewless marked current");
+        write
+            .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &reviewless))
+            .expect("reviewless marked event");
+        write
+            .set_pending("permission-case", "filed", 1, &id, false)
+            .expect("remove filed pending");
+        write
+            .set_pending("permission-case", "marked", 1, &id, true)
+            .expect("add marked pending");
+        write
+            .adjust_kind_count("permission-case", "filed", -1)
+            .expect("filed count");
+        write
+            .adjust_kind_count("permission-case", "marked", 1)
+            .expect("marked count");
+        write
+            .set_run("run", Some(&prior_run), &next_run)
+            .expect("run charge");
+        assert_eq!(write.commit(), Ok(2));
+        let key = Key::new(Table::Requests, vec![name(&id)]).expect("request key");
+        assert_eq!(opened.row(&key, &FixtureDomains), Ok(Some(reviewless)));
+    }
+
+    /// ´test:unit:review-agreement-reads-only-affected-keys´
+    #[test]
+    fn review_agreement_reads_only_affected_keys() {
+        let (_temp, opened, id, marked, run) = reviewed_fixture();
+        let unrelated = "a".repeat(64);
+        let mut retained = current(&unrelated, "filed", 0);
+        retained["run"] = json!("other-run");
+        let (retained_event, retained_charge) =
+            super::super::open::tests::charged_initial(&mut retained, &json!({}), &"a".repeat(32));
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .add_payload(&unrelated, "body/0", &json!({}))
+            .expect("unrelated body");
+        write
+            .set_current(&unrelated, None, &retained)
+            .expect("unrelated current");
+        write
+            .append_history(&unrelated, 0, &retained_event)
+            .expect("unrelated history");
+        write
+            .set_pending("permission-case", "filed", 1, &unrelated, true)
+            .expect("unrelated pending");
+        write
+            .add_run_member("other-run", &unrelated)
+            .expect("unrelated member");
+        write.set_run(
+            "other-run",
+            None,
+            &json!({"state":"live","custody":".launch-other-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":retained_charge}),
+        ).expect("unrelated run");
+        write.adjust_live_count(1).expect("unrelated live count");
+        write
+            .adjust_kind_count("permission-case", "filed", 1)
+            .expect("unrelated kind count");
+        assert_eq!(write.commit(), Ok(2));
+
+        let mut decided = current(&id, "triage-decided", 1);
+        decided["review"] = marked["review"].clone();
+        let charge = charged_transition(&marked, &mut decided, &"2".repeat(32));
+        let mut next_run = run.clone();
+        next_run["pending"] = json!(0);
+        next_run["logical_bytes"] = json!(charge);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, Some(&marked), &decided)
+            .expect("decided current");
+        write
+            .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &decided))
+            .expect("decided event");
+        write
+            .set_pending("permission-case", "marked", 1, &id, false)
+            .expect("remove pending member");
+        write
+            .adjust_kind_count("permission-case", "marked", -1)
+            .expect("marked count");
+        write
+            .adjust_kind_count("permission-case", "triage-decided", 1)
+            .expect("decided count");
+        write
+            .set_run("run", Some(&run), &next_run)
+            .expect("run charge");
+        let mut accessed = Vec::new();
+        assert_eq!(
+            write.check_review_identities_with(|key| {
+                accessed.push(key.clone());
+                write.row(key)
+            }),
+            Ok(())
+        );
+        assert!(accessed.iter().any(|key| key.table() == Table::History));
+        assert!(accessed.iter().any(|key| key.table() == Table::ReviewIds));
+        assert!(accessed.iter().any(|key| key.table() == Table::Requests));
+        assert!(
+            accessed
+                .iter()
+                .all(|key| { !key.fields.iter().any(|field| field == &name(&unrelated)) })
+        );
+        assert_eq!(write.commit(), Ok(3));
+    }
+
+    /// ´test:unit:review-baseline-must-match-committed-current´
+    #[test]
+    fn review_baseline_must_match_committed_current() {
+        let (_temp, opened, id, filed) = filed_fixture();
+        let key = Key::new(Table::History, vec![name(&id), Field::Unsigned(0)])
+            .expect("committed history key");
+        let mut changed_event = history(&"1".repeat(32), None, &filed);
+        changed_event["current"]["worker"] = json!("warker");
+        let bytes = envelope(opened.identity(), &key, &changed_event, &FixtureDomains)
+            .expect("schema-valid altered event");
+        let mut raw = opened.database.begin_write().expect("raw fixture write");
+        raw.set_durability(redb::Durability::Immediate)
+            .expect("fixture durability");
+        let mut table = raw
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new("history"))
+            .expect("history table");
+        table
+            .insert(key.encode().as_slice(), bytes.as_slice())
+            .expect("replace with checked but inconsistent snapshot");
+        drop(table);
+        raw.commit().expect("fixture alteration");
+
+        let mut marked = current(&id, "marked", 1);
+        charged_transition(&filed, &mut marked, &"2".repeat(32));
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, Some(&filed), &marked)
+            .expect("marked current");
+        write
+            .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &marked))
+            .expect("new history");
+        let error = write.commit().expect_err("committed baseline differs");
+        assert_eq!(error.class, "request-store-conflict");
+        assert_eq!(
+            error.detail,
+            format!("review baseline differs from committed current request: {id}")
+        );
+        assert_eq!(opened.generation(), Ok(1));
     }
 
     /// ´test:unit:mode-ledger-and-memberless-run-are-addressed´

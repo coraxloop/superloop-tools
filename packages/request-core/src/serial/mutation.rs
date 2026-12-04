@@ -33,6 +33,59 @@ fn metadata_key(name: &str) -> Result<Key, Error> {
     Key::new(Table::Metadata, vec![Field::String(name.to_owned())])
 }
 
+fn history_current(
+    read: &mut impl FnMut(&Key) -> Result<Option<Value>, Error>,
+    id: &str,
+    ordinal: u64,
+) -> Result<Value, Error> {
+    let key = Key::new(
+        Table::History,
+        vec![Field::String(id.to_owned()), Field::Unsigned(ordinal)],
+    )?;
+    let event = read(&key)?.ok_or_else(|| conflict(format!("review history absent: {id}")))?;
+    Ok(event["current"].clone())
+}
+
+fn history_review(
+    read: &mut impl FnMut(&Key) -> Result<Option<Value>, Error>,
+    id: &str,
+    ordinal: u64,
+) -> Result<Value, Error> {
+    Ok(history_current(read, id, ordinal)?["review"].clone())
+}
+
+fn review_binding(
+    read: &mut impl FnMut(&Key) -> Result<Option<Value>, Error>,
+    id: &str,
+    review: &Value,
+    latest: u64,
+) -> Result<u64, Error> {
+    let review_id = review["review_id"]
+        .as_str()
+        .ok_or_else(|| conflict(format!("review identifier absent: {id}")))?;
+    let key = Key::new(
+        Table::ReviewIds,
+        vec![
+            Field::String(id.to_owned()),
+            Field::String(review_id.to_owned()),
+        ],
+    )?;
+    let binding =
+        read(&key)?.ok_or_else(|| conflict(format!("review identity binding absent: {id}")))?;
+    let ordinal = binding["ordinal"]
+        .as_u64()
+        .ok_or_else(|| conflict(format!("review identity ordinal absent: {id}")))?;
+    if ordinal > latest || history_review(read, id, ordinal)? != *review {
+        return Err(conflict(format!("review identity binding differs: {id}")));
+    }
+    if ordinal > 0 && history_review(read, id, ordinal - 1)?["review_id"] == review_id {
+        return Err(conflict(format!(
+            "review identity is not first occurrence: {id}"
+        )));
+    }
+    Ok(ordinal)
+}
+
 pub(super) fn pending_key(current: &Value) -> Result<Option<Key>, Error> {
     let state: State = serde_json::from_value(current["state"].clone())
         .map_err(|_| conflict("current pending state"))?;
@@ -217,6 +270,7 @@ impl Opened {
             run_summary_before: BTreeMap::new(),
             class_summary_before: BTreeMap::new(),
             touched_history: BTreeSet::new(),
+            touched_review_ids: BTreeSet::new(),
             touched_payloads: BTreeSet::new(),
             touched_pending: BTreeSet::new(),
             touched_run_members: BTreeSet::new(),
@@ -242,6 +296,7 @@ pub struct Mutation<'a> {
     run_summary_before: BTreeMap<String, Option<Value>>,
     class_summary_before: BTreeMap<String, Option<Value>>,
     touched_history: BTreeSet<(String, u64)>,
+    touched_review_ids: BTreeSet<(String, String)>,
     touched_payloads: BTreeSet<(String, String)>,
     touched_pending: BTreeSet<Vec<u8>>,
     touched_run_members: BTreeSet<Vec<u8>>,
@@ -528,6 +583,12 @@ impl Mutation<'_> {
                 self.touched_requests.insert(id.clone());
             }
         }
+        if key.table() == Table::ReviewIds
+            && let [Field::String(id), Field::String(review_id)] = key.fields.as_slice()
+        {
+            self.touched_review_ids
+                .insert((id.clone(), review_id.clone()));
+        }
         if key.table() == Table::RunMembers {
             self.touched_run_members.insert(encoded);
             if let Some(Field::String(id)) = key.fields.get(1) {
@@ -603,6 +664,125 @@ impl Mutation<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Validate review identity and first-occurrence bindings using only keyed
+    /// reads of the affected requests, history entries, and identity rows.
+    #[allow(clippy::too_many_lines)] // The three agreement directions share one keyed-read witness.
+    pub(super) fn check_review_identities_with(
+        &self,
+        mut read: impl FnMut(&Key) -> Result<Option<Value>, Error>,
+    ) -> Result<(), Error> {
+        let mut last_id: Option<&str> = None;
+        for (id, ordinal) in &self.touched_history {
+            let current = history_current(&mut read, id, *ordinal)?;
+            let previous = if last_id == Some(id.as_str()) {
+                history_current(&mut read, id, *ordinal - 1)?
+            } else {
+                match self.previous_requests.get(id) {
+                    Some(Some(committed)) => {
+                        let tip = committed["history_tip"]
+                            .as_u64()
+                            .ok_or_else(|| conflict(format!("review baseline tip absent: {id}")))?;
+                        if tip.checked_add(1) != Some(*ordinal) {
+                            return Err(conflict(format!(
+                                "review history does not follow committed tip: {id}"
+                            )));
+                        }
+                        let baseline = history_current(&mut read, id, tip)?;
+                        if baseline != *committed {
+                            return Err(conflict(format!(
+                                "review baseline differs from committed current request: {id}"
+                            )));
+                        }
+                        baseline
+                    }
+                    Some(None) if *ordinal == 0 => Value::Null,
+                    _ => return Err(conflict(format!("review history has no baseline: {id}"))),
+                }
+            };
+            last_id = Some(id.as_str());
+            let review = current["review"].clone();
+            let prior_review = if previous.is_null() {
+                Value::Null
+            } else {
+                previous["review"].clone()
+            };
+            if review.is_null() {
+                if !prior_review.is_null() {
+                    return Err(conflict(format!("review cleared: {id}")));
+                }
+                continue;
+            }
+            if review == prior_review {
+                review_binding(&mut read, id, &review, *ordinal)?;
+                continue;
+            }
+            let review_id = review["review_id"]
+                .as_str()
+                .ok_or_else(|| conflict(format!("review identifier absent: {id}")))?;
+            if prior_review["review_id"] == review_id {
+                return Err(conflict(format!(
+                    "review value changed under identity: {id}"
+                )));
+            }
+            let bound = review_binding(&mut read, id, &review, *ordinal)?;
+            if let Some(prior_ns) = prior_review["at_ns"].as_u64() {
+                let next_ns = review["at_ns"]
+                    .as_u64()
+                    .ok_or_else(|| conflict(format!("review instant absent: {id}")))?;
+                if next_ns <= prior_ns {
+                    return Err(conflict(format!("review instant did not advance: {id}")));
+                }
+            }
+            if !self
+                .touched_review_ids
+                .contains(&(id.clone(), review_id.to_owned()))
+            {
+                return Err(conflict(format!("new review identity not inserted: {id}")));
+            }
+            if bound != *ordinal {
+                return Err(conflict(format!(
+                    "review identity first ordinal differs: {id}"
+                )));
+            }
+        }
+        for id in &self.touched_requests {
+            let key = Key::new(Table::Requests, vec![Field::String(id.clone())])?;
+            let current = read(&key)?
+                .ok_or_else(|| conflict(format!("review current request absent: {id}")))?;
+            if !current["review"].is_null() {
+                let tip = current["history_tip"]
+                    .as_u64()
+                    .ok_or_else(|| conflict(format!("review current tip absent: {id}")))?;
+                review_binding(&mut read, id, &current["review"], tip)?;
+            }
+        }
+        for (id, review_id) in &self.touched_review_ids {
+            let key = Key::new(
+                Table::ReviewIds,
+                vec![Field::String(id.clone()), Field::String(review_id.clone())],
+            )?;
+            let binding = read(&key)?
+                .ok_or_else(|| conflict(format!("inserted review identity absent: {id}")))?;
+            let ordinal = binding["ordinal"]
+                .as_u64()
+                .ok_or_else(|| conflict(format!("review identity ordinal absent: {id}")))?;
+            if !self.touched_history.contains(&(id.clone(), ordinal))
+                || history_review(&mut read, id, ordinal)?["review_id"] != *review_id
+                || (ordinal > 0
+                    && history_review(&mut read, id, ordinal - 1)?["review_id"] == *review_id)
+            {
+                return Err(conflict(format!(
+                    "review identity has no first event: {id}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_review_identities(&self) -> Result<(), Error> {
+        self.check_review_identities_with(|key| self.row(key))
     }
 
     fn check_final_memberships(&self) -> Result<(), Error> {
@@ -971,6 +1151,7 @@ impl Mutation<'_> {
             return Ok(generation);
         }
         self.check_filing_runs()?;
+        self.check_review_identities()?;
         self.check_current_references()?;
         self.check_changed_context()?;
         self.check_final_memberships()?;
