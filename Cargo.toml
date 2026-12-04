@@ -13,7 +13,7 @@ resolver = "3"
 [workspace.package]
 version = "0.16.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.90"
 license = "GPL-3.0-or-later"
 publish = false
 authors = ["Orchestration helpers authors"]
@@ -43,6 +43,7 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 pulldown-cmark-to-cmark = { path = "packages/pulldown-cmark-to-cmark" }
 regex = "1"
+redb = { version = "5", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"

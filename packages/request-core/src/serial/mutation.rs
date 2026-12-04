@@ -1,0 +1,995 @@
+//! Checked rows and one durable write transaction under the stable store lock.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::os::unix::fs::MetadataExt as _;
+use std::time::Instant;
+
+#[cfg(test)]
+use std::time::Duration;
+
+use nix::errno::Errno;
+use nix::fcntl::{AtFlags, Flock, FlockArg};
+use nix::sys::stat::fstatat;
+use redb::{
+    Durability, ReadableDatabase as _, ReadableTable as _, TableDefinition, TableError,
+    WriteTransaction,
+};
+use serde_json::{Value, json};
+
+use super::{Field, Key, NestedSchemas, Opened, Table, checked, entry_charge, envelope};
+use crate::{Error, State};
+
+fn unavailable(error: impl std::fmt::Display) -> Error {
+    Error::new("request-store-unavailable", error.to_string())
+}
+
+fn conflict(detail: impl Into<String>) -> Error {
+    Error::new("request-store-conflict", detail)
+}
+
+const fn definition(table: Table) -> TableDefinition<'static, &'static [u8], &'static [u8]> {
+    TableDefinition::new(table.name())
+}
+
+fn metadata_key(name: &str) -> Result<Key, Error> {
+    Key::new(Table::Metadata, vec![Field::String(name.to_owned())])
+}
+
+pub(super) fn pending_key(current: &Value) -> Result<Option<Key>, Error> {
+    let state: State = serde_json::from_value(current["state"].clone())
+        .map_err(|_| conflict("current pending state"))?;
+    if !state.pending() {
+        return Ok(None);
+    }
+    let name = |field: &str| {
+        current[field]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| conflict(format!("current {field} absent")))
+    };
+    let filed = current["filed_ns"]
+        .as_u64()
+        .ok_or_else(|| conflict("current filing instant absent"))?;
+    Ok(Some(Key::new(
+        Table::Pending,
+        vec![
+            Field::String(name("kind")?),
+            Field::String(state.as_str().into()),
+            Field::Unsigned(filed),
+            Field::String(name("id")?),
+        ],
+    )?))
+}
+
+fn logical_bytes(value: &Value) -> Result<u64, Error> {
+    value["logical_bytes"]
+        .as_u64()
+        .ok_or_else(|| conflict("logical charge absent"))
+}
+
+fn add_named_delta(
+    deltas: &mut BTreeMap<String, i128>,
+    name: &str,
+    delta: i128,
+) -> Result<(), Error> {
+    let before = deltas.get(name).copied().unwrap_or(0);
+    let after = before
+        .checked_add(delta)
+        .ok_or_else(|| unavailable("summary charge overflow"))?;
+    deltas.insert(name.to_owned(), after);
+    Ok(())
+}
+
+fn add_kind_delta(
+    deltas: &mut BTreeMap<(String, String), i128>,
+    value: &Value,
+    delta: i128,
+) -> Result<(), Error> {
+    let kind = value["kind"]
+        .as_str()
+        .ok_or_else(|| conflict("request kind absent"))?;
+    let state = value["state"]
+        .as_str()
+        .ok_or_else(|| conflict("request state absent"))?;
+    let entry = deltas
+        .entry((kind.to_owned(), state.to_owned()))
+        .or_insert(0);
+    *entry = entry
+        .checked_add(delta)
+        .ok_or_else(|| unavailable("kind and state count overflow"))?;
+    Ok(())
+}
+
+impl Opened {
+    /// Fetch one checked row into owned memory; an absent table has no member.
+    ///
+    /// # Errors
+    /// Refuses engine I/O, a damaged selected row or invalid domain content.
+    pub fn row(&self, key: &Key, domains: &dyn NestedSchemas) -> Result<Option<Value>, Error> {
+        let read = self.database.begin_read().map_err(unavailable)?;
+        let table = match read.open_table(definition(key.table())) {
+            Ok(table) => table,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(unavailable(error)),
+        };
+        let encoded = key.encode();
+        table
+            .get(encoded.as_slice())
+            .map_err(unavailable)?
+            .map(|guard| {
+                checked(
+                    &self.identity,
+                    key.table(),
+                    &encoded,
+                    guard.value(),
+                    domains,
+                )
+            })
+            .transpose()
+    }
+
+    /// Begin one write under the held store's stable application lock.
+    ///
+    /// The caller holds its outer domain guards and supplies a monotonic deadline.
+    ///
+    /// # Errors
+    /// Refuses an expired lock wait, absent or replaced lock, unsafe custody or engine failure.
+    pub fn begin_mutation_until<'a>(
+        &'a self,
+        domains: &'a dyn NestedSchemas,
+        due: Instant,
+    ) -> Result<Mutation<'a>, Error> {
+        self.begin_mutation_with_deadline(domains, due, |due| Instant::now() >= due)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_mutation<'a>(
+        &'a self,
+        domains: &'a dyn NestedSchemas,
+    ) -> Result<Mutation<'a>, Error> {
+        self.begin_mutation_until(domains, Instant::now() + Duration::from_secs(120))
+    }
+
+    pub(super) fn begin_mutation_with_deadline<'a>(
+        &'a self,
+        domains: &'a dyn NestedSchemas,
+        due: Instant,
+        mut expired: impl FnMut(Instant) -> bool,
+    ) -> Result<Mutation<'a>, Error> {
+        if expired(due) {
+            return Err(unavailable("commit lock deadline"));
+        }
+        let mut file = super::open::leaf(&self.store, "commit.lock", true)?;
+        let lock = loop {
+            if expired(due) {
+                return Err(unavailable("commit lock deadline"));
+            }
+            match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+                Ok(lock) => break lock,
+                Err((returned, Errno::EWOULDBLOCK)) => {
+                    file = returned;
+                    std::thread::yield_now();
+                }
+                Err((_, error)) => return Err(unavailable(error)),
+            }
+        };
+        let named = fstatat(&self.store, "commit.lock", AtFlags::AT_SYMLINK_NOFOLLOW)
+            .map_err(unavailable)?;
+        let held = lock.metadata().map_err(unavailable)?;
+        if held.dev() != named.st_dev || held.ino() != named.st_ino {
+            return Err(conflict("commit lock identity changed"));
+        }
+        if expired(due) {
+            return Err(unavailable("commit lock deadline"));
+        }
+        let mut transaction = self.database.begin_write().map_err(unavailable)?;
+        transaction
+            .set_durability(Durability::Immediate)
+            .map_err(unavailable)?;
+        Ok(Mutation {
+            transaction,
+            identity: &self.identity,
+            domains,
+            _lock: lock,
+            charge_delta: 0,
+            touched_requests: BTreeSet::new(),
+            previous_requests: BTreeMap::new(),
+            previous_classes: BTreeMap::new(),
+            request_charge_delta: BTreeMap::new(),
+            kind_count_before: BTreeMap::new(),
+            run_summary_before: BTreeMap::new(),
+            class_summary_before: BTreeMap::new(),
+            touched_history: BTreeSet::new(),
+            touched_payloads: BTreeSet::new(),
+            touched_pending: BTreeSet::new(),
+            touched_run_members: BTreeSet::new(),
+            touched_operations: BTreeSet::new(),
+            dirty: false,
+            poisoned: false,
+        })
+    }
+}
+
+/// A checked write transaction. Domain-specific methods choose the affected rows.
+pub struct Mutation<'a> {
+    transaction: WriteTransaction,
+    identity: &'a str,
+    domains: &'a dyn NestedSchemas,
+    _lock: Flock<File>,
+    charge_delta: i128,
+    touched_requests: BTreeSet<String>,
+    previous_requests: BTreeMap<String, Option<Value>>,
+    previous_classes: BTreeMap<String, Option<String>>,
+    request_charge_delta: BTreeMap<String, i128>,
+    kind_count_before: BTreeMap<(String, String), u64>,
+    run_summary_before: BTreeMap<String, Option<Value>>,
+    class_summary_before: BTreeMap<String, Option<Value>>,
+    touched_history: BTreeSet<(String, u64)>,
+    touched_payloads: BTreeSet<(String, String)>,
+    touched_pending: BTreeSet<Vec<u8>>,
+    touched_run_members: BTreeSet<Vec<u8>>,
+    touched_operations: BTreeSet<String>,
+    dirty: bool,
+    poisoned: bool,
+}
+
+impl Mutation<'_> {
+    pub(super) fn row(&self, key: &Key) -> Result<Option<Value>, Error> {
+        let table = self
+            .transaction
+            .open_table(definition(key.table()))
+            .map_err(unavailable)?;
+        let encoded = key.encode();
+        table
+            .get(encoded.as_slice())
+            .map_err(unavailable)?
+            .map(|guard| {
+                checked(
+                    self.identity,
+                    key.table(),
+                    &encoded,
+                    guard.value(),
+                    self.domains,
+                )
+            })
+            .transpose()
+    }
+
+    /// Read one checked row from this transaction's current state.
+    ///
+    /// # Errors
+    /// Refuses a damaged selected row or engine failure.
+    pub fn checked_row(&self, key: &Key) -> Result<Option<Value>, Error> {
+        self.row(key)
+    }
+
+    /// Read a request and its selected payloads from this transaction's state.
+    ///
+    /// # Errors
+    /// Refuses a damaged or incomplete request or engine failure.
+    pub fn request(&self, id: &str) -> Result<Option<super::CheckedRequest>, Error> {
+        let key = Key::new(Table::Requests, vec![Field::String(id.into())])?;
+        self.row(&key)?
+            .map(|current| {
+                super::read::request_from_current(current, self.domains, |key| self.row(key))
+            })
+            .transpose()
+    }
+
+    /// Find a committed operation's checked replay evidence in this transaction.
+    /// A different input with the same identity is a conflict, not a replay.
+    ///
+    /// # Errors
+    /// Refuses damaged evidence, reused identity, absent outcome history or I/O.
+    pub fn replay(&self, id: &str, input: &Value) -> Result<Option<Value>, Error> {
+        if self.touched_operations.contains(id) {
+            return Err(conflict("operation has not committed"));
+        }
+        let key = Key::new(Table::Operations, vec![Field::String(id.into())])?;
+        let Some(operation) = self.row(&key)? else {
+            return Ok(None);
+        };
+        if operation["input"] != *input {
+            return Err(conflict("operation identity reused with different input"));
+        }
+        let outcomes = operation["outcomes"]
+            .as_array()
+            .ok_or_else(|| conflict("operation outcomes absent"))?;
+        for outcome in outcomes {
+            let request = outcome["request_id"]
+                .as_str()
+                .ok_or_else(|| conflict("operation outcome identity"))?;
+            let ordinal = outcome["ordinal"]
+                .as_u64()
+                .ok_or_else(|| conflict("operation outcome ordinal"))?;
+            let history_key = Key::new(
+                Table::History,
+                vec![Field::String(request.into()), Field::Unsigned(ordinal)],
+            )?;
+            let history = self.row(&history_key)?.ok_or_else(|| {
+                Error::new("request-store-integrity", "replay outcome history absent")
+            })?;
+            if history["operation_id"] != id {
+                return Err(conflict("replay outcome names another operation"));
+            }
+        }
+        Ok(Some(operation))
+    }
+
+    fn class_for(&self, current: &Value) -> Result<Option<String>, Error> {
+        let kind = current["kind"]
+            .as_str()
+            .ok_or_else(|| conflict("request kind absent"))?;
+        if !matches!(kind, "door-before-effect" | "door-after-effect") {
+            return Ok(None);
+        }
+        let id = current["id"]
+            .as_str()
+            .ok_or_else(|| conflict("request identity absent"))?;
+        let role = current["body"]
+            .as_str()
+            .ok_or_else(|| conflict("request body role absent"))?;
+        let key = Key::new(
+            Table::Payloads,
+            vec![Field::String(id.into()), Field::String(role.into())],
+        )?;
+        let body = self.row(&key)?.ok_or_else(|| {
+            Error::new("request-store-integrity", "request body absent for class")
+        })?;
+        super::schema::request_context(current, &body, self.domains)?;
+        Ok(self.domains.door_class(kind, &body))
+    }
+
+    pub(super) fn guarded<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let result = operation(self);
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    pub(super) fn replace(
+        &mut self,
+        key: &Key,
+        expected: Option<&Value>,
+        next: Option<&Value>,
+    ) -> Result<(), Error> {
+        let result = self.replace_checked(key, expected, next);
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    fn remember_request_before(
+        &mut self,
+        key: &Key,
+        before: Option<&Value>,
+    ) -> Result<Option<String>, Error> {
+        let id = if matches!(
+            key.table(),
+            Table::Requests | Table::History | Table::Payloads
+        ) {
+            match key.fields.first() {
+                Some(Field::String(id)) => Some(id.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(id) = &id
+            && !self.previous_requests.contains_key(id)
+        {
+            let prior_key = Key::new(Table::Requests, vec![Field::String(id.clone())])?;
+            let prior = if key.table() == Table::Requests {
+                before.cloned()
+            } else {
+                self.row(&prior_key)?
+            };
+            let class = prior
+                .as_ref()
+                .map(|value| self.class_for(value))
+                .transpose()?
+                .flatten();
+            self.previous_requests.insert(id.clone(), prior);
+            self.previous_classes.insert(id.clone(), class);
+        }
+        Ok(id)
+    }
+
+    fn remember_summary_before(&mut self, key: &Key, before: Option<Value>) -> Result<(), Error> {
+        if key.table() == Table::Runs
+            && let Some(Field::String(name)) = key.fields.first()
+        {
+            self.run_summary_before
+                .entry(name.clone())
+                .or_insert(before);
+        } else if key.table() == Table::Policy
+            && let [
+                Field::String(family),
+                Field::String(name),
+                Field::String(detail),
+            ] = key.fields.as_slice()
+        {
+            if family == "class" {
+                self.class_summary_before
+                    .entry(name.clone())
+                    .or_insert(before);
+            } else if family == "counts" {
+                let count = before
+                    .as_ref()
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| conflict("kind and state counter absent"))?;
+                self.kind_count_before
+                    .entry((name.clone(), detail.clone()))
+                    .or_insert(count);
+            }
+        }
+        Ok(())
+    }
+
+    fn replace_checked(
+        &mut self,
+        key: &Key,
+        expected: Option<&Value>,
+        next: Option<&Value>,
+    ) -> Result<(), Error> {
+        let before = self.row(key)?;
+        if before.as_ref() != expected {
+            return Err(conflict(format!("{} preimage changed", key.table().name())));
+        }
+        if before.as_ref() == next {
+            return Ok(());
+        }
+        let request_id = self.remember_request_before(key, before.as_ref())?;
+        let new_bytes = next
+            .map(|value| envelope(self.identity, key, value, self.domains))
+            .transpose()?;
+        let old_charge = before
+            .as_ref()
+            .map(|value| entry_charge(key, value))
+            .transpose()?
+            .unwrap_or(0);
+        let new_charge = next
+            .map(|value| entry_charge(key, value))
+            .transpose()?
+            .unwrap_or(0);
+        let charge_delta = self
+            .charge_delta
+            .checked_add(i128::from(new_charge) - i128::from(old_charge))
+            .ok_or_else(|| unavailable("store charge overflow"))?;
+        let next_request_delta = request_id
+            .as_ref()
+            .map(|id| {
+                self.request_charge_delta
+                    .get(id)
+                    .copied()
+                    .unwrap_or(0)
+                    .checked_add(i128::from(new_charge) - i128::from(old_charge))
+                    .ok_or_else(|| unavailable("request charge overflow"))
+            })
+            .transpose()?;
+        self.remember_summary_before(key, before)?;
+        let mut table = self
+            .transaction
+            .open_table(definition(key.table()))
+            .map_err(unavailable)?;
+        let encoded = key.encode();
+        if let Some(bytes) = new_bytes {
+            table
+                .insert(encoded.as_slice(), bytes.as_slice())
+                .map_err(unavailable)?;
+        } else {
+            table.remove(encoded.as_slice()).map_err(unavailable)?;
+        }
+        self.charge_delta = charge_delta;
+        if let (Some(id), Some(delta)) = (request_id.as_ref(), next_request_delta) {
+            self.request_charge_delta.insert(id.clone(), delta);
+        }
+        if matches!(
+            key.table(),
+            Table::Requests | Table::History | Table::Payloads
+        ) && let Field::String(id) = &key.fields[0]
+        {
+            self.touched_requests.insert(id.clone());
+            match (key.table(), key.fields.get(1)) {
+                (Table::History, Some(Field::Unsigned(ordinal))) => {
+                    self.touched_history.insert((id.clone(), *ordinal));
+                }
+                (Table::Payloads, Some(Field::String(role))) => {
+                    self.touched_payloads.insert((id.clone(), role.clone()));
+                }
+                _ => {}
+            }
+        }
+        if key.table() == Table::Pending {
+            self.touched_pending.insert(encoded.clone());
+            if let Some(Field::String(id)) = key.fields.get(3) {
+                self.touched_requests.insert(id.clone());
+            }
+        }
+        if key.table() == Table::RunMembers {
+            self.touched_run_members.insert(encoded);
+            if let Some(Field::String(id)) = key.fields.get(1) {
+                self.touched_requests.insert(id.clone());
+            }
+        }
+        if key.table() == Table::Operations
+            && let Field::String(id) = &key.fields[0]
+        {
+            self.touched_operations.insert(id.clone());
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn check_current_references(&self) -> Result<(), Error> {
+        for id in &self.touched_requests {
+            let current_key = Key::new(Table::Requests, vec![Field::String(id.clone())])?;
+            let current = self.row(&current_key)?.ok_or_else(|| {
+                Error::new("request-store-integrity", "changed current row absent")
+            })?;
+            let body = current["body"]
+                .as_str()
+                .ok_or_else(|| Error::new("request-store-integrity", "current body role absent"))?;
+            let body_key = Key::new(
+                Table::Payloads,
+                vec![Field::String(id.clone()), Field::String(body.to_owned())],
+            )?;
+            let body_value = self.row(&body_key)?.ok_or_else(|| {
+                Error::new("request-store-integrity", "current body payload absent")
+            })?;
+            super::schema::request_context(&current, &body_value, self.domains)?;
+            if let Some(role) = current["service_result"].as_str() {
+                let result_key = Key::new(
+                    Table::Payloads,
+                    vec![Field::String(id.clone()), Field::String(role.to_owned())],
+                )?;
+                self.row(&result_key)?.ok_or_else(|| {
+                    Error::new(
+                        "request-store-integrity",
+                        "current service-result payload absent",
+                    )
+                })?;
+            }
+            let ordinal = current["history_tip"].as_u64().ok_or_else(|| {
+                Error::new("request-store-integrity", "current history tip absent")
+            })?;
+            let history_key = Key::new(
+                Table::History,
+                vec![Field::String(id.clone()), Field::Unsigned(ordinal)],
+            )?;
+            let history = self.row(&history_key)?.ok_or_else(|| {
+                Error::new("request-store-integrity", "current tip history absent")
+            })?;
+            if history["current"] != current {
+                return Err(conflict("tip history differs from current request"));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_final_memberships(&self) -> Result<(), Error> {
+        for id in &self.touched_requests {
+            let current_key = Key::new(Table::Requests, vec![Field::String(id.clone())])?;
+            let current = self.row(&current_key)?.ok_or_else(|| {
+                Error::new("request-store-integrity", "changed current row absent")
+            })?;
+            if let Some(Some(before)) = self.previous_requests.get(id)
+                && before["run"] != current["run"]
+            {
+                return Err(conflict("filing run changed"));
+            }
+            let run = current["run"]
+                .as_str()
+                .ok_or_else(|| conflict("request run absent"))?;
+            let run_member = Key::new(
+                Table::RunMembers,
+                vec![Field::String(run.to_owned()), Field::String(id.clone())],
+            )?;
+            if self.row(&run_member)?.is_none() {
+                return Err(conflict("run membership absent for final request"));
+            }
+            let expected = pending_key(&current)?;
+            if let Some(key) = &expected
+                && self.row(key)?.is_none()
+            {
+                return Err(conflict("pending membership absent for final state"));
+            }
+            if let Some(Some(before)) = self.previous_requests.get(id)
+                && let Some(previous_key) = pending_key(before)?
+                && expected.as_ref() != Some(&previous_key)
+                && self.row(&previous_key)?.is_some()
+            {
+                return Err(conflict("prior pending membership remains"));
+            }
+        }
+        for encoded in &self.touched_pending {
+            let key = Key::decode(Table::Pending, encoded)?;
+            let Some(Field::String(id)) = key.fields.get(3) else {
+                return Err(conflict("pending member identity"));
+            };
+            let current_key = Key::new(Table::Requests, vec![Field::String(id.clone())])?;
+            let current = self
+                .row(&current_key)?
+                .ok_or_else(|| Error::new("request-store-integrity", "pending owner absent"))?;
+            if pending_key(&current)?.as_ref() != Some(&key) && self.row(&key)?.is_some() {
+                return Err(conflict("pending membership differs from final state"));
+            }
+        }
+        for encoded in &self.touched_run_members {
+            let key = Key::decode(Table::RunMembers, encoded)?;
+            let [Field::String(run), Field::String(id)] = key.fields.as_slice() else {
+                return Err(conflict("run member identity"));
+            };
+            let current_key = Key::new(Table::Requests, vec![Field::String(id.clone())])?;
+            let current = self
+                .row(&current_key)?
+                .ok_or_else(|| Error::new("request-store-integrity", "run member owner absent"))?;
+            if self.row(&key)?.is_some() && current["run"].as_str() != Some(run.as_str()) {
+                return Err(conflict("run membership differs from final request"));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_final_counts(&self) -> Result<(), Error> {
+        let mut kind_deltas = BTreeMap::new();
+        let mut pending_deltas = BTreeMap::new();
+        for (id, prior) in &self.previous_requests {
+            let key = Key::new(Table::Requests, vec![Field::String(id.clone())])?;
+            let current = self
+                .row(&key)?
+                .ok_or_else(|| Error::new("request-store-integrity", "changed request absent"))?;
+            if let Some(before) = prior {
+                add_kind_delta(&mut kind_deltas, before, -1)?;
+                if pending_key(before)?.is_some() {
+                    let run = before["run"]
+                        .as_str()
+                        .ok_or_else(|| conflict("prior request run absent"))?;
+                    add_named_delta(&mut pending_deltas, run, -1)?;
+                }
+            }
+            add_kind_delta(&mut kind_deltas, &current, 1)?;
+            if pending_key(&current)?.is_some() {
+                let run = current["run"]
+                    .as_str()
+                    .ok_or_else(|| conflict("request run absent"))?;
+                add_named_delta(&mut pending_deltas, run, 1)?;
+            }
+        }
+        for key in self.kind_count_before.keys() {
+            kind_deltas.entry(key.clone()).or_insert(0);
+        }
+        for ((kind, state), delta) in kind_deltas {
+            let Some(before) = self.kind_count_before.get(&(kind.clone(), state.clone())) else {
+                if delta == 0 {
+                    continue;
+                }
+                return Err(conflict("kind and state counter not updated"));
+            };
+            let expected = i128::from(*before)
+                .checked_add(delta)
+                .and_then(|value| u64::try_from(value).ok())
+                .ok_or_else(|| conflict("kind and state counter overflow or underflow"))?;
+            let key = Key::new(
+                Table::Policy,
+                vec![
+                    Field::String("counts".into()),
+                    Field::String(kind),
+                    Field::String(state),
+                ],
+            )?;
+            if self.row(&key)? != Some(Value::from(expected)) {
+                return Err(conflict(
+                    "kind and state counter differs from changed requests",
+                ));
+            }
+        }
+        for run in self.run_summary_before.keys() {
+            pending_deltas.entry(run.clone()).or_insert(0);
+        }
+        for (run, delta) in pending_deltas {
+            let Some(before) = self.run_summary_before.get(&run) else {
+                if delta == 0 {
+                    continue;
+                }
+                return Err(conflict("run pending count not updated"));
+            };
+            let baseline = match before {
+                Some(value) => value["pending"]
+                    .as_u64()
+                    .ok_or_else(|| conflict("prior run pending count absent"))?,
+                None => 0,
+            };
+            let expected = i128::from(baseline)
+                .checked_add(delta)
+                .and_then(|value| u64::try_from(value).ok())
+                .ok_or_else(|| conflict("run pending count overflow or underflow"))?;
+            let key = Key::new(Table::Runs, vec![Field::String(run)])?;
+            let current = self.row(&key)?.ok_or_else(|| {
+                Error::new("request-store-integrity", "changed run summary absent")
+            })?;
+            if current["pending"].as_u64() != Some(expected) {
+                return Err(conflict("run pending count differs from changed requests"));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_final_operations(&self) -> Result<(), Error> {
+        for id in &self.touched_operations {
+            let key = Key::new(Table::Operations, vec![Field::String(id.clone())])?;
+            let operation = self
+                .row(&key)?
+                .ok_or_else(|| Error::new("request-store-integrity", "changed operation absent"))?;
+            let outcomes = operation["outcomes"]
+                .as_array()
+                .ok_or_else(|| conflict("operation outcomes absent"))?;
+            for outcome in outcomes {
+                let request = outcome["request_id"]
+                    .as_str()
+                    .ok_or_else(|| conflict("operation request identity"))?;
+                let current_key = Key::new(Table::Requests, vec![Field::String(request.into())])?;
+                let current = self.row(&current_key)?.ok_or_else(|| {
+                    Error::new("request-store-integrity", "operation request absent")
+                })?;
+                if current["history_tip"] != outcome["ordinal"] {
+                    return Err(conflict("operation outcome is not a final tip"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_changed_context(&self) -> Result<(), Error> {
+        for (id, role) in &self.touched_payloads {
+            if !role.starts_with("body/") {
+                continue;
+            }
+            let current_key = Key::new(Table::Requests, vec![Field::String(id.clone())])?;
+            let current = self
+                .row(&current_key)?
+                .ok_or_else(|| Error::new("request-store-integrity", "payload owner absent"))?;
+            let key = Key::new(
+                Table::Payloads,
+                vec![Field::String(id.clone()), Field::String(role.clone())],
+            )?;
+            let body = self.row(&key)?.ok_or_else(|| {
+                Error::new("request-store-integrity", "changed body payload absent")
+            })?;
+            let kind = current["kind"]
+                .as_str()
+                .ok_or_else(|| conflict("payload owner kind absent"))?;
+            if !self.domains.body(kind, &body) {
+                return Err(conflict("changed body fails its registered kind"));
+            }
+        }
+        for (id, ordinal) in &self.touched_history {
+            let current_key = Key::new(Table::Requests, vec![Field::String(id.clone())])?;
+            let current = self.row(&current_key)?.ok_or_else(|| {
+                Error::new("request-store-integrity", "changed history owner absent")
+            })?;
+            let tip = current["history_tip"]
+                .as_u64()
+                .ok_or_else(|| conflict("final history tip absent"))?;
+            if *ordinal > tip {
+                return Err(conflict("changed history exceeds final tip"));
+            }
+            let key = Key::new(
+                Table::History,
+                vec![Field::String(id.clone()), Field::Unsigned(*ordinal)],
+            )?;
+            let event = self
+                .row(&key)?
+                .ok_or_else(|| Error::new("request-store-integrity", "changed history absent"))?;
+            if event["current"]["run"] != current["run"] {
+                return Err(conflict("history filing run differs from final request"));
+            }
+            let role = event["current"]["body"]
+                .as_str()
+                .ok_or_else(|| conflict("changed history body role absent"))?;
+            let body_key = Key::new(
+                Table::Payloads,
+                vec![Field::String(id.clone()), Field::String(role.into())],
+            )?;
+            let body = self.row(&body_key)?.ok_or_else(|| {
+                Error::new("request-store-integrity", "changed history body absent")
+            })?;
+            super::schema::request_context(&event["current"], &body, self.domains)?;
+        }
+        Ok(())
+    }
+
+    fn check_summary_charge(
+        &self,
+        key: &Key,
+        before: Option<&Option<Value>>,
+        delta: i128,
+    ) -> Result<(), Error> {
+        let final_value = self
+            .row(key)?
+            .ok_or_else(|| Error::new("request-store-integrity", "charge summary absent"))?;
+        let baseline = match before {
+            Some(Some(value)) => i128::from(logical_bytes(value)?),
+            Some(None) => 0,
+            None => i128::from(logical_bytes(&final_value)?),
+        };
+        let expected = baseline
+            .checked_add(delta)
+            .and_then(|charge| u64::try_from(charge).ok())
+            .ok_or_else(|| unavailable("summary charge overflow or underflow"))?;
+        if logical_bytes(&final_value)? != expected {
+            return Err(conflict(format!(
+                "{} logical charge differs from changed requests",
+                key.table().name()
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_request_charges(&self) -> Result<(), Error> {
+        let mut run_deltas = BTreeMap::new();
+        let mut class_deltas = BTreeMap::new();
+        for (id, delta) in &self.request_charge_delta {
+            let key = Key::new(Table::Requests, vec![Field::String(id.clone())])?;
+            let current = self
+                .row(&key)?
+                .ok_or_else(|| Error::new("request-store-integrity", "charged request absent"))?;
+            let prior = self.previous_requests.get(id).ok_or_else(|| {
+                Error::new("request-store-integrity", "request charge baseline absent")
+            })?;
+            let old_charge = prior.as_ref().map(logical_bytes).transpose()?.unwrap_or(0);
+            let expected = i128::from(old_charge)
+                .checked_add(*delta)
+                .and_then(|charge| u64::try_from(charge).ok())
+                .ok_or_else(|| unavailable("request charge overflow or underflow"))?;
+            if logical_bytes(&current)? != expected {
+                return Err(conflict(
+                    "request logical charge differs from changed entries",
+                ));
+            }
+            let run = current["run"]
+                .as_str()
+                .ok_or_else(|| conflict("request run absent"))?;
+            add_named_delta(&mut run_deltas, run, *delta)?;
+            if let Some(Some(old_class)) = self.previous_classes.get(id) {
+                add_named_delta(&mut class_deltas, old_class, -i128::from(old_charge))?;
+            }
+            if let Some(class) = self.class_for(&current)? {
+                add_named_delta(&mut class_deltas, &class, i128::from(expected))?;
+            }
+        }
+        for name in self.run_summary_before.keys() {
+            run_deltas.entry(name.clone()).or_insert(0);
+        }
+        for name in self.class_summary_before.keys() {
+            class_deltas.entry(name.clone()).or_insert(0);
+        }
+        for (name, delta) in &run_deltas {
+            let key = Key::new(Table::Runs, vec![Field::String(name.clone())])?;
+            self.check_summary_charge(&key, self.run_summary_before.get(name), *delta)?;
+        }
+        for (name, delta) in &class_deltas {
+            let key = Key::new(
+                Table::Policy,
+                vec![
+                    Field::String("class".into()),
+                    Field::String(name.clone()),
+                    Field::String(String::new()),
+                ],
+            )?;
+            self.check_summary_charge(&key, self.class_summary_before.get(name), *delta)?;
+        }
+        Ok(())
+    }
+
+    /// Replace the latest attempt for one phase, after checking its old value.
+    ///
+    /// # Errors
+    /// Refuses changed, damaged or invalid rows and engine failures.
+    pub fn set_attempt(
+        &mut self,
+        phase: &str,
+        expected: &Value,
+        next: &Value,
+    ) -> Result<(), Error> {
+        let key = Key::new(
+            Table::Policy,
+            vec![
+                Field::String("attempt".into()),
+                Field::String(phase.into()),
+                Field::String(String::new()),
+            ],
+        )
+        .inspect_err(|_| {
+            self.poisoned = true;
+        })?;
+        self.replace(&key, Some(expected), Some(next))
+    }
+
+    /// Commit all changed rows, generation and store charge together.
+    ///
+    /// # Errors
+    /// Refuses damaged metadata, overflow or an engine failure. A commit error
+    /// has uncertain durability and must be resolved from its operation identity.
+    pub fn commit(self) -> Result<u64, Error> {
+        if self.poisoned {
+            return Err(conflict("transaction contains a refused change"));
+        }
+        let generation_key = metadata_key("generation")?;
+        let before = self
+            .row(&generation_key)?
+            .ok_or_else(|| unavailable("generation metadata absent"))?;
+        let generation = before
+            .as_u64()
+            .and_then(|value| value.checked_add(u64::from(self.dirty)))
+            .ok_or_else(|| unavailable("generation overflow"))?;
+        if !self.dirty {
+            self.transaction.abort().map_err(unavailable)?;
+            return Ok(generation);
+        }
+        self.check_current_references()?;
+        self.check_changed_context()?;
+        self.check_final_memberships()?;
+        self.check_final_counts()?;
+        self.check_final_operations()?;
+        self.check_request_charges()?;
+        let next_generation = Value::from(generation);
+        let generation_delta = i128::from(entry_charge(&generation_key, &next_generation)?)
+            - i128::from(entry_charge(&generation_key, &before)?);
+        let capacity_key = Key::new(
+            Table::Policy,
+            vec![
+                Field::String("capacity".into()),
+                Field::String(String::new()),
+                Field::String(String::new()),
+            ],
+        )?;
+        let capacity = self
+            .row(&capacity_key)?
+            .ok_or_else(|| unavailable("capacity row absent"))?;
+        let old_total = capacity["logical_bytes"]
+            .as_u64()
+            .ok_or_else(|| unavailable("capacity row charge"))?;
+        let new_total = i128::from(old_total)
+            .checked_add(self.charge_delta)
+            .and_then(|sum| sum.checked_add(generation_delta))
+            .and_then(|sum| u64::try_from(sum).ok())
+            .ok_or_else(|| unavailable("store charge overflow or underflow"))?;
+        let next_capacity = json!({"live":capacity["live"],"logical_bytes":new_total});
+        let mut metadata_table = self
+            .transaction
+            .open_table(definition(Table::Metadata))
+            .map_err(unavailable)?;
+        let encoded_generation = generation_key.encode();
+        let generation_bytes = envelope(
+            self.identity,
+            &generation_key,
+            &next_generation,
+            self.domains,
+        )?;
+        metadata_table
+            .insert(encoded_generation.as_slice(), generation_bytes.as_slice())
+            .map_err(unavailable)?;
+        drop(metadata_table);
+        let mut policy_table = self
+            .transaction
+            .open_table(definition(Table::Policy))
+            .map_err(unavailable)?;
+        let encoded_capacity = capacity_key.encode();
+        let capacity_bytes = envelope(self.identity, &capacity_key, &next_capacity, self.domains)?;
+        policy_table
+            .insert(encoded_capacity.as_slice(), capacity_bytes.as_slice())
+            .map_err(unavailable)?;
+        drop(policy_table);
+        self.transaction
+            .commit()
+            .map_err(|error| Error::new("request-store-commit-uncertain", error.to_string()))?;
+        Ok(generation)
+    }
+}

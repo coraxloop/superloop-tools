@@ -4,6 +4,7 @@ pub mod gateway;
 mod model;
 pub mod publication;
 mod review;
+pub mod serial;
 pub mod transaction;
 
 pub use model::{Collection, Decision, Kind, Request, State};

@@ -725,6 +725,36 @@ pattern = "packages/request-core/src/publication.rs"
 pattern = "packages/request-core/src/review.rs"
 
 [[include.rows]]
+pattern = "packages/request-core/src/serial/mod.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/accounting.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/initial.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/indexes.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/key.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/mutation.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/object.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/open.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/read.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/schema.rs"
+
+[[include.rows]]
 pattern = "packages/request-core/src/transaction.rs"
 
 [[include.rows]]

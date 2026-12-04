@@ -34,7 +34,7 @@ fn filename(name: &str) -> Result<(), Error> {
     }
 }
 
-fn validate_file(file: &File, directory: &File) -> Result<(), Error> {
+pub(crate) fn validate_file(file: &File, directory: &File) -> Result<(), Error> {
     let metadata = file.metadata().map_err(failure)?;
     if !metadata.is_file()
         || metadata.nlink() != 1

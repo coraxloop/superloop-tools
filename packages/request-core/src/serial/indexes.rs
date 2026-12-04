@@ -1,0 +1,1958 @@
+//! Named index changes within the checked write transaction.
+
+use std::collections::BTreeSet;
+
+use serde_json::Value;
+
+use super::{Field, Key, Mutation, Table};
+use crate::Error;
+
+fn name(value: &str) -> Field {
+    Field::String(value.to_owned())
+}
+
+fn missing(table: Table) -> Error {
+    Error::new(
+        "request-store-integrity",
+        format!("{} required reference absent", table.name()),
+    )
+}
+
+fn conflict(detail: impl Into<String>) -> Error {
+    Error::new("request-store-conflict", detail)
+}
+
+impl Mutation<'_> {
+    /// Change one addressed current row after checking its preimage.
+    ///
+    /// The caller supplies the authorized domain transition. Related history,
+    /// memberships and summaries are changed in this same transaction.
+    ///
+    /// # Errors
+    /// Refuses an occupied identity, changed preimage, invalid value or I/O.
+    pub fn set_current(
+        &mut self,
+        id: &str,
+        before: Option<&Value>,
+        next: &Value,
+    ) -> Result<(), Error> {
+        self.guarded(|this| {
+            let key = Key::new(Table::Requests, vec![name(id)])?;
+            this.replace(&key, before, Some(next))
+        })
+    }
+
+    /// Append the next immutable history entry for the current request.
+    ///
+    /// # Errors
+    /// Refuses a missing current row, a nonsequential ordinal, an occupied
+    /// history key or invalid content.
+    pub fn append_history(&mut self, id: &str, ordinal: u64, event: &Value) -> Result<(), Error> {
+        self.guarded(|this| {
+            let current_key = Key::new(Table::Requests, vec![name(id)])?;
+            let current = this
+                .row(&current_key)?
+                .ok_or_else(|| missing(Table::Requests))?;
+            if current["history_tip"].as_u64() != Some(ordinal) {
+                return Err(conflict("current history tip differs"));
+            }
+            if ordinal > 0 {
+                let previous =
+                    Key::new(Table::History, vec![name(id), Field::Unsigned(ordinal - 1)])?;
+                this.row(&previous)?
+                    .ok_or_else(|| missing(Table::History))?;
+            }
+            let key = Key::new(Table::History, vec![name(id), Field::Unsigned(ordinal)])?;
+            this.replace(&key, None, Some(event))
+        })
+    }
+
+    /// Bind one complete run-scoped door alias to a permanent request identity.
+    ///
+    /// # Errors
+    /// Refuses a wrong run or an occupied alias, including redirection.
+    pub fn add_alias(&mut self, run: &str, legacy_id: &str, id: &str) -> Result<(), Error> {
+        self.guarded(|this| {
+            let current_key = Key::new(Table::Requests, vec![name(id)])?;
+            let current = this
+                .row(&current_key)?
+                .ok_or_else(|| missing(Table::Requests))?;
+            if current["run"] != run
+                || !matches!(
+                    current["kind"].as_str(),
+                    Some("door-before-effect" | "door-after-effect")
+                )
+            {
+                return Err(conflict("alias does not name this door request and run"));
+            }
+            let key = Key::new(
+                Table::IdentityAliases,
+                vec![name("door"), name(run), name(legacy_id)],
+            )?;
+            let value = serde_json::json!({"request_id":id});
+            this.replace(&key, None, Some(&value))
+        })
+    }
+
+    /// Bind a review identifier to the first history entry that records it.
+    ///
+    /// # Errors
+    /// Refuses reused identifiers or a history entry without that review.
+    pub fn add_review_id(&mut self, id: &str, review_id: &str, ordinal: u64) -> Result<(), Error> {
+        self.guarded(|this| {
+            let history_key = Key::new(Table::History, vec![name(id), Field::Unsigned(ordinal)])?;
+            let history = this
+                .row(&history_key)?
+                .ok_or_else(|| missing(Table::History))?;
+            if history["current"]["review"]["review_id"] != review_id {
+                return Err(conflict("review identifier does not match history"));
+            }
+            let key = Key::new(Table::ReviewIds, vec![name(id), name(review_id)])?;
+            let value = serde_json::json!({"ordinal":ordinal});
+            this.replace(&key, None, Some(&value))
+        })
+    }
+
+    /// Change a pending membership with its exact kind, state and filing time.
+    ///
+    /// # Errors
+    /// Refuses a missing request for insertion, mismatched fields, an occupied
+    /// membership or a removal without a checked member.
+    pub fn set_pending(
+        &mut self,
+        kind: &str,
+        state: &str,
+        filed_ns: u64,
+        id: &str,
+        present: bool,
+    ) -> Result<(), Error> {
+        self.guarded(|this| {
+            if present {
+                let current_key = Key::new(Table::Requests, vec![name(id)])?;
+                let current = this
+                    .row(&current_key)?
+                    .ok_or_else(|| missing(Table::Requests))?;
+                if current["kind"] != kind
+                    || current["state"] != state
+                    || current["filed_ns"] != filed_ns
+                {
+                    return Err(conflict("pending membership differs from current request"));
+                }
+            }
+            let key = Key::new(
+                Table::Pending,
+                vec![name(kind), name(state), Field::Unsigned(filed_ns), name(id)],
+            )?;
+            if present {
+                this.replace(&key, None, Some(&Value::Null))
+            } else {
+                this.replace(&key, Some(&Value::Null), None)
+            }
+        })
+    }
+
+    /// Keep a run's logical request membership, including after retirement.
+    ///
+    /// # Errors
+    /// Refuses a missing request, wrong run or occupied membership.
+    pub fn add_run_member(&mut self, run: &str, id: &str) -> Result<(), Error> {
+        self.guarded(|this| {
+            let current_key = Key::new(Table::Requests, vec![name(id)])?;
+            let current = this
+                .row(&current_key)?
+                .ok_or_else(|| missing(Table::Requests))?;
+            if current["run"] != run {
+                return Err(conflict("run membership differs from current request"));
+            }
+            let key = Key::new(Table::RunMembers, vec![name(run), name(id)])?;
+            this.replace(&key, None, Some(&Value::Null))
+        })
+    }
+
+    /// Change a run's checked lifecycle and maintained summary row.
+    ///
+    /// # Errors
+    /// Refuses changed, damaged or invalid rows and engine failures.
+    pub fn set_run(
+        &mut self,
+        run: &str,
+        before: Option<&Value>,
+        next: &Value,
+    ) -> Result<(), Error> {
+        self.guarded(|this| {
+            let key = Key::new(Table::Runs, vec![name(run)])?;
+            this.replace(&key, before, Some(next))
+        })
+    }
+
+    /// Apply a checked delta to one initialized kind and state counter.
+    ///
+    /// # Errors
+    /// Refuses a missing or damaged counter and arithmetic overflow or underflow.
+    pub fn adjust_kind_count(&mut self, kind: &str, state: &str, delta: i64) -> Result<u64, Error> {
+        self.guarded(|this| {
+            let key = Key::new(Table::Policy, vec![name("counts"), name(kind), name(state)])?;
+            let before = this.row(&key)?.ok_or_else(|| missing(Table::Policy))?;
+            let old = before.as_u64().ok_or_else(|| missing(Table::Policy))?;
+            let next = old
+                .checked_add_signed(delta)
+                .ok_or_else(|| conflict("kind and state counter overflow or underflow"))?;
+            this.replace(&key, Some(&before), Some(&Value::from(next)))?;
+            Ok(next)
+        })
+    }
+
+    /// Apply a checked change to the initialized live-request count.
+    ///
+    /// # Errors
+    /// Refuses a missing or damaged capacity row and arithmetic overflow or underflow.
+    pub fn adjust_live_count(&mut self, delta: i64) -> Result<u64, Error> {
+        self.guarded(|this| {
+            let key = Key::new(Table::Policy, vec![name("capacity"), name(""), name("")])?;
+            let before = this.row(&key)?.ok_or_else(|| missing(Table::Policy))?;
+            let live = before["live"]
+                .as_u64()
+                .ok_or_else(|| missing(Table::Policy))?;
+            let next_live = live
+                .checked_add_signed(delta)
+                .ok_or_else(|| conflict("live-request count overflow or underflow"))?;
+            let mut next = before.clone();
+            next["live"] = Value::from(next_live);
+            this.replace(&key, Some(&before), Some(&next))?;
+            Ok(next_live)
+        })
+    }
+
+    /// Reserve the next permission-journal source order in this transaction.
+    ///
+    /// # Errors
+    /// Refuses missing or damaged metadata and arithmetic overflow.
+    pub fn allocate_approval_order(&mut self) -> Result<u64, Error> {
+        self.guarded(|this| {
+            let key = Key::new(Table::Metadata, vec![name("approval-order")])?;
+            let before = this.row(&key)?.ok_or_else(|| missing(Table::Metadata))?;
+            let order = before.as_u64().ok_or_else(|| missing(Table::Metadata))?;
+            let next = order
+                .checked_add(1)
+                .ok_or_else(|| conflict("approval order overflow"))?;
+            this.replace(&key, Some(&before), Some(&Value::from(next)))?;
+            Ok(order)
+        })
+    }
+
+    /// Add or consume one selected approval under its complete match tuple.
+    ///
+    /// The domain owner supplies the match and validates eligibility. The
+    /// source and disposition references must already be checked history rows.
+    ///
+    /// # Errors
+    /// Refuses a wrong key, missing reference, changed preimage or invalid row.
+    pub fn change_approval(
+        &mut self,
+        key: &Key,
+        before: Option<&Value>,
+        next: Option<&Value>,
+    ) -> Result<(), Error> {
+        self.guarded(|this| {
+            if key.table() != Table::Approvals {
+                return Err(conflict("approval key has another table"));
+            }
+            for value in before.into_iter().chain(next) {
+                for field in ["source", "disposition"] {
+                    let reference = &value[field];
+                    let id = reference["request_id"]
+                        .as_str()
+                        .ok_or_else(|| conflict("approval reference identity"))?;
+                    let ordinal = reference["ordinal"]
+                        .as_u64()
+                        .ok_or_else(|| conflict("approval reference ordinal"))?;
+                    let history =
+                        Key::new(Table::History, vec![name(id), Field::Unsigned(ordinal)])?;
+                    let event = this.row(&history)?.ok_or_else(|| missing(Table::History))?;
+                    if event["journal"].is_null() {
+                        return Err(conflict("approval reference has no journal evidence"));
+                    }
+                }
+            }
+            this.replace(key, before, next)
+        })
+    }
+
+    /// Change the indexed unfinished work for one request.
+    ///
+    /// # Errors
+    /// Refuses an absent request or changed preimage. The domain owner verifies
+    /// that no work remains before it removes this derived membership.
+    pub fn change_unresolved(
+        &mut self,
+        id: &str,
+        before: Option<&Value>,
+        next: Option<&Value>,
+    ) -> Result<(), Error> {
+        self.guarded(|this| {
+            let current = Key::new(Table::Requests, vec![name(id)])?;
+            this.row(&current)?
+                .ok_or_else(|| missing(Table::Requests))?;
+            let key = Key::new(Table::Unresolved, vec![name(id)])?;
+            this.replace(&key, before, next)
+        })
+    }
+
+    /// Change one retained shape membership.
+    ///
+    /// # Errors
+    /// Refuses a missing request for insertion, an occupied member or removal
+    /// without its checked prior value.
+    pub fn set_shape_member(
+        &mut self,
+        class: &str,
+        operation: &str,
+        shape: &str,
+        id: &str,
+        present: bool,
+    ) -> Result<(), Error> {
+        self.guarded(|this| {
+            if present {
+                let current = Key::new(Table::Requests, vec![name(id)])?;
+                this.row(&current)?
+                    .ok_or_else(|| missing(Table::Requests))?;
+            }
+            let key = Key::new(
+                Table::ShapeMembers,
+                vec![name(class), name(operation), name(shape), name(id)],
+            )?;
+            if present {
+                this.replace(&key, None, Some(&Value::Null))
+            } else {
+                this.replace(&key, Some(&Value::Null), None)
+            }
+        })
+    }
+
+    /// Change one maintained shape summary after checking its old value.
+    ///
+    /// The domain owner supplies the old and new bounded learned evidence.
+    ///
+    /// # Errors
+    /// Refuses changed, damaged or invalid summary values.
+    pub fn set_shape(
+        &mut self,
+        class: &str,
+        operation: &str,
+        shape: &str,
+        before: Option<&Value>,
+        next: &Value,
+    ) -> Result<(), Error> {
+        self.guarded(|this| {
+            let key = Key::new(
+                Table::Shapes,
+                vec![name(class), name(operation), name(shape)],
+            )?;
+            this.replace(&key, before, Some(next))
+        })
+    }
+
+    /// Retain the source of one owner label as immutable learned evidence.
+    ///
+    /// # Errors
+    /// Refuses an absent source history row or occupied evidence identity.
+    pub fn add_learned_evidence(
+        &mut self,
+        class: &str,
+        operation: &str,
+        shape: &str,
+        label_class: &str,
+        id: &str,
+        source_ordinal: u64,
+    ) -> Result<(), Error> {
+        self.guarded(|this| {
+            let source = Key::new(
+                Table::History,
+                vec![name(id), Field::Unsigned(source_ordinal)],
+            )?;
+            this.row(&source)?.ok_or_else(|| missing(Table::History))?;
+            let key = Key::new(
+                Table::LearnedEvidence,
+                vec![
+                    name(class),
+                    name(operation),
+                    name(shape),
+                    name(label_class),
+                    name(id),
+                ],
+            )?;
+            let value = serde_json::json!({"source":{"request_id":id,"ordinal":source_ordinal}});
+            this.replace(&key, None, Some(&value))
+        })
+    }
+
+    /// Change one class summary under its stable name.
+    ///
+    /// # Errors
+    /// Refuses changed, damaged or invalid summary values.
+    pub fn set_class_summary(
+        &mut self,
+        class: &str,
+        before: Option<&Value>,
+        next: &Value,
+    ) -> Result<(), Error> {
+        self.guarded(|this| {
+            let key = Key::new(Table::Policy, vec![name("class"), name(class), name("")])?;
+            this.replace(&key, before, Some(next))
+        })
+    }
+
+    /// Change loop or class mode settings without a separate row revision.
+    ///
+    /// # Errors
+    /// Refuses an unknown family, changed preimage or invalid settings.
+    pub fn set_mode(
+        &mut self,
+        class: Option<&str>,
+        before: Option<&Value>,
+        next: &Value,
+    ) -> Result<(), Error> {
+        self.guarded(|this| {
+            if let Some(class) = class {
+                let summary = Key::new(Table::Policy, vec![name("class"), name(class), name("")])?;
+                this.row(&summary)?.ok_or_else(|| missing(Table::Policy))?;
+            }
+            let (name_field, detail) = class.map_or(("loop", ""), |class| ("class", class));
+            let key = Key::new(
+                Table::Policy,
+                vec![name("mode"), name(name_field), name(detail)],
+            )?;
+            this.replace(&key, before, Some(next))
+        })
+    }
+
+    /// Insert one immutable named payload, checked by its domain owner.
+    ///
+    /// # Errors
+    /// Refuses a reused identity or invalid payload.
+    pub fn add_payload(&mut self, id: &str, role: &str, value: &Value) -> Result<(), Error> {
+        self.guarded(|this| {
+            let key = Key::new(Table::Payloads, vec![name(id), name(role)])?;
+            this.replace(&key, None, Some(value))
+        })
+    }
+
+    /// Record one durable operation outcome without reusing its identity.
+    ///
+    /// Each referenced final history entry must already be present in this
+    /// transaction. The caller supplies the input's named-request ordering.
+    ///
+    /// # Errors
+    /// Refuses reused identity, invalid outcome order, absent history or
+    /// invalid nested input and result values.
+    pub fn add_operation(
+        &mut self,
+        id: &str,
+        value: &Value,
+        named_requests: &[String],
+    ) -> Result<(), Error> {
+        self.guarded(|this| {
+            let outcomes = value["outcomes"]
+                .as_array()
+                .ok_or_else(|| conflict("operation outcomes"))?;
+            let generation_key = Key::new(Table::Metadata, vec![name("generation")])?;
+            let generation = this
+                .row(&generation_key)?
+                .and_then(|value| value.as_u64())
+                .and_then(|generation| generation.checked_add(1))
+                .ok_or_else(|| missing(Table::Metadata))?;
+            if value["generation"] != generation {
+                return Err(conflict("operation generation differs"));
+            }
+            let mut first_named = Vec::new();
+            for name in named_requests {
+                if !first_named.contains(name) {
+                    first_named.push(name.clone());
+                }
+            }
+            let actual: Vec<_> = outcomes
+                .iter()
+                .filter_map(|outcome| outcome["request_id"].as_str())
+                .collect();
+            let unique: BTreeSet<_> = actual.iter().copied().collect();
+            if actual.len() != outcomes.len()
+                || unique.len() != actual.len()
+                || first_named
+                    .iter()
+                    .any(|name| !unique.contains(name.as_str()))
+            {
+                return Err(conflict(
+                    "operation outcomes do not cover unique named requests",
+                ));
+            }
+            let mut expected = Vec::new();
+            for name in &first_named {
+                if outcomes
+                    .iter()
+                    .any(|outcome| outcome["request_id"] == *name)
+                {
+                    expected.push(name.clone());
+                }
+            }
+            let mut remaining: Vec<_> = outcomes
+                .iter()
+                .filter_map(|outcome| outcome["request_id"].as_str())
+                .filter(|name| !first_named.iter().any(|named| named == name))
+                .map(str::to_owned)
+                .collect();
+            remaining.sort();
+            expected.extend(remaining);
+            if actual != expected.iter().map(String::as_str).collect::<Vec<_>>() {
+                return Err(conflict("operation outcome order"));
+            }
+            for outcome in outcomes {
+                let request = outcome["request_id"]
+                    .as_str()
+                    .ok_or_else(|| conflict("operation outcome identity"))?;
+                let ordinal = outcome["ordinal"]
+                    .as_u64()
+                    .ok_or_else(|| conflict("operation outcome ordinal"))?;
+                let history = Key::new(
+                    Table::History,
+                    vec![name(request), Field::Unsigned(ordinal)],
+                )?;
+                let event = this.row(&history)?.ok_or_else(|| missing(Table::History))?;
+                if event["operation_id"] != id {
+                    return Err(conflict(
+                        "operation outcome names another operation's history",
+                    ));
+                }
+                let current_key = Key::new(Table::Requests, vec![name(request)])?;
+                let current = this
+                    .row(&current_key)?
+                    .ok_or_else(|| missing(Table::Requests))?;
+                if current["history_tip"] != ordinal {
+                    return Err(conflict("operation outcome is not the final history entry"));
+                }
+            }
+            let key = Key::new(Table::Operations, vec![name(id)])?;
+            this.replace(&key, None, Some(value))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::serial::open::{
+        open,
+        tests::{FixtureDomains, fixture},
+    };
+    use crate::serial::{checked, envelope};
+
+    fn current(id: &str, state: &str, tip: u64) -> Value {
+        let mut current = json!({
+            "id":id,"kind":"permission-case","worker":"actor","run":"run",
+            "filed_ns":1,"state":state,"waiter_gone":false,"body":"body/0",
+            "decision":null,"decision_state":null,"review":null,"service_claim":null,
+            "service_result":null,"history_tip":tip,"logical_bytes":0
+        });
+        if state == "triage-decided" {
+            current["decision"] = json!({"answer":{},"reason":"review"});
+            current["decision_state"] = json!(state);
+        }
+        current
+    }
+
+    fn history(operation: &str, previous: Option<u64>, current: &Value) -> Value {
+        json!({"operation_id":operation,"previous":previous,"current":current,"journal":null})
+    }
+
+    /// ´test:unit:stored-domain-values-refuse-stale-checksums´
+    #[test]
+    fn stored_domain_values_refuse_stale_checksums() {
+        let identity = "00000000000000000000000000000000";
+        let id = "0".repeat(64);
+        let cases = [
+            (
+                Key::new(Table::Payloads, vec![name(&id), name("body/0")]).expect("body key"),
+                json!({"field":"first"}),
+                json!({"field":"other"}),
+            ),
+            (
+                Key::new(Table::Requests, vec![name(&id)]).expect("current key"),
+                current(&id, "triage-decided", 0),
+                {
+                    let mut changed = current(&id, "triage-decided", 0);
+                    changed["decision"]["reason"] = json!("changed");
+                    changed
+                },
+            ),
+            (
+                Key::new(Table::History, vec![name(&id), Field::Unsigned(0)]).expect("history key"),
+                history(&"1".repeat(32), None, &current(&id, "filed", 0)),
+                history(&"2".repeat(32), None, &current(&id, "filed", 0)),
+            ),
+        ];
+        for (key, original, changed) in cases {
+            let original_bytes = serde_json::to_vec(&original).expect("original JSON");
+            let changed_bytes = serde_json::to_vec(&changed).expect("changed JSON");
+            let stored =
+                envelope(identity, &key, &original, &FixtureDomains).expect("valid original row");
+            envelope(identity, &key, &changed, &FixtureDomains).expect("valid changed row");
+            let mut altered = stored[..36].to_vec();
+            altered.extend_from_slice(&changed_bytes);
+            assert_ne!(original_bytes, changed_bytes);
+            let error = checked(
+                identity,
+                key.table(),
+                &key.encode(),
+                &altered,
+                &FixtureDomains,
+            )
+            .expect_err("domain-valid alteration with stale checksum");
+            assert_eq!(error.class, "request-store-integrity");
+            assert!(error.detail.contains("checksum"));
+        }
+    }
+
+    fn charged_transition(previous: &Value, next: &mut Value, operation: &str) -> u64 {
+        let id = next["id"].as_str().expect("fixture id");
+        let ordinal = next["history_tip"].as_u64().expect("fixture ordinal");
+        let current_key = Key::new(Table::Requests, vec![name(id)]).expect("current key");
+        let history_key = Key::new(Table::History, vec![name(id), Field::Unsigned(ordinal)])
+            .expect("history key");
+        let before = super::super::entry_charge(&current_key, previous).expect("before charge");
+        let after = super::super::entry_charge(&current_key, next).expect("after charge");
+        let event = history(operation, Some(ordinal - 1), next);
+        let event_charge = super::super::entry_charge(&history_key, &event).expect("event charge");
+        let charge = i128::from(previous["logical_bytes"].as_u64().expect("prior charge"))
+            + i128::from(after)
+            - i128::from(before)
+            + i128::from(event_charge);
+        let charge = u64::try_from(charge).expect("next charge");
+        next["logical_bytes"] = json!(charge);
+        charge
+    }
+
+    fn shape_summary(requests: u64) -> Value {
+        json!({
+            "counts":{
+                "requests":requests,"would_allow":0,"would_refuse":0,"would_undecided":0,
+                "would_refer":0,"labels_allow":0,"labels_refuse":0,"agreements":0,
+                "corrections":0,"labels_after_undecided":0,"labels_after_refer":0,
+                "effect_completed":0,"effect_refused":0,"effect_interrupted":0,
+                "effect_not_started":0,"effect_incomplete":0,"effect_unknown":0,"effect_pending":0
+            },
+            "learned":{"allow":0,"refuse":0,"history":[],"citations":[]}
+        })
+    }
+
+    fn filed_fixture() -> (tempfile::TempDir, super::super::Opened, String, Value) {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let opened = open(&root).expect("fixture open");
+        let id = "0".repeat(64);
+        let mut filed = current(&id, "filed", 0);
+        let operation = "1".repeat(32);
+        let current_key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+        let body_key =
+            Key::new(Table::Payloads, vec![name(&id), name("body/0")]).expect("body key");
+        let history_key =
+            Key::new(Table::History, vec![name(&id), Field::Unsigned(0)]).expect("history key");
+        let charge = super::super::entry_charge(&current_key, &filed).expect("current charge")
+            + super::super::entry_charge(&body_key, &json!({})).expect("body charge")
+            + super::super::entry_charge(&history_key, &history(&operation, None, &filed))
+                .expect("history charge");
+        filed["logical_bytes"] = json!(charge);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write.add_payload(&id, "body/0", &json!({})).expect("body");
+        write.set_current(&id, None, &filed).expect("current");
+        write
+            .append_history(&id, 0, &history(&operation, None, &filed))
+            .expect("history");
+        write
+            .set_pending("permission-case", "filed", 1, &id, true)
+            .expect("pending");
+        write.add_run_member("run", &id).expect("run member");
+        write
+            .set_run(
+                "run",
+                None,
+                &json!({"state":"live","custody":".launch-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":charge}),
+            )
+            .expect("run charge");
+        write
+            .adjust_kind_count("permission-case", "filed", 1)
+            .expect("count");
+        assert_eq!(write.commit(), Ok(1));
+        (temp, opened, id, filed)
+    }
+
+    /// ´test:unit:filing-run-move-refuses-whole-batch´
+    #[allow(clippy::too_many_lines)] // The two members and their unchanged durable rows are one atomic refusal.
+    #[test]
+    fn filing_run_move_refuses_whole_batch() {
+        let (_temp, opened, id, filed) = filed_fixture();
+        let second_id = "a".repeat(64);
+        let operation = "2".repeat(32);
+        let mut moved = current(&id, "filed", 1);
+        moved["run"] = json!("run2");
+        let moved_charge = charged_transition(&filed, &mut moved, &operation);
+        let mut second = current(&second_id, "filed", 0);
+        let (second_history, second_charge) =
+            super::super::open::tests::charged_initial(&mut second, &json!({}), &operation);
+        let prior_run = json!({"state":"live","custody":".launch-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":filed["logical_bytes"]});
+        let remaining_run = json!({"state":"live","custody":".launch-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":second_charge});
+        let next_run = json!({"state":"live","custody":".launch-run2","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":moved_charge});
+
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, Some(&filed), &moved)
+            .expect("move current");
+        write
+            .append_history(&id, 1, &history(&operation, Some(0), &moved))
+            .expect("move history");
+        write.add_run_member("run2", &id).expect("new run member");
+        write
+            .add_payload(&second_id, "body/0", &json!({}))
+            .expect("second body");
+        write
+            .set_current(&second_id, None, &second)
+            .expect("second current");
+        write
+            .append_history(&second_id, 0, &second_history)
+            .expect("second history");
+        write
+            .set_pending("permission-case", "filed", 1, &second_id, true)
+            .expect("second pending");
+        write
+            .add_run_member("run", &second_id)
+            .expect("second run member");
+        write
+            .set_run("run", Some(&prior_run), &remaining_run)
+            .expect("remaining run summary");
+        write
+            .set_run("run2", None, &next_run)
+            .expect("next run summary");
+        write.adjust_live_count(1).expect("second live count");
+        write
+            .adjust_kind_count("permission-case", "filed", 1)
+            .expect("second kind count");
+        let error = write.commit().expect_err("filing run move refuses batch");
+        assert_eq!(error.class, "request-store-conflict");
+
+        let first_key = Key::new(Table::Requests, vec![name(&id)]).expect("first key");
+        let second_key = Key::new(Table::Requests, vec![name(&second_id)]).expect("second key");
+        let first_history = Key::new(Table::History, vec![name(&id), Field::Unsigned(1)])
+            .expect("first new history key");
+        let second_history_key =
+            Key::new(Table::History, vec![name(&second_id), Field::Unsigned(0)])
+                .expect("second history key");
+        let moved_member =
+            Key::new(Table::RunMembers, vec![name("run2"), name(&id)]).expect("moved member key");
+        let second_member = Key::new(Table::RunMembers, vec![name("run"), name(&second_id)])
+            .expect("second member key");
+        let old_run = Key::new(Table::Runs, vec![name("run")]).expect("old run key");
+        let new_run = Key::new(Table::Runs, vec![name("run2")]).expect("new run key");
+        assert_eq!(opened.row(&first_key, &FixtureDomains), Ok(Some(filed)));
+        assert_eq!(opened.row(&second_key, &FixtureDomains), Ok(None));
+        assert_eq!(opened.row(&first_history, &FixtureDomains), Ok(None));
+        assert_eq!(opened.row(&second_history_key, &FixtureDomains), Ok(None));
+        assert_eq!(opened.row(&moved_member, &FixtureDomains), Ok(None));
+        assert_eq!(opened.row(&second_member, &FixtureDomains), Ok(None));
+        assert_eq!(opened.row(&old_run, &FixtureDomains), Ok(Some(prior_run)));
+        assert_eq!(opened.row(&new_run, &FixtureDomains), Ok(None));
+        assert_eq!(opened.generation(), Ok(1));
+    }
+
+    /// ´test:unit:changed-counter-and-run-pending-summary-follow-the-batch´
+    #[test]
+    fn changed_counter_and_run_pending_summary_follow_the_batch() {
+        let (_temp, opened, _id, _) = filed_fixture();
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        assert_eq!(
+            write.adjust_kind_count("permission-case", "filed", -1),
+            Ok(0)
+        );
+        let error = write.commit().expect_err("counter needs a request change");
+        assert_eq!(
+            error.detail,
+            "kind and state counter differs from changed requests"
+        );
+
+        let run_key = Key::new(Table::Runs, vec![name("run")]).expect("run key");
+        let prior = opened
+            .row(&run_key, &FixtureDomains)
+            .expect("checked run")
+            .expect("run row");
+        let mut wrong = prior.clone();
+        wrong["pending"] = json!(0);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_run("run", Some(&prior), &wrong)
+            .expect("structurally valid run");
+        let error = write
+            .commit()
+            .expect_err("pending needs a membership change");
+        assert_eq!(
+            error.detail,
+            "run pending count differs from changed requests"
+        );
+        assert_eq!(opened.generation(), Ok(1));
+    }
+
+    /// ´test:unit:history-beyond-final-tip-refuses´
+    #[test]
+    fn history_beyond_final_tip_refuses() {
+        let (_temp, opened, id, filed) = filed_fixture();
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        let later = current(&id, "filed", 1);
+        write
+            .set_current(&id, Some(&filed), &later)
+            .expect("advance current");
+        write
+            .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &later))
+            .expect("later history");
+        write
+            .set_current(&id, Some(&later), &filed)
+            .expect("restore prior current");
+        let error = write.commit().expect_err("history after final tip refuses");
+        assert_eq!(error.class, "request-store-conflict");
+        assert_eq!(error.detail, "changed history exceeds final tip");
+        assert_eq!(opened.generation(), Ok(1));
+    }
+
+    /// ´test:unit:request-charge-refuses-unaccounted-retained-payload´
+    #[test]
+    fn request_charge_refuses_unaccounted_retained_payload() {
+        let (_temp, opened, id, _) = filed_fixture();
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .add_payload(&id, "body/1", &json!({"retained":true}))
+            .expect("retained payload");
+        let error = write.commit().expect_err("uncharged payload must refuse");
+        assert_eq!(error.class, "request-store-conflict");
+        assert_eq!(opened.generation(), Ok(1));
+    }
+
+    /// ´test:unit:final-state-requires-its-pending-membership´
+    #[test]
+    fn final_state_requires_its_pending_membership() {
+        let (_temp, opened, id, filed) = filed_fixture();
+        let marked = current(&id, "marked", 1);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, Some(&filed), &marked)
+            .expect("marked");
+        write
+            .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &marked))
+            .expect("history");
+        assert!(write.commit().is_err());
+        assert_eq!(opened.generation(), Ok(1));
+    }
+
+    /// ´test:unit:pending-insert-followed-by-state-change-refuses´
+    #[test]
+    fn pending_insert_followed_by_state_change_refuses() {
+        let (_temp, opened, id, filed) = filed_fixture();
+        let marked = current(&id, "marked", 1);
+        let final_filed = current(&id, "filed", 1);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, Some(&filed), &marked)
+            .expect("marked");
+        write
+            .set_pending("permission-case", "marked", 1, &id, true)
+            .expect("marked pending");
+        write
+            .set_current(&id, Some(&marked), &final_filed)
+            .expect("filed again");
+        write
+            .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &final_filed))
+            .expect("history");
+        assert!(write.commit().is_err());
+        assert_eq!(opened.generation(), Ok(1));
+    }
+
+    /// ´test:unit:tip-history-snapshot-must-equal-final-current´
+    #[test]
+    fn tip_history_snapshot_must_equal_final_current() {
+        let (_temp, opened, id, filed) = filed_fixture();
+        let marked = current(&id, "marked", 1);
+        let other_snapshot = current(&id, "filed", 1);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, Some(&filed), &marked)
+            .expect("marked");
+        write
+            .set_pending("permission-case", "filed", 1, &id, false)
+            .expect("remove filed");
+        write
+            .set_pending("permission-case", "marked", 1, &id, true)
+            .expect("add marked");
+        write
+            .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &other_snapshot))
+            .expect("mismatched history");
+        assert!(write.commit().is_err());
+        assert_eq!(opened.generation(), Ok(1));
+    }
+
+    /// ´test:unit:operation-outcome-must-remain-final-tip´
+    #[test]
+    fn operation_outcome_must_remain_final_tip() {
+        let (_temp, opened, id, filed) = filed_fixture();
+        let operation_id = "1".repeat(32);
+        let outcome = json!({
+            "input":{"command":"file","document":{}},"generation":2,
+            "outcomes":[{"request_id":id,"ordinal":0}],"result":{}
+        });
+        let marked = current(&id, "marked", 1);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .add_operation(&operation_id, &outcome, std::slice::from_ref(&id))
+            .expect("outcome at current tip");
+        write
+            .set_current(&id, Some(&filed), &marked)
+            .expect("advance");
+        write
+            .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &marked))
+            .expect("next history");
+        write
+            .set_pending("permission-case", "filed", 1, &id, false)
+            .expect("remove filed");
+        write
+            .set_pending("permission-case", "marked", 1, &id, true)
+            .expect("add marked");
+        assert!(write.commit().is_err());
+        assert_eq!(opened.generation(), Ok(1));
+    }
+
+    /// ´test:unit:addressed-request-memberships-follow-transitions´
+    #[allow(clippy::too_many_lines)] // Three successive committed states share one checked fixture.
+    #[test]
+    fn addressed_request_memberships_follow_transitions() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let opened = open(&root).expect("fixture open");
+        let id = "0".repeat(64);
+        let operation = "1".repeat(32);
+        let mut filed = current(&id, "filed", 0);
+        let body = json!({});
+        let (filed_history, filed_charge) =
+            super::super::open::tests::charged_initial(&mut filed, &body, &operation);
+        let mut run = json!({"state":"live","custody":".launch-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":filed_charge});
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .add_payload(&id, "body/0", &body)
+            .expect("body payload");
+        write.set_current(&id, None, &filed).expect("current");
+        write
+            .append_history(&id, 0, &filed_history)
+            .expect("history");
+        write
+            .set_pending("permission-case", "filed", 1, &id, true)
+            .expect("pending");
+        write.add_run_member("run", &id).expect("run member");
+        write.set_run("run", None, &run).expect("run summary");
+        assert_eq!(write.adjust_live_count(1), Ok(1));
+        assert_eq!(
+            write.adjust_kind_count("permission-case", "filed", 1),
+            Ok(1)
+        );
+        assert_eq!(write.commit(), Ok(1));
+
+        let mut marked = current(&id, "marked", 1);
+        let marked_charge = charged_transition(&filed, &mut marked, &operation);
+        let mut marked_run = run.clone();
+        marked_run["logical_bytes"] = json!(marked_charge);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, Some(&filed), &marked)
+            .expect("current");
+        write
+            .append_history(&id, 1, &history(&operation, Some(0), &marked))
+            .expect("history");
+        write
+            .set_pending("permission-case", "filed", 1, &id, false)
+            .expect("remove old member");
+        write
+            .set_pending("permission-case", "marked", 1, &id, true)
+            .expect("insert new member");
+        assert_eq!(
+            write.adjust_kind_count("permission-case", "filed", -1),
+            Ok(0)
+        );
+        assert_eq!(
+            write.adjust_kind_count("permission-case", "marked", 1),
+            Ok(1)
+        );
+        write
+            .set_run("run", Some(&run), &marked_run)
+            .expect("updated run charge");
+        assert_eq!(write.commit(), Ok(2));
+
+        let mut decided = current(&id, "triage-decided", 2);
+        let decided_charge = charged_transition(&marked, &mut decided, &operation);
+        run = marked_run.clone();
+        let mut decided_run = run.clone();
+        decided_run["pending"] = json!(0);
+        decided_run["logical_bytes"] = json!(decided_charge);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, Some(&marked), &decided)
+            .expect("current");
+        write
+            .append_history(&id, 2, &history(&operation, Some(1), &decided))
+            .expect("history");
+        write
+            .set_pending("permission-case", "marked", 1, &id, false)
+            .expect("remove member");
+        assert_eq!(
+            write.adjust_kind_count("permission-case", "marked", -1),
+            Ok(0)
+        );
+        assert_eq!(
+            write.adjust_kind_count("permission-case", "triage-decided", 1),
+            Ok(1)
+        );
+        write
+            .set_run("run", Some(&run), &decided_run)
+            .expect("final run charge");
+        assert_eq!(write.commit(), Ok(3));
+
+        let pending = Key::new(
+            Table::Pending,
+            vec![
+                name("permission-case"),
+                name("marked"),
+                Field::Unsigned(1),
+                name(&id),
+            ],
+        )
+        .expect("pending key");
+        let member = Key::new(Table::RunMembers, vec![name("run"), name(&id)]).expect("run key");
+        let count = Key::new(
+            Table::Policy,
+            vec![
+                name("counts"),
+                name("permission-case"),
+                name("triage-decided"),
+            ],
+        )
+        .expect("count key");
+        assert_eq!(opened.row(&pending, &FixtureDomains), Ok(None));
+        assert_eq!(opened.row(&member, &FixtureDomains), Ok(Some(Value::Null)));
+        assert_eq!(opened.row(&count, &FixtureDomains), Ok(Some(json!(1))));
+        let capacity = Key::new(Table::Policy, vec![name("capacity"), name(""), name("")])
+            .expect("capacity key");
+        assert_eq!(
+            opened
+                .row(&capacity, &FixtureDomains)
+                .expect("checked capacity")
+                .expect("capacity row")["live"],
+            1
+        );
+        assert_eq!(opened.generation(), Ok(3));
+    }
+
+    /// ´test:unit:operation-payloads-and-outcomes-commit-together´
+    #[allow(clippy::too_many_lines)] // One batch and its distinct retry refusals share the committed fixture.
+    #[test]
+    fn operation_payloads_and_outcomes_commit_together() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let opened = open(&root).expect("fixture open");
+        let ids = [
+            "0".repeat(64),
+            "1".repeat(64),
+            "2".repeat(64),
+            "3".repeat(64),
+        ];
+        let operation_id = "3".repeat(32);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        let mut run_charge = 0;
+        for id in &ids {
+            let mut current = current(id, "filed", 0);
+            let body = json!({"source":"fixture"});
+            let (event, charge) =
+                super::super::open::tests::charged_initial(&mut current, &body, &operation_id);
+            run_charge += charge;
+            write.add_payload(id, "body/0", &body).expect("payload");
+            write.set_current(id, None, &current).expect("current");
+            write.append_history(id, 0, &event).expect("history");
+            write
+                .set_pending("permission-case", "filed", 1, id, true)
+                .expect("pending");
+            write.add_run_member("run", id).expect("run member");
+        }
+        write
+            .set_run("run", None, &json!({"state":"live","custody":".launch-run","live":4,"pending":4,"corrections":0,"unpublished":0,"logical_bytes":run_charge}))
+            .expect("run charge");
+        assert_eq!(
+            write.adjust_kind_count("permission-case", "filed", 4),
+            Ok(4)
+        );
+        let outcome = json!({
+            "input":{"command":"file","document":{}},"generation":1,
+            "outcomes":[
+                {"request_id":ids[1],"ordinal":0},
+                {"request_id":ids[0],"ordinal":0},
+                {"request_id":ids[2],"ordinal":0},
+                {"request_id":ids[3],"ordinal":0}
+            ],
+            "result":{}
+        });
+        write
+            .add_operation(&operation_id, &outcome, &[ids[1].clone(), ids[0].clone()])
+            .expect("ordered operation");
+        assert_eq!(
+            write
+                .request(&ids[0])
+                .expect("uncommitted request")
+                .expect("current")
+                .body,
+            json!({"source":"fixture"})
+        );
+        assert!(write.replay(&operation_id, &outcome["input"]).is_err());
+        assert_eq!(write.commit(), Ok(1));
+        let write = opened
+            .begin_mutation(&FixtureDomains)
+            .expect("checked read lock");
+        assert_eq!(
+            write
+                .request(&ids[0])
+                .expect("transaction request")
+                .expect("current")
+                .body,
+            json!({"source":"fixture"})
+        );
+        assert_eq!(
+            write.replay(&operation_id, &outcome["input"]),
+            Ok(Some(outcome.clone()))
+        );
+        let different_input = json!({"command":"file","document":{"other":true}});
+        assert!(write.replay(&operation_id, &different_input).is_err());
+        drop(write);
+        let key = Key::new(Table::Operations, vec![name(&operation_id)]).expect("operation key");
+        assert_eq!(opened.row(&key, &FixtureDomains), Ok(Some(outcome.clone())));
+        for id in &ids {
+            let payload =
+                Key::new(Table::Payloads, vec![name(id), name("body/0")]).expect("payload key");
+            assert_eq!(
+                opened.row(&payload, &FixtureDomains),
+                Ok(Some(json!({"source":"fixture"})))
+            );
+        }
+
+        let mut wrong_order = outcome.clone();
+        wrong_order["generation"] = json!(2);
+        wrong_order["outcomes"]
+            .as_array_mut()
+            .expect("outcomes")
+            .swap(0, 1);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        assert!(
+            write
+                .add_operation(
+                    &"4".repeat(32),
+                    &wrong_order,
+                    &[ids[1].clone(), ids[0].clone()]
+                )
+                .is_err()
+        );
+        assert!(write.commit().is_err());
+        assert_eq!(opened.generation(), Ok(1));
+
+        let mut wrong_unnamed = outcome.clone();
+        wrong_unnamed["generation"] = json!(2);
+        wrong_unnamed["outcomes"]
+            .as_array_mut()
+            .expect("outcomes")
+            .swap(2, 3);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        assert!(
+            write
+                .add_operation(
+                    &"8".repeat(32),
+                    &wrong_unnamed,
+                    &[ids[1].clone(), ids[0].clone()]
+                )
+                .is_err()
+        );
+        assert!(write.commit().is_err());
+
+        let mut reused = outcome.clone();
+        reused["generation"] = json!(2);
+        reused["input"]["command"] = json!("different-command");
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        assert!(
+            write
+                .add_operation(&operation_id, &reused, &[ids[1].clone(), ids[0].clone()])
+                .is_err()
+        );
+        assert!(write.commit().is_err());
+        assert_eq!(opened.generation(), Ok(1));
+
+        let mut duplicate = reused.clone();
+        duplicate["outcomes"][2]["request_id"] = json!(ids[0]);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        assert!(
+            write
+                .add_operation(
+                    &"5".repeat(32),
+                    &duplicate,
+                    &[ids[1].clone(), ids[0].clone()]
+                )
+                .is_err()
+        );
+        assert!(write.commit().is_err());
+
+        let mut missing = reused.clone();
+        missing["outcomes"]
+            .as_array_mut()
+            .expect("outcomes")
+            .remove(1);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        assert!(
+            write
+                .add_operation(&"6".repeat(32), &missing, &[ids[1].clone(), ids[0].clone()])
+                .is_err()
+        );
+        assert!(write.commit().is_err());
+        let mut wrong_tip = reused;
+        wrong_tip["outcomes"][0]["ordinal"] = json!(1);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        assert!(
+            write
+                .add_operation(
+                    &"7".repeat(32),
+                    &wrong_tip,
+                    &[ids[1].clone(), ids[0].clone()]
+                )
+                .is_err()
+        );
+        assert!(write.commit().is_err());
+        drop(opened);
+        let reopened = open(&root).expect("reopen committed operation");
+        assert_eq!(reopened.row(&key, &FixtureDomains), Ok(Some(outcome)));
+        for id in &ids {
+            let current = Key::new(Table::Requests, vec![name(id)]).expect("current key");
+            let payload =
+                Key::new(Table::Payloads, vec![name(id), name("body/0")]).expect("payload key");
+            assert!(
+                reopened
+                    .row(&current, &FixtureDomains)
+                    .expect("checked current")
+                    .is_some()
+            );
+            assert!(
+                reopened
+                    .row(&payload, &FixtureDomains)
+                    .expect("checked payload")
+                    .is_some()
+            );
+        }
+    }
+
+    /// ´test:unit:door-aliases-share-one-checked-namespace´
+    #[test]
+    fn door_aliases_share_one_checked_namespace() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let opened = open(&root).expect("fixture open");
+        let ids = ["0".repeat(64), "1".repeat(64)];
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        let mut run_charge = 0;
+        for (id, kind) in ids.iter().zip(["door-before-effect", "door-after-effect"]) {
+            let mut value = current(id, "filed", 0);
+            value["kind"] = json!(kind);
+            let body = json!({});
+            let (event, charge) =
+                super::super::open::tests::charged_initial(&mut value, &body, &"2".repeat(32));
+            run_charge += charge;
+            write
+                .add_payload(id, "body/0", &body)
+                .expect("door payload");
+            write.set_current(id, None, &value).expect("door request");
+            write.append_history(id, 0, &event).expect("door history");
+            write
+                .set_pending(kind, "filed", 1, id, true)
+                .expect("door pending");
+            write.add_run_member("run", id).expect("run member");
+            assert_eq!(write.adjust_kind_count(kind, "filed", 1), Ok(1));
+        }
+        write
+            .set_run("run", None, &json!({"state":"live","custody":".launch-run","live":2,"pending":2,"corrections":0,"unpublished":0,"logical_bytes":run_charge}))
+            .expect("run charge");
+        write
+            .add_alias("run", "run:first", &ids[0])
+            .expect("first alias");
+        write
+            .add_alias("run", "run:second", &ids[1])
+            .expect("second alias");
+        assert_eq!(write.commit(), Ok(1));
+        for (legacy, id) in [("run:first", &ids[0]), ("run:second", &ids[1])] {
+            let key = Key::new(
+                Table::IdentityAliases,
+                vec![name("door"), name("run"), name(legacy)],
+            )
+            .expect("door alias key");
+            assert_eq!(
+                opened.row(&key, &FixtureDomains),
+                Ok(Some(json!({"request_id":id})))
+            );
+        }
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        assert!(write.add_alias("run", "run:first", &ids[1]).is_err());
+        assert!(write.commit().is_err());
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        assert!(write.add_alias("run", "other:first", &ids[0]).is_err());
+        assert!(write.commit().is_err());
+        assert!(
+            Key::new(
+                Table::IdentityAliases,
+                vec![name("permission"), name("run"), name("run:first")]
+            )
+            .is_err()
+        );
+    }
+
+    /// ´test:unit:review-identity-binds-first-history-and-cannot-be-reused´
+    #[test]
+    fn review_identity_binds_first_history_and_cannot_be_reused() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let opened = open(&root).expect("fixture open");
+        let id = "0".repeat(64);
+        let review = crate::review::next(&id, 100, &[]).expect("valid review");
+        let mut marked = current(&id, "marked", 0);
+        marked["review"] = serde_json::to_value(&review).expect("review value");
+        let operation = "1".repeat(32);
+        let body = json!({});
+        let (event, charge) =
+            super::super::open::tests::charged_initial(&mut marked, &body, &operation);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write.add_payload(&id, "body/0", &body).expect("payload");
+        write
+            .set_current(&id, None, &marked)
+            .expect("reviewed current");
+        write
+            .append_history(&id, 0, &event)
+            .expect("first review history");
+        write
+            .set_pending("permission-case", "marked", 1, &id, true)
+            .expect("review pending");
+        write.add_run_member("run", &id).expect("run member");
+        write
+            .add_review_id(&id, &review.review_id, 0)
+            .expect("review identity");
+        write
+            .set_run("run", None, &json!({"state":"live","custody":".launch-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":charge}))
+            .expect("run charge");
+        assert_eq!(
+            write.adjust_kind_count("permission-case", "marked", 1),
+            Ok(1)
+        );
+        assert_eq!(write.commit(), Ok(1));
+        let key = Key::new(Table::ReviewIds, vec![name(&id), name(&review.review_id)])
+            .expect("review key");
+        assert_eq!(
+            opened.row(&key, &FixtureDomains),
+            Ok(Some(json!({"ordinal":0})))
+        );
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        assert!(write.add_review_id(&id, &review.review_id, 0).is_err());
+        assert!(write.commit().is_err());
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        assert!(write.add_review_id(&id, "ffffffff", 1).is_err());
+        assert!(write.commit().is_err());
+        assert_eq!(
+            opened.row(&key, &FixtureDomains),
+            Ok(Some(json!({"ordinal":0})))
+        );
+    }
+
+    /// ´test:unit:mode-ledger-and-memberless-run-are-addressed´
+    #[allow(clippy::too_many_lines)] // Mode rows, lifecycle creation, and custody refusal share the same initial store.
+    #[test]
+    fn mode_ledger_and_memberless_run_are_addressed() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let opened = open(&root).expect("fixture open");
+        let empty = json!({"settings":[]});
+        let loop_mode = json!({"settings":[{"name":"loop"}]});
+        let class_a = json!({"settings":[{"name":"a"}]});
+        let class_b = json!({"settings":[{"name":"b"},{"name":"c"}]});
+        let run = json!({"state":"live","custody":".launch-run","live":0,"pending":0,"corrections":0,"unpublished":0,"logical_bytes":0});
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        let empty_class = json!({"live":0,"corrections":0,"unpublished":0,"logical_bytes":0});
+        write
+            .set_class_summary("a", None, &empty_class)
+            .expect("first class summary");
+        write
+            .set_class_summary("b", None, &empty_class)
+            .expect("second class summary");
+        write
+            .set_mode(None, Some(&empty), &loop_mode)
+            .expect("loop mode");
+        write
+            .set_mode(Some("a"), None, &class_a)
+            .expect("first class mode");
+        write
+            .set_mode(Some("b"), None, &class_b)
+            .expect("second class mode");
+        write.set_run("run", None, &run).expect("memberless run");
+        assert_eq!(write.commit(), Ok(1));
+        let modes = [("loop", "", 1), ("class", "a", 1), ("class", "b", 2)];
+        let ledger_revision: usize = modes
+            .iter()
+            .map(|(family, detail, expected)| {
+                let key = Key::new(
+                    Table::Policy,
+                    vec![name("mode"), name(family), name(detail)],
+                )
+                .expect("mode key");
+                let value = opened
+                    .row(&key, &FixtureDomains)
+                    .expect("checked mode")
+                    .expect("mode row");
+                let length = value["settings"].as_array().expect("settings").len();
+                assert_eq!(length, *expected);
+                length
+            })
+            .sum();
+        assert_eq!(ledger_revision, 4);
+        let run_key = Key::new(Table::Runs, vec![name("run")]).expect("run key");
+        assert_eq!(opened.row(&run_key, &FixtureDomains), Ok(Some(run)));
+        for custody in ["/absolute", "nested/child"] {
+            let invalid = json!({"state":"live","custody":custody,"live":0,"pending":0,"corrections":0,"unpublished":0,"logical_bytes":0});
+            let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+            assert!(write.set_run("run", Some(&json!({"state":"live","custody":".launch-run","live":0,"pending":0,"corrections":0,"unpublished":0,"logical_bytes":0})), &invalid).is_err());
+            assert!(write.commit().is_err());
+        }
+    }
+
+    /// ´test:unit:last-index-refusal-aborts-entire-batch´
+    #[test]
+    fn last_index_refusal_aborts_entire_batch() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let opened = open(&root).expect("fixture open");
+        let id = "0".repeat(64);
+        let mut current = current(&id, "filed", 0);
+        current["kind"] = json!("door-before-effect");
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, None, &current)
+            .expect("first changed row");
+        write
+            .add_run_member("run", &id)
+            .expect("second changed row");
+        assert!(write.add_alias("run", "other:wrong", &id).is_err());
+        assert!(write.commit().is_err());
+        let current_key = Key::new(Table::Requests, vec![name(&id)]).expect("request key");
+        let member_key =
+            Key::new(Table::RunMembers, vec![name("run"), name(&id)]).expect("member key");
+        assert_eq!(opened.row(&current_key, &FixtureDomains), Ok(None));
+        assert_eq!(opened.row(&member_key, &FixtureDomains), Ok(None));
+        assert_eq!(opened.generation(), Ok(0));
+        drop(opened);
+        let reopened = open(&root).expect("reopen after aborted write");
+        assert_eq!(reopened.row(&current_key, &FixtureDomains), Ok(None));
+    }
+
+    /// ´test:unit:changed-current-refuses-missing-required-reference´
+    #[test]
+    fn changed_current_refuses_missing_required_reference() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let opened = open(&root).expect("fixture open");
+        let id = "0".repeat(64);
+        let filed = current(&id, "filed", 0);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, None, &filed)
+            .expect("schema-valid current");
+        write
+            .append_history(&id, 0, &history(&"1".repeat(32), None, &filed))
+            .expect("tip history");
+        let error = write
+            .commit()
+            .expect_err("missing body payload refuses whole commit");
+        assert_eq!(error.class, "request-store-integrity");
+        let key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+        assert_eq!(opened.row(&key, &FixtureDomains), Ok(None));
+        assert_eq!(opened.generation(), Ok(0));
+
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .add_payload(&id, "body/0", &json!({}))
+            .expect("body payload");
+        write
+            .set_current(&id, None, &filed)
+            .expect("schema-valid current");
+        let error = write
+            .commit()
+            .expect_err("missing tip history refuses whole commit");
+        assert_eq!(error.class, "request-store-integrity");
+        assert_eq!(opened.row(&key, &FixtureDomains), Ok(None));
+        assert_eq!(opened.generation(), Ok(0));
+    }
+
+    /// ´test:unit:uncommitted-index-batch-disappears-on-reopen´
+    #[test]
+    fn uncommitted_index_batch_disappears_on_reopen() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let id = "0".repeat(64);
+        {
+            let opened = open(&root).expect("fixture open");
+            let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+            write
+                .set_current(&id, None, &current(&id, "filed", 0))
+                .expect("write request");
+            write.add_run_member("run", &id).expect("write member");
+            drop(write);
+        }
+        let reopened = open(&root).expect("reopen after interrupted write");
+        let request = Key::new(Table::Requests, vec![name(&id)]).expect("request key");
+        let member = Key::new(Table::RunMembers, vec![name("run"), name(&id)]).expect("member key");
+        assert_eq!(reopened.row(&request, &FixtureDomains), Ok(None));
+        assert_eq!(reopened.row(&member, &FixtureDomains), Ok(None));
+        assert_eq!(reopened.generation(), Ok(0));
+    }
+
+    /// ´test:unit:retained-charge-recount-and-class-transfer´
+    #[allow(clippy::too_many_lines)] // The explicit charge calculation and both committed states belong together.
+    #[test]
+    fn retained_charge_recount_and_class_transfer() {
+        fn fixture_charge(key: &Key, value: &Value) -> u64 {
+            u64::try_from(
+                key.encode().len() + 36 + serde_json::to_vec(value).expect("fixture JSON").len(),
+            )
+            .expect("fixture charge")
+        }
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let opened = open(&root).expect("fixture open");
+        let id = "0".repeat(64);
+        let operation = "1".repeat(32);
+        let current_key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+        let payload_key =
+            Key::new(Table::Payloads, vec![name(&id), name("body/0")]).expect("payload key");
+        let history_key =
+            Key::new(Table::History, vec![name(&id), Field::Unsigned(0)]).expect("history key");
+        let mut zero_current = current(&id, "filed", 0);
+        zero_current["kind"] = json!("door-before-effect");
+        let zero_history = history(&operation, None, &zero_current);
+        let payload = json!({"class":"first"});
+        let request_charge = fixture_charge(&current_key, &zero_current)
+            + fixture_charge(&payload_key, &payload)
+            + fixture_charge(&history_key, &zero_history);
+        let mut charged_current = zero_current;
+        charged_current["logical_bytes"] = json!(request_charge);
+        let charged_history = history(&operation, None, &charged_current);
+        let run_zero = json!({"state":"live","custody":".launch-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":0});
+        let mut run = run_zero.clone();
+        run["logical_bytes"] = json!(request_charge);
+        let class_zero = json!({"live":1,"corrections":0,"unpublished":0,"logical_bytes":0});
+        let mut class = class_zero.clone();
+        class["logical_bytes"] = json!(request_charge);
+        let run_key = Key::new(Table::Runs, vec![name("run")]).expect("run key");
+        let run_member_key =
+            Key::new(Table::RunMembers, vec![name("run"), name(&id)]).expect("member key");
+        let pending_key = Key::new(
+            Table::Pending,
+            vec![
+                name("door-before-effect"),
+                name("filed"),
+                Field::Unsigned(1),
+                name(&id),
+            ],
+        )
+        .expect("pending key");
+        let first_key = Key::new(Table::Policy, vec![name("class"), name("first"), name("")])
+            .expect("first class key");
+        let second_key = Key::new(Table::Policy, vec![name("class"), name("second"), name("")])
+            .expect("second class key");
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .add_payload(&id, "body/0", &payload)
+            .expect("retained payload");
+        write
+            .set_current(&id, None, &charged_current)
+            .expect("charged current");
+        write
+            .append_history(&id, 0, &charged_history)
+            .expect("retained history");
+        write
+            .set_pending("door-before-effect", "filed", 1, &id, true)
+            .expect("retained pending");
+        write.add_run_member("run", &id).expect("run member");
+        write.set_run("run", None, &run).expect("run charge");
+        write
+            .set_class_summary("first", None, &class)
+            .expect("first class charge");
+        assert_eq!(write.adjust_live_count(1), Ok(1));
+        assert_eq!(
+            write.adjust_kind_count("door-before-effect", "filed", 1),
+            Ok(1)
+        );
+        assert_eq!(write.commit(), Ok(1));
+        let capacity = Key::new(Table::Policy, vec![name("capacity"), name(""), name("")])
+            .expect("capacity key");
+        let store_charge = 2673
+            + request_charge
+            + fixture_charge(&pending_key, &Value::Null)
+            + fixture_charge(&run_member_key, &Value::Null)
+            + fixture_charge(&run_key, &run_zero)
+            + fixture_charge(&first_key, &class_zero);
+        assert_eq!(
+            opened
+                .row(&capacity, &FixtureDomains)
+                .expect("checked capacity")
+                .expect("capacity row")["logical_bytes"],
+            store_charge
+        );
+        assert_eq!(
+            opened
+                .row(&current_key, &FixtureDomains)
+                .expect("checked current")
+                .expect("current row")["logical_bytes"],
+            request_charge
+        );
+        assert_eq!(
+            opened
+                .row(&run_key, &FixtureDomains)
+                .expect("checked run")
+                .expect("run row")["logical_bytes"],
+            request_charge
+        );
+        let mut wrong_run = run.clone();
+        wrong_run["logical_bytes"] = json!(request_charge + 1);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_run("run", Some(&run), &wrong_run)
+            .expect("structurally valid charge");
+        assert!(write.commit().is_err());
+        assert_eq!(opened.generation(), Ok(1));
+
+        // The validated body names the new class; retained entries stay charged.
+        let mut first_after = class.clone();
+        first_after["logical_bytes"] = json!(0);
+        first_after["live"] = json!(0);
+        let next_payload = json!({"class":"second"});
+        let next_payload_key =
+            Key::new(Table::Payloads, vec![name(&id), name("body/1")]).expect("next body key");
+        let next_history_key = Key::new(Table::History, vec![name(&id), Field::Unsigned(1)])
+            .expect("next history key");
+        let mut next_current = charged_current.clone();
+        next_current["body"] = json!("body/1");
+        next_current["history_tip"] = json!(1);
+        next_current["logical_bytes"] = json!(0);
+        let zero_next_history = history(&operation, Some(0), &next_current);
+        let next_charge = request_charge
+            + fixture_charge(&next_payload_key, &next_payload)
+            + fixture_charge(&next_history_key, &zero_next_history);
+        next_current["logical_bytes"] = json!(next_charge);
+        let mut next_run = run.clone();
+        next_run["logical_bytes"] = json!(next_charge);
+        let mut next_class = class.clone();
+        next_class["logical_bytes"] = json!(next_charge);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .add_payload(&id, "body/1", &next_payload)
+            .expect("new class body");
+        write
+            .set_current(&id, Some(&charged_current), &next_current)
+            .expect("new class current");
+        write
+            .append_history(&id, 1, &history(&operation, Some(0), &next_current))
+            .expect("new class history");
+        write
+            .set_run("run", Some(&run), &next_run)
+            .expect("updated run charge");
+        write
+            .set_class_summary("first", Some(&class), &first_after)
+            .expect("subtract first class");
+        write
+            .set_class_summary("second", None, &next_class)
+            .expect("add second class");
+        assert_eq!(write.commit(), Ok(2));
+        assert_eq!(
+            opened
+                .row(&first_key, &FixtureDomains)
+                .expect("checked first")
+                .expect("first row")["logical_bytes"],
+            0
+        );
+        assert_eq!(
+            opened
+                .row(&second_key, &FixtureDomains)
+                .expect("checked second")
+                .expect("second row")["logical_bytes"],
+            next_charge
+        );
+        assert_eq!(
+            opened
+                .row(&capacity, &FixtureDomains)
+                .expect("checked capacity")
+                .expect("capacity row")["logical_bytes"],
+            store_charge
+                + fixture_charge(&second_key, &class_zero)
+                + fixture_charge(&next_payload_key, &next_payload)
+                + fixture_charge(&next_history_key, &zero_next_history)
+        );
+        let mut retired = next_run.clone();
+        retired["state"] = json!("retired");
+        retired["custody"] = json!(".retired-run");
+        retired["live"] = json!(0);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        let mut retired_class = next_class.clone();
+        retired_class["live"] = json!(0);
+        write
+            .set_class_summary("second", Some(&next_class), &retired_class)
+            .expect("retired class count");
+        assert_eq!(write.adjust_live_count(-1), Ok(0));
+        write
+            .set_run("run", Some(&next_run), &retired)
+            .expect("retire run without dropping charge");
+        assert_eq!(write.commit(), Ok(3));
+        assert_eq!(
+            opened
+                .row(&run_key, &FixtureDomains)
+                .expect("checked retired run")
+                .expect("retired row")["logical_bytes"],
+            next_charge
+        );
+        assert_eq!(
+            opened
+                .row(&capacity, &FixtureDomains)
+                .expect("checked retired capacity")
+                .expect("capacity row")["live"],
+            0
+        );
+    }
+
+    /// ´test:unit:approval-and-unresolved-memberships-change-atomically´
+    #[allow(clippy::too_many_lines)] // The retained member completes this atomic fixture.
+    #[test]
+    fn approval_and_unresolved_memberships_change_atomically() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let opened = open(&root).expect("fixture open");
+        let id = "0".repeat(64);
+        let operation = "1".repeat(32);
+        let mut current = current(&id, "filed", 0);
+        let body = json!({});
+        let current_key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+        let body_key =
+            Key::new(Table::Payloads, vec![name(&id), name("body/0")]).expect("body key");
+        let history_key =
+            Key::new(Table::History, vec![name(&id), Field::Unsigned(0)]).expect("history key");
+        let mut event =
+            json!({"operation_id":operation,"previous":null,"current":current,"journal":{}});
+        let charge = super::super::entry_charge(&current_key, &current).expect("current charge")
+            + super::super::entry_charge(&body_key, &body).expect("body charge")
+            + super::super::entry_charge(&history_key, &event).expect("history charge");
+        current["logical_bytes"] = json!(charge);
+        event["current"] = current.clone();
+        let approval = Key::new(
+            Table::Approvals,
+            vec![
+                name("scope"),
+                name("loop"),
+                name("role"),
+                name("tool"),
+                name("cwd"),
+                name(&"2".repeat(64)),
+                name(&"3".repeat(64)),
+                Field::OptionalString(None),
+                Field::OptionalString(None),
+                Field::Unsigned(0),
+                name("event"),
+            ],
+        )
+        .expect("approval key");
+        let reference = json!({"request_id":id,"ordinal":0});
+        let value = json!({"source":reference,"disposition":reference});
+        let unresolved = json!({"claim":true,"effect":false,"reply":false,"publication":true});
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write.add_payload(&id, "body/0", &body).expect("payload");
+        write.set_current(&id, None, &current).expect("current");
+        write
+            .append_history(&id, 0, &event)
+            .expect("history evidence");
+        write
+            .set_pending("permission-case", "filed", 1, &id, true)
+            .expect("approval pending");
+        write.add_run_member("run", &id).expect("run member");
+        assert_eq!(write.allocate_approval_order(), Ok(0));
+        write
+            .change_approval(&approval, None, Some(&value))
+            .expect("approval source");
+        write
+            .change_unresolved(&id, None, Some(&unresolved))
+            .expect("unfinished work");
+        write
+            .set_run("run", None, &json!({"state":"live","custody":".launch-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":charge}))
+            .expect("run charge");
+        assert_eq!(
+            write.adjust_kind_count("permission-case", "filed", 1),
+            Ok(1)
+        );
+        assert_eq!(write.commit(), Ok(1));
+        assert_eq!(
+            opened.row(&approval, &FixtureDomains),
+            Ok(Some(value.clone()))
+        );
+        let next_order =
+            Key::new(Table::Metadata, vec![name("approval-order")]).expect("order key");
+        assert_eq!(opened.row(&next_order, &FixtureDomains), Ok(Some(json!(1))));
+
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        let changed = json!({"claim":true,"effect":false,"reply":false,"publication":false});
+        assert!(write.change_unresolved(&id, Some(&changed), None).is_err());
+        assert!(write.commit().is_err());
+
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .change_approval(&approval, Some(&value), None)
+            .expect("consume approval");
+        write
+            .change_unresolved(&id, Some(&unresolved), None)
+            .expect("remove settled member");
+        assert_eq!(write.commit(), Ok(2));
+        assert_eq!(opened.row(&approval, &FixtureDomains), Ok(None));
+        let unresolved_key = Key::new(Table::Unresolved, vec![name(&id)]).expect("work key");
+        assert_eq!(opened.row(&unresolved_key, &FixtureDomains), Ok(None));
+
+        let absent = "4".repeat(64);
+        let missing_reference = json!({"source":{"request_id":absent,"ordinal":0},"disposition":{"request_id":id,"ordinal":0}});
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .change_unresolved(&id, None, Some(&unresolved))
+            .expect("preceding member");
+        assert!(
+            write
+                .change_approval(&approval, None, Some(&missing_reference))
+                .is_err()
+        );
+        assert!(write.commit().is_err());
+        assert_eq!(opened.row(&unresolved_key, &FixtureDomains), Ok(None));
+        assert_eq!(opened.generation(), Ok(2));
+    }
+
+    /// ´test:unit:shape-membership-delta-agrees-with-explicit-recount´
+    #[test]
+    fn shape_membership_delta_agrees_with_explicit_recount() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let opened = open(&root).expect("fixture open");
+        let id = "0".repeat(64);
+        let mut current = current(&id, "filed", 0);
+        let body = json!({});
+        let (event, charge) =
+            super::super::open::tests::charged_initial(&mut current, &body, &"1".repeat(32));
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write.add_payload(&id, "body/0", &body).expect("payload");
+        write.set_current(&id, None, &current).expect("current");
+        write.append_history(&id, 0, &event).expect("history");
+        write
+            .set_pending("permission-case", "filed", 1, &id, true)
+            .expect("shape pending");
+        write.add_run_member("run", &id).expect("run member");
+        write
+            .set_shape_member("class", "op", "old", &id, true)
+            .expect("old member");
+        write
+            .set_shape("class", "op", "old", None, &shape_summary(1))
+            .expect("old summary");
+        write
+            .add_learned_evidence("class", "op", "old", "allow", &id, 0)
+            .expect("label source");
+        write
+            .set_run("run", None, &json!({"state":"live","custody":".launch-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":charge}))
+            .expect("run charge");
+        write
+            .adjust_kind_count("permission-case", "filed", 1)
+            .expect("count");
+        assert_eq!(write.commit(), Ok(1));
+
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_shape_member("class", "op", "old", &id, false)
+            .expect("remove old member");
+        write
+            .set_shape_member("class", "op", "new", &id, true)
+            .expect("new member");
+        write
+            .set_shape(
+                "class",
+                "op",
+                "old",
+                Some(&shape_summary(1)),
+                &shape_summary(0),
+            )
+            .expect("subtract old contribution");
+        write
+            .set_shape("class", "op", "new", None, &shape_summary(1))
+            .expect("add new contribution");
+        assert_eq!(write.commit(), Ok(2));
+
+        for shape in ["old", "new"] {
+            let expected = u64::from(shape == "new");
+            let key = Key::new(Table::Shapes, vec![name("class"), name("op"), name(shape)])
+                .expect("shape key");
+            let summary = opened
+                .row(&key, &FixtureDomains)
+                .expect("checked shape")
+                .expect("shape summary");
+            assert_eq!(summary["counts"]["requests"], expected);
+        }
+        let old_member = Key::new(
+            Table::ShapeMembers,
+            vec![name("class"), name("op"), name("old"), name(&id)],
+        )
+        .expect("old key");
+        let new_member = Key::new(
+            Table::ShapeMembers,
+            vec![name("class"), name("op"), name("new"), name(&id)],
+        )
+        .expect("new key");
+        assert_eq!(opened.row(&old_member, &FixtureDomains), Ok(None));
+        assert_eq!(
+            opened.row(&new_member, &FixtureDomains),
+            Ok(Some(Value::Null))
+        );
+        let retained = Key::new(
+            Table::LearnedEvidence,
+            vec![
+                name("class"),
+                name("op"),
+                name("old"),
+                name("allow"),
+                name(&id),
+            ],
+        )
+        .expect("label key");
+        assert!(
+            opened
+                .row(&retained, &FixtureDomains)
+                .expect("checked evidence")
+                .is_some()
+        );
+    }
+}

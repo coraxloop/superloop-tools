@@ -17,6 +17,14 @@ pub enum State {
 }
 
 impl State {
+    pub(crate) fn valid_for_kind(self, service: bool, decision_state: Option<Self>) -> bool {
+        match self {
+            Self::Filed | Self::Marked => true,
+            Self::TriageDecided | Self::Adjudicated => !service && decision_state == Some(self),
+            Self::ServicePending | Self::Completed => service,
+        }
+    }
+
     #[must_use]
     pub const fn pending(self) -> bool {
         matches!(self, Self::Filed | Self::Marked | Self::ServicePending)
@@ -118,7 +126,7 @@ impl Request {
             .ok_or_else(|| Error::new("requests-kind", &self.kind))
     }
 
-    fn validate(&self, kinds: &[Kind<'_>]) -> Result<(), Error> {
+    pub(crate) fn validate(&self, kinds: &[Kind<'_>]) -> Result<(), Error> {
         let kind = self.registered(kinds)?;
         let decided = matches!(
             self.state,
@@ -147,12 +155,7 @@ impl Request {
         if let Some(decision) = &self.decision {
             self.validate_decision(decision, kinds)?;
         }
-        let valid_decided_state = !decided
-            || if kind.service {
-                matches!(self.state, State::ServicePending | State::Completed)
-            } else {
-                self.decision_state == Some(self.state)
-            };
+        let valid_decided_state = self.state.valid_for_kind(kind.service, self.decision_state);
         if !valid_decided_state
             || (self.decision_state == Some(State::Adjudicated) && self.review.is_none())
             || (self.state == State::Completed && self.service_claim.is_none())
