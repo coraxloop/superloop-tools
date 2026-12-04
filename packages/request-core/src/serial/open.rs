@@ -562,9 +562,16 @@ pub(super) mod tests {
     }
 
     pub fn peer(root: &Path, action: &str) -> Output {
-        spawn_peer(root, action)
+        let output = spawn_peer(root, action)
             .wait_with_output()
-            .expect("peer output")
+            .expect("peer output");
+        let marker = format!("REQUEST_CORE_PEER_COMPLETED:{action}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(&marker),
+            "the child ran nothing or did not complete {action}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
     }
 
     /// ´test:unit:independent-process-child´
@@ -638,6 +645,8 @@ pub(super) mod tests {
             }
             _ => panic!("unknown peer action"),
         }
+        writeln!(std::io::stdout(), "REQUEST_CORE_PEER_COMPLETED:{action}")
+            .expect("peer completion output");
     }
 
     /// ´test:unit:independent-processes-serialize-and-refuse-damage´
