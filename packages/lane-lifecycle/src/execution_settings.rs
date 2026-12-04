@@ -69,6 +69,13 @@ pub fn evidence(backend: &str) -> Result<Value, String> {
     {
         return Err("workers settings evidence differs from driver_argv or backend_argv".into());
     }
+    if let Some(host_path) = source.get("host_settings_path")
+        && host_path
+            .as_str()
+            .is_none_or(|path| !Path::new(path).is_absolute())
+    {
+        return Err("workers settings evidence host_settings_path must be an absolute path".into());
+    }
     Ok(serde_json::json!({"program": selected[0], "settings": source}))
 }
 

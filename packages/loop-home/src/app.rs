@@ -22,7 +22,7 @@ use crate::verify::{
 };
 use crate::{CommandSpec, LoopError, LoopRecord, Runner, load_registry, registry_path};
 
-const USAGE: &str = "usage: superloop [--json] {enter <name> [--] <cmd> [args...]|driver-launch LOOP RUN --driver-bin PATH --run-dir DIR --backend {codex|claude} -- ARGS...|provision <name>|run-bridge gpg|ssh <name> [--] [args...]|verify <name>|show <name>}";
+const USAGE: &str = "usage: superloop [--json] {enter <name> [--] <cmd> [args...]|driver-host LOOP --backend {codex|claude} [--host-settings ABSOLUTE_PATH] -- ARGS...|driver-launch LOOP RUN --driver-bin PATH --run-dir DIR --backend {codex|claude} -- ARGS...|provision <name>|run-bridge gpg|ssh <name> [--] [args...]|verify <name>|show <name>}";
 static NEXT_REPORT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct ReportFile {
@@ -1065,6 +1065,9 @@ where
     E: io::Write,
 {
     let mut arguments: Vec<OsString> = arguments.into_iter().map(Into::into).collect();
+    if arguments.first().is_some_and(|word| word == "driver-host") {
+        return crate::driver_host::entry(&arguments[1..], error, priority);
+    }
     if arguments.first().is_some_and(|word| {
         matches!(
             word.to_str(),

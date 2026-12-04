@@ -30,6 +30,10 @@ target = "TOOLS"
 
 [[may_cite]]
 owner = "LOOPHOME"
+target = "SUPERLOOPCLICOMMON"
+
+[[may_cite]]
+owner = "LOOPHOME"
 target = "ORCHESTRATION"
 
 [[may_cite]]

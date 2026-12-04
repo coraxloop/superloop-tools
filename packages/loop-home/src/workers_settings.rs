@@ -282,6 +282,8 @@ pub struct ExecutionSettings {
     pub path: PathBuf,
     /// Host source for backend vectors, when separate from the loop settings.
     pub host_settings_path: Option<PathBuf>,
+    /// Validated loop runs root, when this settings file supplies one.
+    pub runs_root: Option<PathBuf>,
 }
 
 impl ExecutionSettings {
@@ -344,6 +346,10 @@ pub fn read_execution_settings(
         backend_argv,
         path,
         host_settings_path: None,
+        runs_root: table
+            .get("runs_root")
+            .and_then(toml::Value::as_str)
+            .map(PathBuf::from),
     })
 }
 
@@ -428,6 +434,13 @@ fn validate_host_backend_settings(
                 ));
             }
             executable_argv(Some(value), &format!("backend_argv.{name}"))
+                .map_err(|error| {
+                    LoopError::refusal(format!(
+                        "{} in owner host settings {}",
+                        error.message(),
+                        path.display()
+                    ))
+                })
                 .map(|argv| (name.clone(), argv))
         })
         .collect()

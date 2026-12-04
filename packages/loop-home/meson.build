@@ -13,6 +13,7 @@ pkg_loop_home_rust = files(
   'src/door_frame.rs',
   'src/door_frame/tests.rs',
   'src/driver_launch.rs',
+  'src/driver_host.rs',
   'src/ensure.rs',
   'src/error.rs',
   'src/lib.rs',
@@ -78,6 +79,7 @@ pkg_loop_home_rust = files(
   'src/verify.rs',
   'src/workers_settings.rs',
   'tests/door_entry.rs',
+  'tests/driver_host.rs',
   'tests/reply_custody.rs',
   'tests/support/bounded.rs',
 )

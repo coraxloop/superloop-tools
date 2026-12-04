@@ -3797,6 +3797,22 @@ fn host_settings_missing_unknown_and_custody_refuse() {
             .to_string()
             .contains(path.to_string_lossy().as_ref())
     );
+    fs::write(&path, "backend_argv.codex = [\"relative-program\"]\n").expect("invalid host vector");
+    let bad_vector = crate::workers_settings::read_host_execution_settings(
+        home,
+        &row,
+        Some(&root),
+        "codex",
+        None,
+    )
+    .expect_err("invalid host vector");
+    assert_eq!(bad_vector.status(), 2);
+    assert!(bad_vector.to_string().contains("backend_argv.codex"));
+    assert!(
+        bad_vector
+            .to_string()
+            .contains(path.to_string_lossy().as_ref())
+    );
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("unsafe mode");
     let custody = crate::workers_settings::read_host_execution_settings(
         home,

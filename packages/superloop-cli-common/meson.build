@@ -1,5 +1,6 @@
 pkg_superloop_cli_common_rust = files(
   'src/burn_match.rs',
+  'src/driver_arguments.rs',
   'src/host_priority.rs',
   'src/lib.rs',
   'src/public_set.rs',

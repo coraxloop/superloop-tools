@@ -8,102 +8,25 @@ pub mod codex;
 pub mod follow;
 pub mod status;
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io::{self, Write as _};
-use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RegistryMatchError {
-    Missing,
-    Ambiguous,
-}
-
-fn matching_registered_loop(
-    registry: &loop_home::registry::Registry,
-    home: &Path,
-    runs_root: &Path,
-) -> Result<String, RegistryMatchError> {
-    let mut names = registry
-        .rows(home)
-        .into_iter()
-        .filter(|row| {
-            let default = home.join(".var/loops").join(&row.name).join("runs");
-            registry.runs_root(&row.name).unwrap_or(&default) == runs_root
-        })
-        .map(|row| row.name);
-    let name = names.next().ok_or(RegistryMatchError::Missing)?;
-    if names.next().is_some() {
-        return Err(RegistryMatchError::Ambiguous);
-    }
-    Ok(name)
-}
-
-fn option_value(arguments: &[OsString], selected: u8) -> Option<&OsStr> {
-    let mut words = arguments.iter();
-    let mut found = None;
-    while let Some(word) = words.next() {
-        let bytes = word.as_bytes();
-        match bytes {
-            b"--ignore-pool" => continue,
-            b"--pool-threshold" | b"--gateway-lane" | b"--step-letter" => {
-                words.next()?;
-                continue;
-            }
-            b"--" | b"-" => break,
-            _ if !bytes.starts_with(b"-") => break,
-            _ => {}
-        }
-        let Some(index) = bytes
-            .iter()
-            .enumerate()
-            .skip(1)
-            .find_map(|(index, byte)| (*byte != b'P').then_some(index))
-        else {
-            continue;
-        };
-        if !matches!(
-            bytes[index],
-            b't' | b'C' | b's' | b'm' | b'e' | b'n' | b'r' | b'd'
-        ) {
-            return None;
-        }
-        let value = if index + 1 < bytes.len() {
-            OsStr::from_bytes(&bytes[index + 1..])
-        } else {
-            words.next()?.as_os_str()
-        };
-        if bytes[index] == selected {
-            found = Some(value);
-        }
-    }
-    found
-}
-
-fn resume_runs_root(arguments: &[OsString]) -> Option<&Path> {
-    option_value(arguments, b'd').and_then(|value| Path::new(value).parent())
-}
-
-fn selected_runs_root(runs: Option<&Path>, arguments: &[OsString]) -> Option<PathBuf> {
-    resume_runs_root(arguments)
-        .or(runs)
-        .filter(|path| path.is_absolute())
-        .map(Path::to_path_buf)
-}
-
 fn invocation_runs_root(arguments: &[OsString]) -> Option<PathBuf> {
     let runs = std::env::var_os("LANE_RUNS_ROOT").map(PathBuf::from);
-    selected_runs_root(runs.as_deref(), arguments)
+    superloop_cli_common::driver_arguments::selected_runs_root(runs.as_deref(), arguments)
 }
 
 fn registered_priority_loop(home: &Path, runs_root: &Path) -> Result<String, &'static str> {
     let path = loop_home::registry_path(std::env::var_os("ENTER_LOOP_REGISTRY").as_deref(), home);
     let registry = loop_home::load_registry(&path).map_err(|_| "registry unreadable")?;
-    matching_registered_loop(&registry, home, runs_root).map_err(|error| match error {
-        RegistryMatchError::Missing => "no matching registry row",
-        RegistryMatchError::Ambiguous => "multiple matching registry rows",
-    })
+    registry
+        .matching_runs_root(home, runs_root)
+        .map_err(|error| match error {
+            loop_home::registry::RunsRootMatchError::Missing => "no matching registry row",
+            loop_home::registry::RunsRootMatchError::Ambiguous => "multiple matching registry rows",
+        })
 }
 
 fn priority_loop(runs_root: Option<&Path>) -> Result<String, &'static str> {
@@ -203,7 +126,8 @@ fn usage() -> ExitCode {
 mod tests {
     use std::fs;
 
-    use super::{priority_role, registered_priority_loop, selected_runs_root};
+    use super::{priority_role, registered_priority_loop};
+    use superloop_cli_common::driver_arguments::selected_runs_root;
 
     /// # Panics
     /// Panics if the fixture registry cannot be written or the driver's
