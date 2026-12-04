@@ -113,6 +113,10 @@ fn invalid(store: &str, reason: &str) -> SelectionFailure {
     )
 }
 
+fn maintenance_invalid(store: &str, context: &str, reason: &str) -> SelectionFailure {
+    invalid(store, &format!("{context}: {reason}"))
+}
+
 /// The selected request-store representation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -225,6 +229,13 @@ fn validate_body(body: &SelectionBody, nested: bool) -> Result<(), &'static str>
         || body.revision == 0
     {
         return Err("selection body has an invalid identity, root, inventory or revision");
+    }
+    let expected_root = match body.selected_format {
+        StoreFormat::LegacyJournal => body.registered_root.clone(),
+        StoreFormat::SerialV1 => body.registered_root.join("store"),
+    };
+    if body.selected_root != expected_root {
+        return Err("selected root does not match store format");
     }
     match &body.admission {
         AdmissionState::Active => Ok(()),
@@ -856,7 +867,10 @@ impl DescendantHandoff {
 }
 
 /// The installation owner's held maintenance lock and verified retained inventory.
+///
 /// S1 neither names nor creates that outer lock; S2 supplies this capability.
+/// Callback errors contain public maintenance reasons only, without document or
+/// request contents.
 ///
 /// Registry, owner settings and conversion-record authority are prepared before
 /// selection locking. Ordinary admission takes lifetime shared, then publication
@@ -877,7 +891,9 @@ pub trait InstallationMaintenanceGuard {
 }
 
 /// The conversion owner's already-validated record and phase evidence.
+///
 /// Its callbacks make no registry, settings or request-store lock acquisition.
+/// Callback errors contain public phase reasons only, without document or request contents.
 pub trait SelectionConversionAuthority {
     /// # Errors
     /// Refuses a publication not justified by the governing conversion record.
@@ -888,6 +904,10 @@ pub trait SelectionConversionAuthority {
 #[derive(Clone, Copy, Debug)]
 pub enum PublicationEvent<'a> {
     Exclude(&'a SelectionBody),
+    Candidate {
+        excluded: &'a SelectionBody,
+        candidate: &'a SelectionBody,
+    },
     Activate {
         excluded: &'a SelectionBody,
         active: &'a SelectionBody,
@@ -1112,7 +1132,17 @@ impl SelectionRoot {
                 .flags(OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)
                 .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH),
         )
-        .map_err(|_| invalid(store, "stable selection lock file is missing or unsafe"))?;
+        .map_err(|error| {
+            if error == nix::errno::Errno::ENOENT {
+                SelectionFailure::new(
+                    SelectionFailureKind::Missing,
+                    store,
+                    "stable selection lock is absent; establish dispatch in the store conversion window",
+                )
+            } else {
+                invalid(store, "stable selection lock file is unsafe or cannot be opened")
+            }
+        })?;
         let file = File::from(file);
         let metadata = file
             .metadata()
@@ -1181,9 +1211,9 @@ impl SelectionRoot {
         store: &str,
         guard: &G,
     ) -> Result<(), SelectionFailure> {
-        guard
-            .check_held()
-            .map_err(|_| invalid(store, "installation maintenance guard is absent"))?;
+        guard.check_held().map_err(|reason| {
+            maintenance_invalid(store, "installation maintenance guard is absent", &reason)
+        })?;
         self.ensure_lock(store, "lease")?;
         self.ensure_lock(store, "publication")
     }
@@ -1446,6 +1476,26 @@ impl SelectionRoot {
             _ => false,
         };
         if !predecessor_matches {
+            if let Some(SelectionEnvelope {
+                body:
+                    SelectionBody {
+                        admission:
+                            AdmissionState::Excluded {
+                                maintenance_record, ..
+                            },
+                        ..
+                    },
+                ..
+            }) = &current
+            {
+                return Err(SelectionFailure::new(
+                    SelectionFailureKind::Conflict,
+                    store,
+                    format!(
+                        "exclusion is already published for maintenance={maintenance_record}; resume_excluded for that record or recover from the conversion record"
+                    ),
+                ));
+            }
             return Err(SelectionFailure::new(
                 SelectionFailureKind::Conflict,
                 store,
@@ -1467,7 +1517,13 @@ impl SelectionRoot {
         );
         authority
             .confirms(PublicationEvent::Exclude(&body))
-            .map_err(|_| invalid(store, "conversion record does not confirm exclusion"))?;
+            .map_err(|reason| {
+                maintenance_invalid(
+                    store,
+                    "conversion record does not confirm exclusion",
+                    &reason,
+                )
+            })?;
         let lease = self.open_lock(store, "lease")?;
         let selection = self.write_selection(&body, current.is_none())?;
         Ok(PublishedExclusion {
@@ -1491,9 +1547,9 @@ impl SelectionRoot {
         maintenance_record: &str,
     ) -> Result<PublishedExclusion, SelectionFailure> {
         let store = &registration.row.name;
-        guard
-            .check_held()
-            .map_err(|_| invalid(store, "installation maintenance guard is absent"))?;
+        guard.check_held().map_err(|reason| {
+            maintenance_invalid(store, "installation maintenance guard is absent", &reason)
+        })?;
         let _publication = self.publication_exclusive(store)?;
         let selection = self.read_unlocked(registration)?;
         if !matches!(
@@ -1508,7 +1564,13 @@ impl SelectionRoot {
         }
         authority
             .confirms(PublicationEvent::Exclude(&selection.body))
-            .map_err(|_| invalid(store, "conversion record does not confirm exclusion"))?;
+            .map_err(|reason| {
+                maintenance_invalid(
+                    store,
+                    "conversion record does not confirm exclusion",
+                    &reason,
+                )
+            })?;
         let lease = self.open_lock(store, "lease")?;
         Ok(PublishedExclusion {
             observed_before: Some(selection.clone()),
@@ -1516,6 +1578,90 @@ impl SelectionRoot {
             lease,
             prior_refusal: None,
         })
+    }
+
+    /// Replace the excluded selection with the conversion record's candidate,
+    /// retaining its maintenance identity and saved serving configuration. The
+    /// caller holds the exclusive lifetime lease after the earlier drain.
+    /// Admission remains excluded until a later completed-record activation.
+    ///
+    /// # Errors
+    /// Refuses a changed exclusion, unverified set, unsafe selected root or
+    /// candidate not confirmed by the conversion record.
+    pub fn publish_candidate_excluded<
+        G: InstallationMaintenanceGuard,
+        C: SelectionConversionAuthority,
+    >(
+        &self,
+        registration: &StoreRegistration,
+        guard: &G,
+        authority: &C,
+        exclusive: &ExclusiveSelectionLease,
+        maintenance_record: &str,
+        target: SelectionTarget,
+    ) -> Result<SelectionEnvelope, SelectionFailure> {
+        let store = &registration.row.name;
+        guard.check_held().map_err(|reason| {
+            maintenance_invalid(store, "installation maintenance guard is absent", &reason)
+        })?;
+        self.verify_exclusive_lease(registration, exclusive)?;
+        guard.verify_set(&target.program_set).map_err(|reason| {
+            SelectionFailure::new(
+                SelectionFailureKind::SetUnavailable,
+                store,
+                format!(
+                    "set={}: restore the recorded installed set before candidate publication; {reason}",
+                    target.program_set.identity,
+                ),
+            )
+        })?;
+        let _publication = self.publication_exclusive(store)?;
+        let current = self.read_unlocked(registration)?;
+        let AdmissionState::Excluded {
+            maintenance_record: recorded,
+            saved,
+        } = &current.body.admission
+        else {
+            return Err(SelectionFailure::new(
+                SelectionFailureKind::Conflict,
+                store,
+                "candidate publication requires excluded admission",
+            ));
+        };
+        if recorded != maintenance_record || target.revision <= current.body.revision {
+            return Err(SelectionFailure::new(
+                SelectionFailureKind::Conflict,
+                store,
+                "candidate does not match the recorded maintenance or revision",
+            ));
+        }
+        let candidate = target.body(
+            registration,
+            AdmissionState::Excluded {
+                maintenance_record: recorded.clone(),
+                saved: saved.clone(),
+            },
+        );
+        if candidate.selected_format != StoreFormat::SerialV1 {
+            return Err(invalid(
+                store,
+                "candidate requires the converted store format",
+            ));
+        }
+        authority
+            .confirms(PublicationEvent::Candidate {
+                excluded: &current.body,
+                candidate: &candidate,
+            })
+            .map_err(|reason| {
+                maintenance_invalid(
+                    store,
+                    "conversion record does not confirm candidate",
+                    &reason,
+                )
+            })?;
+        let _selected = open_selected_root(registration, &candidate.selected_root)?;
+        self.write_selection(&candidate, false)
     }
 
     /// Activate a completed conversion as the last durable selection change.
@@ -1534,17 +1680,17 @@ impl SelectionRoot {
         target: SelectionTarget,
     ) -> Result<SelectionEnvelope, SelectionFailure> {
         let store = &registration.row.name;
-        guard
-            .check_held()
-            .map_err(|_| invalid(store, "installation maintenance guard is absent"))?;
+        guard.check_held().map_err(|reason| {
+            maintenance_invalid(store, "installation maintenance guard is absent", &reason)
+        })?;
         self.verify_exclusive_lease(registration, exclusive)?;
-        guard.verify_set(&target.program_set).map_err(|_| {
+        guard.verify_set(&target.program_set).map_err(|reason| {
             SelectionFailure::new(
                 SelectionFailureKind::SetUnavailable,
                 store,
                 format!(
-                    "set={}: restore the recorded installed set before activation",
-                    target.program_set.identity
+                    "set={}: restore the recorded installed set before activation; {reason}",
+                    target.program_set.identity,
                 ),
             )
         })?;
@@ -1561,6 +1707,16 @@ impl SelectionRoot {
                 "activation does not match the recorded exclusion and revision",
             ));
         }
+        if target.selected_format != current.body.selected_format
+            || target.selected_root != current.body.selected_root
+            || target.program_set != current.body.program_set
+        {
+            return Err(SelectionFailure::new(
+                SelectionFailureKind::Conflict,
+                store,
+                "activation target differs from the published excluded candidate's format, root or set",
+            ));
+        }
         let active = target.body(registration, AdmissionState::Active);
         if active.selected_format != StoreFormat::SerialV1 {
             return Err(invalid(
@@ -1573,10 +1729,11 @@ impl SelectionRoot {
                 excluded: &current.body,
                 active: &active,
             })
-            .map_err(|_| {
-                invalid(
+            .map_err(|reason| {
+                maintenance_invalid(
                     store,
                     "completed conversion record does not confirm activation",
+                    &reason,
                 )
             })?;
         let _selected = open_selected_root(registration, &active.selected_root)?;
@@ -1599,9 +1756,9 @@ impl SelectionRoot {
         next_revision: u64,
     ) -> Result<Option<SelectionEnvelope>, SelectionFailure> {
         let store = &registration.row.name;
-        guard
-            .check_held()
-            .map_err(|_| invalid(store, "installation maintenance guard is absent"))?;
+        guard.check_held().map_err(|reason| {
+            maintenance_invalid(store, "installation maintenance guard is absent", &reason)
+        })?;
         self.verify_exclusive_lease(registration, exclusive)?;
         let _publication = self.publication_exclusive(store)?;
         let current = self.read_unlocked(registration)?;
@@ -1628,19 +1785,20 @@ impl SelectionRoot {
             SavedServing::OriginalRoutes { inventory, .. } => {
                 authority
                     .confirms(PublicationEvent::ReturnOriginal(&current.body))
-                    .map_err(|_| {
-                        invalid(
+                    .map_err(|reason| {
+                        maintenance_invalid(
                             store,
                             "conversion record does not confirm original-route return",
+                            &reason,
                         )
                     })?;
-                guard.verify_set(inventory).map_err(|_| {
+                guard.verify_set(inventory).map_err(|reason| {
                     SelectionFailure::new(
                         SelectionFailureKind::SetUnavailable,
                         store,
                         format!(
-                            "set={}: restore the recorded installed set before return",
-                            inventory.identity
+                            "set={}: restore the recorded installed set before return; {reason}",
+                            inventory.identity,
                         ),
                     )
                 })?;
@@ -1654,19 +1812,20 @@ impl SelectionRoot {
                 excluded: &current.body,
                 restored: &restored,
             })
-            .map_err(|_| {
-                invalid(
+            .map_err(|reason| {
+                maintenance_invalid(
                     store,
                     "conversion record does not confirm prior-selection return",
+                    &reason,
                 )
             })?;
-        guard.verify_set(&restored.program_set).map_err(|_| {
+        guard.verify_set(&restored.program_set).map_err(|reason| {
             SelectionFailure::new(
                 SelectionFailureKind::SetUnavailable,
                 store,
                 format!(
-                    "set={}: restore the recorded installed set before return",
-                    restored.program_set.identity
+                    "set={}: restore the recorded installed set before return; {reason}",
+                    restored.program_set.identity,
                 ),
             )
         })?;
@@ -1735,10 +1894,11 @@ impl SelectionRoot {
                 observed_error: prior_refusal.as_deref(),
                 excluded: &body,
             })
-            .map_err(|_| {
-                invalid(
+            .map_err(|reason| {
+                maintenance_invalid(
                     store,
                     "conversion record and published store do not confirm recovery",
+                    &reason,
                 )
             })?;
         let lease = self.open_lock(store, "lease")?;
@@ -1763,13 +1923,13 @@ impl SelectionRoot {
         guard: &G,
     ) -> Result<SelectionReferences, SelectionFailure> {
         let store = &registration.row.name;
-        guard
-            .check_held()
-            .map_err(|_| invalid(store, "installation maintenance guard is absent"))?;
+        guard.check_held().map_err(|reason| {
+            maintenance_invalid(store, "installation maintenance guard is absent", &reason)
+        })?;
         let publication = match self.open_lock(store, "publication") {
             Ok(file) => file,
             Err(error) => {
-                if self.selection_exists(store)? {
+                if error.kind() != SelectionFailureKind::Missing || self.selection_exists(store)? {
                     return Err(error);
                 }
                 return Ok(SelectionReferences {
@@ -1812,12 +1972,12 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        AdmissionState, AdmittedSelection, ExclusionRequest, ExpectedSelection,
-        InstallationMaintenanceGuard, PinnedProgramSet, ProgramSetRef, ProgramSetResolver,
-        PublicationEvent, SavedRoute, SavedServing, SelectionBody, SelectionConversionAuthority,
-        SelectionFailureKind, SelectionPhase, SelectionRoot, SelectionTarget, StoreFormat,
-        bind_registered_store, body_bytes, decode_selection, encode_selection, selection_filename,
-        selection_root_path,
+        AdmissionState, AdmittedSelection, ExclusionRequest, ExclusiveSelectionLease,
+        ExpectedSelection, InstallationMaintenanceGuard, PinnedProgramSet, ProgramSetRef,
+        ProgramSetResolver, PublicationEvent, SavedRoute, SavedServing, SelectionBody,
+        SelectionConversionAuthority, SelectionFailureKind, SelectionPhase, SelectionRoot,
+        SelectionTarget, StoreFormat, StoreRegistration, bind_registered_store, body_bytes,
+        decode_selection, encode_selection, selection_filename, selection_root_path,
     };
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1972,6 +2132,18 @@ mod tests {
         }
     }
 
+    struct FixtureLostGuard;
+
+    impl InstallationMaintenanceGuard for FixtureLostGuard {
+        fn check_held(&self) -> Result<(), String> {
+            Err("fixture installation lock was released".into())
+        }
+
+        fn verify_set(&self, _reference: &ProgramSetRef) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
     struct FixtureConversion {
         permit: bool,
     }
@@ -2008,6 +2180,49 @@ mod tests {
             program_set: body.program_set.clone(),
             revision,
         }
+    }
+
+    /// # Panics
+    /// Panics if the fixture cannot publish and drain its initial exclusion.
+    fn drained_candidate_fixture() -> (
+        Fixture,
+        SelectionRoot,
+        StoreRegistration,
+        ExclusiveSelectionLease,
+        SelectionTarget,
+    ) {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let prior = root
+            .references(&registration, &FixtureInstallation)
+            .expect("current selection")
+            .current
+            .expect("active selection");
+        let published = root
+            .publish_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                ExclusionRequest {
+                    expected: ExpectedSelection::Exact(Box::new(prior.clone())),
+                    target: target(&prior.body, 2),
+                    maintenance_record: "maintenance-2".into(),
+                    saved: SavedServing::PriorSelection {
+                        selection: Box::new(prior.clone()),
+                    },
+                },
+            )
+            .expect("durable initial exclusion");
+        let exclusive = published
+            .wait_exclusive(std::time::Duration::from_millis(20))
+            .expect("drained admission");
+        let mut candidate = target(&prior.body, 3);
+        candidate.program_set.identity = "set-b".into();
+        (fixture, root, registration, exclusive, candidate)
     }
 
     /// # Panics
@@ -2060,7 +2275,8 @@ mod tests {
     }
 
     /// # Panics
-    /// Panics if a selected root within the registration is refused, or a sibling is accepted.
+    /// Panics if a format's exact selected root is refused, or a deeper root or
+    /// textual-prefix lookalike is accepted.
     /// ´claim:loophome:selection-document-requires-contained-representation´
     /// ´test:unit:selection-document-requires-contained-representation´
     #[test]
@@ -2074,14 +2290,34 @@ mod tests {
             Path::new("/fixture/state/store")
         );
         body.selected_root = body.registered_root.clone();
-        assert!(
-            encode_selection(body.clone()).is_ok(),
-            "root representation"
+        assert_eq!(
+            encode_selection(body.clone())
+                .expect_err("serial format cannot select the registered root")
+                .kind(),
+            SelectionFailureKind::Invalid
+        );
+        body.selected_format = StoreFormat::LegacyJournal;
+        encode_selection(body.clone()).expect("legacy format selects registered root");
+        body.selected_format = StoreFormat::SerialV1;
+        body.selected_root = PathBuf::from("/fixture/state/store/deeper");
+        assert_eq!(
+            encode_selection(body.clone())
+                .expect_err("deeper child is not a serving root")
+                .kind(),
+            SelectionFailureKind::Invalid
         );
         body.selected_root = PathBuf::from("/fixture/serial-state");
         assert_eq!(
             encode_selection(body)
                 .expect_err("sibling representation")
+                .kind(),
+            SelectionFailureKind::Invalid
+        );
+        let mut lookalike = body_at(Path::new("/fixture/state"));
+        lookalike.selected_root = PathBuf::from("/fixture/state-lookalike/store");
+        assert_eq!(
+            encode_selection(lookalike)
+                .expect_err("textual-prefix sibling representation")
                 .kind(),
             SelectionFailureKind::Invalid
         );
@@ -2520,6 +2756,74 @@ mod tests {
     }
 
     /// # Panics
+    /// Panics if a confirmed absent selection and publication lock imply a retained set.
+    /// ´claim:loophome:selection-references-confirm-absent-pair´
+    /// ´test:unit:selection-references-confirm-absent-pair´
+    #[test]
+    fn selection_references_confirm_absent_pair() {
+        let fixture = Fixture::new();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let references = root
+            .references(&fixture.registration(), &FixtureInstallation)
+            .expect("confirmed absent pair");
+        assert!(references.current.is_none());
+        assert_eq!(references.retained_sets.len(), 0);
+    }
+
+    /// # Panics
+    /// Panics if an unsafe publication lock is mistaken for confirmed absence.
+    /// ´claim:loophome:selection-references-refuse-unsafe-lock-without-document´
+    /// ´test:unit:selection-references-refuse-unsafe-lock-without-document´
+    #[test]
+    fn selection_references_refuse_unsafe_lock_without_document() {
+        let fixture = Fixture::new();
+        let lock = fixture.selection.join("alpha.selection.publication.lock");
+        fs::write(&lock, "").expect("fixture lock");
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600))
+            .expect("unsafe fixture lock mode");
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let error = root
+            .references(&fixture.registration(), &FixtureInstallation)
+            .expect_err("unsafe lock cannot mean absent references");
+        assert_eq!(error.kind(), SelectionFailureKind::Invalid);
+    }
+
+    /// # Panics
+    /// Panics if a lost installation guard hides its reason in maintenance output.
+    /// ´claim:loophome:selection-maintenance-refusals-retain-safe-reasons´
+    /// ´test:unit:selection-maintenance-refusals-retain-safe-reasons´
+    #[test]
+    fn selection_maintenance_refusals_retain_safe_reasons() {
+        let fixture = Fixture::new();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let error = root
+            .publish_excluded(
+                &fixture.registration(),
+                &FixtureLostGuard,
+                &FixtureConversion { permit: true },
+                ExclusionRequest {
+                    expected: ExpectedSelection::Absent,
+                    target: target(&fixture.body(), 1),
+                    maintenance_record: "maintenance-1".into(),
+                    saved: original_routes(),
+                },
+            )
+            .expect_err("guard lost");
+        assert_eq!(error.kind(), SelectionFailureKind::Invalid);
+        assert!(
+            error
+                .detail()
+                .contains("fixture installation lock was released")
+        );
+    }
+
+    /// # Panics
     /// Panics if a refused pre-publication phase writes a selection or a dropped
     /// maintenance handle reopens admission after publication.
     /// ´claim:loophome:selection-exclusion-survives-interruption´
@@ -2554,6 +2858,10 @@ mod tests {
         assert!(!fixture.selection.join(selection_filename("alpha")).exists());
         let published = call(true).expect("durable excluded publication");
         drop(published);
+        let rerun = call(true).expect_err("repeated first publication names exclusion");
+        assert_eq!(rerun.kind(), SelectionFailureKind::Conflict);
+        assert!(rerun.detail().contains("maintenance-1"));
+        assert!(rerun.detail().contains("resume_excluded"));
         let recovered = root
             .resume_excluded(
                 &registration,
@@ -2640,6 +2948,114 @@ mod tests {
     }
 
     /// # Panics
+    /// Panics if activation changes the published excluded candidate or fails to
+    /// admit the exact candidate after the conversion record confirms completion.
+    /// ´claim:loophome:selection-activation-matches-published-candidate´
+    /// ´test:unit:selection-activation-matches-published-candidate´
+    #[test]
+    fn selection_activation_matches_published_candidate() {
+        let (_fixture, root, registration, exclusive, candidate) = drained_candidate_fixture();
+        let denied = root
+            .publish_candidate_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: false },
+                &exclusive,
+                "maintenance-2",
+                candidate.clone(),
+            )
+            .expect_err("unconfirmed candidate is not published");
+        assert_eq!(denied.kind(), SelectionFailureKind::Invalid);
+        assert!(denied.detail().contains("fixture phase refuses"));
+        assert_eq!(
+            root.read_unlocked(&registration)
+                .expect("initial exclusion remains")
+                .body
+                .revision,
+            2
+        );
+        let excluded = root
+            .publish_candidate_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                &exclusive,
+                "maintenance-2",
+                candidate.clone(),
+            )
+            .expect("candidate published while excluded");
+        assert_eq!(excluded.body.revision, 3);
+        assert!(matches!(
+            excluded.body.admission,
+            AdmissionState::Excluded { .. }
+        ));
+        for mismatch in [
+            SelectionTarget {
+                program_set: ProgramSetRef {
+                    identity: "set-c".into(),
+                    ..candidate.program_set.clone()
+                },
+                revision: 4,
+                ..candidate.clone()
+            },
+            SelectionTarget {
+                selected_format: StoreFormat::LegacyJournal,
+                revision: 4,
+                ..candidate.clone()
+            },
+            SelectionTarget {
+                selected_root: registration.canonical_root.clone(),
+                revision: 4,
+                ..candidate.clone()
+            },
+        ] {
+            let error = root
+                .publish_active(
+                    &registration,
+                    &FixtureInstallation,
+                    &FixtureConversion { permit: true },
+                    &exclusive,
+                    "maintenance-2",
+                    mismatch,
+                )
+                .expect_err("active target differs from excluded candidate");
+            assert_eq!(error.kind(), SelectionFailureKind::Conflict);
+        }
+        assert!(matches!(
+            root.read_unlocked(&registration)
+                .expect("still excluded after mismatches")
+                .body
+                .admission,
+            AdmissionState::Excluded { .. }
+        ));
+        let active = root
+            .publish_active(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                &exclusive,
+                "maintenance-2",
+                SelectionTarget {
+                    revision: 4,
+                    ..candidate
+                },
+            )
+            .expect("completed conversion activates exact candidate");
+        assert!(matches!(active.body.admission, AdmissionState::Active));
+        assert_eq!(active.body.program_set.identity, "set-b");
+        drop(exclusive);
+        assert_eq!(
+            root.admit(&registration, &FixtureResolver, &FixturePhase)
+                .expect("selected candidate admits")
+                .selection()
+                .body
+                .program_set
+                .identity,
+            "set-b"
+        );
+    }
+
+    /// # Panics
     /// Panics if activation bypasses the conversion record or a return replays an old revision.
     /// ´claim:loophome:selection-activation-and-return-follow-record´
     /// ´test:unit:selection-activation-and-return-follow-record´
@@ -2685,6 +3101,7 @@ mod tests {
             )
             .expect_err("unconfirmed activation");
         assert_eq!(error.kind(), SelectionFailureKind::Invalid);
+        assert!(error.detail().contains("fixture phase refuses"));
         let error = root
             .publish_active(
                 &registration,
@@ -2696,6 +3113,7 @@ mod tests {
             )
             .expect_err("unverified installed set");
         assert_eq!(error.kind(), SelectionFailureKind::SetUnavailable);
+        assert!(error.detail().contains("fixture set is unavailable"));
         let restored = root
             .publish_return(
                 &registration,
@@ -2738,10 +3156,31 @@ mod tests {
                 },
             )
             .expect("first exclusion");
+        let mut wrong = first.selection().body.clone();
+        if let AdmissionState::Excluded {
+            saved: SavedServing::OriginalRoutes { routes, .. },
+            ..
+        } = &mut wrong.admission
+        {
+            routes[0].registration = "different-route".into();
+        } else {
+            panic!("fixture exclusion has original routes");
+        }
+        let mut damaged = decode_selection(
+            &encode_selection(wrong).expect("valid alternate saved routes"),
+            "alpha",
+        )
+        .expect("valid alternate selection");
+        let replacement = if damaged.checksum.starts_with('0') {
+            "1"
+        } else {
+            "0"
+        };
+        damaged.checksum.replace_range(0..1, replacement);
         drop(first);
         fs::write(
             fixture.selection.join(selection_filename("alpha")),
-            b"{damaged",
+            serde_json::to_vec(&damaged).expect("valid JSON with stale checksum"),
         )
         .expect("damage fixture copy");
         let recovered = root
@@ -2755,8 +3194,16 @@ mod tests {
             )
             .expect("recovery from governing record");
         assert!(recovered.observed_before().is_none());
-        assert!(recovered.prior_refusal().is_some());
+        assert!(
+            recovered
+                .prior_refusal()
+                .is_some_and(|reason| reason.contains("checksum"))
+        );
         assert_eq!(recovered.selection().body.revision, 2);
+        assert!(matches!(
+            &recovered.selection().body.admission,
+            AdmissionState::Excluded { saved, .. } if saved == &original_routes()
+        ));
         assert_eq!(
             root.admit(&registration, &FixtureResolver, &FixturePhase)
                 .expect_err("recovery remains excluded")
