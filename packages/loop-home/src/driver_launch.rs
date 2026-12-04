@@ -79,7 +79,7 @@ pub fn select_driver_backend(
     Ok(selected)
 }
 
-fn one_line_path(path: &Path) -> String {
+pub fn one_line_path(path: &Path) -> String {
     path.to_string_lossy().escape_debug().to_string()
 }
 
@@ -113,18 +113,31 @@ pub fn host_settings_path(caller_home: &Path) -> PathBuf {
     caller_home.join(".config/loops/host-workers.toml")
 }
 
-fn missing_host_settings(path: &Path) -> LoopError {
-    LoopError::refusal(format!(
-        "owner host settings {} is missing; ask the owner to supply the host settings file",
-        one_line_path(path)
-    ))
+/// Whether the session selected a complete host settings file by path.
+#[derive(Clone, Copy)]
+enum HostSettingsChoice {
+    Default,
+    Explicit,
+}
+
+fn missing_host_settings(path: &Path, choice: HostSettingsChoice) -> LoopError {
+    match choice {
+        HostSettingsChoice::Default => LoopError::refusal(format!(
+            "owner host settings {} is missing; ask the owner to supply the host settings file",
+            one_line_path(path)
+        )),
+        HostSettingsChoice::Explicit => LoopError::refusal(format!(
+            "session --host-settings {} is missing; correct the selected path",
+            one_line_path(path)
+        )),
+    }
 }
 
 fn pin_settings_parent(
     path: &Path,
     owner: u32,
     kind: &str,
-    host_path: Option<&Path>,
+    host_path: Option<(&Path, HostSettingsChoice)>,
 ) -> Result<OwnedFd, LoopError> {
     if !path.is_absolute() {
         return Err(LoopError::refusal(format!(
@@ -154,9 +167,9 @@ fn pin_settings_parent(
             .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH);
         let next = openat2(&fd, name, how).map_err(|error| {
             if error == nix::errno::Errno::ENOENT
-                && let Some(host_path) = host_path
+                && let Some((host_path, choice)) = host_path
             {
-                return missing_host_settings(host_path);
+                return missing_host_settings(host_path, choice);
             }
             LoopError::refusal(format!(
                 "could not open {kind} directory {}: {error}",
@@ -195,18 +208,42 @@ fn pin_settings_parent(
 }
 
 pub fn read_driver_setting(path: &Path, owner: u32) -> Result<String, LoopError> {
-    read_setting(path, owner, "workers settings", false)
+    read_setting(path, owner, "workers settings", None)
 }
 
 pub fn read_host_setting(path: &Path, owner: u32) -> Result<String, LoopError> {
-    read_setting(path, owner, "owner host settings", true)
+    read_setting(
+        path,
+        owner,
+        "owner host settings",
+        Some(HostSettingsChoice::Default),
+    )
 }
 
-fn read_setting(path: &Path, owner: u32, kind: &str, host: bool) -> Result<String, LoopError> {
+pub fn read_explicit_host_setting(path: &Path, owner: u32) -> Result<String, LoopError> {
+    read_setting(
+        path,
+        owner,
+        "owner host settings",
+        Some(HostSettingsChoice::Explicit),
+    )
+}
+
+fn read_setting(
+    path: &Path,
+    owner: u32,
+    kind: &str,
+    host_choice: Option<HostSettingsChoice>,
+) -> Result<String, LoopError> {
     let parent = path
         .parent()
         .ok_or_else(|| LoopError::refusal(format!("{kind} has no parent")))?;
-    let pinned_parent = pin_settings_parent(parent, owner, kind, host.then_some(path))?;
+    let pinned_parent = pin_settings_parent(
+        parent,
+        owner,
+        kind,
+        host_choice.map(|choice| (path, choice)),
+    )?;
     let name = path
         .file_name()
         .ok_or_else(|| LoopError::refusal(format!("{kind} has no name")))?;
@@ -214,8 +251,10 @@ fn read_setting(path: &Path, owner: u32, kind: &str, host: bool) -> Result<Strin
         .flags(OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)
         .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH);
     let file = File::from(openat2(&pinned_parent, name, how).map_err(|error| {
-        if host && error == nix::errno::Errno::ENOENT {
-            return missing_host_settings(path);
+        if let Some(choice) = host_choice
+            && error == nix::errno::Errno::ENOENT
+        {
+            return missing_host_settings(path, choice);
         }
         if error == nix::errno::Errno::ENOENT
             && fs::symlink_metadata(parent.join("box.toml")).is_ok()

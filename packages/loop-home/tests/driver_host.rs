@@ -116,13 +116,27 @@ impl Fixture {
     }
 
     fn command(&self, backend: &str, arguments: &[OsString]) -> Command {
+        self.command_with_prefix(
+            backend,
+            &[OsString::from("--backend"), OsString::from(backend)],
+            arguments,
+        )
+    }
+
+    fn command_with_prefix(
+        &self,
+        backend: &str,
+        prefix: &[OsString],
+        arguments: &[OsString],
+    ) -> Command {
         let program = std::env::var_os("SUPERLOOP_TEST_BINARY")
             .expect("build the workspace binary and bind SUPERLOOP_TEST_BINARY");
         let mut command = Command::new(program);
         command
             .arg("driver-host")
             .arg("alpha")
-            .args(["--backend", backend, "--"])
+            .args(prefix)
+            .arg("--")
             .args(arguments)
             .env("HOME", &self.home)
             .env("ENTER_LOOP_REGISTRY", &self.registry)
@@ -357,6 +371,22 @@ fn driver_host_explicit_file_is_complete() {
         },
         "backend_argv.claude is absent",
     );
+
+    fs::set_permissions(&fixture.codex, Permissions::from_mode(0o600))
+        .expect("remove selected backend executable bit");
+    let prefix = [
+        OsString::from("--backend"),
+        OsString::from("codex"),
+        OsString::from("--host-settings"),
+        selected.clone().into_os_string(),
+    ];
+    fixture.refused(
+        fixture.command_with_prefix("codex", &prefix, &[OsString::from("-nstep")]),
+        &format!(
+            "backend_argv.codex from owner host settings {}",
+            selected.display()
+        ),
+    );
 }
 
 /// # Panics
@@ -459,7 +489,34 @@ fn driver_host_session_refusals_start_no_child() {
         .expect("remove executable bit");
     fixture.refused(
         fixture.command("codex", &[OsString::from("-nstep")]),
-        "not an owner-controlled executable",
+        &format!(
+            "backend_argv.codex from owner host settings {}",
+            fixture.host.display()
+        ),
+    );
+
+    let fixture = Fixture::new();
+    fs::set_permissions(&fixture.driver, Permissions::from_mode(0o600))
+        .expect("remove driver executable bit");
+    fixture.refused(
+        fixture.command("codex", &[OsString::from("-nstep")]),
+        &format!(
+            "driver_argv from loop settings {}",
+            fixture.settings.display()
+        ),
+    );
+
+    let fixture = Fixture::new();
+    fixture.refused(
+        {
+            let mut command = fixture.command("codex", &[OsString::from("-nstep")]);
+            command.env("TMPDIR", &fixture.host);
+            command
+        },
+        &format!(
+            "session TMPDIR {} must be a directory",
+            fixture.host.display()
+        ),
     );
 
     let fixture = Fixture::new();
@@ -491,5 +548,57 @@ fn driver_host_session_refusals_start_no_child() {
             command
         },
         "session LANE_RUNS_ROOT differs",
+    );
+}
+
+/// # Panics
+/// Panics if a missing selected file is attributed to the owner rather than
+/// the session argument, or if its refusal starts the configured driver.
+/// ´claim:loophome:driver-host-explicit-missing-file-names-session-argument´
+/// ´test:integration:driver-host-explicit-missing-file-names-session-argument´
+#[test]
+fn driver_host_explicit_missing_file_names_session_argument() {
+    for path in ["missing.toml", "missing-parent/host-workers.toml"] {
+        let fixture = Fixture::new();
+        let selected = fixture.home.join(".config/loops").join(path);
+        let prefix = [
+            OsString::from("--backend"),
+            OsString::from("codex"),
+            OsString::from("--host-settings"),
+            selected.clone().into_os_string(),
+        ];
+        fixture.refused(
+            fixture.command_with_prefix("codex", &prefix, &[OsString::from("-nstep")]),
+            &format!("session --host-settings {} is missing", selected.display()),
+        );
+    }
+}
+
+/// # Panics
+/// Panics if a repeated session option gets a generic usage refusal or starts
+/// the configured driver.
+/// ´claim:loophome:driver-host-repeated-selection-names-word´
+/// ´test:integration:driver-host-repeated-selection-names-word´
+#[test]
+fn driver_host_repeated_selection_names_word() {
+    let fixture = Fixture::new();
+    let prefix = ["--backend", "codex", "--backend", "claude"].map(OsString::from);
+    fixture.refused(
+        fixture.command_with_prefix("codex", &prefix, &[OsString::from("-nstep")]),
+        "session --backend is repeated before --",
+    );
+
+    let fixture = Fixture::new();
+    let prefix = [
+        OsString::from("--backend"),
+        OsString::from("codex"),
+        OsString::from("--host-settings"),
+        fixture.host.clone().into_os_string(),
+        OsString::from("--host-settings"),
+        fixture.host.clone().into_os_string(),
+    ];
+    fixture.refused(
+        fixture.command_with_prefix("codex", &prefix, &[OsString::from("-nstep")]),
+        "session --host-settings is repeated before --",
     );
 }

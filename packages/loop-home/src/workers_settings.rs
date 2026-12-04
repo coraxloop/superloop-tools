@@ -370,8 +370,12 @@ pub fn read_host_execution_settings(
         Path::to_path_buf,
     );
     let mut settings = read_execution_settings(caller_home, row, granted_root, None)?;
-    let source =
-        crate::driver_launch::read_host_setting(&path, nix::unistd::Uid::effective().as_raw())?;
+    let owner = nix::unistd::Uid::effective().as_raw();
+    let source = if explicit_path.is_some() {
+        crate::driver_launch::read_explicit_host_setting(&path, owner)
+    } else {
+        crate::driver_launch::read_host_setting(&path, owner)
+    }?;
     let table = validate_host_backend_settings(&source, &path)?;
     if !table.contains_key(backend) {
         return Err(refusal(

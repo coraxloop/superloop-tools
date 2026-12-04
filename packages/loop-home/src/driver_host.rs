@@ -51,7 +51,12 @@ fn parse(arguments: &[OsString]) -> Result<Request<'_>, LoopError> {
                 arguments,
             });
         }
-        if word == "--backend" && backend.is_none() {
+        if word == "--backend" {
+            if backend.is_some() {
+                return Err(LoopError::refusal(
+                    "session --backend is repeated before --",
+                ));
+            }
             let value = words
                 .next()
                 .and_then(|value| value.to_str())
@@ -66,7 +71,12 @@ fn parse(arguments: &[OsString]) -> Result<Request<'_>, LoopError> {
             })?);
             continue;
         }
-        if word == "--host-settings" && host_settings.is_none() {
+        if word == "--host-settings" {
+            if host_settings.is_some() {
+                return Err(LoopError::refusal(
+                    "session --host-settings is repeated before --",
+                ));
+            }
             let value = words.next().ok_or_else(|| {
                 LoopError::refusal("session --host-settings needs an absolute owner file path")
             })?;
@@ -93,9 +103,42 @@ fn available_directory(path: &Path, kind: &str, owner: Option<u32>) -> Result<()
             metadata.uid() != uid || metadata.permissions().mode() & 0o7777 != 0o700
         })
     {
+        let requirement = if owner.is_some() {
+            "an owner-owned mode-0700 directory"
+        } else {
+            "a directory"
+        };
         return Err(LoopError::refusal(format!(
-            "{kind} {} must be an owner-owned mode-0700 directory",
+            "{kind} {} must be {requirement}",
             path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn selected_executable(
+    program: &Path,
+    owner: u32,
+    source: &str,
+    settings_path: &Path,
+) -> Result<(), LoopError> {
+    crate::workers_settings::owner_executable(program, owner).map_err(|error| {
+        LoopError::refusal(format!(
+            "{source} {}: {}",
+            crate::driver_launch::one_line_path(settings_path),
+            error.message()
+        ))
+    })
+}
+
+fn validate_driver_start(selected: &[String], settings_path: &Path) -> Result<(), LoopError> {
+    if selected.get(1).map(String::as_str) != Some("driver")
+        || selected.get(2).map(String::as_str) != Some("start")
+        || selected.get(3).map(String::as_str) != Some("--backend")
+    {
+        return Err(LoopError::refusal(format!(
+            "loop settings {} need driver_argv in the consolidated driver start form",
+            settings_path.display()
         )));
     }
     Ok(())
@@ -178,21 +221,29 @@ fn prepare(request: &Request<'_>, caller_home: &Path) -> Result<Command, LoopErr
         )));
     }
     let selected = select_driver_backend(&settings.driver_argv, request.backend)?;
-    if selected.get(1).map(String::as_str) != Some("driver")
-        || selected.get(2).map(String::as_str) != Some("start")
-        || selected.get(3).map(String::as_str) != Some("--backend")
-    {
-        return Err(LoopError::refusal(format!(
-            "loop settings {} need driver_argv in the consolidated driver start form",
-            settings.path.display()
-        )));
-    }
+    validate_driver_start(&selected, &settings.path)?;
     verify_effective_root(request, caller_home, &registry, root, &selected)?;
     let owner = nix::unistd::Uid::effective().as_raw();
     let driver = Path::new(&selected[0]);
-    crate::workers_settings::owner_executable(driver, owner)?;
+    selected_executable(
+        driver,
+        owner,
+        "driver_argv from loop settings",
+        &settings.path,
+    )?;
     let backend = Path::new(&settings.backend_argv[request.backend.name()][0]);
-    crate::workers_settings::owner_executable(backend, owner)?;
+    selected_executable(
+        backend,
+        owner,
+        &format!(
+            "backend_argv.{} from owner host settings",
+            request.backend.name()
+        ),
+        settings
+            .host_settings_path
+            .as_deref()
+            .unwrap_or(&settings.path),
+    )?;
     let vendor_home = caller_home
         .join(".config/loops")
         .join(request.loop_name)
