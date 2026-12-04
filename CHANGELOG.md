@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Add the request-core serial store substrate on redb 5.0.0: checked addressed rows, whole-batch mutations whose request, index, counter and charge changes are checked before commit, bounded one-snapshot reads with read diagnostics, and a caller-bounded commit lock; raise the workspace Rust minimum to 1.90 for redb's selected profile (``dec:requeststore:serial-engine``, ``alg:requeststore:serial-engine-open``). Compatibility: no installed request caller or stored format changes; builders and downstream source consumers now need Rust 1.90 or later, while the workspace continues to track current nightly.
 - Refuse a serial request-store batch that changes a filed request's run, and check its retained membership and newly appended history before commit (``inv:requeststore:filing-run-is-immutable``). Compatibility: this engine slice has no installed caller or stored-format change; a future caller that attempts to reassign a retained request must file a new identity instead.
 
+### Fixed
+
+- Name the retirement route in `plan-read` when a saved boxed plan differs only by the missing priority marker selector and its matching box-gate hash. Other mismatches keep their present guidance. Compatibility: plan acceptance is unchanged; settle and harvest such an older run, retire it, then start a fresh boxed run for further work (``dec:workercontracts:host-process-niceness``).
+
 ## [0.16.0] - 2026-12-04
 
 ### Added
