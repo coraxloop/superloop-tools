@@ -70,7 +70,11 @@ fn reconcile_partition(plan: &ExecutionPlan) -> BTreeMap<PathBuf, String> {
         .map(|(name, count)| (name.as_str(), *count))
         .collect();
     let mut expected_ignores = BTreeMap::from([("test-fixtures", 5)]);
-    if plan.root().join("Cargo.lock").exists() {
+    if corpus
+        .base()
+        .iter()
+        .any(|path| path.as_bytes() == b"Cargo.lock")
+    {
         expected_ignores.insert("consumer-lockfile", 1);
     }
     assert_eq!(fixed_ignores, expected_ignores);
