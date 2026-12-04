@@ -2,7 +2,9 @@
 
 `superloop-cli-common` is the shared scaffolding every command-line tool in this workspace is built on. It owns the ADR-010 command-line output contract: what may appear on stdout, what must appear on stderr, which exit classes exist, and what must never be printed at all.
 
-It is infrastructure, not policy about any particular subject. It contains no repository knowledge: a helper binary receives its subjects as explicit arguments (ADR-014) and uses this crate only to parse argv, emit machine-readable records, publish outputs, and exit correctly.
+It is the workspace’s common command vocabulary at tier 0, as described by ``rule:buildcontracts:tiers`` in ``docs/spec/build-contracts.md``: shared output and argument contracts, source identity, publication selection, burn matching and inherited host-priority adjustment. A helper binary receives its subjects as explicit arguments (ADR-014), and nothing here resolves a repository path from a compiled location.
+
+The host-worker launch design places the durable driver’s shared option and effective-root interpretation here. That placement is conditional on the interpreter taking explicit argument words and candidate paths, using only standard-library operations, and neither reading configuration nor performing filesystem discovery. Configuration, discovery and custody remain with its callers; adding them to the interpreter changes the placement decision rather than merely refactoring it. See ``docs/design/host-worker-launch.md``.
 
 The source-identity module records the checked public commit and its tree independently of commit history. A private overlay needs an explicit public commit to qualify as its candidate; without one, it is unknown (or dirty with local changes). The source-identity module owns the existing installer release predicate and build-time validation of an explicit public commit against the closed private overlay. It does not inspect Git during command publication.
 
