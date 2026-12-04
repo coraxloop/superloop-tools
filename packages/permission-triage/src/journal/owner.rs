@@ -3,14 +3,159 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::time::Instant;
 
+use request_core::serial::{Field, Key, KeyPrefix, KindSchemas, NestedSchemas, ReadOpened, Table};
 use request_core::{Collection, Error, Request, transaction::Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::{CallerRole, Journal, Scope};
-use crate::requests::{SNAPSHOT_SCHEMA, failure, kinds};
+use crate::requests::{AddressedQuery, SNAPSHOT_SCHEMA, failure, kinds};
+
+fn addressed_cursor(key: &Key) -> Result<String, Error> {
+    let mut text = String::new();
+    for byte in key.encode() {
+        write!(&mut text, "{byte:02x}").map_err(failure)?;
+    }
+    Ok(text)
+}
+
+fn addressed_after(cursor: Option<String>, prefix: &KeyPrefix) -> Result<Option<Key>, Error> {
+    cursor
+        .map(|cursor| {
+            let (pairs, remainder) = cursor.as_bytes().as_chunks::<2>();
+            if !remainder.is_empty() {
+                return Err(failure("addressed continuation"));
+            }
+            let bytes = pairs
+                .iter()
+                .map(|pair| {
+                    let pair = std::str::from_utf8(pair).map_err(failure)?;
+                    u8::from_str_radix(pair, 16).map_err(failure)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let key = Key::decode(prefix.table(), &bytes)
+                .map_err(|_| failure("addressed continuation"))?;
+            let (lower, upper) = prefix.bounds();
+            if bytes < lower || bytes >= upper {
+                return Err(failure("addressed continuation outside selection"));
+            }
+            Ok(key)
+        })
+        .transpose()
+}
+
+fn addressed_record(row: &request_core::serial::CheckedRequest) -> Value {
+    json!({"current":row.current,"body":row.body,"service_result":row.service_result})
+}
+
+/// Answer a closed addressed question from one checked store. Only the
+/// permission owner supplies the registered root and the existing domain
+/// validators; a requester cannot choose validators to widen a read.
+///
+/// # Errors
+/// Refuses a malformed selector, unavailable or damaged selected state, or an
+/// invalid nested domain value. A page never claims complete selection when it
+/// carries a continuation.
+pub fn addressed_answer(
+    read: &ReadOpened,
+    nested: &dyn NestedSchemas,
+    input: &[u8],
+    due: Instant,
+) -> Result<Value, Error> {
+    let query = crate::requests::parse_addressed_query(input)?;
+    let kinds = kinds();
+    match query {
+        AddressedQuery::Rows { ids } => read.with_scope(due, |scope| {
+            let rows = ids
+                .iter()
+                .map(|id| {
+                    let row = scope
+                        .request(id, &kinds, nested)?
+                        .as_ref()
+                        .map(addressed_record);
+                    Ok::<_, Error>(json!({"id":id,"record":row}))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(json!({"schema":1,"query":"rows","rows":rows}))
+        }),
+        AddressedQuery::Pending { cursor } => {
+            let prefix = KeyPrefix::new(Table::Pending, vec![])?;
+            let after = addressed_after(cursor, &prefix)?;
+            let page = read.index_page(&prefix, after.as_ref(), &kinds, nested, due)?;
+            let rows: Vec<_> = page
+                .members
+                .into_iter()
+                .map(|member| addressed_record(&member.request))
+                .collect();
+            let complete = page.continuation.is_none();
+            Ok(
+                json!({"schema":1,"query":"pending","rows":rows,"complete":complete,
+                "cursor":page.continuation.as_ref().map(addressed_cursor).transpose()?}),
+            )
+        }
+        AddressedQuery::RunRows { run, cursor } => {
+            let prefix = KeyPrefix::new(Table::RunMembers, vec![Field::String(run)])?;
+            let after = addressed_after(cursor, &prefix)?;
+            let page = read.index_page(&prefix, after.as_ref(), &kinds, nested, due)?;
+            let rows: Vec<_> = page
+                .members
+                .into_iter()
+                .map(|member| addressed_record(&member.request))
+                .collect();
+            let complete = page.continuation.is_none();
+            Ok(
+                json!({"schema":1,"query":"run-rows","rows":rows,"complete":complete,
+                "cursor":page.continuation.as_ref().map(addressed_cursor).transpose()?}),
+            )
+        }
+        AddressedQuery::History { id, cursor } => {
+            let prefix = KeyPrefix::new(Table::History, vec![Field::String(id.clone())])?;
+            let after = addressed_after(cursor, &prefix)?;
+            if let Some(key) = after.as_ref() {
+                let domains = KindSchemas::new(&kinds, nested);
+                let exists = read.with_scope(due, |scope| scope.row(key, &domains))?;
+                if exists.is_none() {
+                    return Err(failure("addressed history continuation absent"));
+                }
+            }
+            let page = read.history_page(&id, after.as_ref(), &kinds, nested, due)?;
+            let complete = page.continuation.is_none();
+            Ok(
+                json!({"schema":1,"query":"history","id":id,"events":page.events,
+                "complete":complete,"cursor":page.continuation.as_ref().map(addressed_cursor).transpose()?}),
+            )
+        }
+    }
+}
+
+impl super::ReviewJournal {
+    /// Ask one private custody-owner question under a held registered loop root.
+    /// The registered-root and effective-owner checks admit this read without a
+    /// mutation role; selectors grant no authority. The permission owner supplies
+    /// validators for its nested forms, and unknown forms refuse. Processes that
+    /// share the custody owner's identity are not separated by this method.
+    /// It does not select a live store format; no helper selector dispatches it.
+    ///
+    /// # Errors
+    /// Refuses an unregistered root, unavailable addressed store, malformed
+    /// question, or damaged selected state.
+    pub fn addressed_query(
+        &self,
+        nested: &dyn NestedSchemas,
+        input: &[u8],
+        due: Instant,
+    ) -> Result<Value, Error> {
+        if self.journal.scope != Scope::Loop || self.journal.registered_root.is_none() {
+            return Err(failure("addressed query requires registered loop"));
+        }
+        let root = self.journal.request_directory()?;
+        let read = request_core::serial::open_read_only(&root)?;
+        addressed_answer(&read, nested, input, due)
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1135,6 +1280,286 @@ impl Journal {
 #[cfg(test)]
 #[path = "owner_index_tests.rs"]
 mod index_tests;
+
+#[cfg(test)]
+mod addressed_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+
+    struct FixtureRoot(PathBuf);
+
+    impl FixtureRoot {
+        fn new() -> Self {
+            let sequence = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "permission-addressed-owner-{}-{sequence}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&path).expect("unique fixture root");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                .expect("private fixture root");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for FixtureRoot {
+        fn drop(&mut self) {
+            let _cleanup = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct EmptyDomains;
+
+    impl NestedSchemas for EmptyDomains {
+        fn kind(&self, name: &str) -> Option<bool> {
+            kinds()
+                .iter()
+                .find(|kind| kind.name == name)
+                .map(|kind| kind.service)
+        }
+
+        fn valid(&self, domain: request_core::serial::DomainValue<'_>, value: &Value) -> bool {
+            matches!(domain, request_core::serial::DomainValue::ModeSettings)
+                && value.as_array().is_some_and(Vec::is_empty)
+        }
+
+        fn body(&self, kind: &str, body: &Value) -> bool {
+            kinds()
+                .iter()
+                .find(|registered| registered.name == kind)
+                .is_some_and(|registered| (registered.body)(body))
+        }
+
+        fn answer(&self, kind: &str, body: &Value, answer: &Value) -> bool {
+            kinds()
+                .iter()
+                .find(|registered| registered.name == kind)
+                .is_some_and(|registered| (registered.answer)(body, answer))
+        }
+
+        fn door_class(&self, _: &str, _: &Value) -> Option<String> {
+            None
+        }
+    }
+
+    fn empty_owner() -> (FixtureRoot, super::super::ReviewJournal) {
+        let directory = FixtureRoot::new();
+        let journal = Journal::from_registered_root(directory.path(), Scope::Loop)
+            .expect("registered fixture root");
+        let root = journal.root_descriptor().expect("registered descriptor");
+        let registry = kinds();
+        let names: Vec<_> = registry.iter().map(|kind| kind.name).collect();
+        let opened = request_core::serial::initialize_empty(&root, &names, &EmptyDomains)
+            .expect("checked empty store");
+        drop(opened);
+        let review =
+            Journal::from_registered_descriptor_for_review(root, directory.path(), Scope::Loop);
+        (directory, review)
+    }
+
+    fn ask(review: &super::super::ReviewJournal, query: &Value) -> Result<Value, Error> {
+        review.addressed_query(
+            &EmptyDomains,
+            &serde_json::to_vec(&query).expect("closed question"),
+            Instant::now() + Duration::from_secs(5),
+        )
+    }
+
+    /// ´test:unit:addressed-continuation-is-opaque-and-bound-to-its-table´
+    #[test]
+    fn addressed_continuation_is_opaque_and_bound_to_its_table() {
+        let key = Key::new(
+            Table::History,
+            vec![Field::String("a".repeat(64)), Field::Unsigned(3)],
+        )
+        .expect("history key");
+        let token = addressed_cursor(&key).expect("continuation");
+        let history = KeyPrefix::new(Table::History, vec![Field::String("a".repeat(64))])
+            .expect("history selection");
+        assert_eq!(
+            addressed_after(Some(token.clone()), &history),
+            Ok(Some(key))
+        );
+        let pending = KeyPrefix::new(Table::Pending, vec![]).expect("pending selection");
+        assert_eq!(
+            addressed_after(Some(token), &pending)
+                .expect_err("other selection")
+                .class,
+            "requests-permission"
+        );
+        assert_eq!(
+            addressed_after(Some("00".into()), &history)
+                .expect_err("undecodable key")
+                .class,
+            "requests-permission"
+        );
+        let other_run = Key::new(
+            Table::RunMembers,
+            vec![Field::String("first".into()), Field::String("a".repeat(64))],
+        )
+        .expect("other run key");
+        let selected = KeyPrefix::new(Table::RunMembers, vec![Field::String("second".into())])
+            .expect("selected run");
+        assert_eq!(
+            addressed_after(
+                Some(addressed_cursor(&other_run).expect("cursor")),
+                &selected
+            )
+            .expect_err("other run")
+            .class,
+            "requests-permission"
+        );
+    }
+
+    /// ´test:unit:addressed-history-absent-continuation-is-malformed´
+    #[test]
+    fn addressed_history_absent_continuation_is_malformed() {
+        let (_directory, review) = empty_owner();
+        let id = "a".repeat(64);
+        let missing = Key::new(
+            Table::History,
+            vec![Field::String(id.clone()), Field::Unsigned(0)],
+        )
+        .expect("history key");
+        let result = ask(
+            &review,
+            &json!({"schema":1,"query":"history","id":id,
+                "cursor":addressed_cursor(&missing).expect("cursor")}),
+        );
+        assert_eq!(
+            result
+                .expect_err("absent event is a bad continuation")
+                .class,
+            "requests-permission"
+        );
+    }
+
+    /// ´test:unit:addressed-empty-owner-answers-four-private-questions´
+    #[test]
+    fn addressed_empty_owner_answers_four_private_questions() {
+        let (_directory, review) = empty_owner();
+        let id = "a".repeat(64);
+        assert_eq!(
+            ask(&review, &json!({"schema":1,"query":"rows","ids":[id]})).expect("named absence"),
+            json!({"schema":1,"query":"rows","rows":[{"id":id,"record":null}]})
+        );
+        assert_eq!(
+            ask(
+                &review,
+                &json!({"schema":1,"query":"pending","cursor":null})
+            )
+            .expect("empty pending selection"),
+            json!({"schema":1,"query":"pending","rows":[],"complete":true,"cursor":null})
+        );
+        assert_eq!(
+            ask(
+                &review,
+                &json!({"schema":1,"query":"run-rows","run":"run","cursor":null})
+            )
+            .expect("empty filing selection"),
+            json!({"schema":1,"query":"run-rows","rows":[],"complete":true,"cursor":null})
+        );
+        assert_eq!(
+            ask(
+                &review,
+                &json!({"schema":1,"query":"history","id":id,"cursor":null})
+            )
+            .expect("empty history selection"),
+            json!({"schema":1,"query":"history","id":id,"events":[],"complete":true,"cursor":null})
+        );
+    }
+
+    /// ´test:unit:addressed-custody-refuses-a-foreign-effective-identity´
+    #[test]
+    #[ignore = "requires mapped UIDs 41001 and 41002 with dac_override"]
+    fn addressed_custody_refuses_a_foreign_effective_identity() {
+        use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+        use nix::unistd::{Uid, chown};
+        use std::os::fd::AsRawFd;
+        use std::process::Command;
+
+        assert!(Uid::effective().is_root(), "mapped root required");
+        let sequence = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
+        let root = PathBuf::from(format!(
+            "/tmp/permission-addressed-custody-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).expect("fixture root");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .expect("private fixture root");
+        chown(&root, Some(Uid::from_raw(41001)), None).expect("fixture owner");
+        let binary = std::fs::File::open(std::env::current_exe().expect("test binary"))
+            .expect("opened test binary");
+        fcntl(&binary, FcntlArg::F_SETFD(FdFlag::empty())).expect("inherit test binary descriptor");
+        for (uid, expected) in [(41001, "accepted"), (41002, "refused")] {
+            let output = Command::new("/usr/bin/setpriv")
+                .args([
+                    format!("--reuid={uid}"),
+                    format!("--regid={uid}"),
+                    "--clear-groups".into(),
+                    "--inh-caps=-all,+dac_override".into(),
+                    "--ambient-caps=-all,+dac_override".into(),
+                ])
+                .arg(format!("/proc/self/fd/{}", binary.as_raw_fd()))
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "journal::owner::addressed_tests::addressed_custody_child",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("PERMISSION_ADDRESSED_ROOT", &root)
+                .env("PERMISSION_ADDRESSED_EXPECTED", expected)
+                .output()
+                .expect("fixture child");
+            assert!(
+                output.status.success(),
+                "{uid}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+        std::fs::remove_dir_all(&root).expect("remove fixture root");
+    }
+
+    /// ´test:unit:addressed-custody-child´
+    #[test]
+    #[ignore = "invoked only by the mapped-identity custody fixture"]
+    fn addressed_custody_child() {
+        let root = PathBuf::from(std::env::var("PERMISSION_ADDRESSED_ROOT").expect("fixture root"));
+        let expected = std::env::var("PERMISSION_ADDRESSED_EXPECTED").expect("fixture verdict");
+        let directory = std::fs::File::open(&root).expect("inherited custody descriptor");
+        if expected == "accepted" {
+            let registry = kinds();
+            let names: Vec<_> = registry.iter().map(|kind| kind.name).collect();
+            let opened = request_core::serial::initialize_empty(&directory, &names, &EmptyDomains)
+                .expect("checked empty store");
+            drop(opened);
+        }
+        let review = Journal::from_registered_descriptor_for_review(directory, &root, Scope::Loop);
+        let question = json!({"schema":1,"query":"run-rows","run":"plausible","cursor":null});
+        let result = ask(&review, &question);
+        if expected == "accepted" {
+            assert_eq!(
+                result.expect("custody owner admitted").get("rows"),
+                Some(&json!([]))
+            );
+        } else {
+            assert_eq!(
+                result.expect_err("foreign owner refused").class,
+                "requests-permission"
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 mod token_tests {

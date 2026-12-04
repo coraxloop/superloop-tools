@@ -64,6 +64,83 @@ pub fn kinds() -> [Kind<'static>; 4] {
     ]
 }
 
+/// A bounded question for the addressed request owner. A cursor is an opaque
+/// continuation supplied by that owner, never a request precondition.
+#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[serde(tag = "query", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum AddressedQuery {
+    Rows { ids: Vec<String> },
+    Pending { cursor: Option<String> },
+    RunRows { run: String, cursor: Option<String> },
+    History { id: String, cursor: Option<String> },
+}
+
+/// Decode one closed, bounded addressed question without opening a store.
+///
+/// # Errors
+/// Refuses an unknown question, malformed identity, duplicate identity or
+/// unbounded selector. A cursor is checked against its selected index by the
+/// owner that reads it.
+pub fn parse_addressed_query(input: &[u8]) -> Result<AddressedQuery, Error> {
+    // At most 256 identities and one short continuation fit well below this.
+    if input.len() > 64 * 1024 {
+        return Err(failure("addressed query input too large"));
+    }
+    let value: Value = serde_json::from_slice(input).map_err(failure)?;
+    if value["schema"] != 1 || !value.is_object() {
+        return Err(failure("addressed query schema"));
+    }
+    let mut fields = value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| failure("query fields"))?;
+    fields.remove("schema");
+    let query: AddressedQuery = serde_json::from_value(Value::Object(fields)).map_err(failure)?;
+    match &query {
+        AddressedQuery::Rows { ids } => {
+            let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+            if ids.len() > 256 || unique.len() != ids.len() || ids.iter().any(|id| !request_id(id))
+            {
+                return Err(failure("addressed row identities"));
+            }
+        }
+        AddressedQuery::Pending { cursor } => check_cursor(cursor.as_deref())?,
+        AddressedQuery::RunRows { run, cursor } => {
+            if run.is_empty() || run.len() > 256 {
+                return Err(failure("addressed run selector"));
+            }
+            check_cursor(cursor.as_deref())?;
+        }
+        AddressedQuery::History { id, cursor } => {
+            if !request_id(id) {
+                return Err(failure("addressed history identity"));
+            }
+            check_cursor(cursor.as_deref())?;
+        }
+    }
+    Ok(query)
+}
+
+fn request_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn check_cursor(cursor: Option<&str>) -> Result<(), Error> {
+    if cursor.is_some_and(|cursor| {
+        cursor.len() > 2048
+            || cursor.len() % 2 != 0
+            || !cursor
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    }) {
+        return Err(failure("addressed continuation"));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
@@ -159,4 +236,28 @@ pub(crate) fn metadata(value: &Value) -> Result<Option<Collection>, Error> {
         serde_json::from_value(value["collection"].clone()).map_err(failure)?;
     collection.validate(&kinds())?;
     Ok(Some(collection))
+}
+
+#[cfg(test)]
+mod addressed_tests {
+    use super::*;
+
+    /// ´test:unit:addressed-query-keeps-selection-closed-and-bounded´
+    #[test]
+    fn addressed_query_keeps_selection_closed_and_bounded() {
+        let id = "a".repeat(64);
+        let query = json!({"schema":1,"query":"rows","ids":[id]});
+        let bytes = serde_json::to_vec(&query).expect("query bytes");
+        assert!(matches!(
+            parse_addressed_query(&bytes),
+            Ok(AddressedQuery::Rows { ids }) if ids.len() == 1
+        ));
+        let duplicate = json!({"schema":1,"query":"rows","ids":["a".repeat(64),"a".repeat(64)]});
+        assert!(parse_addressed_query(&serde_json::to_vec(&duplicate).expect("bytes")).is_err());
+        let extra = json!({"schema":1,"query":"pending","cursor":null,"all_history":true});
+        assert!(parse_addressed_query(&serde_json::to_vec(&extra).expect("bytes")).is_err());
+        let long = json!({"schema":1,"query":"pending","cursor":"a".repeat(2050)});
+        assert!(parse_addressed_query(&serde_json::to_vec(&long).expect("bytes")).is_err());
+        assert!(parse_addressed_query(&vec![b' '; 64 * 1024 + 1]).is_err());
+    }
 }

@@ -197,4 +197,5 @@ dependency_ledger += ['''
 
 dependency_ledger += ['''
 {"kind":"call","site":"packages/permission-triage/tests/requests_helper.rs:\"/usr/bin/setpriv\"#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"\"/usr/bin/setpriv\"","callee":"external:/usr/bin/setpriv","lookup":"test-executable","contract":"Run mapped caller fixtures with explicit DAC override so application owner-uid refusals are tested beyond kernel directory access"}
+{"kind":"call","site":"packages/permission-triage/src/journal/owner.rs:\"/usr/bin/setpriv\"#1","caller":"permission-triage","owner":"PERMISSIONTRIAGE","selector":"\"/usr/bin/setpriv\"","callee":"external:/usr/bin/setpriv","lookup":"test-executable","contract":"Run the addressed owner fixture under distinct effective identities while a held root descriptor reaches the method's custody check"}
 ''']
