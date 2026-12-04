@@ -482,6 +482,9 @@ pattern = "packages/loop-home/src/mail/reply_entry.rs"
 pattern = "packages/loop-home/src/planner.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/program_selection.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/registry.rs"
 
 [[include.rows]]

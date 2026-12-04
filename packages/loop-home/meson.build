@@ -69,6 +69,7 @@ pkg_loop_home_rust = files(
   'src/mail/node_sending.rs',
   'src/mail/node_sending/recovery.rs',
   'src/planner.rs',
+  'src/program_selection.rs',
   'src/registry.rs',
   'src/runner.rs',
   'src/runner/agent_runner.py',

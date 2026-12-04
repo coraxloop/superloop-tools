@@ -13,6 +13,7 @@ pub mod ensure;
 pub mod error;
 pub mod mail;
 pub mod planner;
+pub mod program_selection;
 pub mod registry;
 pub mod runner;
 pub mod verify;
