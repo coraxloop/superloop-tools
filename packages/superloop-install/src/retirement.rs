@@ -5,6 +5,7 @@ mod filesystem;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::Parser;
 use serde::{Deserialize, Serialize};
@@ -47,7 +48,7 @@ pub struct RetireArgs {
     pub destination: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Entry {
     destination: PathBuf,
@@ -67,6 +68,122 @@ struct Inventory {
     source_commit: String,
     prefix: PathBuf,
     files: Vec<Entry>,
+}
+
+/// A fixed invocation whose executable belongs to the reviewed closure.
+#[derive(Clone, Debug, Serialize)]
+pub struct RetainedInvocation {
+    pub program: PathBuf,
+    pub arguments: Vec<String>,
+}
+
+/// Inputs for staging a complete reviewed program closure beside earlier sets.
+pub struct RetainedSetArgs<'a> {
+    pub inventory: &'a Path,
+    pub stage: &'a Path,
+    pub retained_root: &'a Path,
+    pub report: &'a Path,
+    pub invocations: &'a [RetainedInvocation],
+    pub store_format: &'a str,
+    pub protocol: &'a str,
+    pub runtime_prerequisites: &'a [String],
+    pub lock_timeout: Duration,
+}
+
+/// Evidence for one verified retained set; the inventory digest is its directory name.
+#[derive(Debug, Serialize)]
+pub struct RetainedSetReport {
+    pub schema: u32,
+    pub repository: String,
+    pub source_commit: String,
+    pub inventory_sha256: String,
+    pub retained_directory: PathBuf,
+    pub file_count: usize,
+    pub invocations: Vec<RetainedInvocation>,
+    pub store_format: String,
+    pub protocol: String,
+    pub runtime_prerequisites: Vec<String>,
+    pub outcome: &'static str,
+}
+
+/// Stage a reviewed closure under the installation owner's maintenance lock.
+///
+/// The caller supplies the complete private executable and data staging tree, fixed
+/// invocation vectors and external prerequisites. This operation checks every staged
+/// file against its independently captured inventory, copies to a private sibling,
+/// verifies that sibling, then publishes it without replacing an earlier set.
+///
+/// # Errors
+/// Refuses unsafe custody, incomplete or changed inventory, invalid invocation
+/// targets, lock timeout, conflicting published sets or report publication failure.
+pub fn stage_retained_set(args: &RetainedSetArgs<'_>) -> Result<RetainedSetReport> {
+    let expected = read_inventory(args.inventory)?;
+    let staged_path = staged_root(args.stage, &expected.prefix)?;
+    filesystem::absolute(args.retained_root)?;
+    if staged_path.starts_with(args.retained_root) || args.retained_root.starts_with(&staged_path) {
+        return Err("staging and retained roots must be separate".into());
+    }
+    outside(args.report, &[&staged_path, args.retained_root])?;
+    if args.invocations.is_empty()
+        || args.store_format.trim().is_empty()
+        || args.protocol.trim().is_empty()
+        || args
+            .runtime_prerequisites
+            .iter()
+            .any(|item| item.trim().is_empty())
+    {
+        return Err(
+            "retained set requires invocations, format, protocol and named prerequisites".into(),
+        );
+    }
+    for invocation in args.invocations {
+        filesystem::relative(&invocation.program)?;
+        if !expected
+            .files
+            .iter()
+            .any(|entry| entry.destination == invocation.program && entry.mode & 0o111 != 0)
+        {
+            return Err(format!(
+                "invocation executable absent from reviewed inventory: {}",
+                invocation.program.display()
+            ));
+        }
+    }
+    let staged = filesystem::directory(&staged_path)?;
+    let actual = filesystem::inventory(&staged, Path::new(""))?;
+    if actual != expected.files {
+        return Err("staged closure differs from reviewed inventory".into());
+    }
+    let encoded = serde_json::to_vec(&expected).map_err(|error| error.to_string())?;
+    let identity = filesystem::digest(&encoded);
+    let retained = filesystem::directory(args.retained_root)?;
+    let _guard = filesystem::maintenance_guard(&retained, args.lock_timeout)?;
+    let destination = args.retained_root.join(&identity);
+    let outcome =
+        if let Some(existing) = filesystem::optional_directory(&retained, Path::new(&identity))? {
+            if filesystem::inventory(&existing, Path::new(""))? != expected.files {
+                return Err("published retained set differs from reviewed inventory".into());
+            }
+            "verified-existing"
+        } else {
+            filesystem::publish_retained_copy(&retained, &staged, &expected.files, &identity)?;
+            "installed"
+        };
+    let report = RetainedSetReport {
+        schema: 1,
+        repository: expected.repository,
+        source_commit: expected.source_commit,
+        inventory_sha256: identity,
+        retained_directory: destination,
+        file_count: expected.files.len(),
+        invocations: args.invocations.to_vec(),
+        store_format: args.store_format.into(),
+        protocol: args.protocol.into(),
+        runtime_prerequisites: args.runtime_prerequisites.to_vec(),
+        outcome,
+    };
+    filesystem::publish(args.report, &report)?;
+    Ok(report)
 }
 
 #[derive(Debug, Serialize)]
@@ -394,4 +511,207 @@ pub fn retire(args: &RetireArgs) -> Result<usize> {
         .iter()
         .filter(|change| change.outcome == "retired")
         .count())
+}
+
+#[cfg(test)]
+mod retained_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    struct Fixture {
+        root: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = tempfile::tempdir().expect("fixture root");
+            for name in [
+                "source",
+                "source/opt",
+                "source/opt/tools",
+                "source/opt/tools/bin",
+                "sets",
+            ] {
+                let path = root.path().join(name);
+                fs::create_dir_all(&path).expect("fixture directory");
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                    .expect("private fixture directory");
+            }
+            let fixture = Self { root };
+            for name in [
+                "hook",
+                "helper",
+                "entry",
+                "owner",
+                "door",
+                "gateway",
+                "policy-reader",
+                "child",
+            ] {
+                fixture.write(
+                    &format!("source/opt/tools/bin/{name}"),
+                    format!("second {name}").as_bytes(),
+                    0o700,
+                );
+            }
+            fixture.write("source/opt/tools/data", b"second policy data", 0o600);
+            fixture
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.root.path().join(name)
+        }
+
+        fn write(&self, name: &str, bytes: &[u8], mode: u32) {
+            let path = self.path(name);
+            fs::write(&path, bytes).expect("fixture bytes");
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("fixture mode");
+        }
+
+        fn inventory(&self) {
+            inventory(&InventoryArgs {
+                stage: self.path("source"),
+                prefix: PathBuf::from("/opt/tools"),
+                repository: "fixture".into(),
+                source_commit: "a".repeat(40),
+                report: self.path("reviewed.json"),
+            })
+            .expect("reviewed inventory");
+        }
+
+        fn stage(&self, timeout: Duration) -> Result<RetainedSetReport> {
+            let invocations = [
+                "hook",
+                "helper",
+                "entry",
+                "owner",
+                "door",
+                "gateway",
+                "policy-reader",
+                "child",
+            ]
+            .into_iter()
+            .map(|name| RetainedInvocation {
+                program: PathBuf::from(format!("bin/{name}")),
+                arguments: vec!["--fixture".into()],
+            })
+            .collect::<Vec<_>>();
+            stage_retained_set(&RetainedSetArgs {
+                inventory: &self.path("reviewed.json"),
+                stage: &self.path("source"),
+                retained_root: &self.path("sets"),
+                report: &self.path("report.json"),
+                invocations: &invocations,
+                store_format: "serial-v1",
+                protocol: "fixture-v1",
+                runtime_prerequisites: &["system libc".into()],
+                lock_timeout: timeout,
+            })
+        }
+    }
+
+    /// # Panics
+    /// Panics only if the isolated fixture or retained-set contract fails.
+    /// ´test:unit:staged-second-closure-preserves-original-and-route-bytes´
+    #[test]
+    fn staged_second_closure_preserves_original_and_route_bytes() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        fs::create_dir(fixture.path("sets/original")).expect("original closure");
+        fs::create_dir(fixture.path("sets/original/bin")).expect("original program directory");
+        fixture.write("sets/original/bin/hook", b"original hook", 0o700);
+        fixture.write("sets/original/data", b"original data", 0o600);
+        fixture.write("selection", b"original selection", 0o600);
+        fixture.write("registration", b"original route", 0o600);
+        let original_hook =
+            fs::read(fixture.path("sets/original/bin/hook")).expect("original hook");
+        let original_data = fs::read(fixture.path("sets/original/data")).expect("original data");
+        let selection = fs::read(fixture.path("selection")).expect("selection bytes");
+        let registration = fs::read(fixture.path("registration")).expect("route bytes");
+        let first = fixture
+            .stage(Duration::from_secs(1))
+            .expect("stage second set");
+        assert_eq!(first.outcome, "installed");
+        assert_eq!(first.file_count, 9);
+        assert_eq!(
+            fs::read(first.retained_directory.join("bin/hook")).expect("hook"),
+            b"second hook"
+        );
+        assert_eq!(
+            fs::read(first.retained_directory.join("bin/helper")).expect("helper"),
+            b"second helper"
+        );
+        assert_eq!(
+            fs::read(first.retained_directory.join("data")).expect("data"),
+            b"second policy data"
+        );
+        assert_eq!(
+            fs::read(fixture.path("sets/original/bin/hook")).expect("original hook"),
+            original_hook
+        );
+        assert_eq!(
+            fs::read(fixture.path("sets/original/data")).expect("original data"),
+            original_data
+        );
+        assert_eq!(
+            fs::read(fixture.path("selection")).expect("selection"),
+            selection
+        );
+        assert_eq!(
+            fs::read(fixture.path("registration")).expect("route"),
+            registration
+        );
+        let second = fixture
+            .stage(Duration::from_secs(1))
+            .expect("verify existing set");
+        assert_eq!(second.outcome, "verified-existing");
+    }
+
+    /// # Panics
+    /// Panics only if the isolated fixture or refusal contract fails.
+    /// ´test:unit:staged-closure-refuses-changed-bytes-and-unsafe-custody´
+    #[test]
+    fn staged_closure_refuses_changed_bytes_and_unsafe_custody() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        fixture.write("source/opt/tools/data", b"changed", 0o600);
+        assert!(fixture.stage(Duration::from_secs(1)).is_err());
+        assert_eq!(fs::read_dir(fixture.path("sets")).expect("sets").count(), 0);
+
+        let fixture = Fixture::new();
+        fixture.inventory();
+        fs::remove_file(fixture.path("source/opt/tools/data")).expect("remove data");
+        symlink(
+            fixture.path("selection"),
+            fixture.path("source/opt/tools/data"),
+        )
+        .expect("unsafe source link");
+        assert!(fixture.stage(Duration::from_secs(1)).is_err());
+        assert_eq!(fs::read_dir(fixture.path("sets")).expect("sets").count(), 0);
+    }
+
+    /// # Panics
+    /// Panics only if the isolated fixture or lock contract fails.
+    /// ´test:unit:maintenance-lock-contention-is-bounded-and-releases´
+    #[test]
+    fn maintenance_lock_contention_is_bounded_and_releases() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let root = filesystem::directory(&fixture.path("sets")).expect("retained root");
+        let held =
+            filesystem::maintenance_guard(&root, Duration::from_secs(1)).expect("first guard");
+        let error = fixture
+            .stage(Duration::from_millis(40))
+            .expect_err("lock contention");
+        assert!(error.contains("timed out"));
+        drop(held);
+        assert_eq!(
+            fixture
+                .stage(Duration::from_secs(1))
+                .expect("released")
+                .outcome,
+            "installed"
+        );
+    }
 }

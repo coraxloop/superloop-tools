@@ -1,11 +1,12 @@
-use std::fs::{File, Metadata};
+use std::fs::{self, File, Metadata};
 use std::io::{Read as _, Seek as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Component, Path};
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, RenameFlags, openat, renameat2};
+use nix::fcntl::{AtFlags, Flock, FlockArg, OFlag, RenameFlags, openat, renameat2};
 use nix::sys::stat::{Mode, fstatat, mkdirat};
 use nix::unistd::{Uid, UnlinkatFlags, dup, unlinkat};
 use serde::Serialize;
@@ -54,6 +55,154 @@ fn directory_child(parent: &File, name: &Path) -> std::result::Result<File, Errn
         Mode::empty(),
     )
     .map(File::from)
+}
+
+pub(super) fn optional_directory(parent: &File, name: &Path) -> Result<Option<File>> {
+    match directory_child(parent, name) {
+        Ok(file) => {
+            owned_directory(&file)?;
+            Ok(Some(file))
+        }
+        Err(Errno::ENOENT) => Ok(None),
+        Err(cause) => Err(error("open retained directory", cause)),
+    }
+}
+
+pub(super) fn maintenance_guard(root: &File, timeout: Duration) -> Result<Flock<File>> {
+    owned_directory(root)?;
+    let name = ".installation-maintenance.lock";
+    let descriptor = openat(
+        root,
+        name,
+        OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o644),
+    )
+    .map_err(|cause| error("open installation maintenance lock", cause))?;
+    let mut file = File::from(descriptor);
+    if owned_file(&file)?.mode() & 0o777 != 0o644 {
+        return Err("installation maintenance lock must have mode 0644".into());
+    }
+    let start = Instant::now();
+    loop {
+        match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+            Ok(guard) => return Ok(guard),
+            Err((returned, Errno::EWOULDBLOCK)) => {
+                if start.elapsed() >= timeout {
+                    return Err("installation maintenance lock timed out".into());
+                }
+                file = returned;
+                std::thread::sleep(
+                    Duration::from_millis(20).min(timeout.saturating_sub(start.elapsed())),
+                );
+            }
+            Err((_, cause)) => return Err(error("acquire installation maintenance lock", cause)),
+        }
+    }
+}
+
+fn ensure_parent(root: &File, path: &Path) -> Result<File> {
+    relative(path)?;
+    let mut current = root
+        .try_clone()
+        .map_err(|cause| error("clone retained root", cause))?;
+    for part in path
+        .parent()
+        .ok_or("retained file parent missing")?
+        .components()
+    {
+        if let Component::Normal(name) = part {
+            let name = Path::new(name);
+            match mkdirat(&current, name, Mode::S_IRWXU) {
+                Ok(()) | Err(Errno::EEXIST) => {}
+                Err(cause) => return Err(error("create retained parent", cause)),
+            }
+            current
+                .sync_all()
+                .map_err(|cause| error("sync retained directory entry", cause))?;
+            current = directory_child(&current, name)
+                .map_err(|cause| error("open retained parent", cause))?;
+            owned_directory(&current)?;
+        }
+    }
+    Ok(current)
+}
+
+fn copy_entry(source_root: &File, destination_root: &File, entry: &Entry) -> Result<()> {
+    let source_parent = optional_parent(source_root, &entry.destination)?
+        .ok_or("reviewed source parent disappeared")?;
+    let leaf = Path::new(
+        entry
+            .destination
+            .file_name()
+            .ok_or("reviewed source name missing")?,
+    );
+    let source = optional_file(&source_parent, leaf)?.ok_or("reviewed source disappeared")?;
+    verify(&source, entry)?;
+    let target_parent = ensure_parent(destination_root, &entry.destination)?;
+    let descriptor = openat(
+        &target_parent,
+        leaf,
+        OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )
+    .map_err(|cause| error("create retained file", cause))?;
+    let mut target = File::from(descriptor);
+    let mut reader = source
+        .try_clone()
+        .map_err(|cause| error("clone reviewed source", cause))?;
+    reader
+        .rewind()
+        .map_err(|cause| error("rewind reviewed source", cause))?;
+    std::io::copy(&mut reader, &mut target).map_err(|cause| error("copy retained bytes", cause))?;
+    target
+        .set_permissions(fs::Permissions::from_mode(entry.mode))
+        .map_err(|cause| error("set retained mode", cause))?;
+    target
+        .sync_all()
+        .map_err(|cause| error("sync retained bytes", cause))?;
+    verify(&source, entry)?;
+    verify(&target, entry)?;
+    target_parent
+        .sync_all()
+        .map_err(|cause| error("sync retained parent", cause))?;
+    Ok(())
+}
+
+pub(super) fn publish_retained_copy(
+    root: &File,
+    source: &File,
+    entries: &[Entry],
+    identity: &str,
+) -> Result<()> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|cause| error("retained timestamp", cause))?
+        .as_nanos();
+    let temporary = format!(".retained-{}-{stamp}", std::process::id());
+    mkdirat(root, temporary.as_str(), Mode::S_IRWXU)
+        .map_err(|cause| error("create retained staging directory", cause))?;
+    let staged = directory_child(root, Path::new(&temporary))
+        .map_err(|cause| error("open retained staging directory", cause))?;
+    for entry in entries {
+        copy_entry(source, &staged, entry)?;
+    }
+    if inventory(&staged, Path::new(""))? != entries {
+        return Err("copied retained inventory differs from reviewed source".into());
+    }
+    staged
+        .sync_all()
+        .map_err(|cause| error("sync retained staging", cause))?;
+    renameat2(
+        root,
+        temporary.as_str(),
+        root,
+        identity,
+        RenameFlags::RENAME_NOREPLACE,
+    )
+    .map_err(|cause| error("publish retained directory", cause))?;
+    root.sync_all()
+        .map_err(|cause| error("sync retained root", cause))?;
+    Ok(())
 }
 
 fn owned_directory(file: &File) -> Result<Metadata> {
@@ -366,7 +515,6 @@ fn publish_at(parent: &File, leaf: &Path, value: &impl Serialize) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
 
     /// # Panics
     /// Panics only if fixture setup fails or enumeration follows a replacement path.
