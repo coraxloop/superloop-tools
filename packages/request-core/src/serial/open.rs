@@ -1,11 +1,12 @@
 //! Descriptor-held opening. An ordinary open neither creates nor repairs a store.
 
+use std::fmt::Write as _;
 use std::fs::File;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
 use nix::fcntl::{OFlag, openat};
-use nix::sys::stat::Mode;
+use nix::sys::stat::{Mode, mkdirat};
 use nix::unistd::Uid;
 use redb::backends::FileBackend;
 use redb::{
@@ -14,7 +15,7 @@ use redb::{
 };
 use serde_json::{Value, json};
 
-use super::{Key, NestedSchemas, Table, checked};
+use super::{Key, NestedSchemas, Table, checked, envelope};
 use crate::{Error, hex, transaction};
 
 const HEADER: [u8; 9] = [b'r', b'e', b'd', b'b', 0x1a, 0x0a, 0xa9, 0x0d, 0x0a];
@@ -45,6 +46,32 @@ fn held_directory(parent: &File, name: &str) -> Result<File, Error> {
         return Err(unavailable("store directory custody differs"));
     }
     Ok(child)
+}
+
+fn checked_root(root: &File) -> Result<(), Error> {
+    let meta = root.metadata().map_err(unavailable)?;
+    if !meta.is_dir()
+        || meta.uid() != Uid::effective().as_raw()
+        || meta.permissions().mode() & 0o022 != 0
+    {
+        return Err(unavailable("registered root custody"));
+    }
+    Ok(())
+}
+
+fn new_leaf(store: &File, name: &str) -> Result<File, Error> {
+    let fd = openat(
+        store,
+        name,
+        OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )
+    .map_err(unavailable)?;
+    let file = File::from(fd);
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(unavailable)?;
+    transaction::validate_file(&file, store).map_err(unavailable)?;
+    Ok(file)
 }
 
 pub(super) fn leaf(store: &File, name: &str, write: bool) -> Result<File, Error> {
@@ -238,14 +265,85 @@ pub fn open_read_only(root: &File) -> Result<ReadOpened, Error> {
     })
 }
 
-fn checked_store(root: &File) -> Result<File, Error> {
-    let meta = root.metadata().map_err(unavailable)?;
-    if !meta.is_dir()
-        || meta.uid() != Uid::effective().as_raw()
-        || meta.permissions().mode() & 0o022 != 0
-    {
-        return Err(unavailable("registered root custody"));
+/// Create one empty schema-1 store under an excluded, caller-validated root.
+///
+/// Conversion owns the exclusion and the decision to make this store live. A
+/// disposable fixture uses this same creation path. This function checks
+/// custody and refuses an occupied store name; it grants no conversion authority.
+/// It does not repair or remove a partially created store after an error.
+///
+/// # Errors
+/// Refuses unsafe custody, an existing store, unknown kinds, entropy, I/O,
+/// synchronization or engine failures. No existing store is replaced.
+pub fn initialize_empty(
+    root: &File,
+    kinds: &[&str],
+    domains: &dyn NestedSchemas,
+) -> Result<Opened, Error> {
+    let mut random = File::open("/dev/urandom").map_err(unavailable)?;
+    let mut bytes = [0_u8; 16];
+    random.read_exact(&mut bytes).map_err(unavailable)?;
+    let mut identity = String::with_capacity(32);
+    for byte in bytes {
+        write!(&mut identity, "{byte:02x}").map_err(unavailable)?;
     }
+    initialize_with_identity(root, &identity, kinds, domains)
+}
+
+fn initialize_with_identity(
+    root: &File,
+    identity: &str,
+    kinds: &[&str],
+    domains: &dyn NestedSchemas,
+) -> Result<Opened, Error> {
+    checked_root(root)?;
+    let rows = super::initial::initial_rows(identity, kinds, domains)?;
+    mkdirat(root, "store", Mode::from_bits_truncate(0o700)).map_err(unavailable)?;
+    let store = held_directory(root, "store")?;
+    store
+        .set_permissions(std::fs::Permissions::from_mode(0o700))
+        .map_err(unavailable)?;
+    mkdirat(&store, "leases", Mode::from_bits_truncate(0o700)).map_err(unavailable)?;
+    let leases = held_directory(&store, "leases")?;
+    leases
+        .set_permissions(std::fs::Permissions::from_mode(0o700))
+        .map_err(unavailable)?;
+    leases.sync_all().map_err(unavailable)?;
+    let mut format = new_leaf(&store, "format")?;
+    let format_bytes =
+        serde_json::to_vec(&json!({"schema":1,"store":identity})).map_err(unavailable)?;
+    format.write_all(&format_bytes).map_err(unavailable)?;
+    format.sync_all().map_err(unavailable)?;
+    let lock = new_leaf(&store, "commit.lock")?;
+    lock.sync_all().map_err(unavailable)?;
+    let data = new_leaf(&store, "data.redb")?;
+    let sync_data = data.try_clone().map_err(unavailable)?;
+    let db = builder()
+        .create_with_backend(FileBackend::new(data))
+        .map_err(unavailable)?;
+    let mut write = db.begin_write().map_err(unavailable)?;
+    write
+        .set_durability(redb::Durability::Immediate)
+        .map_err(unavailable)?;
+    for (key, value) in rows {
+        let mut table = write
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(key.table().name()))
+            .map_err(unavailable)?;
+        let encoded = envelope(identity, &key, &value, domains)?;
+        table
+            .insert(key.encode().as_slice(), encoded.as_slice())
+            .map_err(unavailable)?;
+    }
+    write.commit().map_err(unavailable)?;
+    drop(db);
+    sync_data.sync_all().map_err(unavailable)?;
+    store.sync_all().map_err(unavailable)?;
+    root.sync_all().map_err(unavailable)?;
+    open_held(&store)
+}
+
+fn checked_store(root: &File) -> Result<File, Error> {
+    checked_root(root)?;
     held_directory(root, "store")
 }
 
@@ -300,8 +398,8 @@ fn checked_metadata(database: &impl ReadableDatabase, identity: &str) -> Result<
 pub(super) mod tests {
     use super::*;
     use std::fs::{self, OpenOptions};
-    use std::io::{BufRead as _, Write as _};
-    use std::os::unix::fs::{OpenOptionsExt as _, symlink};
+    use std::io::BufRead as _;
+    use std::os::unix::fs::symlink;
     use std::path::Path;
     use std::process::{Child, Command, Output, Stdio};
     use std::time::{Duration, Instant};
@@ -380,37 +478,10 @@ pub(super) mod tests {
     }
 
     pub fn fixture(root: &Path) {
-        let store = root.join("store");
-        fs::create_dir(&store).expect("fixture store directory");
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(store.join("commit.lock"))
-            .expect("fixture commit lock");
-        let format = store.join("format");
+        let held = File::open(root).expect("fixture root descriptor");
         let identity = "00000000000000000000000000000000";
-        fs::write(
-            &format,
-            b"{\"schema\":1,\"store\":\"00000000000000000000000000000000\"}",
-        )
-        .expect("fixture format");
-        fs::set_permissions(&format, fs::Permissions::from_mode(0o600)).expect("fixture mode");
-        let data = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(store.join("data.redb"))
-            .expect("fixture data");
-        let db = builder()
-            .create_with_backend(FileBackend::new(data))
-            .expect("fixture database");
-        let mut write = db.begin_write().expect("fixture write");
-        write
-            .set_durability(redb::Durability::Immediate)
-            .expect("fixture durability");
-        for (key, value) in super::super::initial::initial_rows(
+        initialize_with_identity(
+            &held,
             identity,
             &[
                 "gateway-proposal",
@@ -420,19 +491,49 @@ pub(super) mod tests {
             ],
             &FixtureDomains,
         )
-        .expect("fixture initial rows")
-        {
-            let mut table = write
-                .open_table(TableDefinition::<&[u8], &[u8]>::new(key.table().name()))
-                .expect("fixture table");
-            let bytes = super::super::envelope(identity, &key, &value, &FixtureDomains)
-                .expect("fixture envelope");
-            table
-                .insert(key.encode().as_slice(), bytes.as_slice())
-                .expect("fixture row");
+        .expect("fixture initialized store");
+    }
+
+    /// ´test:unit:empty-store-initializer-creates-checked-state-once´
+    #[test]
+    fn empty_store_initializer_creates_checked_state_once() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        let root = File::open(temp.path()).expect("root descriptor");
+        assert!(initialize_empty(&root, &["unknown-kind"], &FixtureDomains).is_err());
+        assert!(!temp.path().join("store").exists());
+        let kinds = ["permission-case"];
+        let opened = initialize_empty(&root, &kinds, &FixtureDomains).expect("new store");
+        let identity = opened.identity().to_owned();
+        assert!(hex(&identity, 32));
+        assert_eq!(opened.generation(), Ok(0));
+        drop(opened);
+        assert_eq!(
+            open(&root).expect("ordinary checked open").identity(),
+            identity
+        );
+        assert_eq!(
+            fs::read_to_string(temp.path().join("store/format")).expect("format"),
+            format!("{{\"schema\":1,\"store\":\"{identity}\"}}")
+        );
+        for (name, mode) in [
+            ("store", 0o700),
+            ("store/leases", 0o700),
+            ("store/format", 0o600),
+            ("store/commit.lock", 0o600),
+            ("store/data.redb", 0o600),
+        ] {
+            assert_eq!(
+                fs::metadata(temp.path().join(name))
+                    .expect("created object")
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                mode,
+                "{name} custody mode"
+            );
         }
-        write.commit().expect("fixture commit");
-        drop(db);
+        assert!(initialize_empty(&root, &kinds, &FixtureDomains).is_err());
+        assert_eq!(open(&root).expect("store retained").identity(), identity);
     }
 
     /// ´test:unit:read-only-opening-sees-a-peer-commit-without-write-authority´

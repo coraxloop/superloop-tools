@@ -15,6 +15,6 @@ pub use initial::initial_rows;
 pub use key::{Field, Key, KeyPrefix, Table};
 pub use mutation::Mutation;
 pub use object::{checked, envelope, key_handle};
-pub use open::{Opened, ReadOpened, open, open_read_only};
+pub use open::{Opened, ReadOpened, initialize_empty, open, open_read_only};
 pub use read::{CheckedRequest, HistoryPage, IndexPage, IndexedRequest, ReadScope, RequestPage};
 pub use schema::{DomainValue, KindSchemas, NestedSchemas, validate_value};
