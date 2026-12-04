@@ -105,9 +105,16 @@ pub fn receive_private_descriptors(
                 "private descriptor transfer is invalid",
             ));
         }
-        let first = libc::CMSG_DATA(header).cast::<RawFd>();
-        Ok((0..count)
-            .map(|index| OwnedFd::from_raw_fd(*first.add(index)))
+        // Control data is bytes; its address need not be aligned for RawFd.
+        let bytes = std::slice::from_raw_parts(
+            libc::CMSG_DATA(header),
+            count * std::mem::size_of::<RawFd>(),
+        );
+        Ok(bytes
+            .as_chunks::<{ std::mem::size_of::<RawFd>() }>()
+            .0
+            .iter()
+            .map(|chunk| OwnedFd::from_raw_fd(RawFd::from_ne_bytes(*chunk)))
             .collect())
     }
 }
