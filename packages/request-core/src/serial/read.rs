@@ -742,7 +742,7 @@ impl ReadOpened {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::fs::File;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -769,8 +769,19 @@ mod tests {
     fn read_diagnostics_name_operation_process_and_deadline() {
         let temp = tempfile::tempdir().expect("fixture root");
         super::super::open::tests::fixture(temp.path());
-        let root = File::open(temp.path()).expect("root descriptor");
-        let reader = open_read_only(&root).expect("reader");
+        // Callsite interest is process-wide; other tests may register scoped
+        // subscribers while this capture runs. The existing peer image runs
+        // only its named child test in a separate process.
+        let output = super::super::open::tests::peer(temp.path(), "read-diagnostics");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    pub fn capture_read_diagnostics(root: &File) {
+        let reader = open_read_only(root).expect("reader");
         let events = Arc::new(Mutex::new(Vec::new()));
         let output = Arc::clone(&events);
         let subscriber = tracing_subscriber::fmt()
@@ -779,7 +790,7 @@ mod tests {
             .with_writer(move || CapturedReadEvents(Arc::clone(&output)))
             .finish();
         tracing::subscriber::with_default(subscriber, || {
-            let writer = open(&root).expect("writer");
+            let writer = open(root).expect("writer");
             let key = Key::new(Table::Metadata, vec![Field::String("generation".into())])
                 .expect("generation key");
             assert_eq!(
@@ -810,6 +821,17 @@ mod tests {
     /// ´test:unit:read-diagnostics-do-not-treat-error-text-as-deadline´
     #[test]
     fn read_diagnostics_do_not_treat_error_text_as_deadline() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        super::super::open::tests::fixture(temp.path());
+        let output = super::super::open::tests::peer(temp.path(), "read-no-false-deadline");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    pub fn capture_no_false_deadline() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let output = Arc::clone(&events);
         let subscriber = tracing_subscriber::fmt()
@@ -828,6 +850,7 @@ mod tests {
         });
         let lines = String::from_utf8(events.lock().expect("event buffer").clone())
             .expect("utf-8 diagnostics");
+        assert!(lines.contains("request store read ended"));
         assert!(!lines.contains("request store read deadline overrun"));
     }
 

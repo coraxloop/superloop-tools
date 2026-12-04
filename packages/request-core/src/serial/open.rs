@@ -561,7 +561,7 @@ pub(super) mod tests {
             .expect("peer test image")
     }
 
-    fn peer(root: &Path, action: &str) -> Output {
+    pub fn peer(root: &Path, action: &str) -> Output {
         spawn_peer(root, action)
             .wait_with_output()
             .expect("peer output")
@@ -577,6 +577,10 @@ pub(super) mod tests {
         let root_path = Path::new(&root_path);
         let root = File::open(root_path).expect("independent root descriptor");
         match action.as_str() {
+            "read-diagnostics" => super::super::read::tests::capture_read_diagnostics(&root),
+            "read-no-false-deadline" => {
+                super::super::read::tests::capture_no_false_deadline();
+            }
             "leave-unfinished-write" => {
                 let writer = open(&root).expect("independent writer");
                 let write = writer.database.begin_write().expect("unfinished write");
