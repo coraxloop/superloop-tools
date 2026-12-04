@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-04
+
 ### Added
 
 - Read owner-wide host backend vectors from `~/.config/loops/host-workers.toml` through the entry's settings custody checks, keeping loop driver settings and host backend evidence separately named. An explicit complete host file may be selected for a fixture or exceptional launch. Compatibility: no command reads the file yet, so nothing changes for an installation; the loop's image backend vectors and existing single-source evidence remain unchanged (``dec:publictools:host-worker-launch``).
@@ -1347,7 +1349,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.15.1...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/coraxloop/superloop-tools/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/coraxloop/superloop-tools/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/coraxloop/superloop-tools/compare/v0.14.3...v0.15.0
 [0.14.3]: https://github.com/coraxloop/superloop-tools/compare/v0.14.2...v0.14.3
