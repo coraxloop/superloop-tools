@@ -1,17 +1,21 @@
 //! Checked store-program selection documents and their registered-store binding.
 //!
-//! Publication locks and admission leases are supplied by the next part of this cut.
+//! Publication locks, admission leases and retained program bindings.
 
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::fs::File;
-use std::io::Read as _;
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::MetadataExt as _;
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-use nix::fcntl::{OFlag, OpenHow, ResolveFlag, open, openat2};
+use nix::fcntl::{OFlag, OpenHow, RenameFlags, ResolveFlag, open, openat2, renameat2};
 use nix::sys::stat::{Mode, fstat};
+use nix::unistd::{UnlinkatFlags, unlinkat};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -22,6 +26,12 @@ use crate::registry::Registry;
 /// The byte ceiling bounds one read even if a damaged document grows without limit.
 pub const MAX_SELECTION_BYTES: u64 = 1_048_576;
 const CHECKSUM_DOMAIN: &[u8] = b"superloop-store-program-selection-v1\0";
+/// Maximum one maintenance wait for already-admitted store users to finish.
+///
+/// The 30-second ceiling prevents an unending advisory-lock wait under continuing
+/// arrivals; maintenance keeps exclusion and can resume after inspecting holders.
+pub const MAX_EXCLUSIVE_LEASE_WAIT: Duration = Duration::from_secs(30);
+static NEXT_PUBLICATION: AtomicU64 = AtomicU64::new(0);
 
 /// Stable classes for a selection read or binding refusal.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,6 +39,10 @@ pub enum SelectionFailureKind {
     Missing,
     Invalid,
     Conflict,
+    Excluded,
+    SetUnavailable,
+    MissingContext,
+    LeaseTimeout,
 }
 
 impl SelectionFailureKind {
@@ -39,6 +53,10 @@ impl SelectionFailureKind {
             Self::Missing => "program-selection-missing",
             Self::Invalid => "program-selection-invalid",
             Self::Conflict => "program-selection-conflict",
+            Self::Excluded => "program-selection-excluded",
+            Self::SetUnavailable => "program-set-unavailable",
+            Self::MissingContext => "program-admission-missing",
+            Self::LeaseTimeout => "program-selection-lease-timeout",
         }
     }
 }
@@ -532,17 +550,37 @@ impl SelectionRoot {
         })
     }
 
-    /// Read one registered store's selection before the guarded admission wrapper is added.
-    /// This method is confined to this crate until that wrapper supplies the publication lock.
+    /// Read one registered store's selection while its caller holds the publication lock.
+    /// This method remains private to the checked admission and publication paths.
     ///
     /// # Errors
     /// Refuses a missing, unsafe, altered or differently bound selection.
-    #[allow(dead_code)] // The locked admission wrapper follows in the next commit.
     pub(crate) fn read_unlocked(
         &self,
         registration: &StoreRegistration,
     ) -> Result<SelectionEnvelope, SelectionFailure> {
         let store = &registration.row.name;
+        let source = self.read_document_bytes(store)?.ok_or_else(|| {
+            SelectionFailure::new(
+                SelectionFailureKind::Missing,
+                store,
+                "establish dispatch in the store conversion window",
+            )
+        })?;
+        let selection = decode_selection(&source, store)?;
+        if selection.body.registry_identity != *store
+            || selection.body.registered_root != registration.canonical_root
+        {
+            return Err(SelectionFailure::new(
+                SelectionFailureKind::Conflict,
+                store,
+                "requested store does not match its registration",
+            ));
+        }
+        Ok(selection)
+    }
+
+    fn read_document_bytes(&self, store: &str) -> Result<Option<Vec<u8>>, SelectionFailure> {
         let filename = selection_filename(store);
         let file = openat2(
             &self.directory,
@@ -550,18 +588,12 @@ impl SelectionRoot {
             OpenHow::new()
                 .flags(OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)
                 .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH),
-        )
-        .map_err(|error| {
-            if error == nix::errno::Errno::ENOENT {
-                SelectionFailure::new(
-                    SelectionFailureKind::Missing,
-                    store,
-                    "establish dispatch in the store conversion window",
-                )
-            } else {
-                invalid(store, "selection document cannot be opened safely")
-            }
-        })?;
+        );
+        let file = match file {
+            Ok(file) => file,
+            Err(nix::errno::Errno::ENOENT) => return Ok(None),
+            Err(_) => return Err(invalid(store, "selection document cannot be opened safely")),
+        };
         let file = File::from(file);
         let metadata = file
             .metadata()
@@ -580,17 +612,25 @@ impl SelectionRoot {
         file.take(MAX_SELECTION_BYTES + 1)
             .read_to_end(&mut source)
             .map_err(|_| invalid(store, "selection document cannot be read"))?;
-        let selection = decode_selection(&source, store)?;
-        if selection.body.registry_identity != *store
-            || selection.body.registered_root != registration.canonical_root
-        {
-            return Err(SelectionFailure::new(
-                SelectionFailureKind::Conflict,
+        Ok(Some(source))
+    }
+
+    fn selection_exists(&self, store: &str) -> Result<bool, SelectionFailure> {
+        let filename = selection_filename(store);
+        match openat2(
+            &self.directory,
+            filename.as_str(),
+            OpenHow::new()
+                .flags(OFlag::O_PATH | OFlag::O_CLOEXEC)
+                .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH),
+        ) {
+            Ok(_) => Ok(true),
+            Err(nix::errno::Errno::ENOENT) => Ok(false),
+            Err(_) => Err(invalid(
                 store,
-                "requested store does not match its registration",
-            ));
+                "selection document cannot be inspected safely",
+            )),
         }
-        Ok(selection)
     }
 }
 
@@ -607,18 +647,1177 @@ pub fn selection_root_path(caller_home: &Path) -> PathBuf {
     caller_home.join(".config/loops/program-selections.d")
 }
 
+/// A checked installed set and the retained file capabilities that pin it.
+/// The installation owner supplies this after validating its protected inventory.
+#[derive(Debug)]
+pub struct PinnedProgramSet {
+    reference: ProgramSetRef,
+    programs: Vec<(String, File)>,
+}
+
+impl PinnedProgramSet {
+    /// Retain the installation owner's verified inventory reference and program handles.
+    #[must_use]
+    pub const fn new(reference: ProgramSetRef, programs: Vec<(String, File)>) -> Self {
+        Self {
+            reference,
+            programs,
+        }
+    }
+
+    /// The inventory identity held by these program handles.
+    #[must_use]
+    pub const fn reference(&self) -> &ProgramSetRef {
+        &self.reference
+    }
+}
+
+/// Installation-owned resolver for the selected, complete retained set.
+///
+/// It checks inventory binding, file identities, types and modes and returns held handles.
+/// Its inventory authority is prepared before admission; `pin` performs no registry,
+/// settings or request-store lock acquisition while the publication lock is held.
+pub trait ProgramSetResolver {
+    /// # Errors
+    /// Names an unavailable or mismatched retained set without request contents.
+    fn pin(&self, reference: &ProgramSetRef) -> Result<PinnedProgramSet, String>;
+}
+
+/// Conversion-owned check of a completed active store and selected program set.
+///
+/// Its conversion-record authority is prepared before admission; this check does
+/// not acquire a registry, settings or request-store lock under the publication lock.
+pub trait SelectionPhase {
+    /// # Errors
+    /// Names a disagreement with the durable conversion record.
+    fn confirms_active(&self, selection: &SelectionBody) -> Result<(), String>;
+}
+
+/// The admitted store and installed set, with a lifetime lease held until the last user exits.
+#[derive(Debug)]
+pub struct AdmittedSelection {
+    selection: SelectionEnvelope,
+    registered_root: File,
+    selected_root: File,
+    programs: PinnedProgramSet,
+    lease: File,
+}
+
+impl AdmittedSelection {
+    /// The checked selection that all descendants of this admission use.
+    #[must_use]
+    pub const fn selection(&self) -> &SelectionEnvelope {
+        &self.selection
+    }
+
+    /// The held selected store root, opened beneath the held registered root.
+    #[must_use]
+    pub const fn selected_root(&self) -> &File {
+        &self.selected_root
+    }
+
+    /// The pinned installed set.
+    #[must_use]
+    pub const fn programs(&self) -> &PinnedProgramSet {
+        &self.programs
+    }
+
+    /// Require a real admission for a directly invoked implementation.
+    /// A loop word or descriptor number alone is not an admission context.
+    ///
+    /// # Errors
+    /// Refuses missing context or a different registered store, root or set.
+    pub fn require_context<'a>(
+        context: Option<&'a Self>,
+        registration: &StoreRegistration,
+        expected_set: &ProgramSetRef,
+    ) -> Result<&'a Self, SelectionFailure> {
+        let store = &registration.row.name;
+        let context = context.ok_or_else(|| {
+            SelectionFailure::new(
+                SelectionFailureKind::MissingContext,
+                store,
+                "invoke through the registered entry",
+            )
+        })?;
+        let expected = registration
+            .root
+            .metadata()
+            .map_err(|_| invalid(store, "registered root metadata"))?;
+        let held = context
+            .registered_root
+            .metadata()
+            .map_err(|_| invalid(store, "admission root metadata"))?;
+        if context.selection.body.registry_identity != *store
+            || context.selection.body.registered_root != registration.canonical_root
+            || context.programs.reference != *expected_set
+            || expected.dev() != held.dev()
+            || expected.ino() != held.ino()
+        {
+            return Err(SelectionFailure::new(
+                SelectionFailureKind::Conflict,
+                store,
+                "requested store does not match its registration or admitted set",
+            ));
+        }
+        Ok(context)
+    }
+
+    /// Prepare one selected child with only its lease, store root and program handles.
+    /// The parent handles remain close-on-exec; the existing runner makes only these
+    /// explicit duplicates inheritable in the child immediately before exec.
+    ///
+    /// # Errors
+    /// Refuses a program outside the pinned set or a failed descriptor handoff.
+    pub fn admit_descendant(&self, program: &str) -> Result<DescendantHandoff, SelectionFailure> {
+        let store = &self.selection.body.registry_identity;
+        let (_, executable) = self
+            .programs
+            .programs
+            .iter()
+            .find(|(name, _)| name == program)
+            .ok_or_else(|| {
+                SelectionFailure::new(
+                    SelectionFailureKind::Conflict,
+                    store,
+                    "requested child is not in the admitted program set",
+                )
+            })?;
+        let lease = clone_cloexec(&self.lease, store)?;
+        let selected_root = clone_cloexec(&self.selected_root, store)?;
+        let executable = clone_cloexec(executable, store)?;
+        let numbers = [
+            lease.as_raw_fd(),
+            selected_root.as_raw_fd(),
+            executable.as_raw_fd(),
+        ];
+        let descriptors = crate::runner::CommandDescriptors::inherit(vec![
+            OwnedFd::from(lease),
+            OwnedFd::from(selected_root),
+            OwnedFd::from(executable),
+        ])
+        .map_err(|_| invalid(store, "descendant descriptor handoff"))?;
+        Ok(DescendantHandoff {
+            descriptors,
+            numbers,
+            store: store.clone(),
+            set: self.programs.reference.clone(),
+        })
+    }
+}
+
+fn clone_cloexec(file: &File, store: &str) -> Result<File, SelectionFailure> {
+    let duplicate = file
+        .try_clone()
+        .map_err(|_| invalid(store, "descendant descriptor duplication"))?;
+    nix::fcntl::fcntl(
+        &duplicate,
+        nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+    )
+    .map_err(|_| invalid(store, "descendant descriptor flags"))?;
+    Ok(duplicate)
+}
+
+/// Explicit store-using child handoff. No descriptor is inheritable in the parent.
+#[derive(Debug)]
+pub struct DescendantHandoff {
+    descriptors: crate::runner::CommandDescriptors,
+    numbers: [i32; 3],
+    store: String,
+    set: ProgramSetRef,
+}
+
+impl DescendantHandoff {
+    /// Lease, selected-root and executable descriptor numbers for the protected child frame.
+    #[must_use]
+    pub const fn descriptor_numbers(&self) -> [i32; 3] {
+        self.numbers
+    }
+
+    /// Registered store named by this handoff.
+    #[must_use]
+    pub fn store(&self) -> &str {
+        &self.store
+    }
+
+    /// Pinned set named by this handoff.
+    #[must_use]
+    pub const fn set(&self) -> &ProgramSetRef {
+        &self.set
+    }
+
+    /// Admit only these capabilities into the next store-using exec.
+    ///
+    /// # Errors
+    /// Refuses a child descriptor setup failure.
+    pub fn configure(&self, command: &mut Command) -> io::Result<()> {
+        self.descriptors.configure(command)
+    }
+}
+
+/// The installation owner's held maintenance lock and verified retained inventory.
+/// S1 neither names nor creates that outer lock; S2 supplies this capability.
+///
+/// Registry, owner settings and conversion-record authority are prepared before
+/// selection locking. Ordinary admission takes lifetime shared, then publication
+/// shared. Maintenance holds this installation guard, takes publication exclusive
+/// only for a reference change, releases it, and then waits for lifetime exclusive.
+/// No request-store lock is held during that wait.
+pub trait InstallationMaintenanceGuard {
+    /// # Errors
+    /// Refuses a missing or lost installation maintenance guard.
+    fn check_held(&self) -> Result<(), String>;
+
+    /// Confirm a complete retained set's already finished byte and runtime checks.
+    /// The caller performs that full verification before this API; this callback
+    /// reads prepared evidence and acquires no lock or filesystem scan.
+    /// # Errors
+    /// Refuses a set that cannot serve its selected format and invocation vectors.
+    fn verify_set(&self, reference: &ProgramSetRef) -> Result<(), String>;
+}
+
+/// The conversion owner's already-validated record and phase evidence.
+/// Its callbacks make no registry, settings or request-store lock acquisition.
+pub trait SelectionConversionAuthority {
+    /// # Errors
+    /// Refuses a publication not justified by the governing conversion record.
+    fn confirms(&self, event: PublicationEvent<'_>) -> Result<(), String>;
+}
+
+/// The phase and exact selection bodies presented to the conversion authority.
+#[derive(Clone, Copy, Debug)]
+pub enum PublicationEvent<'a> {
+    Exclude(&'a SelectionBody),
+    Activate {
+        excluded: &'a SelectionBody,
+        active: &'a SelectionBody,
+    },
+    Return {
+        excluded: &'a SelectionBody,
+        restored: &'a SelectionBody,
+    },
+    ReturnOriginal(&'a SelectionBody),
+    Recover {
+        observed: Option<&'a SelectionEnvelope>,
+        observed_error: Option<&'a str>,
+        excluded: &'a SelectionBody,
+    },
+}
+
+/// The previous selection from the conversion record, including explicit absence.
+#[derive(Clone, Debug)]
+pub enum ExpectedSelection {
+    Absent,
+    Exact(Box<SelectionEnvelope>),
+}
+
+/// Explicit exclusion inputs persisted in the governing conversion record.
+pub struct ExclusionRequest {
+    pub expected: ExpectedSelection,
+    pub target: SelectionTarget,
+    pub maintenance_record: String,
+    pub saved: SavedServing,
+}
+
+/// The selection target supplied by conversion, without deriving its saved routes.
+#[derive(Clone, Debug)]
+pub struct SelectionTarget {
+    pub selected_format: StoreFormat,
+    pub selected_root: PathBuf,
+    pub program_set: ProgramSetRef,
+    pub revision: u64,
+}
+
+impl SelectionTarget {
+    fn body(self, registration: &StoreRegistration, admission: AdmissionState) -> SelectionBody {
+        SelectionBody {
+            version: 1,
+            registry_identity: registration.row.name.clone(),
+            registered_root: registration.canonical_root.clone(),
+            selected_format: self.selected_format,
+            selected_root: self.selected_root,
+            program_set: self.program_set,
+            revision: self.revision,
+            admission,
+        }
+    }
+}
+
+/// A durable exclusion and the stable lifetime lock to wait on after publication.
+#[derive(Debug)]
+pub struct PublishedExclusion {
+    selection: SelectionEnvelope,
+    lease: File,
+    observed_before: Option<SelectionEnvelope>,
+    prior_refusal: Option<String>,
+}
+
+impl PublishedExclusion {
+    /// The excluded document, including the saved return references.
+    #[must_use]
+    pub const fn selection(&self) -> &SelectionEnvelope {
+        &self.selection
+    }
+
+    /// What the checked reader could establish before this publication.
+    #[must_use]
+    pub const fn observed_before(&self) -> Option<&SelectionEnvelope> {
+        self.observed_before.as_ref()
+    }
+
+    /// A damaged prior selection's refusal, retained for the conversion report.
+    #[must_use]
+    pub fn prior_refusal(&self) -> Option<&str> {
+        self.prior_refusal.as_deref()
+    }
+
+    /// Wait at most the smaller of the requested duration and the maintenance ceiling.
+    /// Timeout leaves the durable excluded document in place for recovery.
+    ///
+    /// # Errors
+    /// Returns `program-selection-lease-timeout` if admitted users do not drain in time.
+    pub fn wait_exclusive(
+        self,
+        requested: Duration,
+    ) -> Result<ExclusiveSelectionLease, SelectionFailure> {
+        let store = &self.selection.body.registry_identity;
+        let bound = requested.min(MAX_EXCLUSIVE_LEASE_WAIT);
+        let started = Instant::now();
+        loop {
+            match lock_exclusive(&self.lease, true) {
+                Ok(()) => {
+                    return Ok(ExclusiveSelectionLease {
+                        store: store.clone(),
+                        lease: self.lease,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let remaining = bound.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        return Err(SelectionFailure::new(
+                            SelectionFailureKind::LeaseTimeout,
+                            store,
+                            format!(
+                                "excluded selection remains published; admitted users did not drain within {} ms; resume recorded maintenance",
+                                bound.as_millis()
+                            ),
+                        ));
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(25)));
+                }
+                Err(_) => {
+                    return Err(invalid(
+                        store,
+                        "exclusive lifetime lease cannot be acquired",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Exclusive lifetime lease held while maintenance changes serving routes.
+#[derive(Debug)]
+pub struct ExclusiveSelectionLease {
+    store: String,
+    lease: File,
+}
+
+impl ExclusiveSelectionLease {
+    /// Registered store guarded by this lease.
+    #[must_use]
+    pub fn store(&self) -> &str {
+        &self.store
+    }
+}
+
+/// Checked current and saved selection references for installation retirement.
+#[derive(Clone, Debug)]
+pub struct SelectionReferences {
+    pub current: Option<SelectionEnvelope>,
+    pub retained_sets: Vec<ProgramSetRef>,
+}
+
+#[allow(unsafe_code)]
+fn flock_lock(file: &File, operation: i32) -> io::Result<()> {
+    // SAFETY: flock receives the live file descriptor and only changes its advisory lock.
+    if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn lock_shared(file: &File, nonblocking: bool) -> io::Result<()> {
+    flock_lock(
+        file,
+        libc::LOCK_SH | if nonblocking { libc::LOCK_NB } else { 0 },
+    )
+}
+
+fn lock_exclusive(file: &File, nonblocking: bool) -> io::Result<()> {
+    flock_lock(
+        file,
+        libc::LOCK_EX | if nonblocking { libc::LOCK_NB } else { 0 },
+    )
+}
+
+fn open_selected_root(
+    registration: &StoreRegistration,
+    selected: &Path,
+) -> Result<File, SelectionFailure> {
+    let store = &registration.row.name;
+    let suffix = selected
+        .strip_prefix(&registration.canonical_root)
+        .map_err(|_| {
+            SelectionFailure::new(
+                SelectionFailureKind::Conflict,
+                store,
+                "selected root is outside the registered store",
+            )
+        })?;
+    let mut held = registration
+        .root
+        .try_clone()
+        .map_err(|_| invalid(store, "registered root descriptor"))?;
+    for component in suffix.components() {
+        let Component::Normal(name) = component else {
+            return Err(invalid(store, "selected root has a dotted component"));
+        };
+        let next = openat2(
+            &held,
+            name,
+            OpenHow::new()
+                .flags(OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+                .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH),
+        )
+        .map_err(|_| {
+            invalid(
+                store,
+                "selected root cannot be opened beneath registered root",
+            )
+        })?;
+        held = File::from(next);
+    }
+    Ok(held)
+}
+
+impl SelectionRoot {
+    fn open_lock(&self, store: &str, role: &str) -> Result<File, SelectionFailure> {
+        let name = format!("{store}.selection.{role}.lock");
+        let file = openat2(
+            &self.directory,
+            name.as_str(),
+            OpenHow::new()
+                .flags(OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)
+                .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH),
+        )
+        .map_err(|_| invalid(store, "stable selection lock file is missing or unsafe"))?;
+        let file = File::from(file);
+        let metadata = file
+            .metadata()
+            .map_err(|_| invalid(store, "selection lock metadata"))?;
+        if !metadata.is_file()
+            || metadata.uid() != self.owner_uid
+            || metadata.mode() & 0o7777 != 0o644
+            || metadata.nlink() != 1
+        {
+            return Err(invalid(
+                store,
+                "selection lock must be a single owner-owned mode-0644 regular file",
+            ));
+        }
+        Ok(file)
+    }
+
+    fn sync_directory(&self, store: &str) -> Result<(), SelectionFailure> {
+        let opened = openat2(
+            &self.directory,
+            ".",
+            OpenHow::new()
+                .flags(OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+                .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH),
+        )
+        .map_err(|_| invalid(store, "selection directory cannot be opened for sync"))?;
+        File::from(opened)
+            .sync_all()
+            .map_err(|_| invalid(store, "selection directory sync failed"))
+    }
+
+    fn ensure_lock(&self, store: &str, role: &str) -> Result<(), SelectionFailure> {
+        let name = format!("{store}.selection.{role}.lock");
+        let existing = openat2(
+            &self.directory,
+            name.as_str(),
+            OpenHow::new()
+                .flags(OFlag::O_PATH | OFlag::O_CLOEXEC)
+                .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH),
+        );
+        if !matches!(existing, Err(nix::errno::Errno::ENOENT)) {
+            return self.open_lock(store, role).map(|_| ());
+        }
+        let created = openat2(
+            &self.directory,
+            name.as_str(),
+            OpenHow::new()
+                .flags(OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC)
+                .mode(Mode::from_bits_truncate(0o644))
+                .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH),
+        )
+        .map_err(|_| invalid(store, "stable selection lock file cannot be established"))?;
+        let created = File::from(created);
+        created
+            .set_permissions(std::fs::Permissions::from_mode(0o644))
+            .map_err(|_| invalid(store, "selection lock mode cannot be established"))?;
+        created
+            .sync_all()
+            .map_err(|_| invalid(store, "selection lock sync failed"))?;
+        self.sync_directory(store)?;
+        self.open_lock(store, role).map(|_| ())
+    }
+
+    fn ensure_locks<G: InstallationMaintenanceGuard>(
+        &self,
+        store: &str,
+        guard: &G,
+    ) -> Result<(), SelectionFailure> {
+        guard
+            .check_held()
+            .map_err(|_| invalid(store, "installation maintenance guard is absent"))?;
+        self.ensure_lock(store, "lease")?;
+        self.ensure_lock(store, "publication")
+    }
+
+    fn prepare_selection_temporary(
+        &self,
+        body: &SelectionBody,
+    ) -> Result<(String, Vec<u8>), SelectionFailure> {
+        let store = &body.registry_identity;
+        let bytes = encode_selection(body.clone())?;
+        let temporary_name = format!(
+            ".{store}.selection.{}-{}.tmp",
+            std::process::id(),
+            NEXT_PUBLICATION.fetch_add(1, Ordering::Relaxed)
+        );
+        let temporary = openat2(
+            &self.directory,
+            temporary_name.as_str(),
+            OpenHow::new()
+                .flags(OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC)
+                .mode(Mode::from_bits_truncate(0o600))
+                .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH),
+        )
+        .map_err(|_| invalid(store, "selection temporary cannot be established"))?;
+        let mut temporary = File::from(temporary);
+        let result = (|| {
+            temporary
+                .write_all(&bytes)
+                .map_err(|_| invalid(store, "selection temporary write failed"))?;
+            temporary
+                .set_permissions(std::fs::Permissions::from_mode(0o644))
+                .map_err(|_| invalid(store, "selection temporary mode failed"))?;
+            temporary
+                .sync_all()
+                .map_err(|_| invalid(store, "selection temporary sync failed"))?;
+            Ok((temporary_name.clone(), bytes))
+        })();
+        if result.is_err() {
+            let _removed = unlinkat(
+                &self.directory,
+                temporary_name.as_str(),
+                UnlinkatFlags::NoRemoveDir,
+            );
+        }
+        result
+    }
+
+    fn write_selection(
+        &self,
+        body: &SelectionBody,
+        absent: bool,
+    ) -> Result<SelectionEnvelope, SelectionFailure> {
+        let store = &body.registry_identity;
+        let (temporary_name, bytes) = self.prepare_selection_temporary(body)?;
+        let result = (|| {
+            renameat2(
+                &self.directory,
+                temporary_name.as_str(),
+                &self.directory,
+                selection_filename(store).as_str(),
+                if absent {
+                    RenameFlags::RENAME_NOREPLACE
+                } else {
+                    RenameFlags::empty()
+                },
+            )
+            .map_err(|_| {
+                invalid(
+                    store,
+                    "selection replacement failed; inspect recorded maintenance",
+                )
+            })?;
+            self.sync_directory(store).map_err(|_| {
+                invalid(
+                    store,
+                    "selection publication may have occurred; resume recorded maintenance",
+                )
+            })?;
+            decode_selection(&bytes, store)
+        })();
+        if result.is_err() {
+            let _removed = unlinkat(
+                &self.directory,
+                temporary_name.as_str(),
+                UnlinkatFlags::NoRemoveDir,
+            );
+        }
+        result
+    }
+
+    fn read_optional(
+        &self,
+        registration: &StoreRegistration,
+    ) -> Result<Option<SelectionEnvelope>, SelectionFailure> {
+        match self.read_unlocked(registration) {
+            Ok(selection) => Ok(Some(selection)),
+            Err(error) if error.kind() == SelectionFailureKind::Missing => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Admit one registered store under its lifetime lease and short publication lock.
+    /// Registry and owner settings must be validated before this call. Lock order is
+    /// lifetime shared, then publication shared; no registry, settings or store lock
+    /// is acquired while either is held. The lease remains close-on-exec until an
+    /// explicit `admit_descendant` handoff configures a store-using child.
+    ///
+    /// # Errors
+    /// Refuses missing locks or selection, excluded admission, an unavailable set,
+    /// phase disagreement or an unsafe selected root before returning a capability.
+    pub fn admit<R: ProgramSetResolver, P: SelectionPhase>(
+        &self,
+        registration: &StoreRegistration,
+        resolver: &R,
+        phase: &P,
+    ) -> Result<AdmittedSelection, SelectionFailure> {
+        let store = &registration.row.name;
+        let lease = self.open_lock(store, "lease")?;
+        lock_shared(&lease, true).map_err(|error| {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                SelectionFailure::new(
+                    SelectionFailureKind::Excluded,
+                    store,
+                    "maintenance in progress; resume the recorded maintenance if interrupted",
+                )
+            } else {
+                invalid(store, "selection lifetime lease cannot be acquired")
+            }
+        })?;
+        let publication = self.open_lock(store, "publication")?;
+        lock_shared(&publication, false)
+            .map_err(|_| invalid(store, "selection publication lock cannot be acquired"))?;
+        let selection = self.read_unlocked(registration)?;
+        if !matches!(selection.body.admission, AdmissionState::Active) {
+            return Err(SelectionFailure::new(
+                SelectionFailureKind::Excluded,
+                store,
+                "maintenance in progress; resume the recorded maintenance if interrupted",
+            ));
+        }
+        if selection.body.selected_format != StoreFormat::SerialV1 {
+            return Err(invalid(
+                store,
+                "active stable dispatch requires the converted store format",
+            ));
+        }
+        phase
+            .confirms_active(&selection.body)
+            .map_err(|reason| invalid(store, &format!("conversion phase disagrees: {reason}")))?;
+        let selected_root = open_selected_root(registration, &selection.body.selected_root)?;
+        let programs = resolver
+            .pin(&selection.body.program_set)
+            .map_err(|reason| {
+                SelectionFailure::new(
+                    SelectionFailureKind::SetUnavailable,
+                    store,
+                    format!(
+                        "set={}: restore the recorded installed set; {reason}",
+                        selection.body.program_set.identity
+                    ),
+                )
+            })?;
+        if programs.reference != selection.body.program_set
+            || programs.programs.is_empty()
+            || programs.programs.iter().any(|(name, _)| name.is_empty())
+        {
+            return Err(SelectionFailure::new(
+                SelectionFailureKind::SetUnavailable,
+                store,
+                format!(
+                    "set={}: restore the recorded installed set; inventory pins disagree",
+                    selection.body.program_set.identity
+                ),
+            ));
+        }
+        let registered_root = registration
+            .root
+            .try_clone()
+            .map_err(|_| invalid(store, "registered root descriptor"))?;
+        drop(publication);
+        Ok(AdmittedSelection {
+            selection,
+            registered_root,
+            selected_root,
+            programs,
+            lease,
+        })
+    }
+
+    fn publication_exclusive(&self, store: &str) -> Result<File, SelectionFailure> {
+        let publication = self.open_lock(store, "publication")?;
+        lock_exclusive(&publication, false)
+            .map_err(|_| invalid(store, "selection publication lock cannot be acquired"))?;
+        Ok(publication)
+    }
+
+    fn verify_exclusive_lease(
+        &self,
+        registration: &StoreRegistration,
+        exclusive: &ExclusiveSelectionLease,
+    ) -> Result<(), SelectionFailure> {
+        let store = &registration.row.name;
+        let named = self.open_lock(store, "lease")?;
+        let named_meta = named
+            .metadata()
+            .map_err(|_| invalid(store, "selection lease metadata"))?;
+        let held_meta = exclusive
+            .lease
+            .metadata()
+            .map_err(|_| invalid(store, "held selection lease metadata"))?;
+        if exclusive.store != *store
+            || named_meta.dev() != held_meta.dev()
+            || named_meta.ino() != held_meta.ino()
+        {
+            return Err(SelectionFailure::new(
+                SelectionFailureKind::Conflict,
+                store,
+                "exclusive lifetime lease does not match registered store",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Publish durable exclusion under S2's installation guard, including the
+    /// conversion record's maintenance identity and saved serving configuration.
+    /// A caller records original routes and excludes their launches before first
+    /// establishment; this method never derives them from a current route.
+    ///
+    /// # Errors
+    /// Refuses a changed or damaged predecessor, incomplete saved configuration,
+    /// lost installation guard, or an unconfirmed conversion phase.
+    pub fn publish_excluded<G: InstallationMaintenanceGuard, C: SelectionConversionAuthority>(
+        &self,
+        registration: &StoreRegistration,
+        guard: &G,
+        authority: &C,
+        request: ExclusionRequest,
+    ) -> Result<PublishedExclusion, SelectionFailure> {
+        let store = &registration.row.name;
+        let ExclusionRequest {
+            expected,
+            target,
+            maintenance_record,
+            saved,
+        } = request;
+        self.ensure_locks(store, guard)?;
+        let _publication = self.publication_exclusive(store)?;
+        let current = self.read_optional(registration)?;
+        let predecessor_matches = match (&expected, &current, &saved) {
+            (ExpectedSelection::Absent, None, SavedServing::OriginalRoutes { .. }) => true,
+            (
+                ExpectedSelection::Exact(expected),
+                Some(current),
+                SavedServing::PriorSelection { selection },
+            ) => {
+                expected.as_ref() == current
+                    && selection.as_ref() == expected.as_ref()
+                    && matches!(expected.body.admission, AdmissionState::Active)
+            }
+            _ => false,
+        };
+        if !predecessor_matches {
+            return Err(SelectionFailure::new(
+                SelectionFailureKind::Conflict,
+                store,
+                "saved serving configuration or prior absence differs from the conversion record",
+            ));
+        }
+        if current
+            .as_ref()
+            .is_some_and(|prior| target.revision <= prior.body.revision)
+        {
+            return Err(invalid(store, "selection revision did not increase"));
+        }
+        let body = target.body(
+            registration,
+            AdmissionState::Excluded {
+                maintenance_record,
+                saved,
+            },
+        );
+        authority
+            .confirms(PublicationEvent::Exclude(&body))
+            .map_err(|_| invalid(store, "conversion record does not confirm exclusion"))?;
+        let lease = self.open_lock(store, "lease")?;
+        let selection = self.write_selection(&body, current.is_none())?;
+        Ok(PublishedExclusion {
+            selection,
+            lease,
+            observed_before: current,
+            prior_refusal: None,
+        })
+    }
+
+    /// Resume a durable exclusion after a maintenance process stopped or timed out.
+    /// The governing conversion record is checked before waiting again.
+    ///
+    /// # Errors
+    /// Refuses a missing or changed exclusion and an unconfirmed record.
+    pub fn resume_excluded<G: InstallationMaintenanceGuard, C: SelectionConversionAuthority>(
+        &self,
+        registration: &StoreRegistration,
+        guard: &G,
+        authority: &C,
+        maintenance_record: &str,
+    ) -> Result<PublishedExclusion, SelectionFailure> {
+        let store = &registration.row.name;
+        guard
+            .check_held()
+            .map_err(|_| invalid(store, "installation maintenance guard is absent"))?;
+        let _publication = self.publication_exclusive(store)?;
+        let selection = self.read_unlocked(registration)?;
+        if !matches!(
+            &selection.body.admission,
+            AdmissionState::Excluded { maintenance_record: recorded, .. } if recorded == maintenance_record
+        ) {
+            return Err(SelectionFailure::new(
+                SelectionFailureKind::Conflict,
+                store,
+                "excluded selection names a different maintenance record",
+            ));
+        }
+        authority
+            .confirms(PublicationEvent::Exclude(&selection.body))
+            .map_err(|_| invalid(store, "conversion record does not confirm exclusion"))?;
+        let lease = self.open_lock(store, "lease")?;
+        Ok(PublishedExclusion {
+            observed_before: Some(selection.clone()),
+            selection,
+            lease,
+            prior_refusal: None,
+        })
+    }
+
+    /// Activate a completed conversion as the last durable selection change.
+    /// The caller retains the exclusive lifetime lease until its service routes
+    /// and participant starts are ready; S2 verifies the full retained set here.
+    ///
+    /// # Errors
+    /// Refuses a changed exclusion, set, root, phase or maintenance capability.
+    pub fn publish_active<G: InstallationMaintenanceGuard, C: SelectionConversionAuthority>(
+        &self,
+        registration: &StoreRegistration,
+        guard: &G,
+        authority: &C,
+        exclusive: &ExclusiveSelectionLease,
+        maintenance_record: &str,
+        target: SelectionTarget,
+    ) -> Result<SelectionEnvelope, SelectionFailure> {
+        let store = &registration.row.name;
+        guard
+            .check_held()
+            .map_err(|_| invalid(store, "installation maintenance guard is absent"))?;
+        self.verify_exclusive_lease(registration, exclusive)?;
+        guard.verify_set(&target.program_set).map_err(|_| {
+            SelectionFailure::new(
+                SelectionFailureKind::SetUnavailable,
+                store,
+                format!(
+                    "set={}: restore the recorded installed set before activation",
+                    target.program_set.identity
+                ),
+            )
+        })?;
+        let _publication = self.publication_exclusive(store)?;
+        let current = self.read_unlocked(registration)?;
+        if !matches!(
+            &current.body.admission,
+            AdmissionState::Excluded { maintenance_record: recorded, .. } if recorded == maintenance_record
+        ) || target.revision <= current.body.revision
+        {
+            return Err(SelectionFailure::new(
+                SelectionFailureKind::Conflict,
+                store,
+                "activation does not match the recorded exclusion and revision",
+            ));
+        }
+        let active = target.body(registration, AdmissionState::Active);
+        if active.selected_format != StoreFormat::SerialV1 {
+            return Err(invalid(
+                store,
+                "activation requires the converted store format",
+            ));
+        }
+        authority
+            .confirms(PublicationEvent::Activate {
+                excluded: &current.body,
+                active: &active,
+            })
+            .map_err(|_| {
+                invalid(
+                    store,
+                    "completed conversion record does not confirm activation",
+                )
+            })?;
+        let _selected = open_selected_root(registration, &active.selected_root)?;
+        self.write_selection(&active, false)
+    }
+
+    /// Return the recorded prior stable selection with a new revision, or leave
+    /// exclusion durable if the conversion record says no selection existed.
+    /// The original routes are restored by their holders, outside this API.
+    ///
+    /// # Errors
+    /// Refuses a return not confirmed by the conversion record and its holder checks.
+    pub fn publish_return<G: InstallationMaintenanceGuard, C: SelectionConversionAuthority>(
+        &self,
+        registration: &StoreRegistration,
+        guard: &G,
+        authority: &C,
+        exclusive: &ExclusiveSelectionLease,
+        maintenance_record: &str,
+        next_revision: u64,
+    ) -> Result<Option<SelectionEnvelope>, SelectionFailure> {
+        let store = &registration.row.name;
+        guard
+            .check_held()
+            .map_err(|_| invalid(store, "installation maintenance guard is absent"))?;
+        self.verify_exclusive_lease(registration, exclusive)?;
+        let _publication = self.publication_exclusive(store)?;
+        let current = self.read_unlocked(registration)?;
+        let AdmissionState::Excluded {
+            maintenance_record: recorded,
+            saved,
+        } = &current.body.admission
+        else {
+            return Err(SelectionFailure::new(
+                SelectionFailureKind::Conflict,
+                store,
+                "return requires excluded admission",
+            ));
+        };
+        if recorded != maintenance_record || next_revision <= current.body.revision {
+            return Err(SelectionFailure::new(
+                SelectionFailureKind::Conflict,
+                store,
+                "return does not match the recorded maintenance or revision",
+            ));
+        }
+        let prior = match saved {
+            SavedServing::PriorSelection { selection } => selection,
+            SavedServing::OriginalRoutes { inventory, .. } => {
+                authority
+                    .confirms(PublicationEvent::ReturnOriginal(&current.body))
+                    .map_err(|_| {
+                        invalid(
+                            store,
+                            "conversion record does not confirm original-route return",
+                        )
+                    })?;
+                guard.verify_set(inventory).map_err(|_| {
+                    SelectionFailure::new(
+                        SelectionFailureKind::SetUnavailable,
+                        store,
+                        format!(
+                            "set={}: restore the recorded installed set before return",
+                            inventory.identity
+                        ),
+                    )
+                })?;
+                return Ok(None);
+            }
+        };
+        let mut restored = prior.body.clone();
+        restored.revision = next_revision;
+        authority
+            .confirms(PublicationEvent::Return {
+                excluded: &current.body,
+                restored: &restored,
+            })
+            .map_err(|_| {
+                invalid(
+                    store,
+                    "conversion record does not confirm prior-selection return",
+                )
+            })?;
+        guard.verify_set(&restored.program_set).map_err(|_| {
+            SelectionFailure::new(
+                SelectionFailureKind::SetUnavailable,
+                store,
+                format!(
+                    "set={}: restore the recorded installed set before return",
+                    restored.program_set.identity
+                ),
+            )
+        })?;
+        let _selected = open_selected_root(registration, &restored.selected_root)?;
+        self.write_selection(&restored, false).map(Some)
+    }
+
+    /// Republish exclusion from the governing conversion record after an interrupted
+    /// maintenance, including when a safe selection file has damaged bytes. The
+    /// conversion owner first reconciles its record with the actual published store;
+    /// the returned prior observation or refusal is retained as disagreement evidence.
+    /// This does not activate or reopen ordinary routes.
+    ///
+    /// # Errors
+    /// Refuses unsafe file custody, an unconfirmed recovery or a nonincreasing known revision.
+    pub fn recover_excluded<G: InstallationMaintenanceGuard, C: SelectionConversionAuthority>(
+        &self,
+        registration: &StoreRegistration,
+        guard: &G,
+        authority: &C,
+        target: SelectionTarget,
+        maintenance_record: &str,
+        saved: SavedServing,
+    ) -> Result<PublishedExclusion, SelectionFailure> {
+        let store = &registration.row.name;
+        self.ensure_locks(store, guard)?;
+        let _publication = self.publication_exclusive(store)?;
+        let bytes = self.read_document_bytes(store)?;
+        let (observed, prior_refusal) = bytes.as_ref().map_or((None, None), |bytes| {
+            match decode_selection(bytes, store).and_then(|selection| {
+                if selection.body.registry_identity != *store
+                    || selection.body.registered_root != registration.canonical_root
+                {
+                    Err(SelectionFailure::new(
+                        SelectionFailureKind::Conflict,
+                        store,
+                        "requested store does not match its registration",
+                    ))
+                } else {
+                    Ok(selection)
+                }
+            }) {
+                Ok(selection) => (Some(selection), None),
+                Err(error) => (None, Some(error.to_string())),
+            }
+        });
+        if observed
+            .as_ref()
+            .is_some_and(|prior| target.revision <= prior.body.revision)
+        {
+            return Err(invalid(
+                store,
+                "recovery selection revision did not increase",
+            ));
+        }
+        let body = target.body(
+            registration,
+            AdmissionState::Excluded {
+                maintenance_record: maintenance_record.to_owned(),
+                saved,
+            },
+        );
+        authority
+            .confirms(PublicationEvent::Recover {
+                observed: observed.as_ref(),
+                observed_error: prior_refusal.as_deref(),
+                excluded: &body,
+            })
+            .map_err(|_| {
+                invalid(
+                    store,
+                    "conversion record and published store do not confirm recovery",
+                )
+            })?;
+        let lease = self.open_lock(store, "lease")?;
+        let selection = self.write_selection(&body, bytes.is_none())?;
+        Ok(PublishedExclusion {
+            selection,
+            lease,
+            observed_before: observed,
+            prior_refusal,
+        })
+    }
+
+    /// Read every active and saved-return set named by this store's selection.
+    /// S2 also accounts for original routes, prepared candidates, live leases and
+    /// retained-run pins, which do not all live in this document.
+    ///
+    /// # Errors
+    /// Refuses a lost guard, unsafe lock or damaged selection, never an empty guess.
+    pub fn references<G: InstallationMaintenanceGuard>(
+        &self,
+        registration: &StoreRegistration,
+        guard: &G,
+    ) -> Result<SelectionReferences, SelectionFailure> {
+        let store = &registration.row.name;
+        guard
+            .check_held()
+            .map_err(|_| invalid(store, "installation maintenance guard is absent"))?;
+        let publication = match self.open_lock(store, "publication") {
+            Ok(file) => file,
+            Err(error) => {
+                if self.selection_exists(store)? {
+                    return Err(error);
+                }
+                return Ok(SelectionReferences {
+                    current: None,
+                    retained_sets: Vec::new(),
+                });
+            }
+        };
+        lock_shared(&publication, false)
+            .map_err(|_| invalid(store, "selection publication lock cannot be acquired"))?;
+        let current = self.read_optional(registration)?;
+        let mut retained_sets = Vec::new();
+        if let Some(selection) = &current {
+            retained_sets.push(selection.body.program_set.clone());
+            if let AdmissionState::Excluded { saved, .. } = &selection.body.admission {
+                let saved_set = match saved {
+                    SavedServing::PriorSelection { selection } => &selection.body.program_set,
+                    SavedServing::OriginalRoutes { inventory, .. } => inventory,
+                };
+                if !retained_sets.contains(saved_set) {
+                    retained_sets.push(saved_set.clone());
+                }
+            }
+        }
+        Ok(SelectionReferences {
+            current,
+            retained_sets,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
     use std::fs::{self, File};
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        AdmissionState, ProgramSetRef, SelectionBody, SelectionFailureKind, SelectionRoot,
-        StoreFormat, bind_registered_store, body_bytes, decode_selection, encode_selection,
-        selection_filename, selection_root_path,
+        AdmissionState, AdmittedSelection, ExclusionRequest, ExpectedSelection,
+        InstallationMaintenanceGuard, PinnedProgramSet, ProgramSetRef, ProgramSetResolver,
+        PublicationEvent, SavedRoute, SavedServing, SelectionBody, SelectionConversionAuthority,
+        SelectionFailureKind, SelectionPhase, SelectionRoot, SelectionTarget, StoreFormat,
+        bind_registered_store, body_bytes, decode_selection, encode_selection, selection_filename,
+        selection_root_path,
     };
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -693,6 +1892,17 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
                 .expect("readable selection fixture");
         }
+
+        fn prepare_admission(&self) {
+            fs::create_dir(self.state.join("store")).expect("selected store root");
+            for role in ["lease", "publication"] {
+                let path = self.selection.join(format!("alpha.selection.{role}.lock"));
+                fs::write(&path, "").expect("stable lock file");
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+                    .expect("readable lock file");
+            }
+            self.publish(self.body());
+        }
     }
 
     impl Drop for Fixture {
@@ -714,6 +1924,89 @@ mod tests {
             },
             revision: 1,
             admission: AdmissionState::Active,
+        }
+    }
+
+    struct FixtureResolver;
+
+    impl ProgramSetResolver for FixtureResolver {
+        fn pin(&self, reference: &ProgramSetRef) -> Result<PinnedProgramSet, String> {
+            let current = std::env::current_exe().map_err(|error| error.to_string())?;
+            let program = File::open(current).map_err(|error| error.to_string())?;
+            Ok(PinnedProgramSet::new(
+                reference.clone(),
+                vec![("helper".into(), program)],
+            ))
+        }
+    }
+
+    struct FixturePhase;
+
+    impl SelectionPhase for FixturePhase {
+        fn confirms_active(&self, _selection: &SelectionBody) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct FixtureInstallation;
+
+    impl InstallationMaintenanceGuard for FixtureInstallation {
+        fn check_held(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn verify_set(&self, _reference: &ProgramSetRef) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct FixtureUnavailableSet;
+
+    impl InstallationMaintenanceGuard for FixtureUnavailableSet {
+        fn check_held(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn verify_set(&self, _reference: &ProgramSetRef) -> Result<(), String> {
+            Err("fixture set is unavailable".into())
+        }
+    }
+
+    struct FixtureConversion {
+        permit: bool,
+    }
+
+    impl SelectionConversionAuthority for FixtureConversion {
+        fn confirms(&self, _event: PublicationEvent<'_>) -> Result<(), String> {
+            if self.permit {
+                Ok(())
+            } else {
+                Err("fixture phase refuses".into())
+            }
+        }
+    }
+
+    fn original_routes() -> SavedServing {
+        SavedServing::OriginalRoutes {
+            inventory: ProgramSetRef {
+                identity: "set-old".into(),
+                inventory_sha256: "1".repeat(64),
+            },
+            routes: vec![SavedRoute {
+                participant: "owner".into(),
+                holder: "deployment".into(),
+                registration: "entry".into(),
+                binding_sha256: "2".repeat(64),
+            }],
+        }
+    }
+
+    fn target(body: &SelectionBody, revision: u64) -> SelectionTarget {
+        SelectionTarget {
+            selected_format: body.selected_format,
+            selected_root: body.selected_root.clone(),
+            program_set: body.program_set.clone(),
+            revision,
         }
     }
 
@@ -994,5 +2287,481 @@ mod tests {
         .expect_err("retired selection-root setting");
         assert!(error.to_string().contains("unknown-setting"));
         assert!(error.to_string().contains("program_selection_root"));
+    }
+
+    /// # Panics
+    /// Panics if admitted work lacks a pinned root or lifetime lease.
+    /// ´claim:loophome:selection-admission-pins-root-and-lease´
+    /// ´test:unit:selection-admission-pins-root-and-lease´
+    #[test]
+    #[allow(unsafe_code)]
+    fn selection_admission_pins_root_and_lease() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let admission = root
+            .admit(&fixture.registration(), &FixtureResolver, &FixturePhase)
+            .expect("admitted selection");
+        assert_eq!(admission.selection().body.registry_identity, "alpha");
+        assert_eq!(
+            admission
+                .selected_root()
+                .metadata()
+                .expect("held root")
+                .ino(),
+            fs::metadata(fixture.state.join("store"))
+                .expect("named store")
+                .ino()
+        );
+        let writer = File::open(fixture.selection.join("alpha.selection.lease.lock"))
+            .expect("independent lease descriptor");
+        // SAFETY: the live fixture descriptor is valid for this nonblocking lock probe.
+        assert_eq!(
+            unsafe { libc::flock(writer.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            -1
+        );
+        drop(admission);
+        // SAFETY: the same live fixture descriptor is valid after the reader exits.
+        assert_eq!(
+            unsafe { libc::flock(writer.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+    }
+
+    /// # Panics
+    /// Panics if a symlink can escape the held registered root despite a contained path.
+    /// ´claim:loophome:selection-admission-refuses-contained-symlink-escape´
+    /// ´test:unit:selection-admission-refuses-contained-symlink-escape´
+    #[test]
+    fn selection_admission_refuses_contained_symlink_escape() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let peer = fixture.home.join("peer");
+        fs::create_dir(&peer).expect("peer root");
+        fs::remove_dir(fixture.state.join("store")).expect("replace selected root");
+        std::os::unix::fs::symlink(&peer, fixture.state.join("store"))
+            .expect("linked selected root");
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let error = root
+            .admit(&fixture.registration(), &FixtureResolver, &FixturePhase)
+            .expect_err("linked selected root");
+        assert_eq!(error.kind(), SelectionFailureKind::Invalid);
+        assert!(error.detail().contains("beneath registered root"));
+    }
+
+    /// # Panics
+    /// Panics if a direct call or a different set is accepted as an admission.
+    /// ´claim:loophome:selection-admission-requires-context-and-bound-set´
+    /// ´test:unit:selection-admission-requires-context-and-bound-set´
+    #[test]
+    fn selection_admission_requires_context_and_bound_set() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let reference = fixture.body().program_set;
+        let error = AdmittedSelection::require_context(None, &registration, &reference)
+            .expect_err("direct invocation");
+        assert_eq!(error.kind(), SelectionFailureKind::MissingContext);
+        assert!(error.detail().contains("registered entry"));
+        let admission = root
+            .admit(&registration, &FixtureResolver, &FixturePhase)
+            .expect("admitted selection");
+        let mut other = reference.clone();
+        other.identity = "different-set".into();
+        assert_eq!(
+            AdmittedSelection::require_context(Some(&admission), &registration, &other)
+                .expect_err("different set")
+                .kind(),
+            SelectionFailureKind::Conflict
+        );
+        AdmittedSelection::require_context(Some(&admission), &registration, &reference)
+            .expect("matching admission");
+    }
+
+    /// # Panics
+    /// Panics if an unrelated exec inherits a lease or the explicit handoff loses it.
+    /// ´claim:loophome:selection-descendant-lease-requires-explicit-handoff´
+    /// ´test:unit:selection-descendant-lease-requires-explicit-handoff´
+    #[test]
+    #[allow(unsafe_code)]
+    fn selection_descendant_lease_requires_explicit_handoff() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let admission = root
+            .admit(&fixture.registration(), &FixtureResolver, &FixturePhase)
+            .expect("admitted selection");
+        let flags = nix::fcntl::fcntl(admission.lease.as_fd(), nix::fcntl::FcntlArg::F_GETFD)
+            .expect("parent lease flags");
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        let handoff = admission
+            .admit_descendant("helper")
+            .expect("selected child");
+        let lease = handoff.descriptor_numbers()[0];
+        let fd_path = format!("/proc/self/fd/{lease}");
+        let unrelated = Command::new("/usr/bin/readlink")
+            .arg(&fd_path)
+            .output()
+            .expect("unrelated child");
+        assert!(
+            !String::from_utf8_lossy(&unrelated.stdout).contains("alpha.selection.lease.lock"),
+            "unrelated exec must not inherit the lease"
+        );
+        let mut child = Command::new("/usr/bin/readlink");
+        child.arg(&fd_path);
+        handoff.configure(&mut child).expect("explicit child frame");
+        let output = child.output().expect("admitted child");
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("alpha.selection.lease.lock"));
+        drop(child);
+        drop(admission);
+        let writer = File::open(fixture.selection.join("alpha.selection.lease.lock"))
+            .expect("independent lease descriptor");
+        // SAFETY: the live fixture descriptor is valid for this nonblocking lock probe.
+        assert_eq!(
+            unsafe { libc::flock(writer.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            -1
+        );
+        drop(handoff);
+        // SAFETY: the same fixture descriptor is valid after the handoff exits.
+        assert_eq!(
+            unsafe { libc::flock(writer.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+    }
+
+    /// # Panics
+    /// Panics if initial exclusion guesses a prior selection or omits a saved set reference.
+    /// ´claim:loophome:selection-initial-exclusion-records-absence´
+    /// ´test:unit:selection-initial-exclusion-records-absence-and-saved-routes´
+    #[test]
+    fn selection_initial_exclusion_records_absence_and_saved_routes() {
+        let fixture = Fixture::new();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let before = root
+            .references(&registration, &FixtureInstallation)
+            .expect("explicit prior absence");
+        assert!(before.current.is_none());
+        assert_eq!(before.retained_sets.len(), 0);
+        let published = root
+            .publish_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                ExclusionRequest {
+                    expected: ExpectedSelection::Absent,
+                    target: target(&fixture.body(), 1),
+                    maintenance_record: "maintenance-1".into(),
+                    saved: original_routes(),
+                },
+            )
+            .expect("first excluded selection");
+        assert!(published.observed_before().is_none());
+        assert!(published.prior_refusal().is_none());
+        assert!(matches!(
+            published.selection().body.admission,
+            AdmissionState::Excluded {
+                saved: SavedServing::OriginalRoutes { .. },
+                ..
+            }
+        ));
+        let references = root
+            .references(&registration, &FixtureInstallation)
+            .expect("checked references");
+        assert_eq!(references.retained_sets.len(), 2);
+        assert_eq!(references.retained_sets[0].identity, "set-a");
+        assert_eq!(references.retained_sets[1].identity, "set-old");
+        assert!(
+            fixture
+                .selection
+                .join("alpha.selection.lease.lock")
+                .exists()
+        );
+        assert!(
+            fixture
+                .selection
+                .join("alpha.selection.publication.lock")
+                .exists()
+        );
+        let exclusive = published
+            .wait_exclusive(std::time::Duration::from_millis(20))
+            .expect("exclusive lease");
+        assert!(
+            root.publish_return(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                &exclusive,
+                "maintenance-1",
+                2,
+            )
+            .expect("verified original-route return")
+            .is_none()
+        );
+        drop(exclusive);
+        assert_eq!(
+            root.admit(&registration, &FixtureResolver, &FixturePhase)
+                .expect_err("new dispatch stays excluded")
+                .kind(),
+            SelectionFailureKind::Excluded
+        );
+    }
+
+    /// # Panics
+    /// Panics if a refused pre-publication phase writes a selection or a dropped
+    /// maintenance handle reopens admission after publication.
+    /// ´claim:loophome:selection-exclusion-survives-interruption´
+    /// ´test:unit:selection-exclusion-survives-interruption-boundaries´
+    #[test]
+    fn selection_exclusion_survives_interruption_boundaries() {
+        let fixture = Fixture::new();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let call = |permit| {
+            root.publish_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit },
+                ExclusionRequest {
+                    expected: ExpectedSelection::Absent,
+                    target: target(&fixture.body(), 1),
+                    maintenance_record: "maintenance-1".into(),
+                    saved: original_routes(),
+                },
+            )
+        };
+        let error = call(false).expect_err("phase refused before publication");
+        assert_eq!(error.kind(), SelectionFailureKind::Invalid);
+        assert!(!fixture.selection.join(selection_filename("alpha")).exists());
+        let (temporary, _) = root
+            .prepare_selection_temporary(&fixture.body())
+            .expect("synced temporary before interrupted rename");
+        assert!(fixture.selection.join(&temporary).exists());
+        assert!(!fixture.selection.join(selection_filename("alpha")).exists());
+        let published = call(true).expect("durable excluded publication");
+        drop(published);
+        let recovered = root
+            .resume_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                "maintenance-1",
+            )
+            .expect("excluded admission survives dropped publisher");
+        assert!(matches!(
+            recovered.selection().body.admission,
+            AdmissionState::Excluded { .. }
+        ));
+        assert_eq!(
+            root.admit(&registration, &FixtureResolver, &FixturePhase)
+                .expect_err("ordinary admission remains excluded")
+                .kind(),
+            SelectionFailureKind::Excluded
+        );
+    }
+
+    /// # Panics
+    /// Panics if the bounded lease wait blocks forever or erases exclusion on timeout.
+    /// ´claim:loophome:selection-excluded-wait-is-bounded´
+    /// ´test:unit:selection-excluded-wait-times-out-without-reopening´
+    #[test]
+    fn selection_excluded_wait_times_out_without_reopening() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let prior = root
+            .references(&registration, &FixtureInstallation)
+            .expect("current selection")
+            .current
+            .expect("active selection");
+        let admission = root
+            .admit(&registration, &FixtureResolver, &FixturePhase)
+            .expect("current reader");
+        let published = root
+            .publish_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                ExclusionRequest {
+                    expected: ExpectedSelection::Exact(Box::new(prior.clone())),
+                    target: target(&prior.body, 2),
+                    maintenance_record: "maintenance-2".into(),
+                    saved: SavedServing::PriorSelection {
+                        selection: Box::new(prior),
+                    },
+                },
+            )
+            .expect("durable exclusion");
+        let error = published
+            .wait_exclusive(std::time::Duration::from_millis(5))
+            .expect_err("reader holds lease");
+        assert_eq!(error.kind(), SelectionFailureKind::LeaseTimeout);
+        assert!(
+            error
+                .detail()
+                .contains("excluded selection remains published")
+        );
+        assert_eq!(
+            root.admit(&registration, &FixtureResolver, &FixturePhase)
+                .expect_err("new reader remains excluded")
+                .kind(),
+            SelectionFailureKind::Excluded
+        );
+        let resumed = root
+            .resume_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                "maintenance-2",
+            )
+            .expect("resume exclusion");
+        drop(admission);
+        let exclusive = resumed
+            .wait_exclusive(std::time::Duration::from_millis(20))
+            .expect("drained reader");
+        assert_eq!(exclusive.store(), "alpha");
+    }
+
+    /// # Panics
+    /// Panics if activation bypasses the conversion record or a return replays an old revision.
+    /// ´claim:loophome:selection-activation-and-return-follow-record´
+    /// ´test:unit:selection-activation-and-return-follow-record´
+    #[test]
+    fn selection_activation_and_return_follow_record() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let prior = root
+            .references(&registration, &FixtureInstallation)
+            .expect("current selection")
+            .current
+            .expect("active selection");
+        let published = root
+            .publish_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                ExclusionRequest {
+                    expected: ExpectedSelection::Exact(Box::new(prior.clone())),
+                    target: target(&prior.body, 2),
+                    maintenance_record: "maintenance-2".into(),
+                    saved: SavedServing::PriorSelection {
+                        selection: Box::new(prior.clone()),
+                    },
+                },
+            )
+            .expect("excluded selection");
+        let exclusive = published
+            .wait_exclusive(std::time::Duration::from_millis(20))
+            .expect("exclusive lease");
+        let error = root
+            .publish_active(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: false },
+                &exclusive,
+                "maintenance-2",
+                target(&prior.body, 3),
+            )
+            .expect_err("unconfirmed activation");
+        assert_eq!(error.kind(), SelectionFailureKind::Invalid);
+        let error = root
+            .publish_active(
+                &registration,
+                &FixtureUnavailableSet,
+                &FixtureConversion { permit: true },
+                &exclusive,
+                "maintenance-2",
+                target(&prior.body, 3),
+            )
+            .expect_err("unverified installed set");
+        assert_eq!(error.kind(), SelectionFailureKind::SetUnavailable);
+        let restored = root
+            .publish_return(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                &exclusive,
+                "maintenance-2",
+                3,
+            )
+            .expect("checked return")
+            .expect("prior selection restored");
+        assert_eq!(restored.body.revision, 3);
+        assert_eq!(restored.body.program_set, prior.body.program_set);
+        drop(exclusive);
+        root.admit(&registration, &FixtureResolver, &FixturePhase)
+            .expect("restored set admits");
+    }
+
+    /// # Panics
+    /// Panics if recovery derives a saved route from damaged selection bytes.
+    /// ´claim:loophome:selection-recovery-uses-conversion-record´
+    /// ´test:unit:selection-recovery-uses-record-after-damaged-copy´
+    #[test]
+    fn selection_recovery_uses_record_after_damaged_copy() {
+        let fixture = Fixture::new();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let first = root
+            .publish_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                ExclusionRequest {
+                    expected: ExpectedSelection::Absent,
+                    target: target(&fixture.body(), 1),
+                    maintenance_record: "maintenance-1".into(),
+                    saved: original_routes(),
+                },
+            )
+            .expect("first exclusion");
+        drop(first);
+        fs::write(
+            fixture.selection.join(selection_filename("alpha")),
+            b"{damaged",
+        )
+        .expect("damage fixture copy");
+        let recovered = root
+            .recover_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                target(&fixture.body(), 2),
+                "maintenance-1",
+                original_routes(),
+            )
+            .expect("recovery from governing record");
+        assert!(recovered.observed_before().is_none());
+        assert!(recovered.prior_refusal().is_some());
+        assert_eq!(recovered.selection().body.revision, 2);
+        assert_eq!(
+            root.admit(&registration, &FixtureResolver, &FixturePhase)
+                .expect_err("recovery remains excluded")
+                .kind(),
+            SelectionFailureKind::Excluded
+        );
     }
 }
