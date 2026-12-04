@@ -1,4 +1,4 @@
-use request_core::{Collection, Kind, Request, State, request_id};
+use request_core::{Collection, Decision, Error, Kind, Request, State, request_id};
 use serde_json::{Value, json};
 
 fn kinds() -> [Kind<'static>; 2] {
@@ -48,6 +48,90 @@ fn mark(id: &str) -> Value {
 }
 fn decide(id: &str) -> Value {
     json!({"schema":1,"items":[{"id":id,"decision":{"answer":{"outcome":"allow"},"reason":"reviewed"}}]})
+}
+
+/// ´test:integration:addressed-current-transition-matches-collection-without-history-rebuild´
+#[test]
+fn addressed_current_transition_matches_collection_without_history_rebuild() {
+    let mut collection = collection();
+    let id = collection.requests[0].id.clone();
+    let mut addressed = collection.requests[0].clone();
+    addressed.mark_for_review().expect("mark current row");
+    collection
+        .triage(&mark(&id), &kinds())
+        .expect("mark collection");
+    addressed
+        .review_at_with_index(100, |_| Ok(false))
+        .expect("review current row");
+    collection.review(&id, 100).expect("review collection");
+    assert_eq!(addressed, collection.requests[0]);
+
+    let prior = addressed.clone();
+    let decision = Decision {
+        answer: json!({"outcome":"allow"}),
+        reason: "reviewed".to_owned(),
+    };
+    assert_eq!(
+        addressed
+            .adjudicate_review("stale", decision.clone(), &kinds())
+            .expect_err("stale review")
+            .class,
+        "requests-review-id"
+    );
+    assert_eq!(addressed, prior);
+
+    let review_id = addressed.review.as_ref().expect("review").review_id.clone();
+    addressed
+        .adjudicate_review(&review_id, decision, &kinds())
+        .expect("adjudicate current row");
+    collection
+        .adjudicate(
+            &json!({"schema":1,"id":id,"review_id":review_id,"decision":{"answer":{"outcome":"allow"},"reason":"reviewed"}}),
+            &kinds(),
+        )
+        .expect("adjudicate collection");
+    assert_eq!(addressed, collection.requests[0]);
+    addressed.validate(&kinds()).expect("valid current row");
+}
+
+/// ´test:integration:indexed-current-review-needs-only-prior-tip´
+#[test]
+fn indexed_current_review_needs_only_prior_tip() {
+    let mut collection = collection();
+    let id = collection.requests[0].id.clone();
+    collection.triage(&mark(&id), &kinds()).expect("mark");
+    collection.review(&id, 100).expect("first review");
+    collection.review(&id, 101).expect("second review");
+    let mut occupied_collection = collection.clone();
+    let occupied_id = occupied_collection
+        .review(&id, 102)
+        .expect("identity outside selected history")
+        .review
+        .as_ref()
+        .expect("review")
+        .review_id
+        .clone();
+    let mut addressed = collection.requests[0].clone();
+    addressed.review_history = vec![addressed.review.clone().expect("prior tip")];
+    addressed
+        .review_at_with_index(99, |identity| Ok(identity == occupied_id.as_str()))
+        .expect("indexed current review");
+    let full = occupied_collection.review(&id, 103).expect("full review");
+    assert_eq!(addressed.review, full.review);
+    assert_eq!(addressed.review.as_ref().expect("review").at_ns, 103);
+    assert_eq!(addressed.review_history.len(), 2);
+
+    let before = addressed.clone();
+    let refused = addressed
+        .review_at_with_index(104, |_| {
+            Err(Error::new(
+                "request-store-integrity",
+                "review index unavailable",
+            ))
+        })
+        .expect_err("failed index lookup");
+    assert_eq!(refused.class, "request-store-integrity");
+    assert_eq!(addressed, before);
 }
 
 /// ´test:integration:persisted-request-requires-every-key-including-nullable-fields´

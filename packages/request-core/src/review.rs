@@ -124,6 +124,24 @@ pub fn next(id: &str, now: u64, history: &[Review]) -> Result<Review, Error> {
     next_with(id, now, history, identifier)
 }
 
+/// Choose the next review using only the prior tip and a checked identity lookup.
+///
+/// The caller checks every candidate against the persisted review-identity index
+/// in the same transaction that will publish it, and binds the chosen identity
+/// with `Mutation::add_review_id` in that batch. No historical review list is
+/// needed to determine whether an identity has already been used.
+///
+/// # Errors
+/// Refuses an exhausted clock or identifier space, or a failed identity lookup.
+pub fn next_from_tip(
+    id: &str,
+    now: u64,
+    previous: Option<&Review>,
+    occupied: impl FnMut(&str) -> Result<bool, Error>,
+) -> Result<Review, Error> {
+    next_from_tip_with(id, now, previous, occupied, identifier)
+}
+
 fn next_with(
     id: &str,
     now: u64,
@@ -137,7 +155,23 @@ fn next_with(
     if u64::try_from(used.len()).unwrap_or(u64::MAX) >= 1_u64 << 32 {
         return Err(Error::new("requests-review-exhausted", id));
     }
-    let mut at_ns = match history.last() {
+    next_from_tip_with(
+        id,
+        now,
+        history.last(),
+        |candidate| Ok(used.contains(candidate)),
+        hash,
+    )
+}
+
+fn next_from_tip_with(
+    id: &str,
+    now: u64,
+    previous: Option<&Review>,
+    mut occupied: impl FnMut(&str) -> Result<bool, Error>,
+    hash: impl Fn(&str, &str) -> String,
+) -> Result<Review, Error> {
+    let mut at_ns = match previous {
         Some(previous) => now.max(
             previous
                 .at_ns
@@ -146,10 +180,10 @@ fn next_with(
         ),
         None => now,
     };
-    loop {
+    for _ in 0..(1_u64 << 32) {
         let at = utc_time(at_ns);
         let review_id = hash(id, &at);
-        if !used.contains(review_id.as_str()) {
+        if !occupied(&review_id)? {
             return Ok(Review {
                 review_id,
                 at,
@@ -160,6 +194,7 @@ fn next_with(
             .checked_add(1)
             .ok_or_else(|| Error::new("requests-clock", id))?;
     }
+    Err(Error::new("requests-review-exhausted", id))
 }
 
 pub fn valid(id: &str, history: &[Review]) -> bool {
@@ -224,5 +259,26 @@ mod tests {
         .expect("collision advances");
         assert_eq!(review.at_ns, 3);
         assert_eq!(review.review_id, "00000001");
+    }
+
+    /// ´test:unit:indexed-review-uses-prior-tip-and-checked-identity-lookup´
+    #[test]
+    fn indexed_review_uses_prior_tip_and_checked_identity_lookup() {
+        let id = "a".repeat(64);
+        let previous = next(&id, 100, &[]).expect("first review");
+        let candidate = next_from_tip(&id, 99, Some(&previous), |identity| {
+            Ok(identity == identifier(&id, &utc_time(101)))
+        })
+        .expect("skip occupied identity");
+        assert_eq!(candidate.at_ns, 102);
+        assert_ne!(candidate.review_id, previous.review_id);
+        let refused = next_from_tip(&id, 99, Some(&previous), |_| {
+            Err(Error::new(
+                "request-store-integrity",
+                "review index unavailable",
+            ))
+        })
+        .expect_err("failed index lookup");
+        assert_eq!(refused.class, "request-store-integrity");
     }
 }
