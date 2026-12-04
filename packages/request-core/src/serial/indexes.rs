@@ -1053,7 +1053,15 @@ mod tests {
         write
             .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &other_snapshot))
             .expect("mismatched history");
-        assert!(write.commit().is_err());
+        let error = write
+            .commit()
+            .expect_err("proposed current differs from final tip");
+        assert_eq!(error.class, "request-store-conflict");
+        assert!(
+            error
+                .detail
+                .contains("tip history differs from current request")
+        );
         assert_eq!(opened.generation(), Ok(1));
     }
 
@@ -1948,13 +1956,101 @@ mod tests {
         assert_eq!(write.commit(), Ok(3));
     }
 
-    /// ´test:unit:review-baseline-must-match-committed-current´
+    /// ´test:unit:mutation-trace-covers-named-writes-and-commit´
     #[test]
-    fn review_baseline_must_match_committed_current() {
-        let (_temp, opened, id, filed) = filed_fixture();
-        let key = Key::new(Table::History, vec![name(&id), Field::Unsigned(0)])
+    fn mutation_trace_covers_named_writes_and_commit() {
+        let (_temp, opened, id, mut prior) = filed_fixture();
+        let current_key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+        for ordinal in 1..=2 {
+            let next = current(&id, "filed", ordinal);
+            let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+            write
+                .set_current(&id, Some(&prior), &next)
+                .expect("next current");
+            write
+                .append_history(
+                    &id,
+                    ordinal,
+                    &history(&ordinal.to_string().repeat(32), Some(ordinal - 1), &next),
+                )
+                .expect("next history");
+            write.commit().expect("retained event");
+            prior = opened
+                .row(&current_key, &FixtureDomains)
+                .expect("checked current")
+                .expect("retained current");
+        }
+
+        let unrelated = "a".repeat(64);
+        let mut retained = current(&unrelated, "filed", 0);
+        retained["run"] = json!("other-run");
+        let (retained_event, retained_charge) =
+            super::super::open::tests::charged_initial(&mut retained, &json!({}), &"a".repeat(32));
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .add_payload(&unrelated, "body/0", &json!({}))
+            .expect("unrelated payload");
+        write
+            .set_current(&unrelated, None, &retained)
+            .expect("unrelated current");
+        write
+            .append_history(&unrelated, 0, &retained_event)
+            .expect("unrelated history");
+        write
+            .set_pending("permission-case", "filed", 1, &unrelated, true)
+            .expect("unrelated pending");
+        write
+            .add_run_member("other-run", &unrelated)
+            .expect("unrelated member");
+        write
+            .set_run(
+                "other-run",
+                None,
+                &json!({"state":"live","custody":".launch-other-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":retained_charge}),
+            )
+            .expect("unrelated run");
+        write
+            .adjust_kind_count("permission-case", "filed", 1)
+            .expect("unrelated count");
+        write.commit().expect("unrelated retained history");
+
+        let next = current(&id, "filed", 3);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        let trace = write.accessed_keys_after_commit();
+        write
+            .set_current(&id, Some(&prior), &next)
+            .expect("affected current");
+        write
+            .append_history(&id, 3, &history(&"4".repeat(32), Some(2), &next))
+            .expect("affected event");
+        let predecessor =
+            Key::new(Table::History, vec![name(&id), Field::Unsigned(2)]).expect("predecessor");
+        assert!(trace.borrow().contains(&current_key));
+        assert!(trace.borrow().contains(&predecessor));
+        write.prepare_totals().expect("prepared totals");
+        write.commit().expect("affected commit");
+        let accessed = trace.borrow();
+        let final_event =
+            Key::new(Table::History, vec![name(&id), Field::Unsigned(3)]).expect("final event");
+        assert!(accessed.contains(&final_event));
+        assert!(accessed.contains(&predecessor));
+        assert!(
+            accessed
+                .iter()
+                .all(|key| !key.fields.iter().any(|field| field == &name(&unrelated)))
+        );
+        assert!(
+            accessed
+                .iter()
+                .filter(|key| key.table() == Table::History)
+                .all(|key| !matches!(key.fields.get(1), Some(Field::Unsigned(0 | 1))))
+        );
+    }
+
+    fn alter_committed_tip(opened: &super::super::Opened, id: &str, filed: &Value) {
+        let key = Key::new(Table::History, vec![name(id), Field::Unsigned(0)])
             .expect("committed history key");
-        let mut changed_event = history(&"1".repeat(32), None, &filed);
+        let mut changed_event = history(&"1".repeat(32), None, filed);
         changed_event["current"]["worker"] = json!("warker");
         let bytes = envelope(opened.identity(), &key, &changed_event, &FixtureDomains)
             .expect("schema-valid altered event");
@@ -1969,6 +2065,13 @@ mod tests {
             .expect("replace with checked but inconsistent snapshot");
         drop(table);
         raw.commit().expect("fixture alteration");
+    }
+
+    /// ´test:unit:review-baseline-must-match-committed-current´
+    #[test]
+    fn review_baseline_must_match_committed_current() {
+        let (_temp, opened, id, filed) = filed_fixture();
+        alter_committed_tip(&opened, &id, &filed);
 
         let mut marked = current(&id, "marked", 1);
         charged_transition(&filed, &mut marked, &"2".repeat(32));
@@ -1980,11 +2083,146 @@ mod tests {
             .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &marked))
             .expect("new history");
         let error = write.commit().expect_err("committed baseline differs");
-        assert_eq!(error.class, "request-store-conflict");
+        assert_eq!(error.class, "request-store-integrity");
+        let current_key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+        let expected = format!(
+            "requests: review baseline differs from committed current request: {}",
+            super::super::key_handle(&current_key.encode())
+        );
+        assert_eq!(error.detail, expected);
+        assert!(!error.detail.contains(&id));
+        assert_eq!(opened.generation(), Ok(1));
+    }
+
+    /// ´test:unit:committed-tip-absence-has-history-handle´
+    #[test]
+    fn committed_tip_absence_has_history_handle() {
+        let (_temp, opened, id, filed) = filed_fixture();
+        let mut marked = current(&id, "marked", 1);
+        charged_transition(&filed, &mut marked, &"2".repeat(32));
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, Some(&filed), &marked)
+            .expect("marked current");
+        write
+            .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &marked))
+            .expect("next event");
+        let committed_key =
+            Key::new(Table::History, vec![name(&id), Field::Unsigned(0)]).expect("tip key");
+        let error = write
+            .check_review_identities_with(|key| {
+                if key == &committed_key {
+                    Ok(None)
+                } else {
+                    write.row(key)
+                }
+            })
+            .expect_err("missing committed tip refuses at baseline read");
+        assert_eq!(error.class, "request-store-integrity");
         assert_eq!(
             error.detail,
-            format!("review baseline differs from committed current request: {id}")
+            format!(
+                "history: review baseline history absent: {}",
+                super::super::key_handle(&committed_key.encode())
+            )
         );
+        assert!(!error.detail.contains(&id));
+        drop(write);
+        assert_eq!(opened.generation(), Ok(1));
+    }
+
+    /// ´test:unit:unchanged-current-tip-fault-is-stored-integrity´
+    #[test]
+    fn unchanged_current_tip_fault_is_stored_integrity() {
+        for touch in ["membership", "payload", "restored current"] {
+            let (_temp, opened, id, filed) = filed_fixture();
+            alter_committed_tip(&opened, &id, &filed);
+            let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+            match touch {
+                "membership" => write
+                    .set_pending("permission-case", "filed", 1, &id, false)
+                    .expect("membership touch"),
+                "payload" => write
+                    .add_payload(&id, "body/1", &json!({}))
+                    .expect("payload touch"),
+                _ => {
+                    let marked = current(&id, "marked", 0);
+                    write
+                        .set_current(&id, Some(&filed), &marked)
+                        .expect("changed current");
+                    let key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+                    let staged = write
+                        .checked_row(&key)
+                        .expect("staged read")
+                        .expect("current");
+                    write
+                        .set_current(&id, Some(&staged), &filed)
+                        .expect("restored current");
+                }
+            }
+            let error = write.commit().expect_err("stored mismatch refuses");
+            let key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+            assert_eq!(error.class, "request-store-integrity", "{touch}");
+            assert_eq!(
+                error.detail,
+                format!(
+                    "requests: tip history differs from current request: {}",
+                    super::super::key_handle(&key.encode())
+                ),
+                "{touch}"
+            );
+            assert!(!error.detail.contains(&id), "{touch}");
+            assert_eq!(opened.generation(), Ok(1), "{touch}");
+        }
+    }
+
+    /// ´test:unit:unchanged-current-missing-tip-is-stored-integrity´
+    #[test]
+    fn unchanged_current_missing_tip_is_stored_integrity() {
+        let (_temp, opened, id, _filed) = filed_fixture();
+        let history_key =
+            Key::new(Table::History, vec![name(&id), Field::Unsigned(0)]).expect("tip key");
+        let mut raw = opened.database.begin_write().expect("raw fixture write");
+        raw.set_durability(redb::Durability::Immediate)
+            .expect("fixture durability");
+        let mut table = raw
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new("history"))
+            .expect("history table");
+        table
+            .remove(history_key.encode().as_slice())
+            .expect("remove committed tip");
+        drop(table);
+        raw.commit().expect("fixture alteration");
+
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_pending("permission-case", "filed", 1, &id, false)
+            .expect("membership touch");
+        let error = write.commit().expect_err("committed tip absence refuses");
+        assert_eq!(error.class, "request-store-integrity");
+        assert_eq!(
+            error.detail,
+            format!(
+                "history: current tip history absent: {}",
+                super::super::key_handle(&history_key.encode())
+            )
+        );
+        assert!(!error.detail.contains(&id));
+        assert_eq!(opened.generation(), Ok(1));
+    }
+
+    /// ´test:unit:proposed-current-missing-tip-is-conflict´
+    #[test]
+    fn proposed_current_missing_tip_is_conflict() {
+        let (_temp, opened, id, filed) = filed_fixture();
+        let marked = current(&id, "marked", 1);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .set_current(&id, Some(&filed), &marked)
+            .expect("proposed current");
+        let error = write.commit().expect_err("proposed tip entry absent");
+        assert_eq!(error.class, "request-store-conflict");
+        assert!(error.detail.contains("current tip history absent"));
         assert_eq!(opened.generation(), Ok(1));
     }
 
@@ -2113,7 +2351,8 @@ mod tests {
         let error = write
             .commit()
             .expect_err("missing tip history refuses whole commit");
-        assert_eq!(error.class, "request-store-integrity");
+        assert_eq!(error.class, "request-store-conflict");
+        assert!(error.detail.contains("current tip history absent"));
         assert_eq!(opened.row(&key, &FixtureDomains), Ok(None));
         assert_eq!(opened.generation(), Ok(0));
     }
@@ -2140,6 +2379,161 @@ mod tests {
         assert_eq!(reopened.row(&request, &FixtureDomains), Ok(None));
         assert_eq!(reopened.row(&member, &FixtureDomains), Ok(None));
         assert_eq!(reopened.generation(), Ok(0));
+    }
+
+    struct ChargedDoorFixture {
+        _temp: tempfile::TempDir,
+        opened: super::super::Opened,
+        id: String,
+        current: Value,
+        rows: Vec<(Key, Value)>,
+        current_key: Key,
+        history_key: Key,
+    }
+
+    impl ChargedDoorFixture {
+        fn stage_next(&self, write: &mut Mutation<'_>) {
+            let mut next = self.current.clone();
+            next["body"] = json!("body/1");
+            next["history_tip"] = json!(1);
+            next["logical_bytes"] = json!(0);
+            write
+                .add_payload(&self.id, "body/1", &json!({"class":"first"}))
+                .expect("next body");
+            write
+                .set_current(&self.id, Some(&self.current), &next)
+                .expect("next current");
+            write
+                .append_history(&self.id, 1, &history(&"2".repeat(32), Some(0), &next))
+                .expect("next event");
+        }
+
+        fn assert_unchanged(&self) {
+            for (key, value) in &self.rows {
+                assert_eq!(
+                    self.opened.row(key, &FixtureDomains),
+                    Ok(Some(value.clone())),
+                    "{} total stayed committed",
+                    key.table().name()
+                );
+            }
+            let current = self
+                .opened
+                .row(&self.current_key, &FixtureDomains)
+                .expect("checked current")
+                .expect("committed current");
+            let event = self
+                .opened
+                .row(&self.history_key, &FixtureDomains)
+                .expect("checked tip")
+                .expect("committed tip");
+            assert_eq!(event["current"]["logical_bytes"], current["logical_bytes"]);
+            assert_eq!(self.opened.generation(), Ok(1));
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // The fixture creates the four separately checked accounting rows.
+    fn charged_door_fixture() -> ChargedDoorFixture {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let opened = open(&root).expect("fixture open");
+        let id = "0".repeat(64);
+        let mut current = current(&id, "filed", 0);
+        current["kind"] = json!("door-before-effect");
+        let (event, _) = super::super::open::tests::charged_initial(
+            &mut current,
+            &json!({"class":"first"}),
+            &"1".repeat(32),
+        );
+        let current_key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+        let history_key =
+            Key::new(Table::History, vec![name(&id), Field::Unsigned(0)]).expect("tip key");
+        let run_key = Key::new(Table::Runs, vec![name("run")]).expect("run key");
+        let class_key = Key::new(Table::Policy, vec![name("class"), name("first"), name("")])
+            .expect("class key");
+        let capacity_key = Key::new(Table::Policy, vec![name("capacity"), name(""), name("")])
+            .expect("capacity key");
+        let summary = json!({"state":"live","custody":".launch-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":0});
+        let class = json!({"live":1,"corrections":0,"unpublished":0,"logical_bytes":0});
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .add_payload(&id, "body/0", &json!({"class":"first"}))
+            .expect("body");
+        write.set_current(&id, None, &current).expect("current");
+        write.append_history(&id, 0, &event).expect("history");
+        write
+            .set_pending("door-before-effect", "filed", 1, &id, true)
+            .expect("pending");
+        write.add_run_member("run", &id).expect("member");
+        write.set_run("run", None, &summary).expect("run");
+        write
+            .set_class_summary("first", None, &class)
+            .expect("class");
+        write.adjust_live_count(1).expect("live count");
+        write
+            .adjust_kind_count("door-before-effect", "filed", 1)
+            .expect("kind count");
+        assert_eq!(write.commit(), Ok(1));
+        let keys = [current_key.clone(), run_key, class_key, capacity_key];
+        let rows = keys
+            .into_iter()
+            .map(|key| {
+                let value = opened
+                    .row(&key, &FixtureDomains)
+                    .expect("checked total")
+                    .expect("accounting row");
+                (key, value)
+            })
+            .collect();
+        current = opened
+            .row(&current_key, &FixtureDomains)
+            .expect("checked current")
+            .expect("committed current");
+        ChargedDoorFixture {
+            _temp: temp,
+            opened,
+            id,
+            current,
+            rows,
+            current_key,
+            history_key,
+        }
+    }
+
+    /// ´test:unit:prepared-admission-drop-preserves-accounting´
+    #[test]
+    fn prepared_admission_drop_preserves_accounting() {
+        let fixture = charged_door_fixture();
+        let mut write = fixture
+            .opened
+            .begin_mutation(&FixtureDomains)
+            .expect("write lock");
+        fixture.stage_next(&mut write);
+        let prepared = write.prepare_totals().expect("admission view");
+        assert!(prepared.requests.contains_key(&fixture.id));
+        assert!(prepared.runs.contains_key("run"));
+        drop(write); // Admission refuses; no commit is attempted.
+        fixture.assert_unchanged();
+    }
+
+    /// ´test:unit:refused-last-member-preserves-accounting´
+    #[test]
+    fn refused_last_member_preserves_accounting() {
+        let fixture = charged_door_fixture();
+        let mut write = fixture
+            .opened
+            .begin_mutation(&FixtureDomains)
+            .expect("write lock");
+        fixture.stage_next(&mut write);
+        write.prepare_totals().expect("admission view");
+        assert!(
+            write
+                .set_pending("door-before-effect", "marked", 1, &fixture.id, true)
+                .is_err()
+        );
+        assert!(write.commit().is_err());
+        fixture.assert_unchanged();
     }
 
     /// ´test:unit:retained-charge-recount-and-class-transfer´
@@ -2266,6 +2660,13 @@ mod tests {
                 .expect("run row")["logical_bytes"],
             request_charge
         );
+        assert_eq!(
+            opened
+                .row(&first_key, &FixtureDomains)
+                .expect("checked first class")
+                .expect("first class row")["logical_bytes"],
+            request_charge
+        );
         let mut wrong_before = charged_current.clone();
         wrong_before["logical_bytes"] = json!(7);
         let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
@@ -2299,6 +2700,10 @@ mod tests {
             + fixture_charge(&next_payload_key, &next_payload)
             + fixture_charge(&next_history_key, &zero_next_history);
         next_current["logical_bytes"] = json!(next_charge);
+        let mut copied_with_stale_total = next_current.clone();
+        copied_with_stale_total["logical_bytes"] = json!(request_charge);
+        let mut wrong_history_total = history(&operation, Some(0), &next_current);
+        wrong_history_total["current"]["logical_bytes"] = json!(7);
         let mut next_run = run.clone();
         next_run["logical_bytes"] = json!(next_charge);
         let mut next_class = class.clone();
@@ -2308,11 +2713,11 @@ mod tests {
             .add_payload(&id, "body/1", &next_payload)
             .expect("new class body");
         write
-            .set_current(&id, Some(&charged_current), &next_current)
-            .expect("new class current");
+            .set_current(&id, Some(&charged_current), &copied_with_stale_total)
+            .expect("new class current with copied stale total");
         write
-            .append_history(&id, 1, &history(&operation, Some(0), &next_current))
-            .expect("new class history");
+            .append_history(&id, 1, &wrong_history_total)
+            .expect("new class history with wrong proposed snapshot total");
         write
             .set_run("run", Some(&run), &next_run)
             .expect("updated run charge");
@@ -2323,6 +2728,16 @@ mod tests {
             .set_class_summary("second", None, &next_class)
             .expect("add second class");
         assert_eq!(write.commit(), Ok(2));
+        let committed_current = opened
+            .row(&current_key, &FixtureDomains)
+            .expect("checked changed current")
+            .expect("changed current");
+        let committed_tip = opened
+            .row(&next_history_key, &FixtureDomains)
+            .expect("checked changed tip")
+            .expect("changed tip");
+        assert_eq!(committed_current["logical_bytes"], next_charge);
+        assert_eq!(committed_tip["current"]["logical_bytes"], next_charge);
         assert_eq!(
             opened
                 .row(&first_key, &FixtureDomains)

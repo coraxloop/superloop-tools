@@ -14,7 +14,9 @@ use redb::{
 };
 use serde_json::{Value, json};
 
-use super::{Field, Key, NestedSchemas, Opened, Table, checked, entry_charge, envelope};
+use super::{
+    Field, Key, NestedSchemas, Opened, Table, checked, entry_charge, envelope, key_handle,
+};
 use crate::{Error, State};
 
 fn unavailable(error: impl std::fmt::Display) -> Error {
@@ -23,6 +25,18 @@ fn unavailable(error: impl std::fmt::Display) -> Error {
 
 fn conflict(detail: impl Into<String>) -> Error {
     Error::new("request-store-conflict", detail)
+}
+
+fn stored_agreement_fault(check: &str, key: &Key) -> Error {
+    Error::new(
+        "request-store-integrity",
+        format!(
+            "{}: {}: {}",
+            key.table().name(),
+            check,
+            key_handle(&key.encode())
+        ),
+    )
 }
 
 const fn definition(table: Table) -> TableDefinition<'static, &'static [u8], &'static [u8]> {
@@ -279,7 +293,7 @@ impl Opened {
             touched_run_members: BTreeSet::new(),
             touched_operations: BTreeSet::new(),
             #[cfg(test)]
-            accessed_keys: std::cell::RefCell::new(Vec::new()),
+            accessed_keys: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             preparation: Preparation::Unrequested,
             dirty: false,
             poisoned: false,
@@ -309,7 +323,7 @@ pub struct Mutation<'a> {
     touched_run_members: BTreeSet<Vec<u8>>,
     touched_operations: BTreeSet<String>,
     #[cfg(test)]
-    accessed_keys: std::cell::RefCell<Vec<Key>>,
+    accessed_keys: std::rc::Rc<std::cell::RefCell<Vec<Key>>>,
     preparation: Preparation,
     dirty: bool,
     poisoned: bool,
@@ -356,6 +370,11 @@ impl Mutation<'_> {
     #[cfg(test)]
     pub(super) fn take_accessed_keys(&self) -> Vec<Key> {
         std::mem::take(&mut *self.accessed_keys.borrow_mut())
+    }
+
+    #[cfg(test)]
+    pub(super) fn accessed_keys_after_commit(&self) -> std::rc::Rc<std::cell::RefCell<Vec<Key>>> {
+        std::rc::Rc::clone(&self.accessed_keys)
     }
 
     /// Read one checked row from this transaction's current state.
@@ -664,6 +683,10 @@ impl Mutation<'_> {
             let current = self.row(&current_key)?.ok_or_else(|| {
                 Error::new("request-store-integrity", "changed current row absent")
             })?;
+            let committed_current = self
+                .previous_requests
+                .get(id)
+                .is_none_or(|prior| prior.as_ref() == Some(&current));
             let body = current["body"]
                 .as_str()
                 .ok_or_else(|| Error::new("request-store-integrity", "current body role absent"))?;
@@ -688,17 +711,29 @@ impl Mutation<'_> {
                 })?;
             }
             let ordinal = current["history_tip"].as_u64().ok_or_else(|| {
-                Error::new("request-store-integrity", "current history tip absent")
+                if committed_current {
+                    stored_agreement_fault("current history tip absent", &current_key)
+                } else {
+                    conflict(format!("current history tip absent: {id}"))
+                }
             })?;
             let history_key = Key::new(
                 Table::History,
                 vec![Field::String(id.clone()), Field::Unsigned(ordinal)],
             )?;
             let history = self.row(&history_key)?.ok_or_else(|| {
-                Error::new("request-store-integrity", "current tip history absent")
+                if committed_current {
+                    stored_agreement_fault("current tip history absent", &history_key)
+                } else {
+                    conflict(format!("current tip history absent: {id}"))
+                }
             })?;
             if history["current"] != current {
-                return Err(conflict("tip history differs from current request"));
+                return Err(if committed_current {
+                    stored_agreement_fault("tip history differs from current request", &current_key)
+                } else {
+                    conflict(format!("tip history differs from current request: {id}"))
+                });
             }
         }
         Ok(())
@@ -735,19 +770,29 @@ impl Mutation<'_> {
             } else {
                 match self.previous_requests.get(id) {
                     Some(Some(committed)) => {
-                        let tip = committed["history_tip"]
-                            .as_u64()
-                            .ok_or_else(|| conflict(format!("review baseline tip absent: {id}")))?;
+                        let current_key =
+                            Key::new(Table::Requests, vec![Field::String(id.clone())])?;
+                        let tip = committed["history_tip"].as_u64().ok_or_else(|| {
+                            stored_agreement_fault("review baseline tip absent", &current_key)
+                        })?;
                         if tip.checked_add(1) != Some(*ordinal) {
                             return Err(conflict(format!(
                                 "review history does not follow committed tip: {id}"
                             )));
                         }
-                        let baseline = history_current(&mut read, id, tip)?;
+                        let baseline_key = Key::new(
+                            Table::History,
+                            vec![Field::String(id.clone()), Field::Unsigned(tip)],
+                        )?;
+                        let baseline = read(&baseline_key)?.ok_or_else(|| {
+                            stored_agreement_fault("review baseline history absent", &baseline_key)
+                        })?["current"]
+                            .clone();
                         if baseline != *committed {
-                            return Err(conflict(format!(
-                                "review baseline differs from committed current request: {id}"
-                            )));
+                            return Err(stored_agreement_fault(
+                                "review baseline differs from committed current request",
+                                &current_key,
+                            ));
                         }
                         baseline
                     }
@@ -1231,8 +1276,9 @@ impl Mutation<'_> {
 
     /// Finalize derived byte totals and return owned totals for admission checks.
     ///
-    /// A later write invalidates this view; call again before commit after changing
-    /// the transaction. A refused admission drops the transaction without publication.
+    /// A later request, history, payload, run or class-summary write invalidates
+    /// this view; call again before commit after such a write. A refused admission
+    /// drops the transaction without publication.
     ///
     /// # Errors
     /// Refuses incomplete or inconsistent staged rows, damaged prior accounting,
