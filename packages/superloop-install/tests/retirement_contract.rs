@@ -571,6 +571,26 @@ fn selection_root_establish_shares_entry_home_refusals() {
     );
     assert!(!text.contains("correct custody"), "stdout={text}");
     assert!(text.contains("RUN-REPORT exit=1"), "stdout={text}");
+
+    let absent_home = fixture.path("absent-home");
+    let output = fixture
+        .command()
+        .arg("selection-root-establish")
+        .env("HOME", &absent_home)
+        .output()
+        .expect("absent HOME command");
+    assert!(!output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("owner home ancestor is absent"),
+        "stdout={text}"
+    );
+    assert!(
+        text.contains("correct HOME before trying again"),
+        "stdout={text}"
+    );
+    assert!(!text.contains("correct custody"), "stdout={text}");
+    assert!(!absent_home.exists());
 }
 
 /// ´test:integration:retained-verify-names-invalid-and-absent-set-references´

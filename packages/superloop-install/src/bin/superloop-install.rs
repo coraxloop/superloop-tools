@@ -282,10 +282,13 @@ fn run_selection_root_establish(
                     )
                 }
                 Err(error) => {
-                    let direction = if error.starts_with("path must be absolute and normalized:") {
-                        "ask the deployment owner to correct HOME before trying again"
-                    } else {
-                        "ask the deployment owner to examine and correct custody before trying again"
+                    let direction = match error.kind() {
+                        superloop_install::retirement::SelectionDirectoryErrorKind::InvalidHome => {
+                            "ask the deployment owner to correct HOME before trying again"
+                        }
+                        superloop_install::retirement::SelectionDirectoryErrorKind::Custody => {
+                            "ask the deployment owner to examine and correct custody before trying again"
+                        }
                     };
                     publish_control_text(
                         format!(

@@ -10,11 +10,14 @@ use std::time::{Duration, Instant};
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, Flock, FlockArg, OFlag, RenameFlags, openat, renameat2};
 use nix::sys::stat::{Mode, fstatat, mkdirat};
-use nix::unistd::{Uid, UnlinkatFlags, dup, unlinkat};
+use nix::unistd::{Uid, UnlinkatFlags, close, dup, unlinkat};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 
-use super::{Entry, Result, SelectionDirectoryReport};
+use super::{
+    Entry, InstallationLockRole, InstallationReleaseFailure, Result, SelectionDirectoryError,
+    SelectionDirectoryReport,
+};
 
 const INSTALLATION_LOCK_NAME: &str = ".installation-maintenance.lock";
 
@@ -88,7 +91,7 @@ impl RetainedMaintenanceGuard {
         Ok(())
     }
 
-    pub(super) fn release(self) -> Result<()> {
+    pub(super) fn release(self) -> std::result::Result<(), InstallationReleaseFailure> {
         #[cfg(test)]
         if self.fail_unlock_for_test {
             return self.release_with(|lock| Err((lock, Errno::EIO)));
@@ -99,19 +102,15 @@ impl RetainedMaintenanceGuard {
     fn release_with(
         self,
         unlock: impl FnOnce(Flock<File>) -> std::result::Result<File, (Flock<File>, Errno)>,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), InstallationReleaseFailure> {
         match unlock(self.lock) {
             Ok(file) => {
                 drop(file);
                 Ok(())
             }
             Err((lock, cause)) => {
-                // Flock's Drop retries unlock and panics on failure. Keep the
-                // descriptor and any lock until process exit; its release is unknown.
-                std::mem::forget(lock);
-                Err(format!(
-                    "installation-maintenance guard unlock failed: {cause}"
-                ))
+                let descriptor = lock.as_raw_fd();
+                Err(close_failed_lock(lock, descriptor, cause))
             }
         }
     }
@@ -119,6 +118,22 @@ impl RetainedMaintenanceGuard {
     #[cfg(test)]
     pub(super) const fn fail_unlock_for_test(&mut self) {
         self.fail_unlock_for_test = true;
+    }
+}
+
+fn close_failed_lock<T>(
+    lock: T,
+    descriptor: std::os::fd::RawFd,
+    cause: Errno,
+) -> InstallationReleaseFailure {
+    // Flock's Drop retries unlock and panics on failure. Close its descriptor
+    // ourselves after preventing that destructor from running.
+    std::mem::forget(lock);
+    let cleanup = close(descriptor).err().map(std::io::Error::from);
+    InstallationReleaseFailure {
+        role: InstallationLockRole::Maintenance,
+        unlock: std::io::Error::from(cause),
+        close: cleanup,
     }
 }
 
@@ -144,8 +159,11 @@ fn ancestor_replaceable(parent: &Metadata, child_owner: u32, owner: u32) -> bool
 }
 
 /// Establish only the owner's derived selection directory and missing private ancestors.
-pub(super) fn establish_selection_directory(owner_home: &Path) -> Result<SelectionDirectoryReport> {
-    absolute(owner_home)?;
+#[allow(clippy::too_many_lines)] // Keep each custody check beside the component it opens.
+pub(super) fn establish_selection_directory(
+    owner_home: &Path,
+) -> std::result::Result<SelectionDirectoryReport, SelectionDirectoryError> {
+    absolute(owner_home).map_err(SelectionDirectoryError::invalid_home)?;
     let target = loop_home::program_selection::selection_root_path(owner_home);
     let owner = Uid::effective().as_raw();
     let mut created_leaf = false;
@@ -157,7 +175,9 @@ pub(super) fn establish_selection_directory(owner_home: &Path) -> Result<Selecti
         .map_err(|cause| error("inspect selection root anchor", cause))?;
     for component in target.components().skip(1) {
         let Component::Normal(name) = component else {
-            return Err("selection directory has a dotted component".into());
+            return Err("selection directory has a dotted component"
+                .to_string()
+                .into());
         };
         let next_path = current_path.join(name);
         let leaf = next_path == target;
@@ -165,21 +185,24 @@ pub(super) fn establish_selection_directory(owner_home: &Path) -> Result<Selecti
             Ok(next) => next,
             Err(Errno::ENOENT) => {
                 if !next_path.starts_with(owner_home) || next_path == owner_home {
-                    return Err(format!(
+                    return Err(SelectionDirectoryError::invalid_home(format!(
                         "owner home ancestor is absent: {}",
                         next_path.display()
-                    ));
+                    )));
                 }
                 if ancestor_replaceable(&previous, owner, owner) {
                     return Err(format!(
                         "selection directory has a replaceable ancestor: {}",
                         current_path.display()
-                    ));
+                    )
+                    .into());
                 }
                 let created = match mkdirat(&current, Path::new(name), Mode::S_IRWXU) {
                     Ok(()) => true,
                     Err(Errno::EEXIST) => false,
-                    Err(cause) => return Err(error("create selection directory component", cause)),
+                    Err(cause) => {
+                        return Err(error("create selection directory component", cause).into());
+                    }
                 };
                 let next = directory_child(&current, Path::new(name))
                     .map_err(|cause| error("open created selection directory", cause))?;
@@ -198,29 +221,40 @@ pub(super) fn establish_selection_directory(owner_home: &Path) -> Result<Selecti
                 next
             }
             Err(cause) => {
-                return Err(error(
+                let detail = error(
                     &format!("open selection directory component {}", next_path.display()),
                     cause,
-                ));
+                );
+                return Err(if next_path.starts_with(owner_home) {
+                    detail.into()
+                } else {
+                    SelectionDirectoryError::invalid_home(detail)
+                });
             }
         };
         let observed = next
             .metadata()
             .map_err(|cause| error("inspect selection directory component", cause))?;
         if ancestor_replaceable(&previous, observed.uid(), owner) {
-            return Err(format!(
+            let detail = format!(
                 "selection directory has a replaceable ancestor: {}",
                 current_path.display()
-            ));
+            );
+            return Err(if next_path.starts_with(owner_home) {
+                detail.into()
+            } else {
+                SelectionDirectoryError::invalid_home(detail)
+            });
         }
         if next_path == owner_home {
-            owned_directory(&next)?;
+            owned_directory(&next).map_err(SelectionDirectoryError::invalid_home)?;
         }
         if leaf && (observed.uid() != owner || observed.mode() & 0o7777 != 0o755) {
             return Err(format!(
                 "selection directory {} must be owner-owned at mode 0755",
                 target.display()
-            ));
+            )
+            .into());
         }
         previous = observed;
         current_path = next_path;
@@ -952,6 +986,37 @@ fn publish_at(parent: &File, leaf: &Path, value: &impl Serialize) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// # Panics
+    /// Panics only if the failed-lock cleanup runs a destructor or leaves its descriptor open.
+    /// ´test:unit:failed-lock-cleanup-forgets-panicking-owner-and-closes-descriptor´
+    #[test]
+    fn failed_lock_cleanup_forgets_panicking_owner_and_closes_descriptor() {
+        struct PanickingOwner(File);
+
+        impl std::os::fd::AsRawFd for PanickingOwner {
+            fn as_raw_fd(&self) -> std::os::fd::RawFd {
+                self.0.as_raw_fd()
+            }
+        }
+
+        impl Drop for PanickingOwner {
+            fn drop(&mut self) {
+                panic!("a failed lock must not run its destructor");
+            }
+        }
+
+        let fixture = tempfile::tempdir().expect("fixture");
+        let file = File::create(fixture.path().join("lock")).expect("lock fixture");
+        let descriptor = file.as_raw_fd();
+        let failure = std::panic::catch_unwind(|| {
+            close_failed_lock(PanickingOwner(file), descriptor, Errno::EIO)
+        })
+        .expect("cleanup avoids a panicking destructor");
+        assert_eq!(failure.unlock.raw_os_error(), Some(Errno::EIO as i32));
+        assert!(failure.close.is_none());
+        assert!(!Path::new(&format!("/proc/self/fd/{descriptor}")).exists());
+    }
 
     /// # Panics
     /// Panics only if fixture setup fails or enumeration follows a replacement path.

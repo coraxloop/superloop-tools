@@ -98,6 +98,34 @@ pub struct RetainedInstallationGuard {
     inner: filesystem::RetainedMaintenanceGuard,
 }
 
+/// Installation lock whose release failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallationLockRole {
+    Maintenance,
+}
+
+/// A failed unlock, including any failure to close the local descriptor afterward.
+#[derive(Debug)]
+pub struct InstallationReleaseFailure {
+    pub role: InstallationLockRole,
+    pub unlock: std::io::Error,
+    pub close: Option<std::io::Error>,
+}
+
+impl std::fmt::Display for InstallationReleaseFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "installation-maintenance guard unlock failed: {}",
+            self.unlock
+        )?;
+        if let Some(close) = &self.close {
+            write!(formatter, "; local descriptor close failed: {close}")?;
+        }
+        Ok(())
+    }
+}
+
 impl RetainedInstallationGuard {
     /// Acquire bounded installation maintenance over a checked retained root.
     ///
@@ -121,7 +149,7 @@ impl RetainedInstallationGuard {
     ///
     /// # Errors
     /// Reports the operating-system unlock cause; failure does not prove release.
-    pub fn release(self) -> Result<()> {
+    pub fn release(self) -> std::result::Result<(), InstallationReleaseFailure> {
         self.inner.release()
     }
 
@@ -157,6 +185,49 @@ pub struct SelectionDirectoryReport {
     pub created: bool,
 }
 
+/// The class of an establishment refusal, independent of display text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionDirectoryErrorKind {
+    InvalidHome,
+    Custody,
+}
+
+/// A selection-directory establishment refusal with its failing check.
+#[derive(Debug)]
+pub struct SelectionDirectoryError {
+    kind: SelectionDirectoryErrorKind,
+    detail: String,
+}
+
+impl SelectionDirectoryError {
+    #[must_use]
+    pub const fn kind(&self) -> SelectionDirectoryErrorKind {
+        self.kind
+    }
+
+    const fn invalid_home(detail: String) -> Self {
+        Self {
+            kind: SelectionDirectoryErrorKind::InvalidHome,
+            detail,
+        }
+    }
+}
+
+impl From<String> for SelectionDirectoryError {
+    fn from(detail: String) -> Self {
+        Self {
+            kind: SelectionDirectoryErrorKind::Custody,
+            detail,
+        }
+    }
+}
+
+impl std::fmt::Display for SelectionDirectoryError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.detail)
+    }
+}
+
 /// Establish the fixed owner-wide selection directory derived from this process's HOME.
 #[derive(Debug, Parser)]
 #[command(name = "superloop-install selection-root-establish")]
@@ -167,7 +238,9 @@ pub struct SelectionRootEstablishArgs {}
 ///
 /// # Errors
 /// Refuses an unsafe owner home, replaceable ancestor, linked component or wrong root mode.
-pub fn establish_owner_selection_directory(owner_home: &Path) -> Result<SelectionDirectoryReport> {
+pub fn establish_owner_selection_directory(
+    owner_home: &Path,
+) -> std::result::Result<SelectionDirectoryReport, SelectionDirectoryError> {
     filesystem::establish_selection_directory(owner_home)
 }
 
@@ -729,6 +802,13 @@ fn set_identity(descriptor_bytes: &[u8]) -> String {
 /// Refuses unsafe custody, incomplete or changed inventory, invalid invocation
 /// targets, lock timeout, conflicting published sets or report publication failure.
 pub fn stage_retained_set(args: &RetainedSetArgs<'_>) -> Result<RetainedSetReport> {
+    stage_retained_set_with_acquire(args, RetainedInstallationGuard::acquire)
+}
+
+fn stage_retained_set_with_acquire(
+    args: &RetainedSetArgs<'_>,
+    acquire: impl FnOnce(&Path, Duration) -> Result<RetainedInstallationGuard>,
+) -> Result<RetainedSetReport> {
     let inventory_bytes = filesystem::read_file_bytes(args.inventory)?;
     let expected: Inventory = serde_json::from_slice(&inventory_bytes)
         .map_err(|error| format!("read inventory {}: {error}", args.inventory.display()))?;
@@ -757,7 +837,8 @@ pub fn stage_retained_set(args: &RetainedSetArgs<'_>) -> Result<RetainedSetRepor
     if actual != expected.files {
         return Err("staged closure differs from reviewed inventory".into());
     }
-    let guard = RetainedInstallationGuard::acquire(args.retained_root, args.lock_timeout)?;
+    let guard = acquire(args.retained_root, args.lock_timeout)?;
+    let mut completed_phase = "reviewed source verification";
     let result = (|| {
         let retained = guard.root();
         let destination = args.retained_root.join(&identity);
@@ -793,6 +874,7 @@ pub fn stage_retained_set(args: &RetainedSetArgs<'_>) -> Result<RetainedSetRepor
                     destination.display()
                 )
             })?;
+            completed_phase = "existing wrapper verification";
         } else {
             filesystem::publish_retained_copy(
                 retained,
@@ -803,16 +885,13 @@ pub fn stage_retained_set(args: &RetainedSetArgs<'_>) -> Result<RetainedSetRepor
                 &descriptor_bytes,
                 &report_bytes,
             )?;
+            completed_phase = "retained wrapper publication";
         }
         guard.check_held()?;
         filesystem::publish(args.report, &report)?;
+        completed_phase = "staging report publication";
         Ok(report)
     })();
-    let completed_phase = if result.is_ok() {
-        "staging report publication"
-    } else {
-        "staging attempt"
-    };
     guard.finish(result, completed_phase)
 }
 
@@ -1849,6 +1928,16 @@ mod retained_tests {
     fn installation_guard_release_reports_unlock_and_retains_primary() {
         let fixture = Fixture::new();
         let root = fixture.path("sets");
+        let mut typed = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
+            .expect("acquire typed release guard");
+        typed.inner.fail_unlock_for_test();
+        let cause = typed.release().expect_err("typed unlock refusal");
+        assert_eq!(cause.role, InstallationLockRole::Maintenance);
+        assert_eq!(
+            cause.unlock.raw_os_error(),
+            Some(nix::errno::Errno::EIO as i32)
+        );
+        assert!(cause.close.is_none());
         let mut guard = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
             .expect("acquire installation guard");
         guard.inner.fail_unlock_for_test();
@@ -1873,6 +1962,86 @@ mod retained_tests {
         assert!(error.contains("earlier verification refused"));
         assert!(error.contains("installation-maintenance guard unlock failed"));
         assert!(error.contains("completed phase: verification"));
+        let guard = RetainedInstallationGuard::acquire(&root, Duration::from_millis(100))
+            .expect("failed release closed the local descriptor");
+        guard.release().expect("release reacquired guard");
+    }
+
+    /// # Panics
+    /// Panics only if the disposable fixture or staging release contract differs.
+    /// ´test:unit:staging-release-failure-closes-lock-and-reports-last-completed-step´
+    #[test]
+    fn staging_release_failure_closes_lock_and_reports_last_completed_step() {
+        for fail_report in [false, true] {
+            let fixture = Fixture::new();
+            fixture.inventory();
+            if fail_report {
+                fs::create_dir(fixture.path("report.json")).expect("blocked report path");
+            }
+            let invocations = Fixture::invocations();
+            let inventory = fixture.path("reviewed.json");
+            let stage = fixture.path("source");
+            let retained_root = fixture.path("sets");
+            let report = fixture.path("report.json");
+            let prerequisites = ["system libc".into()];
+            let args = RetainedSetArgs {
+                inventory: &inventory,
+                stage: &stage,
+                retained_root: &retained_root,
+                report: &report,
+                build_identity: "fixture-build-v1",
+                invocations: &invocations,
+                store_format: "serial-v1",
+                protocol: "fixture-v1",
+                runtime_prerequisites: &prerequisites,
+                lock_timeout: Duration::from_secs(1),
+            };
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                stage_retained_set_with_acquire(&args, |root, timeout| {
+                    let mut guard = RetainedInstallationGuard::acquire(root, timeout)?;
+                    guard.inner.fail_unlock_for_test();
+                    Ok(guard)
+                })
+            }))
+            .expect("failed release does not panic");
+            let error = outcome.expect_err("failed release refuses success");
+            assert!(
+                error.contains("installation-maintenance guard unlock failed"),
+                "{error}"
+            );
+            assert!(
+                error.contains("completed phase: retained wrapper publication") == fail_report,
+                "{error}"
+            );
+            assert!(
+                error.contains("completed phase: staging report publication") != fail_report,
+                "{error}"
+            );
+            assert!(
+                fixture
+                    .path("sets")
+                    .read_dir()
+                    .expect("retained entries")
+                    .any(|entry| { entry.expect("entry").file_type().expect("type").is_dir() })
+            );
+            if fail_report {
+                assert!(error.contains("file must be regular"), "{error}");
+            } else {
+                let published: RetainedSetReport = serde_json::from_slice(
+                    &fs::read(fixture.path("report.json")).expect("published report bytes"),
+                )
+                .expect("published report shape");
+                assert_eq!(published.outcome, "staged");
+                assert_eq!(published.prerequisite_verification, "unverified");
+                assert!(published.retained_directory.join("set.json").is_file());
+            }
+            let guard = RetainedInstallationGuard::acquire(
+                &fixture.path("sets"),
+                Duration::from_millis(100),
+            )
+            .expect("staging failure closed its descriptor");
+            guard.release().expect("release reacquired guard");
+        }
     }
 
     /// # Panics
@@ -1924,7 +2093,7 @@ mod retained_tests {
             .expect("replaceable parent");
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("private owner home");
         let error = establish_owner_selection_directory(&home).expect_err("replaceable ancestor");
-        assert!(error.contains("replaceable ancestor"));
+        assert!(error.to_string().contains("replaceable ancestor"));
         assert!(!home.join(".config").exists());
 
         let safe_home = fixture.path().join("safe-owner");
@@ -1935,7 +2104,7 @@ mod retained_tests {
         fs::create_dir_all(&target).expect("existing selection root");
         fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).expect("wrong mode");
         let error = establish_owner_selection_directory(&safe_home).expect_err("wrong root mode");
-        assert!(error.contains("mode 0755"));
+        assert!(error.to_string().contains("mode 0755"));
         assert_eq!(
             fs::metadata(target).expect("unchanged root").mode() & 0o777,
             0o700
@@ -1947,8 +2116,16 @@ mod retained_tests {
             .expect("private linked owner home");
         symlink(&safe_home, linked_home.join(".config")).expect("linked ancestor");
         let error = establish_owner_selection_directory(&linked_home).expect_err("linked ancestor");
-        assert!(error.contains("open selection directory component"));
-        assert!(error.contains(&linked_home.join(".config").display().to_string()));
+        assert!(
+            error
+                .to_string()
+                .contains("open selection directory component")
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&linked_home.join(".config").display().to_string())
+        );
         assert!(
             linked_home
                 .join(".config")
@@ -1972,7 +2149,8 @@ mod retained_tests {
             return;
         }
         let error = establish_owner_selection_directory(system_home).expect_err("other owner");
-        assert!(error.contains("caller-owned"), "{error}");
+        assert!(error.to_string().contains("caller-owned"), "{error}");
+        assert_eq!(error.kind(), SelectionDirectoryErrorKind::InvalidHome);
     }
 
     /// # Panics
