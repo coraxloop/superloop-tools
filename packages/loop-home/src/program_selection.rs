@@ -8,11 +8,12 @@ use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use nix::fcntl::{OFlag, OpenHow, RenameFlags, ResolveFlag, open, openat2, renameat2};
@@ -70,6 +71,7 @@ impl SelectionFailureKind {
 pub enum SelectionLockRole {
     PublicationShared,
     PublicationExclusive,
+    LifetimeShared,
     LifetimeExclusive,
 }
 
@@ -78,6 +80,7 @@ impl SelectionLockRole {
         match self {
             Self::PublicationShared => "publication shared",
             Self::PublicationExclusive => "publication exclusive",
+            Self::LifetimeShared => "lifetime shared",
             Self::LifetimeExclusive => "lifetime exclusive",
         }
     }
@@ -218,6 +221,21 @@ fn invalid(store: &str, reason: &str) -> SelectionFailure {
     )
 }
 
+/// A maintenance prerequisite a caller can inspect without parsing detail text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaintenancePrecondition {
+    /// A target revision must advance beyond the observed selection.
+    RevisionAdvance,
+    /// Initial exclusion must preserve the serving format, root and set.
+    InitialExclusionTuple,
+    /// A candidate must use the converted format.
+    CandidateFormat,
+    /// Activation must use the converted format.
+    ActivationFormat,
+    /// A prerequisite checked by the installation or conversion owner.
+    OwnerDefined,
+}
+
 /// A public, typed reason supplied by the installation or conversion owner.
 /// Details must not contain selection documents or request contents.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -225,6 +243,7 @@ pub enum MaintenanceCause {
     /// Valid evidence does not satisfy a maintenance phase prerequisite.
     Conflict {
         maintenance_record: Option<String>,
+        precondition_kind: MaintenancePrecondition,
         precondition: String,
         next_action: String,
     },
@@ -245,10 +264,12 @@ fn maintenance_failure(
     let cause = match cause {
         MaintenanceCause::Conflict {
             maintenance_record,
+            precondition_kind,
             precondition,
             next_action,
         } => MaintenanceCause::Conflict {
             maintenance_record: known_record.map(str::to_owned).or(maintenance_record),
+            precondition_kind,
             precondition,
             next_action,
         },
@@ -259,6 +280,7 @@ fn maintenance_failure(
             maintenance_record,
             precondition,
             next_action,
+            ..
         } => SelectionFailure::new(
             SelectionFailureKind::Conflict,
             store,
@@ -286,6 +308,7 @@ fn maintenance_conflict(
     store: &str,
     context: &str,
     maintenance_record: Option<&str>,
+    precondition_kind: MaintenancePrecondition,
     precondition: &str,
     next_action: &str,
 ) -> SelectionFailure {
@@ -295,6 +318,7 @@ fn maintenance_conflict(
         maintenance_record,
         MaintenanceCause::Conflict {
             maintenance_record: None,
+            precondition_kind,
             precondition: precondition.to_owned(),
             next_action: next_action.to_owned(),
         },
@@ -895,7 +919,7 @@ pub struct AdmittedSelection {
     registered_root: File,
     selected_root: File,
     programs: PinnedProgramSet,
-    lease: File,
+    lease: SharedSelectionLease,
 }
 
 impl AdmittedSelection {
@@ -915,6 +939,18 @@ impl AdmittedSelection {
     #[must_use]
     pub const fn programs(&self) -> &PinnedProgramSet {
         &self.programs
+    }
+
+    /// End this invocation's participation. A lease already prepared for a
+    /// descendant handoff closes locally; an unhanded lease is unlocked first.
+    ///
+    /// # Errors
+    /// Reports an unconfirmed unlock as `program-selection-release-failed`.
+    pub fn release(self) -> Result<(), SelectionFailure> {
+        let store = &self.selection.body.registry_identity;
+        self.lease
+            .release()
+            .map_err(|error| SelectionFailure::release_failed(store, None, error, None))
     }
 
     /// Require a real admission for a directly invoked implementation.
@@ -978,7 +1014,7 @@ impl AdmittedSelection {
                     "requested child is not in the admitted program set",
                 )
             })?;
-        let lease = clone_cloexec(&self.lease, store)?;
+        let lease = self.lease.prepare_handoff(store)?;
         let selected_root = clone_cloexec(&self.selected_root, store)?;
         let executable = clone_cloexec(executable, store)?;
         let numbers = [
@@ -1341,6 +1377,101 @@ impl Drop for SelectionLockGuard {
     }
 }
 
+/// A shared participant lease keeps its unlock decision with the file description.
+/// Every in-process guard copy shares this state. Handoff preparation and release take
+/// the same mutex, so release cannot unlock after a handoff has been marked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SharedLeaseState {
+    NeverHanded,
+    Handed,
+    Released,
+}
+
+#[derive(Debug)]
+struct SharedSelectionLease {
+    file: Option<File>,
+    state: Arc<Mutex<SharedLeaseState>>,
+}
+
+impl SharedSelectionLease {
+    fn new(file: File) -> Self {
+        Self {
+            file: Some(file),
+            state: Arc::new(Mutex::new(SharedLeaseState::NeverHanded)),
+        }
+    }
+
+    const fn file(&self) -> &File {
+        self.file
+            .as_ref()
+            .expect("shared lease owns its descriptor")
+    }
+
+    fn prepare_handoff(&self, store: &str) -> Result<File, SelectionFailure> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if *state == SharedLeaseState::Released {
+            return Err(invalid(store, "shared lifetime lease has ended"));
+        }
+        // Mark before duplicating. Even a failed preparation cannot make a
+        // description that may have been handed on eligible for unlock again.
+        *state = SharedLeaseState::Handed;
+        let duplicate = clone_cloexec(self.file(), store);
+        drop(state);
+        duplicate
+    }
+
+    #[cfg(test)]
+    fn in_process_copy(&self, store: &str) -> Result<Self, SelectionFailure> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if *state == SharedLeaseState::Released {
+            return Err(invalid(store, "shared lifetime lease has ended"));
+        }
+        let file = clone_cloexec(self.file(), store)?;
+        drop(state);
+        Ok(Self {
+            file: Some(file),
+            state: Arc::clone(&self.state),
+        })
+    }
+
+    fn release(mut self) -> Result<(), SelectionReleaseFailure> {
+        let file = self.file.take().expect("shared lease owns its descriptor");
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = if *state == SharedLeaseState::NeverHanded {
+            *state = SharedLeaseState::Released;
+            unlock(&file).map_err(|cause| SelectionReleaseFailure {
+                role: SelectionLockRole::LifetimeShared,
+                cause,
+            })
+        } else {
+            Ok(())
+        };
+        drop(file);
+        drop(state);
+        result
+    }
+}
+
+impl AsFd for SharedSelectionLease {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.file().as_fd()
+    }
+}
+
+impl Drop for SharedSelectionLease {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if *state == SharedLeaseState::NeverHanded {
+                *state = SharedLeaseState::Released;
+                let _result = unlock(&file);
+            }
+            drop(file);
+            drop(state);
+        }
+    }
+}
+
 fn lock_shared(file: &File, nonblocking: bool) -> io::Result<()> {
     flock_lock(
         file,
@@ -1622,6 +1753,7 @@ impl SelectionRoot {
                 invalid(store, "selection lifetime lease cannot be acquired")
             }
         })?;
+        let lease = SharedSelectionLease::new(lease);
         let publication = self.open_lock(store, "publication")?;
         lock_shared(&publication, false)
             .map_err(|_| invalid(store, "selection publication lock cannot be acquired"))?;
@@ -1810,6 +1942,7 @@ impl SelectionRoot {
                         store,
                         "selection revision did not increase",
                         Some(&maintenance_record),
+                        MaintenancePrecondition::RevisionAdvance,
                         "target revision exceeds the current selection revision",
                         "reconcile the conversion record with the current selection before retrying",
                     ));
@@ -1823,6 +1956,7 @@ impl SelectionRoot {
                         store,
                         "initial exclusion cannot replace the serving selection",
                         Some(&maintenance_record),
+                        MaintenancePrecondition::InitialExclusionTuple,
                         "target keeps the current format, root and program set until admitted users drain",
                         "publish the unchanged tuple as excluded, then publish a candidate under the exclusive lifetime lease",
                     ));
@@ -1993,6 +2127,7 @@ impl SelectionRoot {
                         store,
                         "candidate requires the converted store format",
                         Some(maintenance_record),
+                        MaintenancePrecondition::CandidateFormat,
                         "candidate target format is serial_v1",
                         "reconcile the candidate target with the conversion record before retrying",
                     ));
@@ -2086,6 +2221,7 @@ impl SelectionRoot {
                         store,
                         "activation requires the converted store format",
                         Some(maintenance_record),
+                        MaintenancePrecondition::ActivationFormat,
                         "activation target format is serial_v1",
                         "reconcile the published candidate and completed conversion record before retrying",
                     ));
@@ -2270,6 +2406,7 @@ impl SelectionRoot {
                         store,
                         "recovery selection revision did not increase",
                         Some(maintenance_record),
+                        MaintenancePrecondition::RevisionAdvance,
                         "recovery target revision exceeds the observed selection revision",
                         "reconcile the governing conversion record with the observed selection before retrying",
                     ));
@@ -2387,11 +2524,12 @@ mod tests {
     use super::{
         AdmissionState, AdmittedSelection, ExclusionRequest, ExclusiveSelectionLease,
         ExpectedSelection, FAIL_NEXT_UNLOCK, InstallationMaintenanceGuard, LOCK_CALLS,
-        MaintenanceCause, PinnedProgramSet, ProgramSetRef, ProgramSetResolver, PublicationEvent,
-        SavedRoute, SavedServing, SelectionBody, SelectionConversionAuthority,
-        SelectionFailureKind, SelectionLockRole, SelectionPhase, SelectionRoot, SelectionTarget,
-        StoreFormat, StoreRegistration, bind_registered_store, body_bytes, decode_selection,
-        encode_selection, maintenance_failure, selection_filename, selection_root_path,
+        MaintenanceCause, MaintenancePrecondition, PinnedProgramSet, ProgramSetRef,
+        ProgramSetResolver, PublicationEvent, SavedRoute, SavedServing, SelectionBody,
+        SelectionConversionAuthority, SelectionFailureKind, SelectionLockRole, SelectionPhase,
+        SelectionRoot, SelectionTarget, SharedSelectionLease, StoreFormat, StoreRegistration,
+        bind_registered_store, body_bytes, decode_selection, encode_selection, lock_exclusive,
+        lock_shared, maintenance_failure, selection_filename, selection_root_path,
     };
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -2554,6 +2692,7 @@ mod tests {
         fn check_held(&self) -> Result<(), MaintenanceCause> {
             Err(MaintenanceCause::Conflict {
                 maintenance_record: None,
+                precondition_kind: MaintenancePrecondition::OwnerDefined,
                 precondition: "fixture installation lock was released".into(),
                 next_action: "reacquire installation maintenance and reverify".into(),
             })
@@ -2575,6 +2714,7 @@ mod tests {
             } else {
                 Err(MaintenanceCause::Conflict {
                     maintenance_record: None,
+                    precondition_kind: MaintenancePrecondition::OwnerDefined,
                     precondition: "fixture phase refuses".into(),
                     next_action: "resume recorded maintenance after completing the phase".into(),
                 })
@@ -3243,6 +3383,16 @@ mod tests {
                 Some(MaintenanceCause::Conflict { maintenance_record: Some(record), .. })
                     if record == "maintenance-2"
             ));
+            let expected = if name == "revision" {
+                MaintenancePrecondition::RevisionAdvance
+            } else {
+                MaintenancePrecondition::InitialExclusionTuple
+            };
+            assert!(matches!(
+                error.maintenance_cause(),
+                Some(MaintenanceCause::Conflict { precondition_kind, .. })
+                    if *precondition_kind == expected
+            ));
             assert_eq!(
                 root.read_unlocked(&registration)
                     .expect("unchanged selection"),
@@ -3355,6 +3505,7 @@ mod tests {
             error.maintenance_cause(),
             Some(&MaintenanceCause::Conflict {
                 maintenance_record: Some("maintenance-1".into()),
+                precondition_kind: MaintenancePrecondition::OwnerDefined,
                 precondition: "fixture installation lock was released".into(),
                 next_action: "reacquire installation maintenance and reverify".into(),
             })
@@ -3550,6 +3701,93 @@ mod tests {
         let independent = File::open(&path).expect("independent lease descriptor");
         super::lock_exclusive(&independent, true).expect("release ended the lease");
         drop(incidental);
+    }
+
+    /// # Panics
+    /// Panics if release of a never-handed description leaves an incidental
+    /// copy's shared lock held, or permits a later handoff from that copy.
+    /// ´claim:loophome:selection-shared-lease-release-before-handoff´
+    /// ´test:unit:selection-shared-lease-release-before-handoff´
+    #[test]
+    fn selection_shared_lease_release_before_handoff() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let path = fixture.selection.join("alpha.selection.lease.lock");
+        let file = File::open(&path).expect("lifetime lock");
+        lock_shared(&file, false).expect("shared lease");
+        let lease = SharedSelectionLease::new(file);
+        let releasing_copy = lease.in_process_copy("alpha").expect("in-process copy");
+        let worker = std::thread::spawn(move || releasing_copy.release());
+        worker.join().expect("release thread").expect("release");
+        assert_eq!(
+            lease
+                .prepare_handoff("alpha")
+                .expect_err("released description cannot be handed on")
+                .kind(),
+            SelectionFailureKind::Invalid
+        );
+        let probe = File::open(&path).expect("independent probe");
+        lock_exclusive(&probe, true).expect("unlock ended lease despite incidental copy");
+    }
+
+    /// # Panics
+    /// Panics if a marked handoff is unlocked by another in-process holder's
+    /// release or drop while its duplicate still carries the description.
+    /// ´claim:loophome:selection-shared-lease-handoff-before-release´
+    /// ´test:unit:selection-shared-lease-handoff-before-release´
+    #[test]
+    fn selection_shared_lease_handoff_before_release() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let path = fixture.selection.join("alpha.selection.lease.lock");
+        let file = File::open(&path).expect("lifetime lock");
+        lock_shared(&file, false).expect("shared lease");
+        let lease = SharedSelectionLease::new(file);
+        let preparing_copy = lease.in_process_copy("alpha").expect("in-process copy");
+        let incidental = lease.in_process_copy("alpha").expect("incidental copy");
+        let worker = std::thread::spawn(move || {
+            let handoff = preparing_copy
+                .prepare_handoff("alpha")
+                .expect("marked handoff");
+            (preparing_copy, handoff)
+        });
+        let (preparing_copy, handoff) = worker.join().expect("handoff thread");
+        LOCK_CALLS.with(|calls| calls.borrow_mut().clear());
+        lease.release().expect("handed holder closes only");
+        preparing_copy.release().expect("handed copy closes only");
+        drop(incidental);
+        assert!(LOCK_CALLS.with(|calls| !calls.borrow().contains(&libc::LOCK_UN)));
+        let probe = File::open(&path).expect("independent probe");
+        assert_eq!(
+            lock_exclusive(&probe, true)
+                .expect_err("handoff still holds lease")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(handoff);
+        lock_exclusive(&probe, true).expect("last close ends handed lease");
+    }
+
+    /// # Panics
+    /// Panics if a failed shared-lease unlock is reported as successful release.
+    /// ´claim:loophome:selection-shared-lease-release-failure´
+    /// ´test:unit:selection-shared-lease-release-failure´
+    #[test]
+    fn selection_shared_lease_release_failure() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let admission = root
+            .admit(&fixture.registration(), &FixtureResolver, &FixturePhase)
+            .expect("admitted selection");
+        FAIL_NEXT_UNLOCK.with(|fault| fault.set(true));
+        let error = admission.release().expect_err("injected release failure");
+        assert_eq!(error.kind(), SelectionFailureKind::ReleaseFailed);
+        let failure = &error.release_failures()[0];
+        assert_eq!(failure.role(), SelectionLockRole::LifetimeShared);
+        assert_eq!(failure.cause().raw_os_error(), Some(libc::EIO));
     }
 
     /// # Panics
