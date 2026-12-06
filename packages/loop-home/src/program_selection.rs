@@ -451,13 +451,14 @@ fn maintenance_conflict(
 }
 
 fn revision_conflict(store: &str, maintenance_record: &str, phase: &str) -> SelectionFailure {
+    let revision_name = if phase == "return" { "next" } else { "target" };
     maintenance_conflict(
         store,
         &format!("{phase} revision did not increase"),
         Some(maintenance_record),
         MaintenancePrecondition::RevisionAdvance,
-        "target revision exceeds the current selection revision",
-        "advance the target revision in the conversion record before retrying",
+        &format!("{revision_name} revision exceeds the current selection revision"),
+        &format!("advance the {revision_name} revision in the conversion record before retrying"),
     )
 }
 
@@ -1290,6 +1291,7 @@ pub trait SelectionPhase {
 }
 
 /// The admitted store and installed set, with a lifetime lease held until the last user exits.
+#[must_use]
 #[derive(Debug)]
 pub struct AdmittedSelection {
     selection: SelectionEnvelope,
@@ -1525,6 +1527,10 @@ pub trait SelectionConversionAuthority {
 #[derive(Clone, Copy, Debug)]
 pub enum PublicationEvent<'a> {
     Exclude(&'a SelectionBody),
+    NewAttempt {
+        predecessor: &'a SelectionBody,
+        excluded: &'a SelectionBody,
+    },
     Candidate {
         excluded: &'a SelectionBody,
         candidate: &'a SelectionBody,
@@ -1555,6 +1561,14 @@ pub enum ExpectedSelection {
 /// Explicit exclusion inputs persisted in the governing conversion record.
 pub struct ExclusionRequest {
     pub expected: ExpectedSelection,
+    pub target: SelectionTarget,
+    pub maintenance_record: String,
+    pub saved: SavedServing,
+}
+
+/// A new conversion record after a verified return to original routes.
+pub struct NewAttemptRequest {
+    pub expected_predecessor: SelectionEnvelope,
     pub target: SelectionTarget,
     pub maintenance_record: String,
     pub saved: SavedServing,
@@ -1605,6 +1619,7 @@ impl SelectionTarget {
 }
 
 /// A durable exclusion and the stable lifetime lock to wait on after publication.
+#[must_use]
 #[derive(Debug)]
 pub struct PublishedExclusion {
     selection: SelectionEnvelope,
@@ -1750,6 +1765,7 @@ fn wait_for_exclusive_lease(
 }
 
 /// Exclusive lifetime lease held while maintenance changes serving routes.
+#[must_use]
 #[derive(Debug)]
 pub struct ExclusiveSelectionLease {
     store: String,
@@ -2526,6 +2542,124 @@ impl SelectionRoot {
                 )
             },
             |published| Some(published.selection.clone()),
+        )
+    }
+
+    /// Begin another recorded maintenance attempt after a verified return to
+    /// original routes. The prior exclusion remains durable until this guarded
+    /// replacement, and the conversion authority confirms the completed return
+    /// and newly captured serving configuration together.
+    ///
+    /// # Errors
+    /// Refuses a changed predecessor, incomplete return evidence, reused record,
+    /// stale revision, changed tuple or lost maintenance capability.
+    pub fn publish_new_attempt_excluded<
+        G: InstallationMaintenanceGuard,
+        C: SelectionConversionAuthority,
+    >(
+        &self,
+        registration: &StoreRegistration,
+        guard: &G,
+        authority: &C,
+        exclusive: &ExclusiveSelectionLease,
+        request: NewAttemptRequest,
+    ) -> Result<SelectionEnvelope, SelectionFailure> {
+        let store = &registration.row.name;
+        let NewAttemptRequest {
+            expected_predecessor,
+            target,
+            maintenance_record,
+            saved,
+        } = request;
+        guard.check_held().map_err(|reason| {
+            maintenance_failure(
+                store,
+                "installation maintenance guard is absent",
+                Some(&maintenance_record),
+                reason,
+            )
+        })?;
+        self.verify_exclusive_lease(registration, exclusive)?;
+        let publication = self.publication_exclusive(store)?;
+        Self::with_publication(
+            store,
+            publication,
+            || {
+                let current = self.read_unlocked(registration)?;
+                let AdmissionState::Excluded {
+                    maintenance_record: predecessor_record,
+                    saved: SavedServing::OriginalRoutes { .. },
+                } = &current.body.admission
+                else {
+                    return Err(maintenance_conflict(
+                        store,
+                        "new attempt requires the returned original routes' exclusion",
+                        Some(&maintenance_record),
+                        MaintenancePrecondition::ExcludedAdmission,
+                        "the prior record completed a return to original routes",
+                        "complete and verify that return before beginning another attempt",
+                    ));
+                };
+                if current != expected_predecessor
+                    || !matches!(saved, SavedServing::OriginalRoutes { .. })
+                {
+                    return Err(maintenance_conflict(
+                        store,
+                        "new attempt's predecessor or saved routes differ from the conversion record",
+                        Some(&maintenance_record),
+                        MaintenancePrecondition::SavedPredecessor,
+                        "the expected predecessor and saved original routes match the checked record",
+                        "reconcile the conversion record and returned routes before retrying",
+                    ));
+                }
+                if predecessor_record == &maintenance_record {
+                    return Err(published_record_conflict(
+                        store,
+                        &maintenance_record,
+                        predecessor_record,
+                        "new attempt must use a new maintenance record",
+                        MaintenancePrecondition::PublishedExclusion,
+                    ));
+                }
+                if target.revision <= current.body.revision {
+                    return Err(revision_conflict(store, &maintenance_record, "new attempt"));
+                }
+                if target.selected_format != current.body.selected_format
+                    || target.selected_root != current.body.selected_root
+                    || target.program_set != current.body.program_set
+                {
+                    return Err(maintenance_conflict(
+                        store,
+                        "new attempt cannot replace the retained selection's format, root or set",
+                        Some(&maintenance_record),
+                        MaintenancePrecondition::InitialExclusionTuple,
+                        "new exclusion keeps the retained format, root and set until participants drain",
+                        "publish the unchanged tuple under the new record, then publish a candidate",
+                    ));
+                }
+                let excluded = target.body(
+                    registration,
+                    AdmissionState::Excluded {
+                        maintenance_record: maintenance_record.clone(),
+                        saved,
+                    },
+                );
+                authority
+                    .confirms(PublicationEvent::NewAttempt {
+                        predecessor: &current.body,
+                        excluded: &excluded,
+                    })
+                    .map_err(|reason| {
+                        maintenance_failure(
+                            store,
+                            "conversion record does not confirm the prior return and new attempt",
+                            Some(&maintenance_record),
+                            reason,
+                        )
+                    })?;
+                self.write_selection(&excluded, false)
+            },
+            |selection| Some(selection.clone()),
         )
     }
 
@@ -3324,13 +3458,13 @@ mod tests {
     use super::{
         AdmissionState, AdmittedSelection, ExclusionRequest, ExclusiveSelectionLease,
         ExpectedSelection, FAIL_NEXT_UNLOCK, FAIL_UNLOCK_COUNT, InstallationMaintenanceGuard,
-        LOCK_CALLS, MaintenanceCause, MaintenancePrecondition, PinnedProgramSet, ProgramSetRef,
-        ProgramSetResolver, PublicationEvent, RecoveredExclusion, SavedRoute, SavedServing,
-        SelectionBody, SelectionConversionAuthority, SelectionFailure, SelectionFailureKind,
-        SelectionLockRole, SelectionPhase, SelectionRoot, SelectionTarget, SharedSelectionLease,
-        StoreFormat, StoreRegistration, bind_registered_store, body_bytes, decode_selection,
-        encode_selection, lock_exclusive, lock_shared, maintenance_failure, selection_filename,
-        selection_root_path, unlock,
+        LOCK_CALLS, MaintenanceCause, MaintenancePrecondition, NewAttemptRequest, PinnedProgramSet,
+        ProgramSetRef, ProgramSetResolver, PublicationEvent, RecoveredExclusion, SavedRoute,
+        SavedServing, SelectionBody, SelectionConversionAuthority, SelectionFailure,
+        SelectionFailureKind, SelectionLockRole, SelectionPhase, SelectionRoot, SelectionTarget,
+        SharedSelectionLease, StoreFormat, StoreRegistration, bind_registered_store, body_bytes,
+        decode_selection, encode_selection, lock_exclusive, lock_shared, maintenance_failure,
+        selection_filename, selection_root_path, unlock,
     };
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -3797,6 +3931,156 @@ mod tests {
                     precondition_kind: MaintenancePrecondition::OwnerDefined,
                     precondition: "fixture phase refuses".into(),
                     next_action: "resume recorded maintenance after completing the phase".into(),
+                })
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum ExpectedPublication {
+        Exclude,
+        NewAttempt,
+        Candidate,
+        Activate,
+        Return,
+        ReturnOriginal,
+    }
+
+    struct FixtureEventAuthority {
+        expected: Vec<ExpectedPublication>,
+        seen: std::cell::RefCell<Vec<ExpectedPublication>>,
+    }
+
+    impl FixtureEventAuthority {
+        fn new(expected: Vec<ExpectedPublication>) -> Self {
+            Self {
+                expected,
+                seen: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        /// # Panics
+        /// Panics if a fixture omitted or reordered a required authority event.
+        fn assert_complete(&self) {
+            assert_eq!(self.seen.borrow().as_slice(), self.expected.as_slice());
+        }
+    }
+
+    impl SelectionConversionAuthority for FixtureEventAuthority {
+        fn confirms(&self, event: PublicationEvent<'_>) -> Result<(), MaintenanceCause> {
+            let (kind, valid) = match event {
+                PublicationEvent::Exclude(body) => (
+                    ExpectedPublication::Exclude,
+                    matches!(&body.admission, AdmissionState::Excluded { .. }),
+                ),
+                PublicationEvent::NewAttempt {
+                    predecessor,
+                    excluded,
+                } => (
+                    ExpectedPublication::NewAttempt,
+                    matches!(
+                        (&predecessor.admission, &excluded.admission),
+                        (
+                            AdmissionState::Excluded {
+                                maintenance_record: old,
+                                saved: SavedServing::OriginalRoutes { .. },
+                            },
+                            AdmissionState::Excluded {
+                                maintenance_record: new,
+                                saved: SavedServing::OriginalRoutes { .. },
+                            }
+                        ) if old != new
+                    ) && excluded.revision > predecessor.revision,
+                ),
+                PublicationEvent::Candidate {
+                    excluded,
+                    candidate,
+                } => (
+                    ExpectedPublication::Candidate,
+                    matches!(&excluded.admission, AdmissionState::Excluded { .. })
+                        && matches!(&candidate.admission, AdmissionState::Excluded { .. })
+                        && candidate.revision > excluded.revision,
+                ),
+                PublicationEvent::Activate { excluded, active } => (
+                    ExpectedPublication::Activate,
+                    matches!(&excluded.admission, AdmissionState::Excluded { .. })
+                        && matches!(&active.admission, AdmissionState::Active)
+                        && active.revision > excluded.revision
+                        && active.program_set == excluded.program_set
+                        && active.selected_root == excluded.selected_root,
+                ),
+                PublicationEvent::Return { excluded, restored } => (
+                    ExpectedPublication::Return,
+                    matches!(
+                        &excluded.admission,
+                        AdmissionState::Excluded {
+                            saved: SavedServing::PriorSelection { .. },
+                            ..
+                        }
+                    ) && matches!(&restored.admission, AdmissionState::Active)
+                        && restored.revision > excluded.revision,
+                ),
+                PublicationEvent::ReturnOriginal(excluded) => (
+                    ExpectedPublication::ReturnOriginal,
+                    matches!(
+                        &excluded.admission,
+                        AdmissionState::Excluded {
+                            saved: SavedServing::OriginalRoutes { .. },
+                            ..
+                        }
+                    ),
+                ),
+                PublicationEvent::Recover { .. } => return Err(fixture_event_refusal()),
+            };
+            let mut seen = self.seen.borrow_mut();
+            if !valid || self.expected.get(seen.len()) != Some(&kind) {
+                return Err(fixture_event_refusal());
+            }
+            seen.push(kind);
+            Ok(())
+        }
+    }
+
+    fn fixture_event_refusal() -> MaintenanceCause {
+        MaintenanceCause::Conflict {
+            maintenance_record: None,
+            published_maintenance_record: None,
+            precondition_kind: MaintenancePrecondition::OwnerDefined,
+            precondition: "conversion authority receives the expected checked transition".into(),
+            next_action: "reconcile the conversion record before publication".into(),
+        }
+    }
+
+    struct FixtureNewAttemptAuthority {
+        permit: bool,
+    }
+
+    impl SelectionConversionAuthority for FixtureNewAttemptAuthority {
+        fn confirms(&self, event: PublicationEvent<'_>) -> Result<(), MaintenanceCause> {
+            if self.permit
+                && matches!(
+                    event,
+                    PublicationEvent::NewAttempt {
+                        predecessor: SelectionBody {
+                            admission: AdmissionState::Excluded { .. },
+                            ..
+                        },
+                        excluded: SelectionBody {
+                            admission: AdmissionState::Excluded { .. },
+                            ..
+                        },
+                    }
+                )
+            {
+                Ok(())
+            } else {
+                Err(MaintenanceCause::Conflict {
+                    maintenance_record: None,
+                    published_maintenance_record: None,
+                    precondition_kind: MaintenancePrecondition::OwnerDefined,
+                    precondition: "completed return and linked new record are verified".into(),
+                    next_action: "complete return verification before beginning the new attempt"
+                        .into(),
                 })
             }
         }
@@ -4442,6 +4726,281 @@ mod tests {
     }
 
     /// # Panics
+    /// Panics if a completed no-prior return cannot begin a distinct guarded
+    /// attempt, or if an unverified return replaces its durable exclusion.
+    /// ´claim:loophome:selection-new-attempt-after-original-return´
+    /// ´test:unit:selection-new-attempt-after-original-return´
+    #[test]
+    fn selection_new_attempt_after_original_return() {
+        let fixture = Fixture::new();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let first = root
+            .publish_excluded(
+                &registration,
+                FixtureInstallation,
+                &FixtureConversion { permit: true },
+                ExclusionRequest {
+                    expected: ExpectedSelection::Absent,
+                    target: target(&fixture.body(), 1),
+                    maintenance_record: "maintenance-1".into(),
+                    saved: original_routes(),
+                },
+            )
+            .expect("first exclusion");
+        let predecessor = first.selection().clone();
+        let exclusive = first
+            .wait_exclusive(std::time::Duration::from_millis(20))
+            .expect("drained first attempt");
+        assert!(
+            root.publish_return(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                &exclusive,
+                "maintenance-1",
+                2,
+            )
+            .expect("verified original return")
+            .is_none()
+        );
+        exclusive
+            .release()
+            .expect("completed return releases its lease");
+        let exclusive = root
+            .wait_exclusive_lease(&registration, std::time::Duration::from_millis(20))
+            .expect("new attempt independently drains its lifetime lease");
+        let request = || NewAttemptRequest {
+            expected_predecessor: predecessor.clone(),
+            target: target(&predecessor.body, 2),
+            maintenance_record: "maintenance-2".into(),
+            saved: original_routes(),
+        };
+        let refused = root
+            .publish_new_attempt_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureNewAttemptAuthority { permit: false },
+                &exclusive,
+                request(),
+            )
+            .expect_err("unverified prior return and new record");
+        assert_conflict_precondition(&refused, MaintenancePrecondition::OwnerDefined);
+        assert_eq!(
+            root.read_unlocked(&registration).expect("unchanged"),
+            predecessor
+        );
+        let authority = FixtureEventAuthority::new(vec![ExpectedPublication::NewAttempt]);
+        let next = root
+            .publish_new_attempt_excluded(
+                &registration,
+                &FixtureInstallation,
+                &authority,
+                &exclusive,
+                request(),
+            )
+            .expect("new excluded attempt");
+        authority.assert_complete();
+        assert_eq!(next.body.revision, 2);
+        assert!(matches!(
+            next.body.admission,
+            AdmissionState::Excluded {
+                ref maintenance_record,
+                saved: SavedServing::OriginalRoutes { .. }
+            } if maintenance_record == "maintenance-2"
+        ));
+        let stale = root
+            .publish_new_attempt_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureNewAttemptAuthority { permit: true },
+                &exclusive,
+                request(),
+            )
+            .expect_err("replayed predecessor cannot overwrite next exclusion");
+        assert_conflict_precondition(&stale, MaintenancePrecondition::SavedPredecessor);
+        assert_eq!(
+            root.read_unlocked(&registration).expect("still excluded"),
+            next
+        );
+    }
+
+    /// # Panics
+    /// Panics if exclusion, candidate or activation bypasses its supplied
+    /// conversion authority or sends a different transition to it.
+    /// ´claim:loophome:selection-conversion-authority-transition-sequence´
+    /// ´test:unit:selection-conversion-authority-checks-exclusion-candidate-active´
+    #[test]
+    fn selection_conversion_authority_checks_exclusion_candidate_active() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let prior = root
+            .read_unlocked(&registration)
+            .expect("prior active selection");
+        let exclusion = || ExclusionRequest {
+            expected: ExpectedSelection::Exact(Box::new(prior.clone())),
+            target: target(&prior.body, 2),
+            maintenance_record: "maintenance-2".into(),
+            saved: SavedServing::PriorSelection {
+                selection: Box::new(prior.clone()),
+            },
+        };
+        let wrong = FixtureEventAuthority::new(vec![ExpectedPublication::Activate]);
+        let refused = root
+            .publish_excluded(&registration, FixtureInstallation, &wrong, exclusion())
+            .expect_err("wrong conversion event must refuse before publication");
+        assert_conflict_precondition(&refused, MaintenancePrecondition::OwnerDefined);
+        assert_eq!(root.read_unlocked(&registration).expect("unchanged"), prior);
+
+        let authority = FixtureEventAuthority::new(vec![
+            ExpectedPublication::Exclude,
+            ExpectedPublication::Candidate,
+            ExpectedPublication::Activate,
+        ]);
+        let published = root
+            .publish_excluded(&registration, FixtureInstallation, &authority, exclusion())
+            .expect("recorded exclusion");
+        assert_eq!(published.selection().body.revision, 2);
+        let exclusive = published
+            .wait_exclusive(std::time::Duration::from_millis(20))
+            .expect("drained admission");
+        let mut candidate = target(&prior.body, 3);
+        candidate.program_set.identity = "set-b".into();
+        let excluded_candidate = root
+            .publish_candidate_excluded(
+                &registration,
+                &FixtureInstallation,
+                &authority,
+                &exclusive,
+                "maintenance-2",
+                candidate.clone(),
+            )
+            .expect("recorded candidate");
+        assert_eq!(excluded_candidate.body.program_set.identity, "set-b");
+        let active = root
+            .publish_active(
+                &registration,
+                &FixtureInstallation,
+                &authority,
+                &exclusive,
+                "maintenance-2",
+                SelectionTarget {
+                    revision: 4,
+                    ..candidate
+                },
+            )
+            .expect("completed conversion activation");
+        assert!(matches!(active.body.admission, AdmissionState::Active));
+        authority.assert_complete();
+    }
+
+    /// # Panics
+    /// Panics if a return to a saved stable selection or the original routes
+    /// omits the corresponding conversion-authority event.
+    /// ´claim:loophome:selection-conversion-authority-saved-return´
+    /// ´test:unit:selection-conversion-authority-checks-saved-return´
+    #[test]
+    fn selection_conversion_authority_checks_saved_return() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let prior = root
+            .read_unlocked(&registration)
+            .expect("prior active selection");
+        let authority = FixtureEventAuthority::new(vec![
+            ExpectedPublication::Exclude,
+            ExpectedPublication::Return,
+        ]);
+        let published = root
+            .publish_excluded(
+                &registration,
+                FixtureInstallation,
+                &authority,
+                ExclusionRequest {
+                    expected: ExpectedSelection::Exact(Box::new(prior.clone())),
+                    target: target(&prior.body, 2),
+                    maintenance_record: "maintenance-2".into(),
+                    saved: SavedServing::PriorSelection {
+                        selection: Box::new(prior.clone()),
+                    },
+                },
+            )
+            .expect("recorded exclusion");
+        let exclusive = published
+            .wait_exclusive(std::time::Duration::from_millis(20))
+            .expect("drained admission");
+        let restored = root
+            .publish_return(
+                &registration,
+                &FixtureInstallation,
+                &authority,
+                &exclusive,
+                "maintenance-2",
+                3,
+            )
+            .expect("recorded stable return")
+            .expect("saved selection restored");
+        assert_eq!(restored.body.program_set, prior.body.program_set);
+        authority.assert_complete();
+
+        let first = Fixture::new();
+        let first_root =
+            SelectionRoot::open_bound(&first.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let first_registration = first.registration();
+        let first_authority = FixtureEventAuthority::new(vec![
+            ExpectedPublication::Exclude,
+            ExpectedPublication::ReturnOriginal,
+        ]);
+        let first_published = first_root
+            .publish_excluded(
+                &first_registration,
+                FixtureInstallation,
+                &first_authority,
+                ExclusionRequest {
+                    expected: ExpectedSelection::Absent,
+                    target: target(&first.body(), 1),
+                    maintenance_record: "maintenance-1".into(),
+                    saved: original_routes(),
+                },
+            )
+            .expect("recorded first exclusion");
+        let old_exclusion = first_published.selection().clone();
+        let first_exclusive = first_published
+            .wait_exclusive(std::time::Duration::from_millis(20))
+            .expect("drained first admission");
+        assert!(
+            first_root
+                .publish_return(
+                    &first_registration,
+                    &FixtureInstallation,
+                    &first_authority,
+                    &first_exclusive,
+                    "maintenance-1",
+                    2,
+                )
+                .expect("recorded original-route return")
+                .is_none()
+        );
+        assert_eq!(
+            first_root
+                .read_unlocked(&first_registration)
+                .expect("durable exclusion"),
+            old_exclusion
+        );
+        first_authority.assert_complete();
+    }
+
+    /// # Panics
     /// Panics if initial exclusion changes a live selection's serving tuple,
     /// treats a stale revision as damaged deployment, or rejects an unchanged tuple.
     /// ´claim:loophome:selection-initial-exclusion-preserves-serving-tuple´
@@ -4936,6 +5495,10 @@ mod tests {
                 .expect_err(name),
         };
         assert_conflict_precondition(&error, expected);
+        if matches!(operation, Return) && stale {
+            assert!(error.detail().contains("next revision"), "{name}");
+            assert!(!error.detail().contains("target revision"), "{name}");
+        }
         let Some(MaintenanceCause::Conflict {
             maintenance_record,
             published_maintenance_record,
@@ -5265,6 +5828,39 @@ mod tests {
             .admit(&registration, &FixtureResolver, &FixturePhase)
             .expect_err("diagnostic publication attempt is nonblocking");
         assert_eq!(busy.kind(), SelectionFailureKind::Busy);
+    }
+
+    /// # Panics
+    /// Panics if lease contention hides a missing or damaged selection document.
+    /// ´claim:loophome:selection-busy-preserves-document-refusal´
+    /// ´test:unit:selection-busy-preserves-document-refusal´
+    #[test]
+    fn selection_busy_preserves_document_refusal() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let lease = root.open_lock("alpha", "lease").expect("lifetime lock");
+        lock_exclusive(&lease, true).expect("maintenance holds lifetime");
+        let selection = fixture.selection.join(selection_filename("alpha"));
+        fs::remove_file(&selection).expect("remove fixture selection");
+        assert_eq!(
+            root.admit(&registration, &FixtureResolver, &FixturePhase)
+                .expect_err("missing selection while lease busy")
+                .kind(),
+            SelectionFailureKind::Missing
+        );
+        fs::write(&selection, b"damaged selection").expect("damage fixture selection");
+        fs::set_permissions(&selection, fs::Permissions::from_mode(0o644))
+            .expect("readable damaged fixture");
+        assert_eq!(
+            root.admit(&registration, &FixtureResolver, &FixturePhase)
+                .expect_err("invalid selection while lease busy")
+                .kind(),
+            SelectionFailureKind::Invalid
+        );
     }
 
     /// # Panics
@@ -5896,8 +6492,10 @@ mod tests {
         assert_eq!(restored.body.revision, 3);
         assert_eq!(restored.body.program_set, prior.body.program_set);
         drop(exclusive);
-        root.admit(&registration, &FixtureResolver, &FixturePhase)
+        let admitted = root
+            .admit(&registration, &FixtureResolver, &FixturePhase)
             .expect("restored set admits");
+        assert_eq!(admitted.selection(), &restored);
     }
 
     /// # Panics

@@ -56,13 +56,15 @@ The recorded candidate is published by ``publish_candidate_excluded`` while admi
 
 ``SelectionRoot::observe_recovery`` checks the existing stable locks and records the exact selection bytes, including confirmed absence or a damaged copy, under installation maintenance and publication exclusive, and releases publication before it returns. The caller releases installation maintenance and its request-store locks before ``SelectionRoot::wait_exclusive_lease`` waits within the maintenance ceiling without reading or replacing the selection document. With the exclusive lifetime lease retained, the caller reacquires installation maintenance and calls ``recover_excluded``; it rechecks the conversion authority, guard, observed document and published store under publication exclusive before replacement. A missing stable lock refuses as missing and an unsafe one as invalid, without creating or replacing either, and a timeout or changed document leaves the copy untouched (`[TOOLS-inv:requeststore:program-selection-lock-order]`), (`[TOOLS-inv:requeststore:selection-lifetime-exclusion]`).
 
+A completed return to original routes leaves the old exclusion durable. ``publish_new_attempt_excluded`` takes the exclusive lifetime lease and installation guard, compares that exact predecessor under publication exclusive, and asks the conversion authority to confirm both the completed return and a distinct new record before publishing its higher-revision exclusion. It does not infer a new source baseline or drain the restored original-route processes (`[TOOLS-alg:requeststore:program-selection]`).
+
 ``recover_excluded`` returns ``RecoveredExclusion`` with the recovered document, the decoded predecessor if available, and any damaged-copy refusal. It has no wait operation: the caller already holds lifetime exclusive. A mismatched observation binding is an untyped ``program-selection-conflict`` directing a new observation; intervening document bytes are ``program-selection-conflict`` with the typed ``InterveningSelection`` precondition and require reconciliation with the conversion record (`[TOOLS-alg:requeststore:program-selection]`).
 
 **Shared-boundary checkpoint for the installer and first participant.** The following Rust-facing signatures show the agreed shape; the child constructor remains proposed, and no separate implementation is implied by this sketch. S1 owns the admission and publication boundary; S2 owns retained-set verification and pinning; each participant owns its protected registration and store operation. The agreement must precede independent participant implementations (`[TOOLS-def:requeststore:program-selection]`), (`[TOOLS-inv:requeststore:program-selection-lock-order]`).
 
 ```text
 // Contract sketch; the child constructor is not exported yet.
-fn verify_set<'g>(&'g self, reference: &ProgramSetRef) -> Result<VerifiedSetDescriptor<'g>, MaintenanceCause>;
+fn verify_set<'g>(&'g self, reference: &ProgramSetRef) -> Result<VerifiedSetDescriptor<'g, Self>, MaintenanceCause> where Self: Sized;
 fn release(self) -> Result<(), InstallationReleaseFailure>;
 fn pin(&self, reference: &ProgramSetRef) -> Result<PinnedProgramSet, SetFailure>;
 fn reconstruct_inherited(
@@ -70,7 +72,7 @@ fn reconstruct_inherited(
     frame: InheritedAdmissionFrame,
     held: HeldAdmissionCapabilities,
 ) -> Result<AdmittedSelection, SelectionFailure>;
-fn observe_recovery(root: &SelectionRoot, guard: impl InstallationMaintenanceGuard, request: RecoveryRequest) -> Result<RecoveryObservation, SelectionFailure>;
+fn observe_recovery<G: InstallationMaintenanceGuard, C: SelectionConversionAuthority>(&self, registration: &StoreRegistration, guard: G, authority: &C, target: SelectionTarget, maintenance_record: &str, saved: SavedServing) -> Result<RecoveryObservation, SelectionFailure>;
 ```
 
 **S1's publication and reference obligations.** Initial tuple-preserving exclusion takes installation maintenance and publication exclusive without waiting for lifetime exclusive. A candidate or activation that changes a protected reference takes lifetime exclusive, a newly held installation guard and publication exclusive; return and recovery apply the same reference-change and revalidation rules. Publication reports a failed explicit release with its role and cause, preserving an earlier refusal and the phase that completed. ``references`` distinguishes confirmed absence from unsafe custody. These are comparison and lifetime obligations, not a claim that the proposed signatures already perform them (`[TOOLS-def:requeststore:program-selection]`), (`[TOOLS-inv:requeststore:selection-lifetime-exclusion]`).
