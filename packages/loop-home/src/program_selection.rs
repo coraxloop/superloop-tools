@@ -282,16 +282,17 @@ pub enum MaintenancePrecondition {
 ///
 /// Details must not contain selection documents or request contents. In a
 /// conflict, `maintenance_record` names the request and
-/// `published_maintenance_record` names a different durable exclusion. The
-/// latter is present for `PublishedExclusion` and `MaintenanceRecord` when the
-/// published record is known; other preconditions leave it absent.
+/// `published_maintenance_record` names the durable exclusion. For
+/// `PublishedExclusion` it may equal the requested record: that exclusion is
+/// already durable and the caller can resume it. For `MaintenanceRecord` it
+/// names another record. Owner-supplied causes may carry their own value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MaintenanceCause {
     /// Valid evidence does not satisfy a maintenance phase prerequisite.
     Conflict {
         /// Record requested by this operation, when one was supplied.
         maintenance_record: Option<String>,
-        /// Record in the durable exclusion when it differs from the request.
+        /// Durable exclusion's record, which may equal the requested record.
         published_maintenance_record: Option<String>,
         precondition_kind: MaintenancePrecondition,
         precondition: String,
@@ -407,9 +408,14 @@ fn published_record_conflict(
             "reconcile the target with the conversion record before retrying",
         )
     };
+    let context = if kind == MaintenancePrecondition::PublishedExclusion {
+        phase.to_owned()
+    } else {
+        format!("{phase} does not match the recorded maintenance")
+    };
     maintenance_failure(
         store,
-        &format!("{phase} does not match the recorded maintenance"),
+        &context,
         Some(maintenance_record),
         MaintenanceCause::Conflict {
             maintenance_record: None,
@@ -4272,6 +4278,13 @@ mod tests {
             panic!("{name}: expected typed maintenance conflict");
         };
         assert_eq!(maintenance_record.as_deref(), Some(requested), "{name}");
+        if matches!(operation, ExcludeAgain) {
+            assert!(
+                error.detail().contains("exclusion is already published;"),
+                "{name}"
+            );
+            assert!(!error.detail().contains("does not match"), "{name}");
+        }
         assert_eq!(
             published_maintenance_record.as_deref(),
             published_record.then_some("maintenance-2"),
@@ -5301,5 +5314,33 @@ mod tests {
             intervening
         );
         exclusive.release().expect("release recovery lease");
+    }
+
+    /// # Panics
+    /// Panics if recovery accepts a stale revision or loses its typed cause.
+    /// ´claim:loophome:selection-recovery-requires-revision-advance´
+    /// ´test:unit:selection-recovery-stale-revision-is-typed´
+    #[test]
+    fn selection_recovery_stale_revision_is_typed() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let document = fixture.selection.join(selection_filename("alpha"));
+        let before = fs::read(&document).expect("existing selection");
+        let error = root
+            .observe_recovery(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                target(&fixture.body(), 1),
+                "maintenance-1",
+                original_routes(),
+            )
+            .expect_err("recovery revision must advance");
+        assert_conflict_precondition(&error, MaintenancePrecondition::RevisionAdvance);
+        assert_eq!(fs::read(&document).expect("unchanged selection"), before);
     }
 }
