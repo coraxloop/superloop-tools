@@ -447,6 +447,64 @@ pub(super) mod tests {
                 .then(|| body["class"].as_str().map(str::to_owned))
                 .flatten()
         }
+
+        fn permission_escalation(
+            &self,
+            journal: &Value,
+        ) -> Result<Option<super::super::PermissionEscalation>, crate::Error> {
+            if journal["event"] != "escalated" {
+                return Ok(None);
+            }
+            let event_id = journal["event_id"].as_str().ok_or_else(|| {
+                crate::Error::new("request-store-schema", "fixture escalation ID")
+            })?;
+            Ok(Some(super::super::PermissionEscalation {
+                event_id: event_id.to_owned(),
+                canonical_request_id: crate::request_id(event_id.as_bytes()),
+            }))
+        }
+
+        fn permission_followup(
+            &self,
+            journal: &Value,
+        ) -> Result<Option<super::super::PermissionFollowup>, crate::Error> {
+            let kind = match journal["event"].as_str() {
+                Some("disposition") => super::super::PermissionFollowupKind::Disposition {
+                    eligible: journal["eligible"].as_bool().ok_or_else(|| {
+                        crate::Error::new("request-store-schema", "fixture approval eligibility")
+                    })?,
+                },
+                Some("approval-consumed") => super::super::PermissionFollowupKind::Consumption,
+                _ => return Ok(None),
+            };
+            let event_id = journal["event_id"]
+                .as_str()
+                .ok_or_else(|| crate::Error::new("request-store-schema", "fixture followup ID"))?;
+            Ok(Some(super::super::PermissionFollowup {
+                event_id: event_id.to_owned(),
+                canonical_request_id: crate::request_id(event_id.as_bytes()),
+                kind,
+            }))
+        }
+
+        fn permission_correlates(
+            &self,
+            source: &Value,
+            disposition: &Value,
+            consumption: Option<&Value>,
+        ) -> Result<(), crate::Error> {
+            let event_id = source["event_id"].as_str();
+            if event_id.is_none()
+                || disposition["event_id"].as_str() != event_id
+                || consumption.is_some_and(|event| event["event_id"].as_str() != event_id)
+            {
+                return Err(crate::Error::new(
+                    "request-store-conflict",
+                    "fixture permission correlation differs",
+                ));
+            }
+            Ok(())
+        }
     }
 
     pub fn charged_initial(current: &mut Value, body: &Value, operation: &str) -> (Value, u64) {

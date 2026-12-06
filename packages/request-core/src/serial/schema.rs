@@ -19,6 +19,31 @@ pub enum DomainValue<'a> {
     OperationResult { command: &'a str },
 }
 
+/// A permission owner's interpretation of an already validated escalation journal object.
+/// The engine checks both identities against its keyed rows; this is not a uniqueness claim.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PermissionEscalation {
+    pub event_id: String,
+    pub canonical_request_id: String,
+}
+
+/// A permission owner's interpretation of a validated journal event.
+///
+/// The owner decides whether a disposition is eligible for an approval
+/// membership; the engine checks its keyed agreement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PermissionFollowupKind {
+    Disposition { eligible: bool },
+    Consumption,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PermissionFollowup {
+    pub event_id: String,
+    pub canonical_request_id: String,
+    pub kind: PermissionFollowupKind,
+}
+
 /// A caller-owned domain validator. It must refuse an unknown kind or an
 /// unsupported nested value; structural validation does not grant authority.
 pub trait NestedSchemas {
@@ -30,6 +55,43 @@ pub trait NestedSchemas {
     /// Return the class named by a validated door record, if it has one.
     /// The domain owner extracts it; the store does not parse the record again.
     fn door_class(&self, kind: &str, body: &Value) -> Option<String>;
+    /// Interpret a checked permission journal object after `valid` accepted it.
+    /// `None` means the validated object is not an escalation. An owner without
+    /// this interpretation refuses rather than silently treating every object
+    /// as unrelated evidence.
+    ///
+    /// # Errors
+    /// Refuses an object whose permission meaning cannot be established.
+    fn permission_escalation(&self, _: &Value) -> Result<Option<PermissionEscalation>, Error> {
+        Err(Error::new(
+            "request-store-schema",
+            "permission journal interpretation unavailable",
+        ))
+    }
+
+    /// Interpret a validated disposition or consumption. `None` means it is
+    /// neither; an unavailable interpretation refuses rather than skipping it.
+    ///
+    /// # Errors
+    /// Refuses an object whose permission meaning cannot be established.
+    fn permission_followup(&self, _: &Value) -> Result<Option<PermissionFollowup>, Error> {
+        Err(Error::new(
+            "request-store-schema",
+            "permission journal followup interpretation unavailable",
+        ))
+    }
+
+    /// Check the owner's source and disposition correlations, optionally
+    /// including the consumption. All arguments are checked journal objects.
+    ///
+    /// # Errors
+    /// Refuses a missing or contradictory domain correlation.
+    fn permission_correlates(&self, _: &Value, _: &Value, _: Option<&Value>) -> Result<(), Error> {
+        Err(Error::new(
+            "request-store-schema",
+            "permission journal correlation unavailable",
+        ))
+    }
 }
 
 /// Bind the existing kind registry to contextual body and answer checks.
@@ -70,6 +132,27 @@ impl NestedSchemas for KindSchemas<'_, '_> {
 
     fn door_class(&self, kind: &str, body: &Value) -> Option<String> {
         self.nested.door_class(kind, body)
+    }
+
+    fn permission_escalation(
+        &self,
+        journal: &Value,
+    ) -> Result<Option<PermissionEscalation>, Error> {
+        self.nested.permission_escalation(journal)
+    }
+
+    fn permission_followup(&self, journal: &Value) -> Result<Option<PermissionFollowup>, Error> {
+        self.nested.permission_followup(journal)
+    }
+
+    fn permission_correlates(
+        &self,
+        source: &Value,
+        disposition: &Value,
+        consumption: Option<&Value>,
+    ) -> Result<(), Error> {
+        self.nested
+            .permission_correlates(source, disposition, consumption)
     }
 }
 

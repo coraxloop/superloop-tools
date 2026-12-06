@@ -111,6 +111,10 @@ impl KeyPrefix {
         self.table
     }
 
+    pub(super) const fn field_count(&self) -> usize {
+        self.fields.len()
+    }
+
     /// Return the inclusive lower and exclusive upper bound for matching keys.
     #[must_use]
     pub fn bounds(&self) -> (Vec<u8>, Vec<u8>) {

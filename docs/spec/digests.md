@@ -450,10 +450,10 @@ This index locates every matching line in the tracked corpus outside this docume
 |``packages/request-core/src/gateway.rs:27,35``|D037; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
 |``packages/request-core/src/lib.rs:63,66``|D035; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
 |``packages/request-core/src/serial/object.rs:4,12,17,18,32,35,50,72,81,102,103,162,203,205,208,210,220,222``|D264, D265; stored checksum production and comparison, diagnostic handle production, and controlled framing and stale-checksum fixtures. Neither identity proves authority or freshness.|
-|``packages/request-core/src/serial/open.rs:791,1075,1077,1122,1196,1198,1230``|D264; fixture names and refusals exercise stale stored-row checksums at ordinary read, independent-process reopening and required-metadata opening.|
-|``packages/request-core/src/serial/indexes.rs:625,627,667,669``|D264; the fixture name and refusal exercise a domain-valid stored value altered under a stale checksum.|
-|``packages/request-core/src/serial/key.rs:270,271,278``|Typed approval-key digest fields keep their declared optional and full-width encodings; these are not addressed-row checksums.|
-|``packages/request-core/src/serial/schema.rs:527,611,664,665``|Checked policy-manifest and approval digest shapes follow their row formats; these are not the addressed-row checksum D264.|
+|``packages/request-core/src/serial/open.rs:849,1133,1135,1180,1254,1256,1288``|D264; fixture names and refusals exercise stale stored-row checksums at ordinary read, independent-process reopening and required-metadata opening.|
+|``packages/request-core/src/serial/indexes.rs:628,630,670,672``|D264; the fixture name and refusal exercise a domain-valid stored value altered under a stale checksum.|
+|``packages/request-core/src/serial/key.rs:274,275,282``|Typed approval-key digest fields keep their declared optional and full-width encodings; these are not addressed-row checksums.|
+|``packages/request-core/src/serial/schema.rs:610,694,747,748``|Checked policy-manifest and approval digest shapes follow their row formats; these are not the addressed-row checksum D264.|
 |``packages/request-core/src/review.rs:5,111``|D036; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
 |``packages/request-core/tests/gateway.rs:6``|Controlled fixture/oracle/reference evidence for this package’s inventoried uses; no independent production authority. Preserve algorithm vectors and reader-shape fixtures until the associated migration.|
 |``packages/run-worker/meson.build:55,56``|D213; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|

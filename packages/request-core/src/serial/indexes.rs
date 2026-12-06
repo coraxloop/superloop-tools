@@ -595,6 +595,7 @@ impl Mutation<'_> {
 mod tests {
     use std::fs::File;
 
+    use redb::ReadableTable as _;
     use serde_json::json;
 
     use super::*;
@@ -602,7 +603,9 @@ mod tests {
         open,
         tests::{FixtureDomains, fixture},
     };
-    use crate::serial::{checked, envelope};
+    use crate::serial::{
+        DomainValue, KeyPrefix, NestedSchemas, PermissionEscalation, checked, envelope,
+    };
 
     fn current(id: &str, state: &str, tip: u64) -> Value {
         let mut current = json!({
@@ -2811,17 +2814,18 @@ mod tests {
         fixture(temp.path());
         let root = File::open(temp.path()).expect("root descriptor");
         let opened = open(&root).expect("fixture open");
-        let id = "0".repeat(64);
+        let event_id = "event";
+        let id = crate::request_id(event_id.as_bytes());
         let operation = "1".repeat(32);
         let mut current = current(&id, "filed", 0);
+        current["run"] = json!(event_id);
         let body = json!({});
         let current_key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
         let body_key =
             Key::new(Table::Payloads, vec![name(&id), name("body/0")]).expect("body key");
         let history_key =
             Key::new(Table::History, vec![name(&id), Field::Unsigned(0)]).expect("history key");
-        let mut event =
-            json!({"operation_id":operation,"previous":null,"current":current,"journal":{}});
+        let mut event = json!({"operation_id":operation,"previous":null,"current":current,"journal":{"event":"escalated","event_id":event_id}});
         let charge = super::super::entry_charge(&current_key, &current).expect("current charge")
             + super::super::entry_charge(&body_key, &body).expect("body charge")
             + super::super::entry_charge(&history_key, &event).expect("history charge");
@@ -2840,12 +2844,11 @@ mod tests {
                 Field::OptionalString(None),
                 Field::OptionalString(None),
                 Field::Unsigned(0),
-                name("event"),
+                name(event_id),
             ],
         )
         .expect("approval key");
-        let reference = json!({"request_id":id,"ordinal":0});
-        let value = json!({"source":reference,"disposition":reference});
+        let value = json!({"source":{"request_id":id,"ordinal":0},"disposition":{"request_id":id,"ordinal":1}});
         let unresolved = json!({"claim":true,"effect":false,"reply":false,"publication":true});
         let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
         write.add_payload(&id, "body/0", &body).expect("payload");
@@ -2856,7 +2859,54 @@ mod tests {
         write
             .set_pending("permission-case", "filed", 1, &id, true)
             .expect("approval pending");
-        write.add_run_member("run", &id).expect("run member");
+        write.add_run_member(event_id, &id).expect("run member");
+        write
+            .set_run(event_id, None, &json!({"state":"live","custody":format!(".launch-{event_id}"),"live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":charge}))
+            .expect("run charge");
+        assert_eq!(
+            write.adjust_kind_count("permission-case", "filed", 1),
+            Ok(1)
+        );
+        assert_eq!(write.commit(), Ok(1));
+        let mut write = opened
+            .begin_mutation(&FixtureDomains)
+            .expect("decision lock");
+        let prior = write
+            .checked_row(&current_key)
+            .expect("prior current")
+            .expect("current row");
+        let mut decided = prior.clone();
+        decided["state"] = json!("triage-decided");
+        decided["decision_state"] = json!("triage-decided");
+        decided["decision"] = json!({"answer":{},"reason":"review"});
+        decided["history_tip"] = json!(1);
+        let mut disposition = history(&"2".repeat(32), Some(0), &decided);
+        disposition["journal"] = json!({"event":"disposition","event_id":event_id,"eligible":true});
+        write
+            .set_current(&id, Some(&prior), &decided)
+            .expect("first decision");
+        write
+            .append_history(&id, 1, &disposition)
+            .expect("disposition");
+        write
+            .set_pending("permission-case", "filed", 1, &id, false)
+            .expect("resolved pending");
+        write
+            .adjust_kind_count("permission-case", "filed", -1)
+            .expect("filed count");
+        write
+            .adjust_kind_count("permission-case", "triage-decided", 1)
+            .expect("decided count");
+        let run_key = Key::new(Table::Runs, vec![name(event_id)]).expect("run key");
+        let prior_run = write
+            .checked_row(&run_key)
+            .expect("prior run")
+            .expect("run row");
+        let mut settled_run = prior_run.clone();
+        settled_run["pending"] = json!(0);
+        write
+            .set_run(event_id, Some(&prior_run), &settled_run)
+            .expect("run settled");
         assert_eq!(write.allocate_approval_order(), Ok(0));
         write
             .change_approval(&approval, None, Some(&value))
@@ -2864,14 +2914,7 @@ mod tests {
         write
             .change_unresolved(&id, None, Some(&unresolved))
             .expect("unfinished work");
-        write
-            .set_run("run", None, &json!({"state":"live","custody":".launch-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":charge}))
-            .expect("run charge");
-        assert_eq!(
-            write.adjust_kind_count("permission-case", "filed", 1),
-            Ok(1)
-        );
-        assert_eq!(write.commit(), Ok(1));
+        assert_eq!(write.commit(), Ok(2));
         assert_eq!(
             opened.row(&approval, &FixtureDomains),
             Ok(Some(value.clone()))
@@ -2889,10 +2932,11 @@ mod tests {
         write
             .change_approval(&approval, Some(&value), None)
             .expect("consume approval");
+        append_consumption(&mut write, event_id);
         write
             .change_unresolved(&id, Some(&unresolved), None)
             .expect("remove settled member");
-        assert_eq!(write.commit(), Ok(2));
+        assert_eq!(write.commit(), Ok(3));
         assert_eq!(opened.row(&approval, &FixtureDomains), Ok(None));
         let unresolved_key = Key::new(Table::Unresolved, vec![name(&id)]).expect("work key");
         assert_eq!(opened.row(&unresolved_key, &FixtureDomains), Ok(None));
@@ -2910,7 +2954,821 @@ mod tests {
         );
         assert!(write.commit().is_err());
         assert_eq!(opened.row(&unresolved_key, &FixtureDomains), Ok(None));
+        assert_eq!(opened.generation(), Ok(3));
+    }
+
+    fn approval_fields(scope: &str) -> Vec<Field> {
+        vec![
+            name(scope),
+            name("loop"),
+            name("role"),
+            name("tool"),
+            name("cwd"),
+            name(&"2".repeat(64)),
+            name(&"3".repeat(64)),
+            Field::OptionalString(None),
+            Field::OptionalString(None),
+        ]
+    }
+
+    fn approval_key(scope: &str, order: u64, event: &str) -> Key {
+        let mut fields = approval_fields(scope);
+        fields.extend([Field::Unsigned(order), name(event)]);
+        Key::new(Table::Approvals, fields).expect("approval key")
+    }
+
+    #[allow(clippy::too_many_lines)] // Keep the full persisted approval fixture together.
+    fn approval_fixture(
+        count: usize,
+    ) -> (
+        tempfile::TempDir,
+        super::super::Opened,
+        KeyPrefix,
+        Vec<Key>,
+        Vec<Value>,
+    ) {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let opened = open(&root).expect("fixture open");
+        let events = ["first", "second", "third", "unrelated"];
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        for event_id in events {
+            let id = crate::request_id(event_id.as_bytes());
+            let mut filed = current(&id, "filed", 0);
+            filed["run"] = json!(event_id);
+            let mut source = history(&"1".repeat(32), None, &filed);
+            source["journal"] = json!({"event":"escalated","event_id":event_id});
+            write.add_payload(&id, "body/0", &json!({})).expect("body");
+            write.set_current(&id, None, &filed).expect("current");
+            write.append_history(&id, 0, &source).expect("source");
+            write
+                .set_pending("permission-case", "filed", 1, &id, true)
+                .expect("pending");
+            write.add_run_member(event_id, &id).expect("run member");
+            write
+                .set_run(event_id, None, &json!({"state":"live","custody":format!(".launch-{event_id}"),"live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":0}))
+                .expect("run");
+            write
+                .adjust_kind_count("permission-case", "filed", 1)
+                .expect("kind count");
+        }
+        write.commit().expect("source committed");
+        let keys = vec![
+            approval_key("scope", 0, "first"),
+            approval_key("scope", 1, "second"),
+            approval_key("scope", 2, "third"),
+            approval_key(
+                "other",
+                u64::try_from(count).expect("member count"),
+                "unrelated",
+            ),
+        ];
+        let values = events
+            .into_iter()
+            .map(|event_id| {
+                let id = crate::request_id(event_id.as_bytes());
+                json!({"source":{"request_id":id,"ordinal":0},"disposition":{"request_id":id,"ordinal":1}})
+            })
+            .collect::<Vec<_>>();
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        for (index, event_id) in events.into_iter().enumerate() {
+            let id = crate::request_id(event_id.as_bytes());
+            let key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+            let prior = write
+                .checked_row(&key)
+                .expect("prior read")
+                .expect("prior current");
+            let mut next = prior.clone();
+            next["history_tip"] = json!(1);
+            next["state"] = json!("triage-decided");
+            next["decision_state"] = json!("triage-decided");
+            next["decision"] = json!({"answer":{},"reason":"review"});
+            let mut disposition = history(&"2".repeat(32), Some(0), &next);
+            let eligible = index < count || index == 3;
+            disposition["journal"] =
+                json!({"event":"disposition","event_id":event_id,"eligible":eligible});
+            write
+                .set_current(&id, Some(&prior), &next)
+                .expect("next current");
+            write
+                .append_history(&id, 1, &disposition)
+                .expect("disposition");
+            write
+                .set_pending("permission-case", "filed", 1, &id, false)
+                .expect("resolved pending");
+            write
+                .adjust_kind_count("permission-case", "filed", -1)
+                .expect("filed count");
+            write
+                .adjust_kind_count("permission-case", "triage-decided", 1)
+                .expect("decided count");
+            let run_key = Key::new(Table::Runs, vec![name(event_id)]).expect("run key");
+            let run = write
+                .checked_row(&run_key)
+                .expect("run read")
+                .expect("run row");
+            let mut settled = run.clone();
+            settled["pending"] = json!(0);
+            write
+                .set_run(event_id, Some(&run), &settled)
+                .expect("run settled");
+            if eligible {
+                let expected_order = if index == 3 { count } else { index };
+                assert_eq!(
+                    write.allocate_approval_order(),
+                    Ok(u64::try_from(expected_order).expect("member order"))
+                );
+                write
+                    .change_approval(&keys[index], None, Some(&values[index]))
+                    .expect("approval member");
+            }
+        }
+        write.commit().expect("dispositions committed");
+        let prefix = KeyPrefix::new(Table::Approvals, approval_fields("scope"))
+            .expect("complete match prefix");
+        (temp, opened, prefix, keys, values)
+    }
+
+    fn append_consumption(write: &mut Mutation<'_>, event_id: &str) {
+        let id = crate::request_id(event_id.as_bytes());
+        let key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+        let prior = write
+            .checked_row(&key)
+            .expect("prior read")
+            .expect("current row");
+        let ordinal = prior["history_tip"].as_u64().expect("history tip") + 1;
+        let mut next = prior.clone();
+        next["history_tip"] = json!(ordinal);
+        let mut event = history(&"3".repeat(32), Some(ordinal - 1), &next);
+        event["journal"] = json!({"event":"approval-consumed","event_id":event_id});
+        write
+            .set_current(&id, Some(&prior), &next)
+            .expect("next current");
+        write
+            .append_history(&id, ordinal, &event)
+            .expect("consumption event");
+    }
+
+    /// ´test:unit:paired-approval-consumption-commits-together´
+    #[test]
+    fn paired_approval_consumption_commits_together() {
+        let (_temp, opened, _prefix, keys, values) = approval_fixture(1);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        append_consumption(&mut write, "first");
+        write
+            .change_approval(&keys[0], Some(&values[0]), None)
+            .expect("remove approval");
+        assert_eq!(write.commit(), Ok(3));
+        assert_eq!(opened.row(&keys[0], &FixtureDomains), Ok(None));
+        let id = crate::request_id(b"first");
+        let consumption =
+            Key::new(Table::History, vec![name(&id), Field::Unsigned(2)]).expect("history key");
+        assert!(
+            opened
+                .row(&consumption, &FixtureDomains)
+                .expect("checked event")
+                .is_some()
+        );
+    }
+
+    /// ´test:unit:unpaired-approval-consumption-refuses-both-halves´
+    #[test]
+    fn unpaired_approval_consumption_refuses_both_halves() {
+        let (_temp, opened, _prefix, keys, values) = approval_fixture(1);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .change_approval(&keys[0], Some(&values[0]), None)
+            .expect("remove approval");
+        let error = write.commit().expect_err("unpaired removal");
+        assert_eq!(error.class, "request-store-conflict");
+        assert!(error.detail.contains("approval consumption absent"));
+        assert_eq!(
+            opened.row(&keys[0], &FixtureDomains),
+            Ok(Some(values[0].clone()))
+        );
+
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        append_consumption(&mut write, "first");
+        let error = write.commit().expect_err("unpaired event");
+        assert_eq!(error.class, "request-store-conflict");
+        assert!(
+            error
+                .detail
+                .contains("approval consumption membership differs")
+        );
         assert_eq!(opened.generation(), Ok(2));
+    }
+
+    /// ´test:unit:approval-consumption-cannot-hide-duplicate-or-reinsert´
+    #[test]
+    fn approval_consumption_cannot_hide_duplicate_or_reinsert() {
+        let (_temp, opened, _prefix, keys, values) = approval_fixture(1);
+        let id = crate::request_id(b"first");
+        let current_key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        let prior = write
+            .checked_row(&current_key)
+            .expect("prior read")
+            .expect("current row");
+        let mut next = prior.clone();
+        next["history_tip"] = json!(2);
+        let mut duplicate = history(&"4".repeat(32), Some(1), &next);
+        duplicate["journal"] = json!({"event":"disposition","event_id":"first","eligible":true});
+        write
+            .set_current(&id, Some(&prior), &next)
+            .expect("next current");
+        write
+            .append_history(&id, 2, &duplicate)
+            .expect("duplicate disposition");
+        let error = write.commit().expect_err("later disposition");
+        assert_eq!(error.class, "request-store-conflict");
+        assert!(error.detail.contains("lacks first decision"));
+
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        append_consumption(&mut write, "first");
+        append_consumption(&mut write, "first");
+        write
+            .change_approval(&keys[0], Some(&values[0]), None)
+            .expect("remove approval");
+        let error = write.commit().expect_err("duplicate consumption");
+        assert_eq!(error.class, "request-store-conflict");
+        assert!(error.detail.contains("duplicate approval consumption"));
+
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .change_approval(&keys[0], Some(&values[0]), None)
+            .expect("remove approval");
+        append_consumption(&mut write, "first");
+        write
+            .change_approval(&keys[0], None, Some(&values[0]))
+            .expect("reinsert approval");
+        let error = write.commit().expect_err("reinsert concealment");
+        assert_eq!(error.class, "request-store-conflict");
+        assert!(error.detail.contains("membership recreated"));
+        assert_eq!(
+            opened.row(&keys[0], &FixtureDomains),
+            Ok(Some(values[0].clone()))
+        );
+        assert_eq!(opened.generation(), Ok(2));
+    }
+
+    /// ´test:unit:approval-insertion-needs-its-first-decision-transition´
+    #[test]
+    fn approval_insertion_needs_its_first_decision_transition() {
+        let (_temp, opened, _prefix, keys, values) = approval_fixture(0);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .change_approval(&keys[0], None, Some(&values[0]))
+            .expect("late approval row");
+        let error = write.commit().expect_err("decision was committed already");
+        assert_eq!(error.class, "request-store-conflict");
+        assert!(error.detail.contains("approval first decision absent"));
+        assert_eq!(opened.row(&keys[0], &FixtureDomains), Ok(None));
+    }
+
+    /// ´test:unit:consumption-agreement-reads-only-affected-keys´
+    #[test]
+    fn consumption_agreement_reads_only_affected_keys() {
+        let (_temp, opened, _prefix, keys, values) = approval_fixture(3);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        append_consumption(&mut write, "first");
+        write
+            .change_approval(&keys[0], Some(&values[0]), None)
+            .expect("remove approval");
+        let mut reads = Vec::new();
+        write
+            .check_consumption_agreement_with(|key| {
+                reads.push(key.clone());
+                write.checked_row(key)
+            })
+            .expect("paired agreement");
+        let id = crate::request_id(b"first");
+        let history = |ordinal| {
+            Key::new(Table::History, vec![name(&id), Field::Unsigned(ordinal)])
+                .expect("history key")
+        };
+        assert_eq!(reads, vec![history(2), history(0), history(0), history(1)]);
+        assert_eq!(write.take_accessed_ranges(), Vec::new());
+        assert_eq!(write.commit(), Ok(3));
+    }
+
+    /// ´test:unit:stored-disposition-contradiction-is-integrity´
+    #[test]
+    fn stored_disposition_contradiction_is_integrity() {
+        let (_temp, opened, _prefix, keys, values) = approval_fixture(1);
+        let id = crate::request_id(b"first");
+        let key =
+            Key::new(Table::History, vec![name(&id), Field::Unsigned(1)]).expect("disposition key");
+        let mut event = opened
+            .row(&key, &FixtureDomains)
+            .expect("checked event")
+            .expect("disposition");
+        event["journal"]["event_id"] = json!("different");
+        let bytes = super::super::envelope(&opened.identity, &key, &event, &FixtureDomains)
+            .expect("valid changed envelope");
+        let mut raw = opened.database.begin_write().expect("raw fixture write");
+        raw.set_durability(redb::Durability::Immediate)
+            .expect("fixture durability");
+        let mut table = raw
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new("history"))
+            .expect("history table");
+        table
+            .insert(key.encode().as_slice(), bytes.as_slice())
+            .expect("changed disposition");
+        drop(table);
+        raw.commit().expect("durable stored fault");
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        append_consumption(&mut write, "first");
+        write
+            .change_approval(&keys[0], Some(&values[0]), None)
+            .expect("remove approval");
+        let error = write
+            .commit()
+            .expect_err("stored disposition contradicts key");
+        assert_eq!(error.class, "request-store-integrity");
+        assert!(
+            error
+                .detail
+                .contains(&super::super::key_handle(&key.encode()))
+        );
+        assert_eq!(opened.generation(), Ok(2));
+    }
+
+    fn damage_approval(opened: &super::super::Opened, key: &Key) {
+        let mut raw = opened.database.begin_write().expect("raw fixture write");
+        raw.set_durability(redb::Durability::Immediate)
+            .expect("fixture durability");
+        let mut table = raw
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new("approvals"))
+            .expect("approval table");
+        let encoded = key.encode();
+        let mut bytes = table
+            .get(encoded.as_slice())
+            .expect("raw lookup")
+            .expect("approval bytes")
+            .value()
+            .to_vec();
+        bytes[36] ^= 1;
+        table
+            .insert(encoded.as_slice(), bytes.as_slice())
+            .expect("damaged value");
+        drop(table);
+        raw.commit().expect("durable damage");
+    }
+
+    /// ´test:unit:duplicate-escalation-in-one-batch-refuses-atomically´
+    #[test]
+    fn duplicate_escalation_in_one_batch_refuses_atomically() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let opened = open(&root).expect("fixture open");
+        let event_id = "duplicate-source";
+        let id = crate::request_id(event_id.as_bytes());
+        let current_key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+        let mut filed = current(&id, "filed", 0);
+        filed["run"] = json!(event_id);
+        let mut source = history(&"1".repeat(32), None, &filed);
+        source["journal"] = json!({"event":"escalated","event_id":event_id});
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write.add_payload(&id, "body/0", &json!({})).expect("body");
+        write.set_current(&id, None, &filed).expect("current");
+        write.append_history(&id, 0, &source).expect("first source");
+        let prior = write
+            .checked_row(&current_key)
+            .expect("staged read")
+            .expect("staged current");
+        let mut next = prior.clone();
+        next["history_tip"] = json!(1);
+        let mut duplicate = history(&"2".repeat(32), Some(0), &next);
+        duplicate["journal"] = json!({"event":"escalated","event_id":event_id});
+        write
+            .set_current(&id, Some(&prior), &next)
+            .expect("second current");
+        write
+            .append_history(&id, 1, &duplicate)
+            .expect("later duplicate");
+        let error = write.commit().expect_err("later source refuses batch");
+        assert_eq!(error.class, "request-store-conflict");
+        assert!(
+            error
+                .detail
+                .contains("escalation filing association differs")
+        );
+        assert_eq!(opened.generation(), Ok(0));
+        assert_eq!(opened.row(&current_key, &FixtureDomains), Ok(None));
+    }
+
+    /// ´test:unit:escalation-canonical-request-binding-refuses´
+    #[test]
+    fn escalation_canonical_request_binding_refuses() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let opened = open(&root).expect("fixture open");
+        let id = "0".repeat(64);
+        let mut filed = current(&id, "filed", 0);
+        filed["run"] = json!("different-event");
+        let mut source = history(&"1".repeat(32), None, &filed);
+        source["journal"] = json!({"event":"escalated","event_id":"different-event"});
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write.add_payload(&id, "body/0", &json!({})).expect("body");
+        write.set_current(&id, None, &filed).expect("current");
+        write.append_history(&id, 0, &source).expect("source");
+        let error = write.commit().expect_err("wrong canonical ID refuses");
+        assert_eq!(error.class, "request-store-conflict");
+        assert!(
+            error
+                .detail
+                .contains("escalation filing association differs")
+        );
+        assert_eq!(opened.generation(), Ok(0));
+    }
+
+    /// ´test:unit:approval-source-binding-classifies-proposed-and-stored-faults´
+    #[test]
+    fn approval_source_binding_classifies_proposed_and_stored_faults() {
+        let (_temp, opened, prefix, keys, values) = approval_fixture(1);
+        let mut wrong = values[0].clone();
+        wrong["source"]["ordinal"] = json!(1);
+        let added = approval_key("scope", 4, "first");
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .change_approval(&added, None, Some(&wrong))
+            .expect("existing referenced row");
+        let error = write.commit().expect_err("proposed source ordinal refuses");
+        assert_eq!(error.class, "request-store-conflict");
+        assert!(
+            error
+                .detail
+                .contains("approval source is not initial history")
+        );
+        assert_eq!(opened.generation(), Ok(2));
+
+        let id = crate::request_id(b"first");
+        let source_key =
+            Key::new(Table::History, vec![name(&id), Field::Unsigned(0)]).expect("source key");
+        let mut changed = opened
+            .row(&source_key, &FixtureDomains)
+            .expect("checked source")
+            .expect("source row");
+        changed["journal"]["event_id"] = json!("changed");
+        let bytes =
+            super::super::envelope(&opened.identity, &source_key, &changed, &FixtureDomains)
+                .expect("valid changed envelope");
+        let mut raw = opened.database.begin_write().expect("raw fixture write");
+        raw.set_durability(redb::Durability::Immediate)
+            .expect("fixture durability");
+        let mut table = raw
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new("history"))
+            .expect("history table");
+        table
+            .insert(source_key.encode().as_slice(), bytes.as_slice())
+            .expect("changed source");
+        drop(table);
+        raw.commit().expect("durable stored fault");
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        let error = write
+            .select_approval(&prefix, |_| Ok(super::super::ApprovalStep::Select))
+            .expect_err("committed source disagreement refuses");
+        assert_eq!(error.class, "request-store-integrity");
+        assert!(
+            error
+                .detail
+                .contains(&super::super::key_handle(&source_key.encode()))
+        );
+        assert!(write.commit().is_err());
+        assert_eq!(
+            opened.row(&keys[0], &FixtureDomains),
+            Ok(Some(values[0].clone()))
+        );
+    }
+
+    /// ´test:unit:committed-approval-key-fault-stays-integrity-during-consumption´
+    #[test]
+    fn committed_approval_key_fault_stays_integrity_during_consumption() {
+        let (_temp, opened, _prefix, keys, values) = approval_fixture(1);
+        let wrong_key = approval_key("scope", 0, "wrong-event");
+        let bytes =
+            super::super::envelope(&opened.identity, &wrong_key, &values[0], &FixtureDomains)
+                .expect("valid stored envelope");
+        let mut raw = opened.database.begin_write().expect("raw fixture write");
+        raw.set_durability(redb::Durability::Immediate)
+            .expect("fixture durability");
+        let mut table = raw
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new("approvals"))
+            .expect("approval table");
+        let old_encoded = keys[0].encode();
+        let wrong_encoded = wrong_key.encode();
+        table
+            .remove(old_encoded.as_slice())
+            .expect("remove old key");
+        table
+            .insert(wrong_encoded.as_slice(), bytes.as_slice())
+            .expect("install inconsistent key");
+        drop(table);
+        raw.commit().expect("durable stored fault");
+
+        let id = crate::request_id(b"first");
+        let current_key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+        let before = opened
+            .row(&current_key, &FixtureDomains)
+            .expect("checked current");
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .change_approval(&wrong_key, Some(&values[0]), None)
+            .expect("remove stored member");
+        append_consumption(&mut write, "first");
+        let error = write.commit().expect_err("committed key fault refuses");
+        assert_eq!(error.class, "request-store-integrity");
+        assert!(
+            error
+                .detail
+                .contains(&super::super::key_handle(&wrong_encoded))
+        );
+        assert_eq!(opened.generation(), Ok(2));
+        assert_eq!(opened.row(&current_key, &FixtureDomains), Ok(before));
+        assert_eq!(
+            opened.row(&wrong_key, &FixtureDomains),
+            Ok(Some(values[0].clone()))
+        );
+    }
+
+    struct NoPermissionInterpretation;
+
+    impl NestedSchemas for NoPermissionInterpretation {
+        fn kind(&self, name: &str) -> Option<bool> {
+            FixtureDomains.kind(name)
+        }
+
+        fn valid(&self, domain: DomainValue<'_>, value: &Value) -> bool {
+            FixtureDomains.valid(domain, value)
+        }
+
+        fn body(&self, kind: &str, body: &Value) -> bool {
+            FixtureDomains.body(kind, body)
+        }
+
+        fn answer(&self, kind: &str, body: &Value, answer: &Value) -> bool {
+            FixtureDomains.answer(kind, body, answer)
+        }
+
+        fn door_class(&self, kind: &str, body: &Value) -> Option<String> {
+            FixtureDomains.door_class(kind, body)
+        }
+    }
+
+    struct NoFollowupInterpretation;
+
+    impl NestedSchemas for NoFollowupInterpretation {
+        fn kind(&self, name: &str) -> Option<bool> {
+            FixtureDomains.kind(name)
+        }
+
+        fn valid(&self, domain: DomainValue<'_>, value: &Value) -> bool {
+            FixtureDomains.valid(domain, value)
+        }
+
+        fn body(&self, kind: &str, body: &Value) -> bool {
+            FixtureDomains.body(kind, body)
+        }
+
+        fn answer(&self, kind: &str, body: &Value, answer: &Value) -> bool {
+            FixtureDomains.answer(kind, body, answer)
+        }
+
+        fn door_class(&self, kind: &str, body: &Value) -> Option<String> {
+            FixtureDomains.door_class(kind, body)
+        }
+
+        fn permission_escalation(
+            &self,
+            journal: &Value,
+        ) -> Result<Option<PermissionEscalation>, crate::Error> {
+            FixtureDomains.permission_escalation(journal)
+        }
+    }
+
+    /// ´test:unit:owner-interpretation-refusals-retain-their-schema-class´
+    #[test]
+    fn owner_interpretation_refusals_retain_their_schema_class() {
+        let (_temp, opened, prefix, keys, values) = approval_fixture(1);
+        let no_source = NoPermissionInterpretation;
+        let mut write = opened.begin_mutation(&no_source).expect("write lock");
+        let error = write
+            .select_approval(&prefix, |_| Ok(super::super::ApprovalStep::Select))
+            .expect_err("owner without escalation interpretation refuses");
+        assert_eq!(error.class, "request-store-schema");
+        assert!(
+            error
+                .detail
+                .contains("permission journal interpretation unavailable")
+        );
+        drop(write);
+
+        let no_followup = NoFollowupInterpretation;
+        let mut write = opened.begin_mutation(&no_followup).expect("write lock");
+        write
+            .change_approval(&keys[0], Some(&values[0]), None)
+            .expect("remove approval");
+        append_consumption(&mut write, "first");
+        let error = write
+            .commit()
+            .expect_err("owner without followup interpretation refuses");
+        assert_eq!(error.class, "request-store-schema");
+        assert!(
+            error
+                .detail
+                .contains("permission journal followup interpretation unavailable")
+        );
+        assert_eq!(opened.generation(), Ok(2));
+        assert_eq!(
+            opened.row(&keys[0], &FixtureDomains),
+            Ok(Some(values[0].clone()))
+        );
+    }
+
+    /// ´test:unit:escalation-agreement-reads-only-affected-keys´
+    #[test]
+    fn escalation_agreement_reads_only_affected_keys() {
+        let (_temp, opened, _prefix, keys, values) = approval_fixture(3);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        write
+            .change_approval(&keys[0], Some(&values[0]), None)
+            .expect("selected member removed");
+        let mut reads = Vec::new();
+        write
+            .check_escalation_agreement_with(|key| {
+                reads.push(key.clone());
+                write.checked_row(key)
+            })
+            .expect("agreement over affected member");
+        let id = crate::request_id(b"first");
+        let history_key =
+            Key::new(Table::History, vec![name(&id), Field::Unsigned(0)]).expect("source key");
+        let current_key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+        assert_eq!(reads, vec![keys[0].clone(), history_key, current_key]);
+        write.take_accessed_keys();
+        let committed_reads = write.accessed_keys_after_commit();
+        append_consumption(&mut write, "first");
+        assert_eq!(write.commit(), Ok(3));
+        for unrelated in ["second", "third", "unrelated"] {
+            let unrelated_id = crate::request_id(unrelated.as_bytes());
+            assert!(!committed_reads.borrow().iter().any(|key| {
+                key.table() == Table::History && key.fields.first() == Some(&name(&unrelated_id))
+            }));
+        }
+        assert_eq!(opened.row(&keys[0], &FixtureDomains), Ok(None));
+    }
+
+    /// ´test:unit:approval-visitor-stops-before-later-damage´
+    #[test]
+    fn approval_visitor_stops_before_later_damage() {
+        let (_temp, opened, prefix, keys, values) = approval_fixture(3);
+        damage_approval(&opened, &keys[2]);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        let mut seen = Vec::new();
+        let selected = write
+            .select_approval(&prefix, |candidate| {
+                seen.push(candidate.key().clone());
+                let event_id = candidate.correlation().event_id.as_str();
+                assert_eq!(candidate.source()["journal"]["event_id"], event_id);
+                assert_eq!(candidate.disposition()["journal"]["event_id"], event_id);
+                assert_eq!(
+                    candidate.current()["id"],
+                    crate::request_id(event_id.as_bytes())
+                );
+                Ok(if seen.len() == 2 {
+                    super::super::ApprovalStep::Select
+                } else {
+                    super::super::ApprovalStep::Continue
+                })
+            })
+            .expect("later damage is not read")
+            .expect("selected candidate");
+        assert_eq!(seen, keys[..2]);
+        assert_eq!(selected.key(), &keys[1]);
+        assert_eq!(selected.value(), &values[1]);
+        assert_eq!(write.take_accessed_ranges(), vec![prefix.bounds()]);
+        let accessed = write.take_accessed_keys();
+        assert!(accessed.contains(&keys[0]));
+        assert!(accessed.contains(&keys[1]));
+        let selected_id = crate::request_id(b"second");
+        let selected_current =
+            Key::new(Table::Requests, vec![name(&selected_id)]).expect("current key");
+        assert!(accessed.contains(&selected_current));
+        assert!(!accessed.contains(&keys[2]));
+        assert!(!accessed.contains(&keys[3]));
+        write
+            .change_approval(selected.key(), Some(selected.value()), None)
+            .expect("consume after traversal");
+        append_consumption(&mut write, "second");
+        assert_eq!(write.commit(), Ok(3));
+        assert_eq!(opened.row(&keys[1], &FixtureDomains), Ok(None));
+        assert_eq!(
+            opened.row(&keys[0], &FixtureDomains),
+            Ok(Some(values[0].clone()))
+        );
+    }
+
+    /// ´test:unit:approval-visitor-refuses-reached-damage-and-callback-error´
+    #[test]
+    fn approval_visitor_refuses_reached_damage_and_callback_error() {
+        let (_temp, opened, prefix, keys, _value) = approval_fixture(3);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        let error = write
+            .select_approval(&prefix, |_| {
+                Err(Error::new(
+                    "request-store-conflict",
+                    "owner correlation refusal",
+                ))
+            })
+            .expect_err("owner refusal");
+        assert_eq!(error.detail, "owner correlation refusal");
+        assert!(write.commit().is_err());
+        assert_eq!(opened.generation(), Ok(2));
+        assert!(
+            opened
+                .row(&keys[0], &FixtureDomains)
+                .expect("member")
+                .is_some()
+        );
+
+        damage_approval(&opened, &keys[0]);
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("write lock");
+        let error = write
+            .select_approval(&prefix, |_| Ok(super::super::ApprovalStep::Select))
+            .expect_err("reached damage refuses before callback");
+        assert_eq!(error.class, "request-store-integrity");
+        assert_eq!(write.take_accessed_ranges(), vec![prefix.bounds()]);
+        assert!(write.commit().is_err());
+        assert_eq!(opened.generation(), Ok(2));
+    }
+
+    /// ´test:unit:approval-audit-keeps-one-snapshot-without-consumption´
+    #[test]
+    fn approval_audit_keeps_one_snapshot_without_consumption() {
+        let (_temp, opened, prefix, keys, values) = approval_fixture(3);
+        let mut write = opened
+            .begin_mutation(&FixtureDomains)
+            .expect("audit snapshot");
+        let selected = write
+            .select_approval(&prefix, |_| Ok(super::super::ApprovalStep::Select))
+            .expect("audit selection")
+            .expect("candidate");
+        assert_eq!(selected.key(), &keys[0]);
+        assert_eq!(write.commit(), Ok(2));
+        assert_eq!(
+            opened.row(&keys[0], &FixtureDomains),
+            Ok(Some(values[0].clone()))
+        );
+        assert_eq!(opened.generation(), Ok(2));
+    }
+
+    /// ´test:unit:approval-consumers-cannot-claim-one-member-twice´
+    #[test]
+    fn approval_consumers_cannot_claim_one_member_twice() {
+        let (temp, opened, prefix, keys, _value) = approval_fixture(1);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let root = temp.path().to_path_buf();
+            let prefix = prefix.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            workers.push(std::thread::spawn(move || {
+                let directory = File::open(root).expect("second descriptor");
+                let peer = open(&directory).expect("peer open");
+                barrier.wait();
+                let mut write = peer
+                    .begin_mutation(&FixtureDomains)
+                    .expect("peer write lock");
+                let selected = write
+                    .select_approval(&prefix, |_| Ok(super::super::ApprovalStep::Select))
+                    .expect("peer selection");
+                if let Some(selected) = selected {
+                    write
+                        .change_approval(selected.key(), Some(selected.value()), None)
+                        .expect("consume selected member");
+                    append_consumption(&mut write, "first");
+                    write.commit().expect("consume commit");
+                    true
+                } else {
+                    write.commit().expect("empty peer commit");
+                    false
+                }
+            }));
+        }
+        barrier.wait();
+        let claimed = workers
+            .into_iter()
+            .map(|worker| worker.join().expect("peer result"))
+            .filter(|claimed| *claimed)
+            .count();
+        assert_eq!(claimed, 1);
+        assert_eq!(opened.row(&keys[0], &FixtureDomains), Ok(None));
+        assert_eq!(opened.row(&keys[1], &FixtureDomains), Ok(None));
+        assert_eq!(opened.generation(), Ok(3));
     }
 
     /// ´test:unit:shape-membership-delta-agrees-with-explicit-recount´

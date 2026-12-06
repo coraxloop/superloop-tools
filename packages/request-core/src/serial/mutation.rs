@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
+use std::ops::Bound;
 use std::os::unix::fs::MetadataExt as _;
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,8 @@ use redb::{
 use serde_json::{Value, json};
 
 use super::{
-    Field, Key, NestedSchemas, Opened, Table, checked, entry_charge, envelope, key_handle,
+    Field, Key, KeyPrefix, NestedSchemas, Opened, PermissionEscalation, PermissionFollowup,
+    PermissionFollowupKind, Table, checked, entry_charge, envelope, key_handle,
 };
 use crate::{Error, State};
 
@@ -37,6 +39,14 @@ fn stored_agreement_fault(check: &str, key: &Key) -> Error {
             key_handle(&key.encode())
         ),
     )
+}
+
+fn escalation_agreement_fault(check: &str, key: &Key, id: &str, proposed: bool) -> Error {
+    if proposed {
+        conflict(format!("{check}: {id}"))
+    } else {
+        stored_agreement_fault(check, key)
+    }
 }
 
 const fn definition(table: Table) -> TableDefinition<'static, &'static [u8], &'static [u8]> {
@@ -287,6 +297,8 @@ impl Opened {
             run_summary_before: BTreeMap::new(),
             class_summary_before: BTreeMap::new(),
             touched_history: BTreeSet::new(),
+            previous_approvals: BTreeMap::new(),
+            approval_changes: Vec::new(),
             touched_review_ids: BTreeSet::new(),
             touched_payloads: BTreeSet::new(),
             touched_pending: BTreeSet::new(),
@@ -294,6 +306,8 @@ impl Opened {
             touched_operations: BTreeSet::new(),
             #[cfg(test)]
             accessed_keys: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            #[cfg(test)]
+            accessed_ranges: std::cell::RefCell::new(Vec::new()),
             preparation: Preparation::Unrequested,
             dirty: false,
             poisoned: false,
@@ -317,6 +331,8 @@ pub struct Mutation<'a> {
     run_summary_before: BTreeMap<String, Option<Value>>,
     class_summary_before: BTreeMap<String, Option<Value>>,
     touched_history: BTreeSet<(String, u64)>,
+    previous_approvals: BTreeMap<Vec<u8>, Option<Value>>,
+    approval_changes: Vec<ApprovalChange>,
     touched_review_ids: BTreeSet<(String, String)>,
     touched_payloads: BTreeSet<(String, String)>,
     touched_pending: BTreeSet<Vec<u8>>,
@@ -324,6 +340,8 @@ pub struct Mutation<'a> {
     touched_operations: BTreeSet<String>,
     #[cfg(test)]
     accessed_keys: std::rc::Rc<std::cell::RefCell<Vec<Key>>>,
+    #[cfg(test)]
+    accessed_ranges: std::cell::RefCell<Vec<(Vec<u8>, Vec<u8>)>>,
     preparation: Preparation,
     dirty: bool,
     poisoned: bool,
@@ -335,6 +353,71 @@ pub struct PreparedTotals {
     pub requests: BTreeMap<String, u64>,
     /// Final charges of affected runs.
     pub runs: BTreeMap<String, u64>,
+}
+
+struct ApprovalChange {
+    key: Key,
+    before: Option<Value>,
+    after: Option<Value>,
+}
+
+struct FollowupAt {
+    key: Key,
+    event: Value,
+    meaning: PermissionFollowup,
+}
+
+/// An owned approval member and checked evidence from one write transaction.
+///
+/// The visit includes source and disposition history and the current row.
+/// Private fields allow later correlation evidence without changing the visitor signature.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApprovalVisit {
+    key: Key,
+    value: Value,
+    source: Value,
+    disposition: Value,
+    current: Value,
+    correlation: PermissionEscalation,
+}
+
+impl ApprovalVisit {
+    #[must_use]
+    pub const fn key(&self) -> &Key {
+        &self.key
+    }
+
+    #[must_use]
+    pub const fn value(&self) -> &Value {
+        &self.value
+    }
+
+    #[must_use]
+    pub const fn source(&self) -> &Value {
+        &self.source
+    }
+
+    #[must_use]
+    pub const fn disposition(&self) -> &Value {
+        &self.disposition
+    }
+
+    #[must_use]
+    pub const fn current(&self) -> &Value {
+        &self.current
+    }
+
+    #[must_use]
+    pub const fn correlation(&self) -> &PermissionEscalation {
+        &self.correlation
+    }
+}
+
+/// The owner either keeps looking or selects this checked candidate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApprovalStep {
+    Continue,
+    Select,
 }
 
 enum Preparation {
@@ -373,6 +456,11 @@ impl Mutation<'_> {
     }
 
     #[cfg(test)]
+    pub(super) fn take_accessed_ranges(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        std::mem::take(&mut *self.accessed_ranges.borrow_mut())
+    }
+
+    #[cfg(test)]
     pub(super) fn accessed_keys_after_commit(&self) -> std::rc::Rc<std::cell::RefCell<Vec<Key>>> {
         std::rc::Rc::clone(&self.accessed_keys)
     }
@@ -383,6 +471,233 @@ impl Mutation<'_> {
     /// Refuses a damaged selected row or engine failure.
     pub fn checked_row(&self, key: &Key) -> Result<Option<Value>, Error> {
         self.row(key)
+    }
+
+    fn approval_evidence(&self, reference: &Value) -> Result<Value, Error> {
+        let id = reference["request_id"]
+            .as_str()
+            .ok_or_else(|| conflict("approval reference identity"))?;
+        let ordinal = reference["ordinal"]
+            .as_u64()
+            .ok_or_else(|| conflict("approval reference ordinal"))?;
+        let key = Key::new(
+            Table::History,
+            vec![Field::String(id.into()), Field::Unsigned(ordinal)],
+        )?;
+        let event = self
+            .row(&key)?
+            .ok_or_else(|| stored_agreement_fault("approval history absent", &key))?;
+        if event["journal"].is_null() {
+            return Err(stored_agreement_fault(
+                "approval journal evidence absent",
+                &key,
+            ));
+        }
+        Ok(event)
+    }
+
+    fn interpreted_escalation(
+        &self,
+        key: &Key,
+        event: &Value,
+        proposed: bool,
+    ) -> Result<Option<PermissionEscalation>, Error> {
+        let [Field::String(id), Field::Unsigned(ordinal)] = key.fields.as_slice() else {
+            return Err(conflict("escalation history key shape"));
+        };
+        if event["journal"].is_null() {
+            return Ok(None);
+        }
+        let interpretation = self.domains.permission_escalation(&event["journal"])?;
+        if let Some(identity) = &interpretation
+            && (identity.canonical_request_id != crate::request_id(identity.event_id.as_bytes())
+                || identity.canonical_request_id != *id
+                || *ordinal != 0
+                || event["current"]["id"] != *id
+                || event["current"]["run"] != identity.event_id)
+        {
+            return Err(escalation_agreement_fault(
+                "escalation filing association differs",
+                key,
+                id,
+                proposed,
+            ));
+        }
+        Ok(interpretation)
+    }
+
+    fn interpreted_followup(
+        &self,
+        key: &Key,
+        event: &Value,
+        proposed: bool,
+    ) -> Result<Option<PermissionFollowup>, Error> {
+        let [Field::String(id), Field::Unsigned(ordinal)] = key.fields.as_slice() else {
+            return Err(conflict("permission history key shape"));
+        };
+        if event["journal"].is_null() {
+            return Ok(None);
+        }
+        let meaning = self.domains.permission_followup(&event["journal"])?;
+        if let Some(meaning) = &meaning
+            && (meaning.canonical_request_id != crate::request_id(meaning.event_id.as_bytes())
+                || meaning.canonical_request_id != *id
+                || *ordinal == 0
+                || event["current"]["id"] != *id
+                || event["current"]["run"] != meaning.event_id)
+        {
+            return Err(escalation_agreement_fault(
+                "permission followup filing association differs",
+                key,
+                id,
+                proposed,
+            ));
+        }
+        Ok(meaning)
+    }
+
+    fn approval_source_binding(
+        &self,
+        approval_key: &Key,
+        member: &Value,
+        source: &Value,
+        proposed: bool,
+        read: &mut impl FnMut(&Key) -> Result<Option<Value>, Error>,
+    ) -> Result<(PermissionEscalation, Value), Error> {
+        let id = member["source"]["request_id"]
+            .as_str()
+            .ok_or_else(|| conflict("approval source request absent"))?;
+        let ordinal = member["source"]["ordinal"]
+            .as_u64()
+            .ok_or_else(|| conflict("approval source ordinal absent"))?;
+        let source_key = Key::new(
+            Table::History,
+            vec![Field::String(id.into()), Field::Unsigned(ordinal)],
+        )?;
+        if ordinal != 0 {
+            return Err(escalation_agreement_fault(
+                "approval source is not initial history",
+                approval_key,
+                id,
+                proposed,
+            ));
+        }
+        let source_proposed = self.touched_history.contains(&(id.to_owned(), ordinal));
+        let identity = self
+            .interpreted_escalation(&source_key, source, source_proposed)?
+            .ok_or_else(|| {
+                escalation_agreement_fault(
+                    "approval source is not an escalation",
+                    &source_key,
+                    id,
+                    source_proposed,
+                )
+            })?;
+        let Some(Field::String(key_event_id)) = approval_key.fields.last() else {
+            return Err(conflict("approval event identity absent"));
+        };
+        let current_key = Key::new(Table::Requests, vec![Field::String(id.into())])?;
+        let current_missing_proposed = self.previous_requests.contains_key(id);
+        let current = read(&current_key)?.ok_or_else(|| {
+            escalation_agreement_fault(
+                "escalation current row absent",
+                &current_key,
+                id,
+                current_missing_proposed,
+            )
+        })?;
+        if *key_event_id != identity.event_id {
+            return Err(escalation_agreement_fault(
+                "approval escalation binding differs",
+                approval_key,
+                id,
+                proposed || source_proposed,
+            ));
+        }
+        if current["run"] != identity.event_id {
+            let current_proposed = self
+                .previous_requests
+                .get(id)
+                .is_some_and(|prior| prior.as_ref() != Some(&current));
+            return Err(escalation_agreement_fault(
+                "approval escalation binding differs",
+                &current_key,
+                id,
+                current_proposed || source_proposed,
+            ));
+        }
+        Ok((identity, current))
+    }
+
+    /// Visit checked approval members under the complete nine-field match tuple.
+    /// The callback owns eligibility and correlation policy. Its error refuses and
+    /// poisons this mutation; a selected owned visit outlives the range guards,
+    /// while the write transaction and its commit exclusion remain held.
+    ///
+    /// # Errors
+    /// Refuses an incomplete prefix, damaged member or reference, callback
+    /// refusal, or engine failure. A refusal makes this mutation uncommittable.
+    pub fn select_approval(
+        &mut self,
+        prefix: &KeyPrefix,
+        mut visit: impl FnMut(&ApprovalVisit) -> Result<ApprovalStep, Error>,
+    ) -> Result<Option<ApprovalVisit>, Error> {
+        self.guarded(|this| {
+            if prefix.table() != Table::Approvals || prefix.field_count() != 9 {
+                return Err(Error::new("request-store-schema", "approval match prefix"));
+            }
+            let (lower, upper) = prefix.bounds();
+            #[cfg(test)]
+            this.accessed_ranges
+                .borrow_mut()
+                .push((lower.clone(), upper.clone()));
+            let table = this
+                .transaction
+                .open_table(definition(Table::Approvals))
+                .map_err(unavailable)?;
+            let range = (
+                Bound::Included(lower.as_slice()),
+                Bound::Excluded(upper.as_slice()),
+            );
+            for entry in table.range(range).map_err(unavailable)? {
+                let (key, value) = {
+                    let (key_guard, value_guard) = entry.map_err(unavailable)?;
+                    let encoded = key_guard.value();
+                    let value = checked(
+                        this.identity,
+                        Table::Approvals,
+                        encoded,
+                        value_guard.value(),
+                        this.domains,
+                    )?;
+                    (Key::decode(Table::Approvals, encoded)?, value)
+                };
+                #[cfg(test)]
+                this.accessed_keys.borrow_mut().push(key.clone());
+                let source = this.approval_evidence(&value["source"])?;
+                let disposition = this.approval_evidence(&value["disposition"])?;
+                let proposed = this
+                    .previous_approvals
+                    .get(&key.encode())
+                    .is_some_and(|prior| prior.as_ref() != Some(&value));
+                let (correlation, current) =
+                    this.approval_source_binding(&key, &value, &source, proposed, &mut |key| {
+                        this.row(key)
+                    })?;
+                let candidate = ApprovalVisit {
+                    key,
+                    value,
+                    source,
+                    disposition,
+                    current,
+                    correlation,
+                };
+                if visit(&candidate)? == ApprovalStep::Select {
+                    return Ok(Some(candidate));
+                }
+            }
+            Ok(None)
+        })
     }
 
     /// Read a request and its selected payloads from this transaction's state.
@@ -567,6 +882,7 @@ impl Mutation<'_> {
         if before.as_ref() == next {
             return Ok(());
         }
+        let approval_before = (key.table() == Table::Approvals).then(|| before.clone());
         let request_id = self.remember_request_before(key, before.as_ref())?;
         let new_bytes = next
             .map(|value| envelope(self.identity, key, value, self.domains))
@@ -620,6 +936,16 @@ impl Mutation<'_> {
             table.remove(encoded.as_slice()).map_err(unavailable)?;
         }
         self.charge_delta = charge_delta;
+        if let Some(prior) = approval_before {
+            self.previous_approvals
+                .entry(encoded.clone())
+                .or_insert_with(|| prior.clone());
+            self.approval_changes.push(ApprovalChange {
+                key: key.clone(),
+                before: prior,
+                after: next.cloned(),
+            });
+        }
         if matches!(self.preparation, Preparation::Valid)
             && (matches!(
                 key.table(),
@@ -753,6 +1079,359 @@ impl Mutation<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Check only changed history and approval keys, with reads supplied by the
+    /// transaction or a fixture that records the exact agreement footprint.
+    pub(super) fn check_escalation_agreement_with(
+        &self,
+        mut read: impl FnMut(&Key) -> Result<Option<Value>, Error>,
+    ) -> Result<(), Error> {
+        for (id, ordinal) in &self.touched_history {
+            let key = Key::new(
+                Table::History,
+                vec![Field::String(id.clone()), Field::Unsigned(*ordinal)],
+            )?;
+            let event = read(&key)?
+                .ok_or_else(|| conflict(format!("changed escalation history absent: {id}")))?;
+            if let Some(identity) = self.interpreted_escalation(&key, &event, true)? {
+                let current_key = Key::new(Table::Requests, vec![Field::String(id.clone())])?;
+                let current = read(&current_key)?
+                    .ok_or_else(|| conflict(format!("escalation current row absent: {id}")))?;
+                if current["run"] != identity.event_id {
+                    return Err(conflict(format!(
+                        "escalation filing association differs: {id}"
+                    )));
+                }
+            }
+        }
+        for (encoded, prior) in &self.previous_approvals {
+            let key = Key::decode(Table::Approvals, encoded)?;
+            let final_member = read(&key)?;
+            for (member, proposed) in prior.iter().map(|member| (member, false)).chain(
+                final_member
+                    .iter()
+                    .map(|member| (member, prior.as_ref() != Some(member))),
+            ) {
+                let id = member["source"]["request_id"]
+                    .as_str()
+                    .ok_or_else(|| conflict("approval source request absent"))?;
+                let ordinal = member["source"]["ordinal"]
+                    .as_u64()
+                    .ok_or_else(|| conflict("approval source ordinal absent"))?;
+                let source_key = Key::new(
+                    Table::History,
+                    vec![Field::String(id.into()), Field::Unsigned(ordinal)],
+                )?;
+                let source = read(&source_key)?.ok_or_else(|| {
+                    escalation_agreement_fault(
+                        "approval source history absent",
+                        &source_key,
+                        id,
+                        proposed,
+                    )
+                })?;
+                self.approval_source_binding(&key, member, &source, proposed, &mut read)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_escalation_agreement(&self) -> Result<(), Error> {
+        self.check_escalation_agreement_with(|key| self.row(key))
+    }
+
+    /// Compare each appended followup and every approval transition. Keeping
+    /// the transitions, rather than only the final membership, makes a removal
+    /// followed by reinsertion visible at commit.
+    #[allow(clippy::too_many_lines)] // The two directions share the same affected-key witness.
+    pub(super) fn check_consumption_agreement_with(
+        &self,
+        mut read: impl FnMut(&Key) -> Result<Option<Value>, Error>,
+    ) -> Result<(), Error> {
+        let mut dispositions = BTreeMap::<String, FollowupAt>::new();
+        let mut consumptions = BTreeMap::<String, FollowupAt>::new();
+        for (id, ordinal) in &self.touched_history {
+            let key = Key::new(
+                Table::History,
+                vec![Field::String(id.clone()), Field::Unsigned(*ordinal)],
+            )?;
+            let event = read(&key)?
+                .ok_or_else(|| conflict(format!("changed permission history absent: {id}")))?;
+            if event["journal"].is_null()
+                || self.interpreted_escalation(&key, &event, true)?.is_some()
+            {
+                continue;
+            }
+            let Some(meaning) = self.interpreted_followup(&key, &event, true)? else {
+                continue;
+            };
+            let source_key = Key::new(
+                Table::History,
+                vec![Field::String(id.clone()), Field::Unsigned(0)],
+            )?;
+            let source = read(&source_key)?.ok_or_else(|| {
+                escalation_agreement_fault(
+                    "permission escalation source absent",
+                    &source_key,
+                    id,
+                    self.touched_history.contains(&(id.clone(), 0)),
+                )
+            })?;
+            let source_proposed = self.touched_history.contains(&(id.clone(), 0));
+            let source_meaning = self
+                .interpreted_escalation(&source_key, &source, source_proposed)?
+                .ok_or_else(|| {
+                    escalation_agreement_fault(
+                        "permission escalation source differs",
+                        &source_key,
+                        id,
+                        source_proposed,
+                    )
+                })?;
+            if source_meaning.event_id != meaning.event_id {
+                return Err(conflict(format!("permission event source differs: {id}")));
+            }
+            match meaning.kind {
+                PermissionFollowupKind::Disposition { .. } => {
+                    let predecessor_key = Key::new(
+                        Table::History,
+                        vec![Field::String(id.clone()), Field::Unsigned(ordinal - 1)],
+                    )?;
+                    let predecessor = read(&predecessor_key)?.ok_or_else(|| {
+                        escalation_agreement_fault(
+                            "permission decision predecessor absent",
+                            &predecessor_key,
+                            id,
+                            self.touched_history.contains(&(id.clone(), ordinal - 1)),
+                        )
+                    })?;
+                    if !predecessor["current"]["decision"].is_null()
+                        || event["current"]["decision"].is_null()
+                    {
+                        return Err(conflict(format!(
+                            "permission disposition lacks first decision: {id}"
+                        )));
+                    }
+                    self.domains
+                        .permission_correlates(&source["journal"], &event["journal"], None)
+                        .map_err(|_| conflict(format!("permission disposition differs: {id}")))?;
+                    if dispositions
+                        .insert(
+                            meaning.event_id.clone(),
+                            FollowupAt {
+                                key,
+                                event,
+                                meaning,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(conflict(format!("duplicate permission disposition: {id}")));
+                    }
+                }
+                PermissionFollowupKind::Consumption => {
+                    if consumptions
+                        .insert(
+                            meaning.event_id.clone(),
+                            FollowupAt {
+                                key,
+                                event,
+                                meaning,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(conflict(format!("duplicate approval consumption: {id}")));
+                    }
+                }
+            }
+        }
+
+        let mut inserted = BTreeMap::<String, usize>::new();
+        let mut removed = BTreeMap::<String, usize>::new();
+        for change in &self.approval_changes {
+            let Some(Field::String(event_id)) = change.key.fields.last() else {
+                return Err(conflict("approval event identity absent"));
+            };
+            let id = crate::request_id(event_id.as_bytes());
+            if let Some(before) = &change.before {
+                let before_proposed = self
+                    .previous_approvals
+                    .get(&change.key.encode())
+                    .is_some_and(|prior| prior.as_ref() != Some(before));
+                let count = removed.entry(event_id.clone()).or_default();
+                *count += 1;
+                if *count > 1 {
+                    return Err(conflict(format!("approval removed twice: {id}")));
+                }
+                let Some(consumption) = consumptions.get(event_id) else {
+                    return Err(conflict(format!("approval consumption absent: {id}")));
+                };
+                let source_key = Key::new(
+                    Table::History,
+                    vec![Field::String(id.clone()), Field::Unsigned(0)],
+                )?;
+                let source = read(&source_key)?.ok_or_else(|| {
+                    escalation_agreement_fault(
+                        "approval source absent",
+                        &source_key,
+                        &id,
+                        self.touched_history.contains(&(id.clone(), 0)),
+                    )
+                })?;
+                let source_meaning = self
+                    .interpreted_escalation(
+                        &source_key,
+                        &source,
+                        self.touched_history.contains(&(id.clone(), 0)),
+                    )?
+                    .ok_or_else(|| {
+                        escalation_agreement_fault(
+                            "approval source differs",
+                            &source_key,
+                            &id,
+                            self.touched_history.contains(&(id.clone(), 0)),
+                        )
+                    })?;
+                let disposition_id = before["disposition"]["request_id"]
+                    .as_str()
+                    .ok_or_else(|| conflict(format!("approval disposition identity: {id}")))?;
+                let disposition_ordinal = before["disposition"]["ordinal"]
+                    .as_u64()
+                    .ok_or_else(|| conflict(format!("approval disposition ordinal: {id}")))?;
+                let disposition_key = Key::new(
+                    Table::History,
+                    vec![
+                        Field::String(disposition_id.to_owned()),
+                        Field::Unsigned(disposition_ordinal),
+                    ],
+                )?;
+                let disposition = read(&disposition_key)?.ok_or_else(|| {
+                    escalation_agreement_fault(
+                        "approval disposition absent",
+                        &disposition_key,
+                        &id,
+                        self.touched_history
+                            .contains(&(id.clone(), disposition_ordinal)),
+                    )
+                })?;
+                let disposition_meaning = self
+                    .interpreted_followup(
+                        &disposition_key,
+                        &disposition,
+                        self.touched_history
+                            .contains(&(id.clone(), disposition_ordinal)),
+                    )?
+                    .ok_or_else(|| {
+                        escalation_agreement_fault(
+                            "approval disposition differs",
+                            &disposition_key,
+                            &id,
+                            self.touched_history
+                                .contains(&(id.clone(), disposition_ordinal)),
+                        )
+                    })?;
+                if disposition_id != id
+                    || source_meaning.event_id != *event_id
+                    || disposition_meaning.event_id != *event_id
+                    || !matches!(
+                        disposition_meaning.kind,
+                        PermissionFollowupKind::Disposition { eligible: true }
+                    )
+                    || before["source"]["request_id"] != id
+                    || before["source"]["ordinal"].as_u64() != Some(0)
+                    || before["disposition"]["request_id"] != id
+                {
+                    return Err(escalation_agreement_fault(
+                        "approval stored binding differs",
+                        &change.key,
+                        &id,
+                        before_proposed,
+                    ));
+                }
+                if !matches!(consumption.key.fields.get(1), Some(Field::Unsigned(ordinal)) if *ordinal > disposition_ordinal)
+                {
+                    return Err(conflict(format!(
+                        "approval consumption binding differs: {id}"
+                    )));
+                }
+                let reference_proposed = before_proposed
+                    || self.touched_history.contains(&(id.clone(), 0))
+                    || self
+                        .touched_history
+                        .contains(&(id.clone(), disposition_ordinal));
+                self.domains
+                    .permission_correlates(&source["journal"], &disposition["journal"], None)
+                    .map_err(|_| {
+                        escalation_agreement_fault(
+                            "approval disposition correlation differs",
+                            &disposition_key,
+                            &id,
+                            reference_proposed,
+                        )
+                    })?;
+                self.domains
+                    .permission_correlates(
+                        &source["journal"],
+                        &disposition["journal"],
+                        Some(&consumption.event["journal"]),
+                    )
+                    .map_err(|_| conflict(format!("approval consumption differs: {id}")))?;
+            }
+            if let Some(after) = &change.after {
+                if removed.contains_key(event_id) {
+                    return Err(conflict(format!("approval membership recreated: {id}")));
+                }
+                let count = inserted.entry(event_id.clone()).or_default();
+                *count += 1;
+                if *count > 1 {
+                    return Err(conflict(format!("approval inserted twice: {id}")));
+                }
+                let Some(disposition) = dispositions.get(event_id) else {
+                    return Err(conflict(format!("approval first decision absent: {id}")));
+                };
+                if !matches!(
+                    disposition.meaning.kind,
+                    PermissionFollowupKind::Disposition { eligible: true }
+                ) || after["source"]["request_id"] != id
+                    || after["source"]["ordinal"].as_u64() != Some(0)
+                    || after["disposition"]["request_id"] != id
+                    || after["disposition"]["ordinal"].as_u64()
+                        != disposition.key.fields.get(1).and_then(|field| match field {
+                            Field::Unsigned(value) => Some(*value),
+                            _ => None,
+                        })
+                {
+                    return Err(conflict(format!("approval first decision differs: {id}")));
+                }
+            }
+        }
+        for (event_id, disposition) in dispositions {
+            let PermissionFollowupKind::Disposition { eligible } = disposition.meaning.kind else {
+                continue;
+            };
+            let count = inserted.get(&event_id).copied().unwrap_or(0);
+            if (eligible && count != 1) || (!eligible && count != 0) {
+                return Err(conflict(format!(
+                    "approval first decision membership differs: {}",
+                    disposition.meaning.canonical_request_id
+                )));
+            }
+        }
+        for (event_id, consumption) in consumptions {
+            if removed.get(&event_id) != Some(&1) {
+                return Err(conflict(format!(
+                    "approval consumption membership differs: {}",
+                    consumption.meaning.canonical_request_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_consumption_agreement(&self) -> Result<(), Error> {
+        self.check_consumption_agreement_with(|key| self.row(key))
     }
 
     /// Validate review identity and first-occurrence bindings using only keyed
@@ -1343,6 +2022,8 @@ impl Mutation<'_> {
             return Ok(generation);
         }
         self.check_filing_runs()?;
+        self.check_escalation_agreement()?;
+        self.check_consumption_agreement()?;
         self.check_review_identities()?;
         self.check_changed_context()?;
         self.check_current_references()?;
