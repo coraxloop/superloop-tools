@@ -12,6 +12,12 @@ pub enum EffectPublication {
     Recorded,
 }
 
+/// A recorded effect with no published owner-facing state remains unpublished.
+#[must_use]
+pub const fn publication_pending(state: Option<&str>, effect: EffectPublication) -> bool {
+    state.is_none() && matches!(effect, EffectPublication::Recorded)
+}
+
 /// Publication facts supplied by the owner of a command's custody record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReviewState<'a> {
