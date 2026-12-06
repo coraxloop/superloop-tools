@@ -73,6 +73,7 @@ pub enum AddressedQuery {
     Pending { cursor: Option<String> },
     RunRows { run: String, cursor: Option<String> },
     History { id: String, cursor: Option<String> },
+    Operation { operation_id: String },
 }
 
 /// Decode one closed, bounded addressed question without opening a store.
@@ -116,6 +117,15 @@ pub fn parse_addressed_query(input: &[u8]) -> Result<AddressedQuery, Error> {
                 return Err(failure("addressed history identity"));
             }
             check_cursor(cursor.as_deref())?;
+        }
+        AddressedQuery::Operation { operation_id } => {
+            if operation_id.len() != 32
+                || !operation_id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err(failure("addressed operation identity"));
+            }
         }
     }
     Ok(query)
@@ -258,6 +268,15 @@ mod addressed_tests {
         assert!(parse_addressed_query(&serde_json::to_vec(&extra).expect("bytes")).is_err());
         let long = json!({"schema":1,"query":"pending","cursor":"a".repeat(2050)});
         assert!(parse_addressed_query(&serde_json::to_vec(&long).expect("bytes")).is_err());
+        let operation = json!({"schema":1,"query":"operation","operation_id":"a".repeat(32)});
+        assert!(matches!(
+            parse_addressed_query(&serde_json::to_vec(&operation).expect("bytes")),
+            Ok(AddressedQuery::Operation { .. })
+        ));
+        let bad_operation = json!({"schema":1,"query":"operation","operation_id":"A".repeat(32)});
+        assert!(
+            parse_addressed_query(&serde_json::to_vec(&bad_operation).expect("bytes")).is_err()
+        );
         assert!(parse_addressed_query(&vec![b' '; 64 * 1024 + 1]).is_err());
     }
 }

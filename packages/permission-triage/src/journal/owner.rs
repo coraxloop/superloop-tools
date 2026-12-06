@@ -245,6 +245,15 @@ pub fn addressed_answer(
                 "complete":complete,"cursor":page.continuation.as_ref().map(addressed_cursor).transpose()?}),
             )
         }
+        AddressedQuery::Operation { operation_id } => read.with_scope(due, |scope| {
+            let key = Key::new(Table::Operations, vec![Field::String(operation_id.clone())])?;
+            let domains = KindSchemas::new(&kinds, nested);
+            let outcome = scope.row(&key, &domains)?;
+            Ok(
+                json!({"schema":1,"query":"operation","operation_id":operation_id,
+                "outcome":outcome}),
+            )
+        }),
     }
 }
 
@@ -581,6 +590,7 @@ pub struct ValidatedServiceCommand {
     id: String,
     claim: Option<String>,
     result: Option<Value>,
+    document: Value,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -588,9 +598,36 @@ pub struct ValidatedServiceCommand {
 pub enum ServiceAction {
     DoorClaim,
     DoorEffect,
+    DoorWithdraw,
+    DoorReply,
     GatewayClaim,
     GatewayComplete,
     GatewayWithdraw,
+}
+
+impl ServiceAction {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::DoorClaim => "claim",
+            Self::DoorEffect => "effect",
+            Self::DoorWithdraw => "withdraw",
+            Self::DoorReply => "reply",
+            Self::GatewayClaim => "gateway-claim",
+            Self::GatewayComplete => "gateway-complete",
+            Self::GatewayWithdraw => "gateway-withdraw",
+        }
+    }
+
+    const fn kind(self) -> &'static str {
+        match self {
+            Self::DoorClaim | Self::DoorEffect | Self::DoorWithdraw | Self::DoorReply => {
+                "door-before-effect"
+            }
+            Self::GatewayClaim | Self::GatewayComplete | Self::GatewayWithdraw => {
+                "gateway-proposal"
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -633,15 +670,11 @@ impl ValidatedServiceEnvelope {
         let action = match wire.command.as_str() {
             "claim" => ServiceAction::DoorClaim,
             "effect" => ServiceAction::DoorEffect,
+            "withdraw" => ServiceAction::DoorWithdraw,
             "gateway-claim" => ServiceAction::GatewayClaim,
             "gateway-complete" => ServiceAction::GatewayComplete,
             "gateway-withdraw" => ServiceAction::GatewayWithdraw,
-            "reply" => {
-                return Err(Error::new(
-                    "request-store-unavailable",
-                    "door reply evidence validation unavailable",
-                ));
-            }
+            "reply" => ServiceAction::DoorReply,
             _ => return Err(failure("service command")),
         };
         let command = ValidatedServiceCommand::parse(action, &wire.document)?;
@@ -667,7 +700,13 @@ impl ValidatedServiceEnvelope {
 }
 
 fn service_staging_available(action: ServiceAction) -> Result<(), Error> {
-    if matches!(action, ServiceAction::DoorClaim | ServiceAction::DoorEffect) {
+    if matches!(
+        action,
+        ServiceAction::DoorClaim
+            | ServiceAction::DoorEffect
+            | ServiceAction::DoorWithdraw
+            | ServiceAction::DoorReply
+    ) {
         return Err(Error::new(
             "request-store-unavailable",
             "door contribution validation unavailable",
@@ -676,16 +715,68 @@ fn service_staging_available(action: ServiceAction) -> Result<(), Error> {
     Ok(())
 }
 
+fn validate_door_document(action: ServiceAction, document: &Value) -> Result<(), Error> {
+    if matches!(
+        action,
+        ServiceAction::DoorEffect | ServiceAction::DoorWithdraw | ServiceAction::DoorReply
+    ) && ![
+        "record",
+        "shape_contribution",
+        "learning_contribution",
+        "status_contribution",
+    ]
+    .iter()
+    .all(|field| document[*field].is_object())
+    {
+        return Err(failure("door contribution document"));
+    }
+    if action == ServiceAction::DoorReply
+        && !matches!(
+            document["final_write"].as_str(),
+            Some("unknown" | "not-attempted" | "failed" | "succeeded-locally")
+        )
+    {
+        return Err(failure("door final-write observation"));
+    }
+    Ok(())
+}
+
 #[allow(dead_code)] // Called when the service command is wired into the owner.
 impl ValidatedServiceCommand {
-    /// Decode the existing closed claim, completion and departure forms.
-    /// Door reply evidence awaits its domain schema and has no accepted form.
+    /// Decode the existing service forms and the closed door fields. Door
+    /// contributions and reply evidence remain unavailable for staging until
+    /// their shared validators can check the nested values.
     pub(crate) fn parse(action: ServiceAction, document: &Value) -> Result<Self, Error> {
         let fields: &[&str] = match action {
             ServiceAction::DoorClaim | ServiceAction::GatewayClaim => &["schema", "id", "claim"],
-            ServiceAction::DoorEffect | ServiceAction::GatewayComplete => {
-                &["schema", "id", "claim", "result"]
-            }
+            ServiceAction::DoorEffect => &[
+                "schema",
+                "id",
+                "claim",
+                "result",
+                "record",
+                "shape_contribution",
+                "learning_contribution",
+                "status_contribution",
+            ],
+            ServiceAction::GatewayComplete => &["schema", "id", "claim", "result"],
+            ServiceAction::DoorWithdraw => &[
+                "schema",
+                "id",
+                "record",
+                "shape_contribution",
+                "learning_contribution",
+                "status_contribution",
+            ],
+            ServiceAction::DoorReply => &[
+                "schema",
+                "id",
+                "final_write",
+                "record",
+                "shape_contribution",
+                "learning_contribution",
+                "status_contribution",
+            ],
             ServiceAction::GatewayWithdraw => &["schema", "id"],
         };
         if document["schema"] != 1
@@ -705,7 +796,10 @@ impl ValidatedServiceCommand {
                         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             })
             .ok_or_else(|| failure("service request identity"))?;
-        let claim = if matches!(action, ServiceAction::GatewayWithdraw) {
+        let claim = if matches!(
+            action,
+            ServiceAction::GatewayWithdraw | ServiceAction::DoorWithdraw | ServiceAction::DoorReply
+        ) {
             None
         } else {
             Some(
@@ -727,11 +821,13 @@ impl ValidatedServiceCommand {
         } else {
             None
         };
+        validate_door_document(action, document)?;
         Ok(Self {
             action,
             id: id.to_owned(),
             claim,
             result,
+            document: document.clone(),
         })
     }
 
@@ -749,6 +845,12 @@ impl ValidatedServiceCommand {
 
     pub(crate) const fn result(&self) -> Option<&Value> {
         self.result.as_ref()
+    }
+
+    /// The closed document, including door contribution fields whose nested
+    /// interpretation belongs to the shared record domain.
+    pub(crate) const fn document(&self) -> &Value {
+        &self.document
     }
 }
 
@@ -929,6 +1031,38 @@ fn checked_receiving_change_authority(
                 .ok_or_else(|| failure("adjudication identity"))?,
         ),
     }
+}
+
+fn checked_service_authority(
+    journal: &Journal,
+    caller: &CallerRole,
+    loop_entry: &crate::role::RegistryEntry,
+    write: &Mutation<'_>,
+    command: &ValidatedServiceCommand,
+) -> Result<(), Error> {
+    if journal.scope != Scope::Loop || loop_entry.state_root() != journal.registered_root.as_deref()
+    {
+        return Err(failure("service requires a registered loop root"));
+    }
+    if let Some(entry) = caller.entry()
+        && (entry.state_root() != journal.registered_root.as_deref()
+            || entry.name() != loop_entry.name())
+    {
+        return Err(Error::new("requests-authority", command.id()));
+    }
+    let before = write
+        .request(command.id())?
+        .ok_or_else(|| Error::new("requests-unknown-id", command.id()))?;
+    let row = checked_request(&before)?;
+    if row.kind != command.action().kind() {
+        return Err(Error::new("requests-kind", command.id()));
+    }
+    if row.kind == "gateway-proposal"
+        && row.body.get("loop_name").and_then(Value::as_str) != Some(loop_entry.name())
+    {
+        return Err(Error::new("requests-authority", command.id()));
+    }
+    Ok(())
 }
 
 fn addressed_caller(journal: &Journal, caller: &CallerRole) -> Result<(), Error> {
@@ -1275,6 +1409,73 @@ impl super::ReviewJournal {
         )?
         .ok_or_else(|| Error::new("request-store-integrity", "current-state result absent"))?;
         Ok(answer.result)
+    }
+
+    /// Stage one closed service command through the common owner mutation. The
+    /// owner checks authority before replay, compares the named preimage and
+    /// applies admission and commit around the borrowed `OwnerStage`.
+    ///
+    /// # Errors
+    /// Refuses unregistered custody, a wrong kind or loop binding, an invalid
+    /// command or stale named row, or an uncommittable batch. A lost commit
+    /// reply retains the engine's distinct uncertain-outcome class.
+    #[allow(clippy::too_many_arguments)] // The selected loop, domain and admission are separate owner checks.
+    pub fn addressed_service(
+        &self,
+        caller: &CallerRole,
+        loop_entry: &crate::role::RegistryEntry,
+        nested: &dyn NestedSchemas,
+        input: &[u8],
+        stager: &impl ServiceStager,
+        due: Instant,
+        admit: impl FnOnce(&request_core::serial::PreparedTotals) -> Result<(), Error>,
+    ) -> Result<Value, Error> {
+        let envelope = ValidatedServiceEnvelope::parse(input)?;
+        let command = &envelope.command;
+        let operation_input = json!({"command":command.action().name(),"document":envelope.input});
+        let answer = run_addressed_mutation(
+            &self.journal,
+            nested,
+            &envelope.operation_id,
+            &operation_input,
+            due,
+            |write| checked_service_authority(&self.journal, caller, loop_entry, write, command),
+            |stage| {
+                let before = stage.preimage(command.id(), Some(&envelope.expected))?;
+                let service_answer = stage.stage_service(stager, command, before.as_ref())?;
+                if service_answer.newly_acquired && stage.named.is_empty() {
+                    return Err(Error::new(
+                        "request-store-integrity",
+                        "fresh claim has no staged row",
+                    ));
+                }
+                let after = stage
+                    .request(command.id())?
+                    .ok_or_else(|| Error::new("request-store-integrity", "service row absent"))?;
+                Ok(Some(StagedMutationAnswer {
+                    result: json!({"result":service_answer.result.into_value(),"rows":[
+                        {"id":command.id(),"record":addressed_record(&after)}]}),
+                    newly_acquired: service_answer.newly_acquired,
+                }))
+            },
+            admit,
+        )?
+        .ok_or_else(|| Error::new("request-store-integrity", "service answer absent"))?;
+        let mut reply = answer.result;
+        let object = reply
+            .as_object_mut()
+            .ok_or_else(|| Error::new("request-store-integrity", "saved service answer"))?;
+        object.insert("schema".to_owned(), json!(1));
+        object.insert("command".to_owned(), json!(command.action().name()));
+        object.insert("operation_id".to_owned(), json!(envelope.operation_id));
+        object.insert("replayed".to_owned(), json!(answer.replayed));
+        if matches!(
+            command.action(),
+            ServiceAction::DoorClaim | ServiceAction::GatewayClaim
+        ) {
+            object.insert("fresh_claim".to_owned(), json!(answer.fresh_claim));
+        }
+        Ok(reply)
     }
 
     /// Consume the first eligible approval under the registered permission
@@ -2555,6 +2756,19 @@ mod addressed_tests {
         assert!(
             ValidatedServiceCommand::parse(ServiceAction::GatewayWithdraw, &withdrawal).is_ok()
         );
+        let door_withdrawal = json!({"schema":1,"id":id,"record":{},
+            "shape_contribution":{},"learning_contribution":{},"status_contribution":{}});
+        let door_command =
+            ValidatedServiceCommand::parse(ServiceAction::DoorWithdraw, &door_withdrawal)
+                .expect("closed door withdrawal");
+        assert_eq!(door_command.document(), &door_withdrawal);
+        assert!(ValidatedServiceCommand::parse(ServiceAction::DoorWithdraw, &withdrawal).is_err());
+        let reply = json!({"schema":1,"id":id,"final_write":"succeeded-locally",
+            "record":{},"shape_contribution":{},"learning_contribution":{},"status_contribution":{}});
+        assert!(ValidatedServiceCommand::parse(ServiceAction::DoorReply, &reply).is_ok());
+        let mut bad_reply = reply;
+        bad_reply["final_write"] = json!("peer-received");
+        assert!(ValidatedServiceCommand::parse(ServiceAction::DoorReply, &bad_reply).is_err());
         assert_eq!(
             service_staging_available(ServiceAction::DoorClaim)
                 .expect_err("door calculation absent")
@@ -2564,6 +2778,12 @@ mod addressed_tests {
         assert_eq!(
             service_staging_available(ServiceAction::DoorEffect)
                 .expect_err("door calculation absent")
+                .class,
+            "request-store-unavailable"
+        );
+        assert_eq!(
+            service_staging_available(ServiceAction::DoorReply)
+                .expect_err("door reply validator absent")
                 .class,
             "request-store-unavailable"
         );
@@ -2595,6 +2815,53 @@ mod addressed_tests {
         let withdrawn = StagedServiceAnswer::waiter_gone();
         assert!(!withdrawn.newly_acquired);
         assert_eq!(withdrawn.result.into_value(), json!({"waiter_gone":true}));
+    }
+
+    struct UnreachedService;
+
+    impl ServiceStager for UnreachedService {
+        fn stage_service(
+            &self,
+            _: &mut OwnerStage<'_, '_>,
+            _: &ValidatedServiceCommand,
+            _: Option<&CheckedRequest>,
+        ) -> Result<StagedServiceAnswer, Error> {
+            panic!("a wrong gateway binding must refuse before staging")
+        }
+    }
+
+    /// ´test:unit:addressed-service-checks-gateway-binding-before-staging´
+    #[test]
+    fn addressed_service_checks_gateway_binding_before_staging() {
+        let (directory, review, ids) = populated_owner(0);
+        let entry = format!(
+            "LOOP_NAME=another-loop\nLOOP_CWD=/workspace/project\nLOOP_SID=main\nLOOP_STATE_ROOT={}\n",
+            directory.path().display()
+        );
+        let entries = BTreeMap::from([("another-loop.env".to_owned(), entry.into_bytes())]);
+        let registry = crate::parse_registry(b"another-loop.env\n", &entries);
+        let loop_entry = &registry.entries()[0];
+        let id = &ids[1];
+        let selected = ask(&review, &json!({"schema":1,"query":"rows","ids":[id]}))
+            .expect("checked gateway row");
+        let preimage = selected["rows"][0]["record"]["current"].clone();
+        let preimages = BTreeMap::from([(id.clone(), preimage)]);
+        let envelope = json!({"schema":1,"command":"gateway-claim",
+            "operation_id":"2".repeat(32),"preimages":preimages,
+            "document":{"schema":1,"id":id,"claim":"claim-one"}});
+        let result = review.addressed_service(
+            &CallerRole::Unknown,
+            loop_entry,
+            &EmptyDomains,
+            &serde_json::to_vec(&envelope).expect("closed service envelope"),
+            &UnreachedService,
+            Instant::now() + Duration::from_secs(30),
+            |_| Ok(()),
+        );
+        assert_eq!(
+            result.expect_err("foreign gateway binding").class,
+            "requests-authority"
+        );
     }
 
     fn permission_source() -> Value {
@@ -3495,6 +3762,16 @@ mod addressed_tests {
             ),
             Ok(json!({"filed":1}))
         );
+        let inspection = review
+            .addressed_query(
+                &ChangeDomains,
+                &serde_json::to_vec(&json!({"schema":1,"query":"operation","operation_id":first}))
+                    .expect("operation question"),
+                due(),
+            )
+            .expect("checked operation outcome");
+        assert_eq!(inspection["outcome"]["result"], json!({"filed":1}));
+        assert_eq!(inspection["outcome"]["input"]["command"], "file");
         assert_eq!(
             review.addressed_change(
                 &caller,
@@ -4361,9 +4638,9 @@ mod addressed_tests {
         );
     }
 
-    /// ´test:unit:addressed-empty-owner-answers-four-private-questions´
+    /// ´test:unit:addressed-empty-owner-answers-five-private-questions´
     #[test]
-    fn addressed_empty_owner_answers_four_private_questions() {
+    fn addressed_empty_owner_answers_five_private_questions() {
         let (_directory, review) = empty_owner();
         let id = "a".repeat(64);
         assert_eq!(
@@ -4393,6 +4670,15 @@ mod addressed_tests {
             )
             .expect("empty history selection"),
             json!({"schema":1,"query":"history","id":id,"events":[],"complete":true,"cursor":null})
+        );
+        let operation_id = "b".repeat(32);
+        assert_eq!(
+            ask(
+                &review,
+                &json!({"schema":1,"query":"operation","operation_id":operation_id})
+            )
+            .expect("absent operation outcome"),
+            json!({"schema":1,"query":"operation","operation_id":operation_id,"outcome":null})
         );
     }
 
