@@ -1337,6 +1337,31 @@ pub struct PublishedExclusion {
     prior_refusal: Option<String>,
 }
 
+/// A checked recovery observation before the lifetime-lease wait.
+///
+/// It retains exact bounded document bytes, including a damaged copy, so
+/// publication can reject an intervening change.
+#[derive(Debug)]
+pub struct RecoveryObservation {
+    store: String,
+    registered_root: PathBuf,
+    selection_device: u64,
+    selection_inode: u64,
+    bytes: Option<Vec<u8>>,
+    excluded: SelectionBody,
+}
+
+impl RecoveryObservation {
+    fn excluded_record(&self) -> Option<&str> {
+        match &self.excluded.admission {
+            AdmissionState::Excluded {
+                maintenance_record, ..
+            } => Some(maintenance_record),
+            AdmissionState::Active => None,
+        }
+    }
+}
+
 impl PublishedExclusion {
     /// The excluded document, including the saved return references.
     #[must_use]
@@ -2638,15 +2663,15 @@ impl SelectionRoot {
         )
     }
 
-    /// Republish exclusion from the governing conversion record after an interrupted
-    /// maintenance, including when a safe selection file has damaged bytes. The
-    /// conversion owner first reconciles its record with the actual published store;
-    /// the returned prior observation or refusal is retained as disagreement evidence.
-    /// This does not activate or reopen ordinary routes.
+    /// Observe recovery under installation maintenance and the publication lock.
+    /// The caller then releases both guards and every request-store lock before
+    /// waiting for the existing lifetime lease. An absent document is an explicit
+    /// observation; it is not evidence of first establishment or drainage.
     ///
     /// # Errors
-    /// Refuses unsafe file custody, an unconfirmed recovery or a nonincreasing known revision.
-    pub fn recover_excluded<G: InstallationMaintenanceGuard, C: SelectionConversionAuthority>(
+    /// Refuses missing or unsafe stable locks, unsafe document custody, and an
+    /// unconfirmed recovery.
+    pub fn observe_recovery<G: InstallationMaintenanceGuard, C: SelectionConversionAuthority>(
         &self,
         registration: &StoreRegistration,
         guard: &G,
@@ -2654,78 +2679,197 @@ impl SelectionRoot {
         target: SelectionTarget,
         maintenance_record: &str,
         saved: SavedServing,
-    ) -> Result<PublishedExclusion, SelectionFailure> {
+    ) -> Result<RecoveryObservation, SelectionFailure> {
         let store = &registration.row.name;
-        self.ensure_locks(store, maintenance_record, guard)?;
+        guard.check_held().map_err(|reason| {
+            maintenance_failure(
+                store,
+                "installation maintenance guard is absent",
+                Some(maintenance_record),
+                reason,
+            )
+        })?;
+        let directory = self
+            .directory
+            .metadata()
+            .map_err(|_| invalid(store, "held selection directory metadata"))?;
+        self.open_lock(store, "lease")?;
         let publication = self.publication_exclusive(store)?;
         Self::with_publication(
             store,
             publication,
             || {
                 let bytes = self.read_document_bytes(store)?;
-                let (observed, prior_refusal) = bytes.as_ref().map_or((None, None), |bytes| {
-                    match decode_selection(bytes, store).and_then(|selection| {
-                        if selection.body.registry_identity != *store
-                            || selection.body.registered_root != registration.canonical_root
-                        {
-                            Err(SelectionFailure::new(
-                                SelectionFailureKind::Conflict,
-                                store,
-                                "requested store does not match its registration",
-                            ))
-                        } else {
-                            Ok(selection)
-                        }
-                    }) {
-                        Ok(selection) => (Some(selection), None),
-                        Err(error) => (None, Some(error.to_string())),
-                    }
-                });
-                if observed
-                    .as_ref()
-                    .is_some_and(|prior| target.revision <= prior.body.revision)
-                {
-                    return Err(maintenance_conflict(
-                        store,
-                        "recovery selection revision did not increase",
-                        Some(maintenance_record),
-                        MaintenancePrecondition::RevisionAdvance,
-                        "recovery target revision exceeds the observed selection revision",
-                        "reconcile the governing conversion record with the observed selection before retrying",
-                    ));
-                }
-                let body = target.body(
+                let excluded = target.body(
                     registration,
                     AdmissionState::Excluded {
                         maintenance_record: maintenance_record.to_owned(),
                         saved,
                     },
                 );
-                authority
-                    .confirms(PublicationEvent::Recover {
-                        observed: observed.as_ref(),
-                        observed_error: prior_refusal.as_deref(),
-                        excluded: &body,
-                    })
-                    .map_err(|reason| {
-                        maintenance_failure(
-                            store,
-                            "conversion record and published store do not confirm recovery",
-                            Some(maintenance_record),
-                            reason,
-                        )
-                    })?;
+                Self::check_recovery(registration, guard, authority, bytes.as_deref(), &excluded)?;
+                Ok(RecoveryObservation {
+                    store: store.as_str().to_owned(),
+                    registered_root: registration.canonical_root.clone(),
+                    selection_device: directory.dev(),
+                    selection_inode: directory.ino(),
+                    bytes,
+                    excluded,
+                })
+            },
+            |_| None,
+        )
+    }
+
+    /// Republish exclusion from the governing conversion record after a bounded
+    /// exclusive lifetime-lease wait. The caller retains that lease, reacquires
+    /// installation maintenance, and supplies the earlier observation. This
+    /// method rechecks the record and exact observed bytes under publication
+    /// exclusive before replacement; it never creates stable locks.
+    ///
+    /// # Errors
+    /// Refuses a changed document, lost guard or lease, and unconfirmed recovery.
+    pub fn recover_excluded<G: InstallationMaintenanceGuard, C: SelectionConversionAuthority>(
+        &self,
+        registration: &StoreRegistration,
+        guard: &G,
+        authority: &C,
+        exclusive: &ExclusiveSelectionLease,
+        observation: &RecoveryObservation,
+    ) -> Result<PublishedExclusion, SelectionFailure> {
+        let store = &registration.row.name;
+        self.verify_exclusive_lease(registration, exclusive)?;
+        let directory = self
+            .directory
+            .metadata()
+            .map_err(|_| invalid(store, "held selection directory metadata"))?;
+        if observation.store != *store
+            || observation.registered_root != registration.canonical_root
+            || observation.selection_device != directory.dev()
+            || observation.selection_inode != directory.ino()
+        {
+            return Err(maintenance_conflict(
+                store,
+                "recovery observation does not match registration",
+                observation.excluded_record(),
+                MaintenancePrecondition::SavedPredecessor,
+                "the observed store and registered root remain the same",
+                "observe recovery again under the registered store",
+            ));
+        }
+        guard.check_held().map_err(|reason| {
+            maintenance_failure(
+                store,
+                "installation maintenance guard is absent",
+                observation.excluded_record(),
+                reason,
+            )
+        })?;
+        let publication = self.publication_exclusive(store)?;
+        Self::with_publication(
+            store,
+            publication,
+            || {
+                let bytes = self.read_document_bytes(store)?;
+                if bytes.as_deref() != observation.bytes.as_deref() {
+                    return Err(maintenance_conflict(
+                        store,
+                        "selection changed while recovery waited for admitted users",
+                        observation.excluded_record(),
+                        MaintenancePrecondition::SavedPredecessor,
+                        "the observed selection remains unchanged through recovery publication",
+                        "reconcile the new selection and conversion record before retrying",
+                    ));
+                }
+                let (observed_before, prior_refusal) = Self::check_recovery(
+                    registration,
+                    guard,
+                    authority,
+                    bytes.as_deref(),
+                    &observation.excluded,
+                )?;
                 let lease = self.open_lock(store, "lease")?;
-                let selection = self.write_selection(&body, bytes.is_none())?;
+                let selection = self.write_selection(&observation.excluded, bytes.is_none())?;
                 Ok(PublishedExclusion {
                     selection,
                     lease,
-                    observed_before: observed,
+                    observed_before,
                     prior_refusal,
                 })
             },
             |published| Some(published.selection.clone()),
         )
+    }
+
+    fn check_recovery<G: InstallationMaintenanceGuard, C: SelectionConversionAuthority>(
+        registration: &StoreRegistration,
+        guard: &G,
+        authority: &C,
+        bytes: Option<&[u8]>,
+        excluded: &SelectionBody,
+    ) -> Result<(Option<SelectionEnvelope>, Option<String>), SelectionFailure> {
+        let store = &registration.row.name;
+        let record = match &excluded.admission {
+            AdmissionState::Excluded {
+                maintenance_record, ..
+            } => maintenance_record.as_str(),
+            AdmissionState::Active => return Err(invalid(store, "recovery target is active")),
+        };
+        let (observed, prior_refusal) =
+            bytes.map_or((None, None), |source| {
+                match decode_selection(source, store).and_then(|selection| {
+                    if selection.body.registry_identity != *store
+                        || selection.body.registered_root != registration.canonical_root
+                    {
+                        Err(SelectionFailure::new(
+                            SelectionFailureKind::Conflict,
+                            store,
+                            "requested store does not match its registration",
+                        ))
+                    } else {
+                        Ok(selection)
+                    }
+                }) {
+                    Ok(selection) => (Some(selection), None),
+                    Err(error) => (None, Some(error.to_string())),
+                }
+            });
+        if observed
+            .as_ref()
+            .is_some_and(|prior| excluded.revision <= prior.body.revision)
+        {
+            return Err(maintenance_conflict(
+                store,
+                "recovery selection revision did not increase",
+                Some(record),
+                MaintenancePrecondition::RevisionAdvance,
+                "recovery target revision exceeds the observed selection revision",
+                "reconcile the governing conversion record with the observed selection before retrying",
+            ));
+        }
+        guard.verify_set(&excluded.program_set).map_err(|reason| {
+            maintenance_failure(
+                store,
+                "recovery set verification is unavailable",
+                Some(record),
+                reason,
+            )
+        })?;
+        authority
+            .confirms(PublicationEvent::Recover {
+                observed: observed.as_ref(),
+                observed_error: prior_refusal.as_deref(),
+                excluded,
+            })
+            .map_err(|reason| {
+                maintenance_failure(
+                    store,
+                    "conversion record and published store do not confirm recovery",
+                    Some(record),
+                    reason,
+                )
+            })?;
+        Ok((observed, prior_refusal))
     }
 
     /// Read every active and saved-return set named by this store's selection.
@@ -2813,6 +2957,7 @@ mod tests {
         SelectionPhase, SelectionRoot, SelectionTarget, SharedSelectionLease, StoreFormat,
         StoreRegistration, bind_registered_store, body_bytes, decode_selection, encode_selection,
         lock_exclusive, lock_shared, maintenance_failure, selection_filename, selection_root_path,
+        unlock,
     };
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -4900,6 +5045,8 @@ mod tests {
                 },
             )
             .expect("first exclusion");
+        let earlier_lease = root.open_lock("alpha", "lease").expect("stable lease");
+        lock_shared(&earlier_lease, false).expect("earlier shared lease");
         let mut wrong = first.selection().body.clone();
         if let AdmissionState::Excluded {
             saved: SavedServing::OriginalRoutes { routes, .. },
@@ -4927,14 +5074,38 @@ mod tests {
             serde_json::to_vec(&damaged).expect("valid JSON with stale checksum"),
         )
         .expect("damage fixture copy");
-        let recovered = root
-            .recover_excluded(
+        let observation = root
+            .observe_recovery(
                 &registration,
                 &FixtureInstallation,
                 &FixtureConversion { permit: true },
                 target(&fixture.body(), 2),
                 "maintenance-1",
                 original_routes(),
+            )
+            .expect("checked recovery observation");
+        let damaged_bytes =
+            fs::read(fixture.selection.join(selection_filename("alpha"))).expect("damaged copy");
+        let error = root
+            .wait_exclusive_lease(&registration, std::time::Duration::ZERO)
+            .expect_err("earlier user prevents damaged-copy recovery");
+        assert_eq!(error.kind(), SelectionFailureKind::LeaseTimeout);
+        assert_eq!(
+            fs::read(fixture.selection.join(selection_filename("alpha")))
+                .expect("untouched damaged copy"),
+            damaged_bytes
+        );
+        unlock(&earlier_lease).expect("earlier lease drains");
+        let exclusive = root
+            .wait_exclusive_lease(&registration, std::time::Duration::from_millis(20))
+            .expect("existing lease drained");
+        let recovered = root
+            .recover_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                &exclusive,
+                &observation,
             )
             .expect("recovery from governing record");
         assert!(recovered.observed_before().is_none());
@@ -4948,11 +5119,187 @@ mod tests {
             &recovered.selection().body.admission,
             AdmissionState::Excluded { saved, .. } if saved == &original_routes()
         ));
+        exclusive.release().expect("release recovery lease");
         assert_eq!(
             root.admit(&registration, &FixtureResolver, &FixturePhase)
                 .expect_err("recovery remains excluded")
                 .kind(),
             SelectionFailureKind::Excluded
         );
+    }
+
+    /// # Panics
+    /// Panics if absent-document recovery publishes before earlier users drain.
+    /// ´claim:loophome:selection-recovery-absence-waits-for-existing-users´
+    /// ´test:unit:selection-recovery-absence-waits-for-existing-users´
+    #[test]
+    fn selection_recovery_absence_waits_for_existing_users() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let admitted = root
+            .admit(&registration, &FixtureResolver, &FixturePhase)
+            .expect("earlier admitted user");
+        let document = fixture.selection.join(selection_filename("alpha"));
+        fs::remove_file(&document).expect("confirmed absent document");
+        let observation = root
+            .observe_recovery(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                target(&fixture.body(), 2),
+                "maintenance-1",
+                original_routes(),
+            )
+            .expect("absence observed under maintenance");
+        let error = root
+            .wait_exclusive_lease(&registration, std::time::Duration::ZERO)
+            .expect_err("earlier user prevents recovery publication");
+        assert_eq!(error.kind(), SelectionFailureKind::LeaseTimeout);
+        assert!(!document.exists(), "timeout cannot publish selection");
+        admitted.release().expect("earlier user finishes");
+        let exclusive = root
+            .wait_exclusive_lease(&registration, std::time::Duration::from_millis(20))
+            .expect("exclusive lease after drainage");
+        let error = root
+            .recover_excluded(
+                &registration,
+                &FixtureLostGuard,
+                &FixtureConversion { permit: true },
+                &exclusive,
+                &observation,
+            )
+            .expect_err("installation maintenance must be reacquired");
+        assert_conflict_precondition(&error, MaintenancePrecondition::OwnerDefined);
+        assert!(!document.exists(), "lost guard cannot publish");
+        let error = root
+            .recover_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: false },
+                &exclusive,
+                &observation,
+            )
+            .expect_err("reacquired phase refuses stale conversion authority");
+        assert_eq!(error.kind(), SelectionFailureKind::Conflict);
+        assert!(!document.exists(), "unconfirmed recovery cannot publish");
+        let published = root
+            .recover_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                &exclusive,
+                &observation,
+            )
+            .expect("recovery after drainage");
+        assert_eq!(published.selection().body.revision, 2);
+        assert!(document.exists());
+        exclusive.release().expect("release recovery lease");
+    }
+
+    /// # Panics
+    /// Panics if recovery establishes a missing stable lock or accepts unsafe custody.
+    /// ´claim:loophome:selection-recovery-refuses-unsafe-stable-locks´
+    /// ´test:unit:selection-recovery-refuses-missing-and-unsafe-stable-locks´
+    #[test]
+    fn selection_recovery_refuses_missing_and_unsafe_stable_locks() {
+        for (role, unsafe_lock) in [
+            ("lease", false),
+            ("lease", true),
+            ("publication", false),
+            ("publication", true),
+        ] {
+            let fixture = Fixture::new();
+            fixture.prepare_admission();
+            let root = SelectionRoot::open_bound(
+                &fixture.selection,
+                nix::unistd::Uid::effective().as_raw(),
+            )
+            .expect("selection root");
+            let registration = fixture.registration();
+            let lock = fixture
+                .selection
+                .join(format!("alpha.selection.{role}.lock"));
+            fs::remove_file(&lock).expect("remove stable lock");
+            if unsafe_lock {
+                std::os::unix::fs::symlink(fixture.state.join("store"), &lock)
+                    .expect("unsafe lock link");
+            }
+            let before = fs::read(fixture.selection.join(selection_filename("alpha")))
+                .expect("prior document");
+            let error = root
+                .observe_recovery(
+                    &registration,
+                    &FixtureInstallation,
+                    &FixtureConversion { permit: true },
+                    target(&fixture.body(), 2),
+                    "maintenance-1",
+                    original_routes(),
+                )
+                .expect_err("missing or unsafe stable lock");
+            assert_eq!(
+                error.kind(),
+                if unsafe_lock {
+                    SelectionFailureKind::Invalid
+                } else {
+                    SelectionFailureKind::Missing
+                }
+            );
+            assert_eq!(lock.is_symlink(), unsafe_lock);
+            assert_eq!(
+                fs::read(fixture.selection.join(selection_filename("alpha")))
+                    .expect("unchanged document"),
+                before
+            );
+        }
+    }
+
+    /// # Panics
+    /// Panics if recovery replaces a document published after absent observation.
+    /// ´claim:loophome:selection-recovery-revalidates-absence´
+    /// ´test:unit:selection-recovery-refuses-intervening-document-after-absence´
+    #[test]
+    fn selection_recovery_refuses_intervening_document_after_absence() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let document = fixture.selection.join(selection_filename("alpha"));
+        fs::remove_file(&document).expect("confirmed absent document");
+        let observation = root
+            .observe_recovery(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                target(&fixture.body(), 2),
+                "maintenance-1",
+                original_routes(),
+            )
+            .expect("absence observed under maintenance");
+        let exclusive = root
+            .wait_exclusive_lease(&registration, std::time::Duration::from_millis(20))
+            .expect("exclusive lease");
+        fixture.publish(fixture.body());
+        let intervening = fs::read(&document).expect("intervening document");
+        let error = root
+            .recover_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                &exclusive,
+                &observation,
+            )
+            .expect_err("intervening publication refuses recovery");
+        assert_conflict_precondition(&error, MaintenancePrecondition::SavedPredecessor);
+        assert_eq!(
+            fs::read(&document).expect("unchanged document"),
+            intervening
+        );
+        exclusive.release().expect("release recovery lease");
     }
 }
