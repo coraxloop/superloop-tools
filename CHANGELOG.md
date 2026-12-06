@@ -27,6 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Make retained-set verification distinguish malformed and absent set references and direct the operator to listing; strengthen the restrictive-umask witness and dispatcher checks for damaged candidates. Compatibility: the read-only commands keep their existing forms and exit statuses (``def:requeststore:program-selection``).
 - Classify a serial store's committed current-row/history disagreement or missing committed tip as `request-store-integrity`, with the failed check, table and encoded-key handle; keep disagreement caused by a proposed current row as `request-store-conflict`. Compatibility: callers should route a stored-state fault for custody examination rather than retrying it as a rejected batch; no installed caller or stored format changes (``inv:requeststore:stored-object-integrity``).
 - Name the retirement route in `plan-read` when a saved boxed plan differs only by the missing priority marker selector and its matching box-gate hash. Other mismatches keep their present guidance. Compatibility: plan acceptance is unchanged; settle and harvest such an older run, retire it, then start a fresh boxed run for further work (``dec:workercontracts:host-process-niceness``).
 

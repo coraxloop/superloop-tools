@@ -58,7 +58,7 @@ summary unchanged=0 new=0 changed=0 refused=0 dry_run=no wall=0.001s last_comple
 RUN-REPORT exit=0 wall=0.001s verdict=ok
 ```
 
-Run `retained-verify` once per set identity to read and check the wrapper, its descriptor and exact carried inventory binding, custody and modes, and every payload file's bytes. It does not execute programs or check runtime prerequisites. Without an independently trusted expected set reference, this establishes consistency with the carried inventory, not review approval. A damaged set exits 1 with its wrapper and failed check; leave it for deployment maintenance rather than overwriting it.
+Run `retained-verify` once per set identity to read and check the wrapper, its descriptor and exact carried inventory binding, custody and modes, and every payload file's bytes. It does not execute programs or check runtime prerequisites. Without an independently trusted expected set reference, this establishes consistency with the carried inventory, not review approval. A missing or malformed set identity exits 1 and points to `retained-list` to inspect candidates. A damaged set exits 1 with its wrapper and failed check; leave it for deployment maintenance rather than overwriting it.
 
 ```text
 $ superloop-install retained-verify --retained-root /srv/tools/retained --set aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

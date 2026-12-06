@@ -209,6 +209,12 @@ pub fn retained_list(args: &RetainedListArgs) -> Result<String> {
 /// Refuses a damaged wrapper or a name that does not match its descriptor identity.
 pub fn retained_verify(args: &RetainedVerifyArgs) -> Result<String> {
     let root = filesystem::directory(&args.retained_root)?;
+    if !full_lower_hex(&args.set) {
+        return Err("set ID is not a full lowercase identity; run retained-list to inspect published candidates".into());
+    }
+    if filesystem::optional_directory(&root, Path::new(&args.set))?.is_none() {
+        return Err("set ID is absent from the retained root; run retained-list to inspect published candidates".into());
+    }
     let report = inspect_retained(&root, &args.retained_root, &args.set, true).map_err(|error| {
         format!("retained set {} failed check: {error}; ask the deployment owner to restore it from reviewed evidence under maintenance", args.retained_root.join(&args.set).display())
     })?;
@@ -1297,9 +1303,10 @@ mod retained_tests {
     #[test]
     fn maintenance_lock_has_exact_mode_and_refuses_existing_wrong_mode() {
         if std::env::var_os("SUPERLOOP_INSTALL_RESTRICTIVE_UMASK_CHILD").is_none() {
+            let test_name = "retirement::retained_tests::maintenance_lock_has_exact_mode_and_refuses_existing_wrong_mode";
             let result = std::process::Command::new(std::env::current_exe().expect("test image"))
                 .arg("--exact")
-                .arg("retirement::retained_tests::maintenance_lock_has_exact_mode_and_refuses_existing_wrong_mode")
+                .arg(test_name)
                 .arg("--nocapture")
                 .env("SUPERLOOP_INSTALL_RESTRICTIVE_UMASK_CHILD", "1")
                 .output()
@@ -1310,6 +1317,12 @@ mod retained_tests {
                 String::from_utf8_lossy(&result.stdout),
                 String::from_utf8_lossy(&result.stderr)
             );
+            let output = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                output.contains(&format!("test {test_name} ... ok")),
+                "stdout={output}"
+            );
+            assert!(output.contains("1 passed; 0 failed"), "stdout={output}");
             return;
         }
         nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));

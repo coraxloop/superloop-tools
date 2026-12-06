@@ -116,9 +116,9 @@ fn success(output: &Output) {
     );
 }
 
-/// ´test:integration:retained-read-only-commands-report-staged-and-verified-evidence´
+/// ´test:integration:retained-read-only-commands-report-staged-verified-and-damaged-evidence´
 #[test]
-fn retained_read_only_commands_report_staged_and_verified_evidence() {
+fn retained_read_only_commands_report_staged_verified_and_damaged_evidence() {
     let fixture = tempfile::tempdir().expect("fixture");
     let runner = Fixture::new();
     let source = fixture.path().join("source");
@@ -189,6 +189,67 @@ fn retained_read_only_commands_report_staged_and_verified_evidence() {
     assert!(text.contains("byte_verification=verified"));
     assert!(text.contains("runtime_prerequisites=unverified"));
     assert!(text.contains("RUN-REPORT exit=0"));
+
+    fs::write(staged.retained_directory.join("set.json"), b"broken").expect("damage descriptor");
+    let damaged_list = runner
+        .command()
+        .arg("retained-list")
+        .arg("--retained-root")
+        .arg(&sets)
+        .output()
+        .expect("list damaged candidate");
+    success(&damaged_list);
+    let text = String::from_utf8_lossy(&damaged_list.stdout);
+    assert!(text.contains("status=damaged failed_check="));
+    assert!(text.contains("retained-list published=0 incomplete=0 damaged=1"));
+    assert!(text.contains("RUN-REPORT exit=0"));
+
+    let damaged_verify = runner
+        .command()
+        .arg("retained-verify")
+        .arg("--retained-root")
+        .arg(&sets)
+        .arg("--set")
+        .arg(&staged.set_identity)
+        .output()
+        .expect("verify damaged candidate");
+    assert!(!damaged_verify.status.success());
+    let text = String::from_utf8_lossy(&damaged_verify.stdout);
+    assert!(text.contains("retained_verify_refused"));
+    assert!(text.contains("failed check: read retained set descriptor"));
+    assert!(text.contains("RUN-REPORT exit=1"));
+}
+
+/// ´test:integration:retained-verify-names-invalid-and-absent-set-references´
+#[test]
+fn retained_verify_names_invalid_and_absent_set_references() {
+    let fixture = Fixture::new();
+    let sets = fixture.path("sets");
+    fs::create_dir(&sets).expect("retained root");
+    fs::set_permissions(&sets, fs::Permissions::from_mode(0o700)).expect("private retained root");
+    for (set, cause) in [
+        ("not-a-set".to_string(), "not a full lowercase identity"),
+        ("f".repeat(64), "absent from the retained root"),
+    ] {
+        let output = fixture
+            .command()
+            .arg("retained-verify")
+            .arg("--retained-root")
+            .arg(&sets)
+            .arg("--set")
+            .arg(set)
+            .output()
+            .expect("verify invalid reference");
+        assert!(!output.status.success());
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains(cause), "stdout={text}");
+        assert!(text.contains("run retained-list"), "stdout={text}");
+        assert!(
+            !text.contains("restore it from reviewed evidence"),
+            "stdout={text}"
+        );
+        assert!(text.contains("RUN-REPORT exit=1"), "stdout={text}");
+    }
 }
 
 /// ´test:integration:staged-retirement-preserves-identity-and-second-invocation-changes-nothing´
