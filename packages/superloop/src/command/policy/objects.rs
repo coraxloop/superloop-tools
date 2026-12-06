@@ -12,7 +12,7 @@ use std::io::Read as _;
 
 /// Object acquisition faults distinguish custody from unavailable content.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ObjectReadFault {
+pub(in crate::command) enum ObjectReadFault {
     MissingObjectsDirectory,
     MissingObject,
     Read,
@@ -23,7 +23,7 @@ pub(super) enum ObjectReadFault {
 
 /// Whether a custody failure was observed or the required check could not be established.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum CustodyFault {
+pub(in crate::command) enum CustodyFault {
     Observed,
     Unestablished,
 }
@@ -33,7 +33,7 @@ type StatInspector = fn(&OwnedFd) -> Result<FileStat, Errno>;
 
 /// A selection refusal retains the custody subcause until the command boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum PolicySelectionRefusal {
+pub(in crate::command) enum PolicySelectionRefusal {
     Snapshot(SnapshotRefusal),
     Custody(CustodyFault),
 }
@@ -211,7 +211,7 @@ const fn same_checked_object(expected: &FileStat, actual: &FileStat, owner: u32,
 }
 
 /// Retained admission evidence and the held policy directory for one selection.
-pub(super) struct PolicyObjects {
+pub(in crate::command) struct PolicyObjects {
     policy: OwnedFd,
     snapshot_bytes: Vec<u8>,
     loop_name: String,
@@ -226,7 +226,7 @@ pub(super) struct PolicyObjects {
 impl PolicyObjects {
     /// Capture the same authenticated root and policy directory as the direct reader.
     /// The current production route continues to use its schema-one reader.
-    pub(super) fn capture_registered(loop_name: &str) -> Result<Self, Error> {
+    pub(in crate::command) fn capture_registered(loop_name: &str) -> Result<Self, Error> {
         let PolicyAdmission {
             root,
             policy,
@@ -259,7 +259,7 @@ impl PolicyObjects {
     }
 
     /// Map custody before a selected observation can enter judgement.
-    pub(super) fn select_public(
+    pub(in crate::command) fn select_public(
         &self,
         key: &MatchKey,
     ) -> Result<SelectedPolicy<ObjectReadFault>, PolicySelectionRefusal> {

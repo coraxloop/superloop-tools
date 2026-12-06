@@ -31,6 +31,34 @@ use serde_json::{Value, json};
 
 use store::Store;
 
+/// Shared, already validated policy observations used by direct judgement.
+struct PolicyObservations<'a> {
+    loop_name: &'a str,
+    registry: &'a execute_command::snapshot::Source,
+    modes: &'a execute_command::snapshot::Source,
+    rubric: &'a execute_command::snapshot::Source,
+}
+
+impl<'a> PolicyObservations<'a> {
+    fn legacy(policy: &'a execute_command::snapshot::PolicySnapshot) -> Self {
+        Self {
+            loop_name: &policy.loop_name,
+            registry: &policy.registry,
+            modes: &policy.modes,
+            rubric: &policy.rubric,
+        }
+    }
+
+    fn selected(policy: &'a execute_command::snapshot::SmallPolicySnapshot) -> Self {
+        Self {
+            loop_name: &policy.loop_name,
+            registry: &policy.registry,
+            modes: &policy.modes,
+            rubric: &policy.rubric,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Error {
     rule: String,

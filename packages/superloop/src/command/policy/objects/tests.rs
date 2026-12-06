@@ -1,5 +1,6 @@
 use super::*;
-use execute_command::request::Text;
+use crate::command::judgement::{self, HandoffError};
+use execute_command::request::{Judgement, Request, Text, VerdictStatus};
 use execute_command::snapshot::{
     BindingMember, LearnedManifestBinding, LearnedUnavailable, ObjectFault, SelectedLearned,
     SmallPolicySnapshot, Source,
@@ -90,6 +91,73 @@ impl Fixture {
             group_path,
         }
     }
+
+    fn for_direct_request(request: &Request, floor: &str, include_group: bool) -> Self {
+        let mut fixture = Self::new();
+        let key = crate::command::judgement::key(request).expect("command key");
+        let group = fs::read(&fixture.group_path).expect("group bytes");
+        let group_digest = execute_command::rubric::sha256_digest(&group);
+        let groups = if include_group {
+            vec![json!([
+                [
+                    key.class.as_str(),
+                    key.operation.as_str(),
+                    key.shape_key.as_str()
+                ],
+                group_digest
+            ])]
+        } else {
+            Vec::new()
+        };
+        let manifest =
+            serde_json::to_vec(&json!({"groups":groups,"schema":1})).expect("command manifest");
+        let manifest_digest = execute_command::rubric::sha256_digest(&manifest);
+        fixture.manifest_path = fixture.objects.join(format!("{manifest_digest}.manifest"));
+        fs::write(&fixture.manifest_path, manifest).expect("command manifest file");
+        fs::set_permissions(&fixture.manifest_path, fs::Permissions::from_mode(0o640))
+            .expect("command manifest mode");
+        let mut snapshot: SmallPolicySnapshot =
+            serde_json::from_slice(&fixture.reader.snapshot_bytes).expect("snapshot value");
+        snapshot.registry =
+            Source::new("one".into(), json!({"floor":floor,"root":ROOT})).expect("registry");
+        snapshot.modes = Source::new(
+            "one".into(),
+            json!({"ledger":{"loop_settings":[],"classes":[]},"effective":{}}),
+        )
+        .expect("modes");
+        snapshot.rubric = Source::new("one".into(), json!({"agent":null})).expect("rubric");
+        snapshot.learned = LearnedManifestBinding {
+            available: true,
+            manifest: Some(manifest_digest),
+        };
+        fixture.reader.snapshot_bytes =
+            serde_json::to_vec(&serde_json::to_value(snapshot).expect("snapshot JSON"))
+                .expect("snapshot bytes");
+        fs::write(
+            fixture
+                .objects
+                .parent()
+                .expect("policy directory")
+                .join("snapshot.json"),
+            &fixture.reader.snapshot_bytes,
+        )
+        .expect("published fixture snapshot");
+        fixture
+    }
+}
+
+fn direct_request(command: &str) -> Request {
+    Request::from_json(
+        &serde_json::to_vec(&json!({
+            "schema":1,
+            "binding":{"request_id":"fixture-request","context_digest":"fixture-context"},
+            "command":{"representation":"bytes","bytes":command.as_bytes()},
+            "context":{"cwd":"/fixture","requester":"fixture","loop_id":"fixture","lane":null,"run":null,"purpose":"policy fixture","deadline_unix_ms":4_102_444_800_000_u64,"snapshot":"fixture","registration":"fixture","resources":[],"authority":"caller-loop","checks":[],"rubric":"caller cannot select this","mode":"allow","floor":"allow","policy":"caller cannot select this"},
+            "implications":{"effects":[],"resources":[],"principals":[],"reversibility":"unknown","scope_uncertainty":"unresolved","evidence":[]}
+        }))
+        .expect("request JSON"),
+    )
+    .expect("request shape")
 }
 
 fn read_fault(result: &SelectedPolicy<ObjectReadFault>) -> Option<ObjectReadFault> {
@@ -540,4 +608,105 @@ fn policy_objects_bound_read_and_preserve_typed_faults() {
             "published policy snapshot differs from its admitted loop binding; ask the owner to republish it"
         );
     }
+}
+
+/// ´claim:command:selected-policy-handoff-keeps-exact-match-and-hygiene´
+/// ´test:unit:direct-selected-policy-preserves-hygiene-and-exact-match´
+#[test]
+fn direct_selected_policy_preserves_hygiene_and_exact_match() {
+    let request = direct_request("printf fixture");
+    let fixture = Fixture::for_direct_request(&request, "enforce", true);
+    let judged = judgement::judge_selected(&fixture.reader, &request).expect("selected judgement");
+    assert_eq!(judged.verdict.judgement, Judgement::Allow);
+    assert_eq!(
+        judged.snapshot_sha256,
+        execute_command::rubric::sha256_digest(&fixture.reader.snapshot_bytes)
+    );
+    assert!(
+        judged
+            .verdict
+            .evidence
+            .as_slice()
+            .iter()
+            .any(|value| value.as_str() == "label")
+    );
+
+    let unsafe_request = direct_request("rm -rf \"$TARGET\"");
+    let fixture = Fixture::for_direct_request(&unsafe_request, "allow", true);
+    let judged =
+        judgement::judge_selected(&fixture.reader, &unsafe_request).expect("hygiene judgement");
+    assert_eq!(judged.verdict.judgement, Judgement::Refuse);
+    assert!(judged.verdict.correction.is_some());
+}
+
+/// ´claim:command:selected-policy-handoff-preserves-absent-and-unavailable´
+/// ´test:unit:policy-objects-handoff-distinguishes-absence-and-unavailability´
+#[test]
+fn policy_objects_handoff_distinguishes_absence_and_unavailability() {
+    let request = direct_request("printf fixture");
+    let absent = Fixture::for_direct_request(&request, "enforce", false);
+    let absent = judgement::judge_selected(&absent.reader, &request).expect("absent judgement");
+    assert_eq!(absent.verdict.status, VerdictStatus::AgentFailure);
+    assert!(
+        !absent
+            .verdict
+            .evidence
+            .as_slice()
+            .iter()
+            .any(|value| value.as_str() == "learned:unavailable")
+    );
+
+    let unavailable = Fixture::for_direct_request(&request, "enforce", true);
+    fs::remove_file(&unavailable.group_path).expect("remove required group");
+    let unavailable =
+        judgement::judge_selected(&unavailable.reader, &request).expect("unavailable judgement");
+    assert_eq!(unavailable.verdict.status, VerdictStatus::AgentFailure);
+    assert!(
+        unavailable
+            .verdict
+            .evidence
+            .as_slice()
+            .iter()
+            .any(|value| value.as_str() == "learned:unavailable")
+    );
+}
+
+/// ´claim:command:selected-policy-handoff-retains-custody-subcause´
+/// ´test:unit:direct-selected-policy-preserves-custody-refusal´
+#[test]
+fn direct_selected_policy_preserves_custody_refusal() {
+    let request = direct_request("printf fixture");
+    let mut fixture = Fixture::for_direct_request(&request, "enforce", true);
+    fs::set_permissions(&fixture.objects, fs::Permissions::from_mode(0o2770))
+        .expect("unsafe objects mode");
+    let HandoffError::Selection(refusal) =
+        judgement::judge_selected(&fixture.reader, &request).unwrap_err()
+    else {
+        panic!("custody refusal must precede judgement");
+    };
+    assert_eq!(
+        refusal,
+        PolicySelectionRefusal::Custody(CustodyFault::Observed)
+    );
+    assert_eq!(
+        refusal.into_command_error().detail,
+        "published policy object custody check failed; ask the provisioning principal to restore the required custody"
+    );
+
+    fs::set_permissions(&fixture.objects, fs::Permissions::from_mode(0o2750))
+        .expect("restore objects mode");
+    fixture.reader.inspect_first = Some(|_| Err(Errno::EIO));
+    let HandoffError::Selection(refusal) =
+        judgement::judge_selected(&fixture.reader, &request).unwrap_err()
+    else {
+        panic!("unestablished custody must precede judgement");
+    };
+    assert_eq!(
+        refusal,
+        PolicySelectionRefusal::Custody(CustodyFault::Unestablished)
+    );
+    assert_eq!(
+        refusal.into_command_error().detail,
+        "published policy object custody could not be established; ask the provisioning principal to establish the required custody"
+    );
 }

@@ -7,7 +7,7 @@ use nix::sys::stat::fstat;
 use std::os::fd::OwnedFd;
 
 #[allow(dead_code)] // The schema-two object adapter is staged before production selection.
-mod objects;
+pub(super) mod objects;
 
 fn custody(detail: impl std::fmt::Display) -> Error {
     Error::named("execute-command-snapshot-custody", &detail.to_string())

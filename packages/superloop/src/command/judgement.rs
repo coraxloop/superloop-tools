@@ -3,7 +3,25 @@
 use super::*;
 use execute_command::policy::DoorMode;
 use execute_command::request::{LearnedGroup, MatchEvaluation, MatchKey, Verdict};
-use execute_command::snapshot::PolicySnapshot;
+use execute_command::snapshot::{PolicySnapshot, SelectedLearned, SelectedPolicy};
+
+use super::policy::objects::{PolicyObjects, PolicySelectionRefusal};
+
+/// A selected judgement retains the exact admitted snapshot identity.
+#[allow(dead_code)] // The schema-two handoff is staged before production dispatch.
+#[derive(Debug)]
+pub(super) struct JudgedPolicy {
+    pub verdict: Verdict,
+    pub snapshot_sha256: String,
+}
+
+/// Selection refusals cross the handoff without losing their typed custody cause.
+#[allow(dead_code)] // The schema-two handoff is staged before production dispatch.
+#[derive(Debug)]
+pub(super) enum HandoffError {
+    Selection(PolicySelectionRefusal),
+    Judgement(Error),
+}
 
 pub(super) fn key(request: &Request) -> Result<MatchKey, Error> {
     Ok(MatchKey {
@@ -13,7 +31,7 @@ pub(super) fn key(request: &Request) -> Result<MatchKey, Error> {
     })
 }
 
-fn mode(policy: &PolicySnapshot, class: &str) -> Result<DoorMode, Error> {
+fn mode(policy: &PolicyObservations<'_>, class: &str) -> Result<DoorMode, Error> {
     let parse = |value: Option<&str>| {
         DoorMode::from_record(value)
             .map_err(|error| Error::named(error.0, "republish the owner's mode settings"))
@@ -46,6 +64,70 @@ fn mode(policy: &PolicySnapshot, class: &str) -> Result<DoorMode, Error> {
 
 pub(super) fn judge(policy: &PolicySnapshot, request: &Request) -> Result<Verdict, Error> {
     let key = key(request)?;
+    let view = PolicyObservations::legacy(policy);
+    judge_observed(&view, request, &key, || {
+        let key_text = json!([
+            key.class.as_str(),
+            key.operation.as_str(),
+            key.shape_key.as_str()
+        ])
+        .to_string();
+        let group = &policy.learned.value["groups"][&key_text];
+        if group.is_null() {
+            Ok(SelectedLearned::<()>::Absent)
+        } else {
+            Ok(SelectedLearned::Checked(LearnedGroup {
+                key: key.clone(),
+                allow: group["allow"].as_u64().ok_or_else(Error::shape)?,
+                refuse: group["refuse"].as_u64().ok_or_else(Error::shape)?,
+                citations: serde_json::from_value(group["citations"].clone())
+                    .map_err(|_| Error::shape())?,
+            }))
+        }
+    })
+}
+
+/// Judge one selected observation without rebuilding the inline learned map.
+#[allow(dead_code)] // The schema-two handoff is staged before production dispatch.
+pub(super) fn judge_selected(
+    reader: &PolicyObjects,
+    request: &Request,
+) -> Result<JudgedPolicy, HandoffError> {
+    let key = key(request).map_err(HandoffError::Judgement)?;
+    let SelectedPolicy {
+        snapshot,
+        snapshot_sha256,
+        learned,
+    } = reader
+        .select_public(&key)
+        .map_err(HandoffError::Selection)?;
+    let view = PolicyObservations::selected(&snapshot);
+    let verdict =
+        judge_observed(&view, request, &key, || Ok(learned)).map_err(HandoffError::Judgement)?;
+    Ok(JudgedPolicy {
+        verdict,
+        snapshot_sha256,
+    })
+}
+
+pub(super) fn judge_observed<E>(
+    policy: &PolicyObservations<'_>,
+    request: &Request,
+    key: &MatchKey,
+    selected_learned: impl FnOnce() -> Result<SelectedLearned<E>, Error>,
+) -> Result<Verdict, Error> {
+    judge_observed_with(policy, request, key, selected_learned, || {
+        super::agent::judge(policy, request, key.class.as_str())
+    })
+}
+
+fn judge_observed_with<E>(
+    policy: &PolicyObservations<'_>,
+    request: &Request,
+    key: &MatchKey,
+    selected_learned: impl FnOnce() -> Result<SelectedLearned<E>, Error>,
+    judge_agent: impl FnOnce() -> Result<Verdict, Error>,
+) -> Result<Verdict, Error> {
     let selected = mode(policy, key.class.as_str())?;
     let hygiene = execute_command::checks::hygiene(
         request,
@@ -59,32 +141,17 @@ pub(super) fn judge(policy: &PolicySnapshot, request: &Request) -> Result<Verdic
     if let Some(verdict) = hygiene {
         return Ok(verdict);
     }
-    let key_text = json!([
-        key.class.as_str(),
-        key.operation.as_str(),
-        key.shape_key.as_str()
-    ])
-    .to_string();
-    let group = &policy.learned.value["groups"][&key_text];
-    let learned = if group.is_null() {
-        None
-    } else {
-        Some(LearnedGroup {
-            key: key.clone(),
-            allow: group["allow"].as_u64().ok_or_else(Error::shape)?,
-            refuse: group["refuse"].as_u64().ok_or_else(Error::shape)?,
-            citations: serde_json::from_value(group["citations"].clone())
-                .map_err(|_| Error::shape())?,
-        })
+    let learned = selected_learned()?;
+    let group = match &learned {
+        SelectedLearned::Checked(group) => Some(group),
+        SelectedLearned::Absent | SelectedLearned::Unavailable(_) => None,
     };
     let mut verdict = {
-        match execute_command::checks::learned_exact_match(request, &key, learned.as_ref())
+        match execute_command::checks::learned_exact_match(request, key, group)
             .map_err(|_| Error::shape())?
         {
             MatchEvaluation::Decided(verdict) => *verdict,
-            MatchEvaluation::Undecided { .. } => {
-                super::agent::judge(policy, request, key.class.as_str())?
-            }
+            MatchEvaluation::Undecided { .. } => judge_agent()?,
         }
     };
     let would_do = serde_json::to_value(verdict.judgement).map_err(|_| Error::shape())?;
@@ -92,6 +159,9 @@ pub(super) fn judge(policy: &PolicySnapshot, request: &Request) -> Result<Verdic
         serde_json::to_value(&verdict.evidence).map_err(|_| Error::shape())?,
     )
     .map_err(|_| Error::shape())?;
+    if matches!(learned, SelectedLearned::Unavailable(_)) {
+        evidence.push(text("learned:unavailable")?);
+    }
     evidence.push(text(&format!(
         "mode:{};would_do:{would_do}",
         selected.as_str()
@@ -178,6 +248,51 @@ mod tests {
         }
     }
 
+    /// ´claim:command:direct-borrowed-policy-view-matches-legacy-judgement´
+    /// ´test:unit:direct-borrowed-policy-view-matches-legacy-judgement´
+    #[test]
+    fn direct_borrowed_policy_view_matches_legacy_judgement() {
+        let fixture_request = request("printf fixture");
+        let fixture_key = key(&fixture_request).expect("command key");
+        let group = LearnedGroup {
+            key: fixture_key.clone(),
+            allow: 1,
+            refuse: 0,
+            citations: vec![text("reviewed-fixture").expect("citation")]
+                .try_into()
+                .expect("citation list"),
+        };
+        for floor in ["enforce", "audit", "allow"] {
+            let policy = policy(floor, &fixture_request, true);
+            let view = PolicyObservations::legacy(&policy);
+            let observed = judge_observed(&view, &fixture_request, &fixture_key, || {
+                Ok(SelectedLearned::<()>::Checked(group.clone()))
+            })
+            .expect("borrowed judgement");
+            assert_eq!(
+                serde_json::to_value(observed).expect("borrowed verdict"),
+                serde_json::to_value(judge(&policy, &fixture_request).expect("legacy judgement"))
+                    .expect("legacy verdict"),
+                "{floor}"
+            );
+        }
+
+        let unsafe_request = request("rm -rf \"$TARGET\"");
+        let policy = policy("allow", &unsafe_request, true);
+        let view = PolicyObservations::legacy(&policy);
+        let key = key(&unsafe_request).expect("unsafe key");
+        let observed = judge_observed::<()>(&view, &unsafe_request, &key, || {
+            panic!("hygiene refusal must precede learned lookup")
+        })
+        .expect("hygiene verdict");
+        assert_eq!(observed.judgement, Judgement::Refuse);
+        assert_eq!(
+            serde_json::to_value(observed).expect("borrowed hygiene verdict"),
+            serde_json::to_value(judge(&policy, &unsafe_request).expect("legacy hygiene verdict"))
+                .expect("legacy hygiene verdict"),
+        );
+    }
+
     /// ´claim:command:direct-agent-input-excludes-learned-history´
     /// ´test:unit:direct-judge-agent-input-excludes-learned-history´
     #[test]
@@ -248,5 +363,113 @@ mod tests {
         let verdict = judge(&policy, &unsafe_request).expect("hygiene refusal");
         assert_eq!(verdict.judgement, Judgement::Refuse);
         assert!(verdict.correction.is_some());
+    }
+
+    /// ´claim:command:unavailable-learned-observation-keeps-agent-fallback´
+    /// ´test:unit:direct-selected-policy-distinguishes-absence-and-unavailability´
+    #[test]
+    fn direct_selected_policy_distinguishes_absence_and_unavailability() {
+        use execute_command::snapshot::LearnedUnavailable;
+
+        let fixture_request = request("printf fixture");
+        let policy = policy("enforce", &fixture_request, false);
+        let view = PolicyObservations::legacy(&policy);
+        let fixture_key = key(&fixture_request).expect("command key");
+        let absent = judge_observed(&view, &fixture_request, &fixture_key, || {
+            Ok(SelectedLearned::<()>::Absent)
+        })
+        .expect("absent judgement");
+        let unavailable = judge_observed(&view, &fixture_request, &fixture_key, || {
+            Ok(SelectedLearned::<()>::Unavailable(
+                LearnedUnavailable::Projection,
+            ))
+        })
+        .expect("unavailable judgement");
+        for verdict in [&absent, &unavailable] {
+            assert_eq!(verdict.status, VerdictStatus::AgentFailure);
+            assert_eq!(verdict.scope.as_str(), "estate");
+            assert_eq!(verdict.reason.as_str(), "door-agent-unconfigured");
+            assert!(
+                verdict
+                    .evidence
+                    .as_slice()
+                    .iter()
+                    .any(|value| value.as_str() == "rubric:absent")
+            );
+        }
+        assert!(
+            !absent
+                .evidence
+                .as_slice()
+                .iter()
+                .any(|value| value.as_str() == "learned:unavailable")
+        );
+        assert!(
+            unavailable
+                .evidence
+                .as_slice()
+                .iter()
+                .any(|value| value.as_str() == "learned:unavailable")
+        );
+    }
+
+    /// ´claim:command:unavailable-learned-evidence-survives-mode-adjustment´
+    /// ´test:unit:direct-selected-policy-retains-unavailable-through-mode-adjustment´
+    #[test]
+    fn direct_selected_policy_retains_unavailable_through_mode_adjustment() {
+        use execute_command::snapshot::LearnedUnavailable;
+
+        let fixture_request = request("printf fixture");
+        let fixture_key = key(&fixture_request).expect("command key");
+        for (floor, allow, refuse, expected) in [
+            ("audit", 1, 0, Judgement::Refer),
+            ("allow", 0, 1, Judgement::Allow),
+        ] {
+            let policy = policy(floor, &fixture_request, false);
+            let view = PolicyObservations::legacy(&policy);
+            let group = LearnedGroup {
+                key: fixture_key.clone(),
+                allow,
+                refuse,
+                citations: vec![text("agent-fixture").expect("citation")]
+                    .try_into()
+                    .expect("citation list"),
+            };
+            let MatchEvaluation::Decided(agent_verdict) =
+                execute_command::checks::learned_exact_match(
+                    &fixture_request,
+                    &fixture_key,
+                    Some(&group),
+                )
+                .expect("agent fixture verdict")
+            else {
+                panic!("agent fixture must decide");
+            };
+            let verdict = judge_observed_with(
+                &view,
+                &fixture_request,
+                &fixture_key,
+                || {
+                    Ok(SelectedLearned::<()>::Unavailable(
+                        LearnedUnavailable::Projection,
+                    ))
+                },
+                || Ok(*agent_verdict),
+            )
+            .expect("mode-adjusted judgement");
+            assert_eq!(verdict.judgement, expected, "{floor}");
+            assert!(
+                verdict
+                    .evidence
+                    .as_slice()
+                    .iter()
+                    .any(|value| value.as_str() == "learned:unavailable")
+            );
+            assert!(verdict.evidence.as_slice().iter().any(|value| {
+                value
+                    .as_str()
+                    .starts_with(&format!("mode:{floor};would_do:"))
+            }));
+        }
     }
 }
