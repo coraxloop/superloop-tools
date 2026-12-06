@@ -6,6 +6,9 @@ use nix::fcntl::{OpenHow, ResolveFlag, openat2};
 use nix::sys::stat::fstat;
 use std::os::fd::OwnedFd;
 
+#[allow(dead_code)] // The schema-two object adapter is staged before production selection.
+mod objects;
+
 fn custody(detail: impl std::fmt::Display) -> Error {
     Error::named("execute-command-snapshot-custody", &detail.to_string())
 }
@@ -93,7 +96,16 @@ fn pin_root(root: &Path, loop_name: &str) -> Result<(OwnedFd, u32), Error> {
     Ok((root_fd, owner))
 }
 
-pub(super) fn read(loop_name: &str) -> Result<(Authority, PolicySnapshot, File), Error> {
+struct PolicyAdmission {
+    root: PathBuf,
+    root_fd: OwnedFd,
+    policy: OwnedFd,
+    owner: u32,
+    uid: u32,
+    gid: u32,
+}
+
+fn admitted_policy(loop_name: &str) -> Result<PolicyAdmission, Error> {
     let root = entered_root(loop_name)?;
     let (root_fd, owner) = pin_root(&root, loop_name)?;
     let uid = nix::unistd::geteuid().as_raw();
@@ -109,8 +121,19 @@ pub(super) fn read(loop_name: &str) -> Result<(Authority, PolicySnapshot, File),
             "policy tier must be owner-owned, loop-group, mode 02750",
         ));
     }
+    Ok(PolicyAdmission {
+        root,
+        root_fd,
+        policy,
+        owner,
+        uid,
+        gid,
+    })
+}
+
+fn read_snapshot_bytes(policy: &OwnedFd, owner: u32, gid: u32) -> Result<Vec<u8>, Error> {
     let file = File::from(beneath(
-        &policy,
+        policy,
         Path::new("snapshot.json"),
         OFlag::O_RDONLY | OFlag::O_NONBLOCK,
     )?);
@@ -122,6 +145,19 @@ pub(super) fn read(loop_name: &str) -> Result<(Authority, PolicySnapshot, File),
     if bytes.len() > 8 * 1_048_576 {
         return Err(custody("snapshot exceeds bound"));
     }
+    Ok(bytes)
+}
+
+pub(super) fn read(loop_name: &str) -> Result<(Authority, PolicySnapshot, File), Error> {
+    let PolicyAdmission {
+        root,
+        root_fd,
+        policy,
+        owner,
+        uid,
+        gid,
+    } = admitted_policy(loop_name)?;
+    let bytes = read_snapshot_bytes(&policy, owner, gid)?;
     let snapshot = PolicySnapshot::decode(&bytes)
         .map_err(|error| Error::named(error.0, "republish the current policy snapshot"))?;
     if snapshot.loop_uid != uid

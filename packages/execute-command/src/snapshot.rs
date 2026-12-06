@@ -887,15 +887,39 @@ mod tests {
             ));
             assert_eq!(calls.len(), 2);
         }
-        for value in [
-            json!({"allow":1,"refuse":0,"citations":[]}),
-            json!({"allow":1,"refuse":0,"citations":[""]}),
-            json!({"allow":1,"refuse":0,"citations":[" \t\n"]}),
-            json!({"allow":1,"refuse":0,"citations":["\u{2003}"]}),
-            json!({"allow":1,"refuse":0,"citations":["x".repeat(161)]}),
-            json!({"allow":1,"refuse":0,"citations":[format!("{}x", "é".repeat(80))]}),
-            json!({"allow":1,"refuse":0,"citations":["a","b","c","d","e","f","g","h","i"]}),
-            json!({"allow":1,"refuse":0,"citations":["label-1"],"history":[]}),
+        for (value, expected) in [
+            (
+                json!({"allow":1,"refuse":0,"citations":[]}),
+                ObjectFault::Citation,
+            ),
+            (
+                json!({"allow":1,"refuse":0,"citations":[""]}),
+                ObjectFault::Citation,
+            ),
+            (
+                json!({"allow":1,"refuse":0,"citations":[" \t\n"]}),
+                ObjectFault::Citation,
+            ),
+            (
+                json!({"allow":1,"refuse":0,"citations":["\u{2003}"]}),
+                ObjectFault::Citation,
+            ),
+            (
+                json!({"allow":1,"refuse":0,"citations":["x".repeat(161)]}),
+                ObjectFault::Citation,
+            ),
+            (
+                json!({"allow":1,"refuse":0,"citations":[format!("{}x", "é".repeat(80))]}),
+                ObjectFault::Citation,
+            ),
+            (
+                json!({"allow":1,"refuse":0,"citations":["a","b","c","d","e","f","g","h","i"]}),
+                ObjectFault::Citation,
+            ),
+            (
+                json!({"allow":1,"refuse":0,"citations":["label-1"],"history":[]}),
+                ObjectFault::ShapeOrOrder,
+            ),
         ] {
             let group = canonical_bytes(&value).expect("group");
             let manifest = manifest_bytes(json!([[
@@ -908,8 +932,9 @@ mod tests {
                 result.learned,
                 SelectedLearned::Unavailable(LearnedUnavailable::Invalid {
                     kind: PolicyObjectKind::Group,
+                    fault,
                     ..
-                })
+                }) if fault == expected
             ));
         }
         for citation in ["é".repeat(80), " \u{2003}label \t".to_owned()] {

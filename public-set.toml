@@ -3374,6 +3374,12 @@ pattern = "packages/superloop/src/command/judgement.rs"
 pattern = "packages/superloop/src/command/policy.rs"
 
 [[include.rows]]
+pattern = "packages/superloop/src/command/policy/objects.rs"
+
+[[include.rows]]
+pattern = "packages/superloop/src/command/policy/objects/tests.rs"
+
+[[include.rows]]
 pattern = "packages/superloop/src/command/protocol_tests.rs"
 
 [[include.rows]]
