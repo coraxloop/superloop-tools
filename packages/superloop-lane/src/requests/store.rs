@@ -749,8 +749,9 @@ fn encode_run(run: &str, revision: u64, requests: &[RequestRecord]) -> Result<Ve
     Ok(bytes)
 }
 
-/// An owner-held per-loop door store. The run's custody owns its requests.
-/// One checked request's contribution to its shape group.
+/// One checked request's contribution to the legacy `door-shapes` group.
+/// This legacy view keys by class and shape key; the shared door calculation
+/// keys by class, operation and shape key.
 #[derive(Clone, Debug)]
 struct ShapeContribution {
     key: (String, String),
@@ -816,6 +817,7 @@ impl ShapeContribution {
     }
 }
 
+/// An owner-held per-loop door store. The run's custody owns its requests.
 pub struct Store {
     runs: OwnedFd,
     state: OwnedFd,
