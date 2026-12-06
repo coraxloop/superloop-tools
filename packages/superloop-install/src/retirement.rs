@@ -104,6 +104,14 @@ pub enum InstallationLockRole {
     Maintenance,
 }
 
+impl InstallationLockRole {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Maintenance => "installation-maintenance",
+        }
+    }
+}
+
 /// A failed unlock, including any failure to close the local descriptor afterward.
 #[derive(Debug)]
 pub struct InstallationReleaseFailure {
@@ -442,7 +450,7 @@ pub struct RetainedInstallVerifyArgs {
 }
 
 /// Context observed by the installer, not supplied by an operator flag.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct PrerequisiteContext {
     pub process_id: u32,
     pub effective_user_id: u32,
@@ -558,7 +566,19 @@ pub struct InstallationVerificationReport {
     pub elapsed_seconds: f64,
     pub failed_phase: Option<&'static str>,
     pub cause: Option<String>,
+    pub completed_phase: Option<&'static str>,
+    pub release_failure: Option<InstallationReleaseReport>,
     pub limits: &'static str,
+}
+
+/// A separate release refusal, preserving any earlier verification fault.
+#[derive(Debug, Serialize)]
+pub struct InstallationReleaseReport {
+    pub phase: &'static str,
+    pub role: &'static str,
+    pub unlock_os_error: String,
+    pub close_os_error: Option<String>,
+    pub direction: &'static str,
 }
 
 /// Check a retained set under the held installation guard and release it fallibly.
@@ -568,6 +588,22 @@ pub fn retained_install_verify_with(
     checker: &impl RuntimePrerequisiteChecker,
     context: &PrerequisiteContext,
     timeout: Duration,
+) -> InstallationVerificationReport {
+    retained_install_verify_with_acquire(
+        args,
+        checker,
+        context,
+        timeout,
+        RetainedInstallationGuard::acquire,
+    )
+}
+
+fn retained_install_verify_with_acquire(
+    args: &RetainedInstallVerifyArgs,
+    checker: &impl RuntimePrerequisiteChecker,
+    context: &PrerequisiteContext,
+    timeout: Duration,
+    acquire: impl FnOnce(&Path, Duration) -> Result<RetainedInstallationGuard>,
 ) -> InstallationVerificationReport {
     let started = Instant::now();
     let mut report = InstallationVerificationReport {
@@ -596,13 +632,15 @@ pub fn retained_install_verify_with(
         elapsed_seconds: 0.0,
         failed_phase: None,
         cause: None,
+        completed_phase: None,
+        release_failure: None,
         limits: "No selection or registration changed; no retirement eligibility was established. Empty prerequisites mean zero declared checks, not a comprehensive runtime survey. This observation does not prove participant dispatch, service drainage, application behaviour, or continuing compatibility.",
     };
     if !full_lower_hex(&args.set) || !full_lower_hex(&args.inventory_sha256) {
         report.failed_phase = Some("reference");
         report.cause = Some("set identity and inventory digest must be full lowercase SHA-256 values; obtain the expected reference from reviewed deployment inputs".into());
     } else {
-        match RetainedInstallationGuard::acquire(&args.retained_root, timeout) {
+        match acquire(&args.retained_root, timeout) {
             Err(error) => {
                 report.failed_phase = Some("guard-acquire");
                 report.cause = Some(error);
@@ -612,18 +650,22 @@ pub fn retained_install_verify_with(
                 let release = guard.release();
                 if let Err(error) = check {
                     if report.failed_phase.is_none() {
-                        report.failed_phase = Some(if report.byte_verification == "verified" {
-                            "prerequisites"
-                        } else {
-                            "retained-closure"
-                        });
+                        report.failed_phase = Some("retained-closure");
                     }
                     report.cause = Some(error);
                 }
                 if let Err(error) = release {
-                    let earlier = report.cause.take();
-                    report.failed_phase = Some("guard-release");
-                    report.cause = Some(earlier.map_or_else(|| format!("{error}; completed phase: verification; examine remaining maintenance state before another maintenance operation"), |primary| format!("{primary}; {error}; completed phase: verification; examine remaining maintenance state before another maintenance operation")));
+                    if report.failed_phase.is_none() {
+                        report.failed_phase = Some("guard-release");
+                        report.cause = Some(error.to_string());
+                    }
+                    report.release_failure = Some(InstallationReleaseReport {
+                        phase: "guard-release",
+                        role: error.role.as_str(),
+                        unlock_os_error: error.unlock.to_string(),
+                        close_os_error: error.close.map(|cause| cause.to_string()),
+                        direction: "examine remaining maintenance state before another maintenance operation",
+                    });
                 } else if report.cause.is_none() {
                     report.outcome = "verified";
                 }
@@ -641,25 +683,49 @@ fn verify_under_guard(
     context: &PrerequisiteContext,
     report: &mut InstallationVerificationReport,
 ) -> Result<()> {
+    report.failed_phase = Some("guard-check");
     guard.check_held()?;
+    report.completed_phase = Some("guard-held");
     let root = guard.root();
-    let (observed, descriptor) =
-        inspect_retained_with_descriptor(root, &args.retained_root, &args.set, true)?;
-    if observed.inventory_sha256 != args.inventory_sha256 {
-        report.failed_phase = Some("reference");
-        return Err(
-            "carried inventory digest differs from the independently expected digest".into(),
-        );
-    }
+    report.failed_phase = Some("retained-closure");
+    let (observed, descriptor) = inspect_retained_with_descriptor(
+        root,
+        &args.retained_root,
+        &args.set,
+        true,
+    )
+    .map_err(|error| {
+        format!("{error}; ask deployment maintenance to inspect and restore the retained wrapper from reviewed evidence")
+    })?;
+    report.completed_phase = Some("retained-closure");
+    report.byte_verification = "verified";
+    report.file_count = Some(observed.file_count);
     report.repository = Some(observed.repository);
     report.source_commit = Some(observed.source_commit);
     report.build_identity = Some(descriptor.build_identity.clone());
     report.invocations.clone_from(&descriptor.invocations);
     report.store_format = Some(descriptor.store_format.clone());
     report.protocol = Some(descriptor.protocol.clone());
-    report.byte_verification = "verified";
-    report.file_count = Some(observed.file_count);
     report.declared_prerequisite_count = Some(descriptor.runtime_prerequisites.len());
+    report.failed_phase = Some("reference");
+    if observed.inventory_sha256 != args.inventory_sha256 {
+        return Err(
+            "carried inventory digest differs from the independently expected digest".into(),
+        );
+    }
+    report.completed_phase = Some("reference");
+    report.failed_phase = Some("descriptor-format");
+    if !matches!(
+        descriptor.store_format.as_str(),
+        "legacy_journal" | "serial_v1"
+    ) {
+        return Err(format!(
+            "unknown descriptor store_format {}; ask deployment maintenance to check the reviewed target format",
+            descriptor.store_format
+        ));
+    }
+    report.completed_phase = Some("descriptor-format");
+    report.failed_phase = Some("prerequisite-observation");
     let view = RetainedDescriptorView {
         build_identity: &descriptor.build_identity,
         invocations: &descriptor.invocations,
@@ -676,18 +742,27 @@ fn verify_under_guard(
             position,
             description,
         );
-        if result.position != position || result.description != *description {
-            return Err("checker returned an observation for another prerequisite".into());
+        if result.position != position
+            || result.description != *description
+            || result.context != *context
+        {
+            return Err(
+                "checker returned an observation for another prerequisite or execution context"
+                    .into(),
+            );
         }
         report.prerequisite_results.push(result);
     }
+    report.failed_phase = Some("guard-check");
     guard.check_held()?;
+    report.completed_phase = Some("prerequisite-observations");
     if report
         .prerequisite_results
         .iter()
         .any(|result| result.status == PrerequisiteStatus::Failed)
     {
         report.prerequisite_verification = "failed";
+        report.failed_phase = Some("prerequisite-failed");
         return Err(
             "runtime incompatibility: resolve the named failed check and rerun verification".into(),
         );
@@ -697,9 +772,12 @@ fn verify_under_guard(
         .iter()
         .any(|result| result.status == PrerequisiteStatus::Unsupported)
     {
+        report.failed_phase = Some("prerequisite-unsupported");
         return Err("unsupported prerequisite: ask deployment maintenance for a supported production check for the exact description and context".into());
     }
     report.prerequisite_verification = "verified";
+    report.failed_phase = None;
+    report.completed_phase = Some("installation-verification");
     Ok(())
 }
 
@@ -1313,6 +1391,15 @@ mod retained_tests {
             timeout: Duration,
             invocations: &[RetainedInvocation],
         ) -> Result<RetainedSetReport> {
+            self.stage_with_format(timeout, invocations, "serial_v1")
+        }
+
+        fn stage_with_format(
+            &self,
+            timeout: Duration,
+            invocations: &[RetainedInvocation],
+            store_format: &str,
+        ) -> Result<RetainedSetReport> {
             stage_retained_set(&RetainedSetArgs {
                 inventory: &self.path("reviewed.json"),
                 stage: &self.path("source"),
@@ -1320,7 +1407,7 @@ mod retained_tests {
                 report: &self.path("report.json"),
                 build_identity: "fixture-build-v1",
                 invocations,
-                store_format: "serial-v1",
+                store_format,
                 protocol: "fixture-v1",
                 runtime_prerequisites: &["system libc".into()],
                 lock_timeout: timeout,
@@ -1362,6 +1449,180 @@ mod retained_tests {
         }
     }
 
+    struct OrderedChecker {
+        statuses: Vec<PrerequisiteStatus>,
+        wrong_context: bool,
+    }
+
+    impl RuntimePrerequisiteChecker for OrderedChecker {
+        fn implementation(&self) -> &'static str {
+            "ordered-fixture"
+        }
+
+        fn check(
+            &self,
+            _set: &str,
+            _inventory_sha256: &str,
+            _descriptor: &RetainedDescriptorView<'_>,
+            context: &PrerequisiteContext,
+            position: usize,
+            description: &str,
+        ) -> PrerequisiteResult {
+            let mut observed = context.clone();
+            if self.wrong_context {
+                observed.process_id += 1;
+            }
+            PrerequisiteResult {
+                position,
+                description: description.into(),
+                check_name: "ordered-fixture".into(),
+                observation: "injected fixture measurement".into(),
+                context: observed,
+                status: self.statuses[position].clone(),
+            }
+        }
+    }
+
+    /// # Panics
+    /// Panics only if the disposable fixture or observation binding differs.
+    /// ´test:unit:installation-verification-keeps-mixed-results-and-refuses-other-context´
+    #[test]
+    fn installation_verification_keeps_mixed_results_and_refuses_other_context() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let invocations = Fixture::invocations();
+        let prerequisites = ["system libc".into(), "fixture network".into()];
+        let staged = stage_retained_set(&RetainedSetArgs {
+            inventory: &fixture.path("reviewed.json"),
+            stage: &fixture.path("source"),
+            retained_root: &fixture.path("sets"),
+            report: &fixture.path("report.json"),
+            build_identity: "fixture-build-v1",
+            invocations: &invocations,
+            store_format: "serial_v1",
+            protocol: "fixture-v1",
+            runtime_prerequisites: &prerequisites,
+            lock_timeout: Duration::from_secs(1),
+        })
+        .expect("stage two descriptions");
+        let args = RetainedInstallVerifyArgs {
+            retained_root: fixture.path("sets"),
+            set: staged.set_identity,
+            inventory_sha256: staged.inventory_sha256,
+        };
+        let context = PrerequisiteContext::current();
+        let mixed = retained_install_verify_with(
+            &args,
+            &OrderedChecker {
+                statuses: vec![PrerequisiteStatus::Passed, PrerequisiteStatus::Unsupported],
+                wrong_context: false,
+            },
+            &context,
+            Duration::from_secs(1),
+        );
+        assert_eq!(mixed.outcome, "failed");
+        assert_eq!(mixed.failed_phase, Some("prerequisite-unsupported"));
+        assert_eq!(mixed.completed_phase, Some("prerequisite-observations"));
+        assert_eq!(mixed.prerequisite_verification, "unverified");
+        assert_eq!(mixed.prerequisite_results.len(), 2);
+        assert_eq!(
+            mixed.prerequisite_results[0].status,
+            PrerequisiteStatus::Passed
+        );
+        assert_eq!(
+            mixed.prerequisite_results[1].status,
+            PrerequisiteStatus::Unsupported
+        );
+        assert!(
+            mixed
+                .prerequisite_results
+                .iter()
+                .all(|result| result.context == context)
+        );
+
+        let wrong_context = retained_install_verify_with(
+            &args,
+            &OrderedChecker {
+                statuses: vec![PrerequisiteStatus::Passed, PrerequisiteStatus::Passed],
+                wrong_context: true,
+            },
+            &context,
+            Duration::from_secs(1),
+        );
+        assert_eq!(wrong_context.outcome, "failed");
+        assert_eq!(wrong_context.failed_phase, Some("prerequisite-observation"));
+        assert!(wrong_context.prerequisite_results.is_empty());
+        assert!(
+            wrong_context
+                .cause
+                .as_deref()
+                .unwrap_or_default()
+                .contains("execution context")
+        );
+    }
+
+    /// # Panics
+    /// Panics only if the serialized command report loses a release or primary refusal.
+    /// ´test:unit:installation-verification-report-keeps-primary-and-release-failures´
+    #[test]
+    fn installation_verification_report_keeps_primary_and_release_failures() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let staged = fixture.stage(Duration::from_secs(1)).expect("stage");
+        let mut args = RetainedInstallVerifyArgs {
+            retained_root: fixture.path("sets"),
+            set: staged.set_identity,
+            inventory_sha256: staged.inventory_sha256,
+        };
+        let context = PrerequisiteContext::current();
+        let check = |args: &RetainedInstallVerifyArgs| {
+            retained_install_verify_with_acquire(
+                args,
+                &FixtureChecker(PrerequisiteStatus::Passed),
+                &context,
+                Duration::from_secs(1),
+                |root, timeout| {
+                    let mut guard = RetainedInstallationGuard::acquire(root, timeout)?;
+                    guard.inner.fail_unlock_for_test();
+                    Ok(guard)
+                },
+            )
+        };
+        let release_only = check(&args);
+        let json = serde_json::to_value(&release_only).expect("command JSON");
+        assert_eq!(json["outcome"], "failed");
+        assert_eq!(json["failed_phase"], "guard-release");
+        assert_eq!(json["completed_phase"], "installation-verification");
+        assert_eq!(json["release_failure"]["phase"], "guard-release");
+        assert_eq!(json["release_failure"]["role"], "installation-maintenance");
+        assert!(
+            json["release_failure"]["unlock_os_error"]
+                .as_str()
+                .is_some()
+        );
+        assert!(json["release_failure"]["close_os_error"].is_null());
+        assert!(
+            json["release_failure"]["direction"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("examine remaining maintenance state")
+        );
+
+        args.inventory_sha256 = "f".repeat(64);
+        let combined = check(&args);
+        let json = serde_json::to_value(&combined).expect("combined command JSON");
+        assert_eq!(json["outcome"], "failed");
+        assert_eq!(json["failed_phase"], "reference");
+        assert_eq!(json["completed_phase"], "retained-closure");
+        assert!(
+            json["cause"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("independently expected digest")
+        );
+        assert_eq!(json["release_failure"]["phase"], "guard-release");
+    }
+
     /// ´test:unit:installation-verification-reports-injected-and-production-prerequisite-outcomes´
     #[test]
     fn installation_verification_reports_injected_and_production_prerequisite_outcomes() {
@@ -1374,10 +1635,20 @@ mod retained_tests {
             inventory_sha256: staged.inventory_sha256,
         };
         let context = PrerequisiteContext::current();
-        for (status, outcome, aggregate) in [
-            (PrerequisiteStatus::Passed, "verified", "verified"),
-            (PrerequisiteStatus::Failed, "failed", "failed"),
-            (PrerequisiteStatus::Unsupported, "failed", "unverified"),
+        for (status, outcome, aggregate, phase) in [
+            (PrerequisiteStatus::Passed, "verified", "verified", None),
+            (
+                PrerequisiteStatus::Failed,
+                "failed",
+                "failed",
+                Some("prerequisite-failed"),
+            ),
+            (
+                PrerequisiteStatus::Unsupported,
+                "failed",
+                "unverified",
+                Some("prerequisite-unsupported"),
+            ),
         ] {
             let report = retained_install_verify_with(
                 &args,
@@ -1388,6 +1659,7 @@ mod retained_tests {
             assert_eq!(report.outcome, outcome);
             assert_eq!(report.byte_verification, "verified");
             assert_eq!(report.prerequisite_verification, aggregate);
+            assert_eq!(report.failed_phase, phase);
             assert_eq!(report.declared_prerequisite_count, Some(1));
             assert_eq!(report.prerequisite_results[0].status, status);
             assert_eq!(report.prerequisite_results[0].description, "system libc");
@@ -1412,6 +1684,47 @@ mod retained_tests {
         );
     }
 
+    /// # Panics
+    /// Panics only if the disposable fixture or format boundary differs.
+    /// ´test:unit:installation-verification-accepts-agreed-formats-and-refuses-unknown-spelling´
+    #[test]
+    fn installation_verification_accepts_agreed_formats_and_refuses_unknown_spelling() {
+        for (format, accepted) in [
+            ("legacy_journal", true),
+            ("serial_v1", true),
+            ("serial-v1", false),
+        ] {
+            let fixture = Fixture::new();
+            fixture.inventory();
+            let staged = fixture
+                .stage_with_format(Duration::from_secs(1), &Fixture::invocations(), format)
+                .expect("staging accepts reviewed nonempty format");
+            assert_eq!(staged.outcome, "staged");
+            let report = retained_install_verify_with(
+                &RetainedInstallVerifyArgs {
+                    retained_root: fixture.path("sets"),
+                    set: staged.set_identity,
+                    inventory_sha256: staged.inventory_sha256,
+                },
+                &FixtureChecker(PrerequisiteStatus::Passed),
+                &PrerequisiteContext::current(),
+                Duration::from_secs(1),
+            );
+            assert_eq!(report.outcome == "verified", accepted, "{format}");
+            if !accepted {
+                assert_eq!(report.failed_phase, Some("descriptor-format"));
+                assert_eq!(report.byte_verification, "verified");
+                assert!(
+                    report
+                        .cause
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("unknown descriptor store_format")
+                );
+            }
+        }
+    }
+
     /// ´test:unit:installation-verification-refuses-wrong-expected-digest-and-damaged-closure´
     #[test]
     fn installation_verification_refuses_wrong_expected_digest_and_damaged_closure() {
@@ -1430,7 +1743,9 @@ mod retained_tests {
             Duration::from_secs(1),
         );
         assert_eq!(wrong.outcome, "failed");
-        assert_eq!(wrong.byte_verification, "unverified");
+        assert_eq!(wrong.byte_verification, "verified");
+        assert_eq!(wrong.failed_phase, Some("reference"));
+        assert_eq!(wrong.completed_phase, Some("retained-closure"));
         assert!(
             wrong
                 .cause
@@ -1452,12 +1767,20 @@ mod retained_tests {
         );
         assert_eq!(damaged.outcome, "failed");
         assert_eq!(damaged.byte_verification, "unverified");
+        assert_eq!(damaged.failed_phase, Some("retained-closure"));
         assert!(
             damaged
                 .cause
                 .as_deref()
                 .unwrap_or_default()
                 .contains("payload differs")
+        );
+        assert!(
+            damaged
+                .cause
+                .as_deref()
+                .unwrap_or_default()
+                .contains("ask deployment maintenance to inspect and restore")
         );
     }
 
@@ -1991,7 +2314,7 @@ mod retained_tests {
                 report: &report,
                 build_identity: "fixture-build-v1",
                 invocations: &invocations,
-                store_format: "serial-v1",
+                store_format: "serial_v1",
                 protocol: "fixture-v1",
                 runtime_prerequisites: &prerequisites,
                 lock_timeout: Duration::from_secs(1),

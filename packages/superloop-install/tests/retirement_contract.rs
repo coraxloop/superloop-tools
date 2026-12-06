@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 use std::time::Duration;
@@ -157,7 +157,7 @@ fn retained_read_only_commands_report_staged_verified_and_damaged_evidence() {
             program: PathBuf::from("bin/hook"),
             arguments: vec!["--fixture".into()],
         }],
-        store_format: "serial-v1",
+        store_format: "serial_v1",
         protocol: "fixture-v1",
         runtime_prerequisites: &["system libc".into()],
         lock_timeout: Duration::from_secs(1),
@@ -231,7 +231,7 @@ fn stage_without_prerequisites(
             program: PathBuf::from("bin/hook"),
             arguments: vec!["--fixture".into()],
         }],
-        store_format: "serial-v1",
+        store_format: "serial_v1",
         protocol: "fixture-v1",
         runtime_prerequisites: &[],
         lock_timeout: Duration::from_secs(1),
@@ -274,7 +274,7 @@ fn check_installation_command(
         .expect("staging report after verification"),
         staging_bytes
     );
-    let unsupported = runner
+    let child = runner
         .command()
         .arg("retained-install-verify")
         .arg("--retained-root")
@@ -283,8 +283,12 @@ fn check_installation_command(
         .arg(&staged.set_identity)
         .arg("--inventory-sha256")
         .arg(&staged.inventory_sha256)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .expect("unsupported production check");
+    let child_id = child.id();
+    let unsupported = child.wait_with_output().expect("unsupported result");
     assert!(!unsupported.status.success());
     let text = String::from_utf8_lossy(&unsupported.stdout);
     assert!(text.contains("\"status\":\"unsupported\""));
@@ -296,10 +300,9 @@ fn check_installation_command(
         report["prerequisite_results"][0]["context"]["effective_user_id"],
         nix::unistd::Uid::effective().as_raw()
     );
-    assert!(
-        report["prerequisite_results"][0]["context"]["process_id"]
-            .as_u64()
-            .is_some_and(|pid| pid > 0)
+    assert_eq!(
+        report["prerequisite_results"][0]["context"]["process_id"].as_u64(),
+        Some(u64::from(child_id))
     );
     let wrong_reference = runner
         .command()
