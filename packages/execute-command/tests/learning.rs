@@ -660,11 +660,15 @@ fn door_learned_capacity_counts_group_punctuation_and_replacement() {
 /// ´test:integration:door-learned-first-and-later-label-keep-one-credit-and-source´
 #[test]
 fn door_learned_first_and_later_label_keep_one_credit_and_source() {
-    // legacy door updater:index_judgement:2905-2929; serial learned_evidence row.
+    // L1 and L2 in tab:superlooplane:door-contribution-reference-cases.
     let prediction = serde_json::json!({"decision":"undecided","reason":"look"});
     let none = serde_json::Value::Null;
     let label = serde_json::json!({"treatment":"allow","reason":"reviewed"});
     let unlabelled = DoorRequestView {
+        id: "run:a",
+        class: "c",
+        operation: "read",
+        shape_key: "s",
         feedback: Feedback {
             would_do: None,
             ..door_record().feedback
@@ -680,9 +684,7 @@ fn door_learned_first_and_later_label_keep_one_credit_and_source() {
         },
         ..unlabelled
     };
-    let prior = serde_json::json!({"allow":0,"refuse":0,"history":[{
-        "id":"request-1","filed_at":"10","would_do":prediction,"label":null
-    }],"citations":[]});
+    let prior = serde_json::json!({"allow":0,"refuse":0,"history":[],"citations":[]});
     let before = DoorLearnedHistoryRow {
         filed_at: "10",
         would_do: &prediction,
@@ -715,17 +717,17 @@ fn door_learned_first_and_later_label_keep_one_credit_and_source() {
     assert_eq!(result.learned.old_evidence, None);
     let evidence = result.learned.new_evidence.expect("new evidence");
     assert_eq!(evidence.target.label_class, "allow");
-    assert_eq!(evidence.target.request_id, "request-1");
-    assert_eq!(evidence.source_request_id, "request-1");
+    assert_eq!(evidence.target.request_id, "run:a");
+    assert_eq!(evidence.source_request_id, "run:a");
     assert_eq!(evidence.source_ordinal, 1);
     assert_eq!(
         result.learned.group,
         Some(serde_json::json!({
             "allow":1,"refuse":0,
-            "history":[{"id":"request-1","filed_at":"10",
+            "history":[{"id":"run:a","filed_at":"10",
                 "would_do":{"decision":"undecided","reason":"look"},
                 "label":{"treatment":"allow","reason":"reviewed"}}],
-            "citations":["request-1"]
+            "citations":["run:a"]
         }))
     );
 
@@ -751,7 +753,7 @@ fn door_learned_first_and_later_label_keep_one_credit_and_source() {
     .expect("later label");
     let group = later.learned.group.expect("bounded group");
     assert_eq!(group["allow"], 1);
-    assert_eq!(group["citations"], serde_json::json!(["request-1"]));
+    assert_eq!(group["citations"], serde_json::json!(["run:a"]));
     assert_eq!(group["history"].as_array().expect("history").len(), 1);
     assert_eq!(later.learned.old_evidence.expect("old").source_ordinal, 1);
     assert_eq!(later.learned.new_evidence.expect("new").source_ordinal, 2);
@@ -760,7 +762,7 @@ fn door_learned_first_and_later_label_keep_one_credit_and_source() {
 /// ´test:integration:door-learned-first-request-materializes-one-checked-group´
 #[test]
 fn door_learned_first_request_materializes_one_checked_group() {
-    // Corrected S1: undecided is valid; the serial row uses (class, operation, shape).
+    // S1 in tab:superlooplane:door-contribution-reference-cases.
     let prediction = serde_json::json!({"decision":"undecided","reason":"look"});
     let null = serde_json::Value::Null;
     let after = DoorRequestView {
@@ -801,7 +803,11 @@ fn door_learned_first_request_materializes_one_checked_group() {
     .expect("first group");
     assert_eq!(result.record.new_shape.shape.class, "c");
     assert_eq!(result.record.new_shape.shape.operation, "read");
+    assert_eq!(result.record.new_shape.shape.shape_key, "s");
+    assert_eq!(result.record.new_shape.member.request_id, "run:a");
+    assert_eq!(result.record.new_shape.counts.requests, 1);
     assert_eq!(result.record.new_shape.counts.would_undecided, 1);
+    assert_eq!(result.record.new_shape.counts.effect_pending, 1);
     assert_eq!(result.learned.new_evidence, None);
     assert_eq!(
         result.learned.capacity,
