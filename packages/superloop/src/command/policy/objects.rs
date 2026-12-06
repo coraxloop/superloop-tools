@@ -3,7 +3,8 @@
 use super::*;
 use execute_command::request::MatchKey;
 use execute_command::snapshot::{
-    AdmittedPolicyBinding, PolicyObjectKind, SelectedPolicy, SnapshotRefusal, read_selected_group,
+    AdmittedPolicyBinding, PolicyObjectKind, SelectedPolicy, SmallPolicySnapshot, SnapshotRefusal,
+    read_selected_group,
 };
 use nix::errno::Errno;
 use nix::fcntl::{OpenHow, ResolveFlag, openat2};
@@ -40,7 +41,7 @@ pub(in crate::command) enum PolicySelectionRefusal {
 
 impl PolicySelectionRefusal {
     /// Render the existing public class and bounded detail at the command boundary.
-    pub(super) fn into_command_error(self) -> Error {
+    pub(in crate::command) fn into_command_error(self) -> Error {
         match self {
             Self::Snapshot(refusal) => public_snapshot_refusal(refusal),
             Self::Custody(CustodyFault::Observed) => Error::named(
@@ -224,6 +225,40 @@ pub(in crate::command) struct PolicyObjects {
 }
 
 impl PolicyObjects {
+    /// Validate the retained envelope for a command that needs no learned group.
+    pub(in crate::command) fn admitted_snapshot(
+        &self,
+    ) -> Result<(SmallPolicySnapshot, String), PolicySelectionRefusal> {
+        let binding = AdmittedPolicyBinding {
+            loop_name: &self.loop_name,
+            loop_uid: self.uid,
+            root: &self.root,
+        };
+        let snapshot = SmallPolicySnapshot::decode_admitted(&self.snapshot_bytes, binding)
+            .map_err(PolicySelectionRefusal::Snapshot)?;
+        let digest = execute_command::rubric::sha256_digest(&self.snapshot_bytes);
+        Ok((snapshot, digest))
+    }
+
+    #[cfg(test)]
+    pub(in crate::command) fn from_fixture(
+        policy: File,
+        snapshot_bytes: Vec<u8>,
+        loop_name: &str,
+        root: &str,
+    ) -> Self {
+        Self {
+            policy: policy.into(),
+            snapshot_bytes,
+            loop_name: loop_name.to_owned(),
+            uid: nix::unistd::geteuid().as_raw(),
+            root: root.to_owned(),
+            owner: nix::unistd::geteuid().as_raw(),
+            gid: nix::unistd::getegid().as_raw(),
+            inspect_first: None,
+        }
+    }
+
     /// Capture the same authenticated root and policy directory as the direct reader.
     /// The current production route continues to use its schema-one reader.
     pub(in crate::command) fn capture_registered(loop_name: &str) -> Result<Self, Error> {

@@ -740,15 +740,15 @@ This index locates every matching line in the tracked corpus outside this docume
 |``packages/superloop-steward/meson.build:53,57``|D232; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
 |``packages/superloop-steward/src/protocol.rs:1,149,151``|D133, D148; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
 |``packages/superloop-steward/src/transcript.rs:106,152``|D132; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
-|``packages/superloop/README.md:17,21,23,25,27,35``|D202, D268; prose mirrors the authenticated reader and selected-object binding.|
+|``packages/superloop/README.md:17,21,23,25,27,29,37``|D202, D268; prose mirrors the authenticated reader and selected-object binding.|
 |``packages/superloop/meson.build:67,68,69,80,84,85,96,97,101,102,107,116,131``|D233, D234; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
-|``packages/superloop/src/command.rs:106,145,160,161,162,395``|D134; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
+|``packages/superloop/src/command.rs:106,145,160,161,162,249,252,263,443``|D134; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
 |``packages/superloop/src/command/agent.rs:86,204,327,331,350``|D136; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
 |``packages/superloop/src/command/judgement.rs:15,30,99,109,201,226``|D137; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
 |``packages/superloop/src/command/policy.rs:207,208``|D135; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
 |``packages/superloop/src/command/policy/objects/tests.rs:61,62,66,69,70,74,100,108,115,116,132,154,514,526,571,572,575,597,598,601,607,652,653``|Controlled fixture/oracle/reference evidence for the selected-object binding; no independent production authority.|
-|``packages/superloop/src/command/policy/objects.rs:111,119,136,150,314,321``|D268; descriptor-bound adapter retains and selects the authenticated digest reference.|
-|``packages/superloop/src/command/protocol_tests.rs:46,107,248,329``|Controlled fixture/oracle/reference evidence for this package’s inventoried uses; no independent production authority. Preserve algorithm vectors and reader-shape fixtures until the associated migration.|
+|``packages/superloop/src/command/policy/objects.rs:112,120,137,151,239,240,349,356``|D268; descriptor-bound adapter retains and selects the authenticated digest reference.|
+|``packages/superloop/src/command/protocol_tests.rs:46,99,100,118,124,125,140,146,148,177,213,236,245,246,258,326,327,329,331,334,342,343,344,473,554``|Controlled fixture/oracle/reference evidence for this package’s inventoried uses; no independent production authority. Preserve algorithm vectors and reader-shape fixtures until the associated migration.|
 |``packages/superloop/src/command/store.rs:24,43,68,281,530,737``|D138, D139; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
 |``packages/superloop/src/session.rs:205,233,236,241,243``|D140; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
 |``packages/superloop/tests/command_custody.py:21,24,234,269,299,443,445,447,449``|D150; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|

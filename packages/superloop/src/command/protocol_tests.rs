@@ -87,6 +87,112 @@ impl Fixture {
         execute(action, input, request, &authority, &policy, &directory)
     }
 
+    fn publish_selected(&self, version: &str) -> String {
+        let policy = self.root.path().join("policy");
+        let objects = policy.join("objects");
+        fs::create_dir_all(&objects).expect("object directory");
+        fs::set_permissions(&objects, fs::Permissions::from_mode(0o2750))
+            .expect("object directory mode");
+        let group =
+            serde_json::to_vec(&json!({"allow":1,"citations":["fixture-review"],"refuse":0}))
+                .expect("selected group");
+        let group_digest = execute_command::rubric::sha256_digest(&group);
+        let group_file = objects.join(format!("{group_digest}.group"));
+        fs::write(&group_file, group).expect("group file");
+        fs::set_permissions(&group_file, fs::Permissions::from_mode(0o640)).expect("group mode");
+        let mut keys = [
+            "printf old status",
+            "printf unanswered",
+            "printf unclaimed",
+            "printf one effect",
+            "printf old binding",
+            "printf new binding",
+        ]
+        .into_iter()
+        .map(|command| {
+            let request = Request::from_json(
+                &serde_json::to_vec(&self.request(command)).expect("selected request"),
+            )
+            .expect("selected request shape");
+            let key = judgement::key(&request).expect("selected key");
+            json!([[key.class, key.operation, key.shape_key], group_digest])
+        })
+        .collect::<Vec<_>>();
+        keys.sort_by_key(Value::to_string);
+        let manifest =
+            serde_json::to_vec(&json!({"groups":keys,"schema":1})).expect("selected manifest");
+        let manifest_digest = execute_command::rubric::sha256_digest(&manifest);
+        let manifest_file = objects.join(format!("{manifest_digest}.manifest"));
+        fs::write(&manifest_file, manifest).expect("manifest file");
+        fs::set_permissions(&manifest_file, fs::Permissions::from_mode(0o640))
+            .expect("manifest mode");
+        let source = |value| Source::new("fixture".into(), value).expect("source");
+        let snapshot = execute_command::snapshot::SmallPolicySnapshot {
+            schema: 2,
+            loop_name: "fixture".into(),
+            loop_uid: nix::unistd::geteuid().as_raw(),
+            written_at: version.into(),
+            door: true,
+            registry: source(json!({"root":self.root.path(),"floor":"audit"})),
+            modes: source(json!({"ledger":{"loop_settings":[],"classes":[]},"effective":{}})),
+            learned: execute_command::snapshot::LearnedManifestBinding {
+                available: true,
+                manifest: Some(manifest_digest),
+            },
+            rubric: source(json!({"agent":null})),
+        };
+        let bytes = serde_json::to_vec(&serde_json::to_value(snapshot).expect("snapshot value"))
+            .expect("canonical snapshot");
+        let digest = execute_command::rubric::sha256_digest(&bytes);
+        fs::write(policy.join("snapshot.json"), bytes).expect("published snapshot");
+        digest
+    }
+
+    fn selected_call(&self, action: &str, input: &Value) -> Result<Value, Error> {
+        validate_input(action, input)?;
+        let request = if action == "judge" {
+            let request = Request::from_json(
+                &serde_json::to_vec(&input["request"]).map_err(|_| Error::shape())?,
+            )
+            .map_err(|_| Error::shape())?;
+            if !binding_valid(&request) {
+                return Err(Error::shape());
+            }
+            Some(request)
+        } else {
+            None
+        };
+        let directory = File::open(self.root.path().join("state")).map_err(Error::storage)?;
+        let metadata = directory.metadata().map_err(Error::storage)?;
+        let policy = self.root.path().join("policy");
+        let snapshot = fs::read(policy.join("snapshot.json")).map_err(Error::storage)?;
+        let authority = Authority {
+            schema: 1,
+            loop_name: "fixture".into(),
+            root: self.root.path().join("state"),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            principal: "fixture-loop".into(),
+            registration: "registered-fixture".into(),
+            snapshot_digest: execute_command::rubric::sha256_digest(&snapshot),
+            role: "orchestrator".into(),
+            cwd: self.root.path().to_string_lossy().into_owned(),
+            scope: Some("estate".into()),
+        };
+        let reader = policy::objects::PolicyObjects::from_fixture(
+            File::open(policy).map_err(Error::storage)?,
+            snapshot,
+            "fixture",
+            self.root.path().to_str().ok_or_else(Error::shape)?,
+        );
+        execute_selected(action, input, request, &authority, &reader, &directory)
+    }
+
+    fn selected_ok(&self, action: &str, input: &Value) -> Value {
+        self.selected_call(action, input)
+            .expect("selected command result")
+    }
+
     fn ok(&self, action: &str, input: &Value) -> Value {
         self.call(action, input).expect("protocol result")
     }
@@ -117,6 +223,125 @@ impl Fixture {
 fn write(path: &Path, text: &str) {
     fs::write(path, text).expect("fixture bytes");
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("private fixture file");
+}
+
+/// Selected policy retains status, review, intent and resolution in one journal.
+/// # Panics
+/// Panics only if the isolated fixture cannot be prepared or retained evidence changes.
+/// ´claim:command:selected-policy-change-retains-direct-status-and-resolution´
+/// ´test:unit:selected-policy-change-retains-direct-status-and-resolution´
+#[test]
+fn selected_policy_change_retains_direct_status_and_resolution() {
+    let fixture = Fixture::new();
+    let old_digest = fixture.publish_selected("old");
+    let request = fixture.request("printf old status");
+    let judged = fixture.selected_ok("judge", &json!({"schema":1,"request":request}));
+    let review = judged["review"].clone();
+    assert_eq!(judged["verdict"]["judgement"], "refer");
+    let principal = request["context"]["requester"].clone();
+    fixture.selected_ok("answer", &json!({"schema":1,"answer":{"binding":request["binding"],"review":review,"answer":"approve","adjudicator":principal,"reason":"reviewed exact fixture"}}));
+    let claimed = fixture.selected_ok("claim", &json!({"schema":1,"binding":request["binding"]}));
+    assert_eq!(claimed["fresh_claim"], true);
+    let new_digest = fixture.publish_selected("new");
+    assert_ne!(old_digest, new_digest);
+    let retained = fixture.selected_ok("status", &json!({"schema":1,"binding":request["binding"],"resolve":claimed["claim"]["operation_id"]}));
+    assert_eq!(retained["verdict"], claimed["verdict"]);
+    assert_eq!(retained["review"], claimed["review"]);
+    assert_eq!(retained["claim"], claimed["claim"]);
+    assert_eq!(retained["outcome"], claimed["outcome"]);
+    assert_eq!(retained["resolution"]["committed"], true);
+    assert_eq!(retained["fresh_claim"], false);
+    let journal: Value = serde_json::from_slice(
+        &fs::read(fixture.root.path().join("state/command-requests.jsonl")).expect("journal"),
+    )
+    .expect("retained journal");
+    assert_eq!(journal["rows"][0]["snapshot_digest"], old_digest);
+    assert!(journal["rows"][0]["intent"].is_object());
+}
+
+/// Changed policy rejects answers and first claims against old unclaimed requests.
+/// # Panics
+/// Panics only if the isolated fixture cannot be prepared or the policy check moves.
+/// ´claim:command:selected-policy-change-refuses-old-unclaimed-answer-and-claim´
+/// ´test:unit:selected-policy-change-refuses-old-unclaimed-answer-and-claim´
+#[test]
+fn selected_policy_change_refuses_old_unclaimed_answer_and_claim() {
+    let fixture = Fixture::new();
+    fixture.publish_selected("old");
+    let unanswered = fixture.request("printf unanswered");
+    let judged = fixture.selected_ok("judge", &json!({"schema":1,"request":unanswered}));
+    let unclaimed = fixture.request("printf unclaimed");
+    let approved = fixture.selected_ok("judge", &json!({"schema":1,"request":unclaimed}));
+    let principal = unclaimed["context"]["requester"].clone();
+    fixture.selected_ok("answer", &json!({"schema":1,"answer":{"binding":unclaimed["binding"],"review":approved["review"],"answer":"approve","adjudicator":principal,"reason":"reviewed exact fixture"}}));
+    fixture.publish_selected("new");
+    let answer = fixture.selected_call("answer", &json!({"schema":1,"answer":{"binding":unanswered["binding"],"review":judged["review"],"answer":"approve","adjudicator":principal,"reason":"late answer"}})).expect_err("old answer refused");
+    assert_eq!(answer.rule, "execute-command-persistence-authority");
+    let claim = fixture
+        .selected_call("claim", &json!({"schema":1,"binding":unclaimed["binding"]}))
+        .expect_err("old claim refused");
+    assert_eq!(claim.rule, "execute-command-persistence-authority");
+    let status = fixture.selected_ok(
+        "status",
+        &json!({"schema":1,"binding":unclaimed["binding"],"resolve":null}),
+    );
+    assert_eq!(status["claim"], Value::Null);
+}
+
+/// A claim made under earlier policy may be completed, never granted twice.
+/// # Panics
+/// Panics only if the isolated fixture cannot be prepared or completion replays an effect.
+/// ´claim:command:selected-policy-change-completes-existing-claim-once´
+/// ´test:unit:selected-policy-change-completes-existing-claim-once´
+#[test]
+fn selected_policy_change_completes_existing_claim_once() {
+    let fixture = Fixture::new();
+    fixture.publish_selected("old");
+    let request = fixture.request("printf one effect");
+    let judged = fixture.selected_ok("judge", &json!({"schema":1,"request":request}));
+    let principal = request["context"]["requester"].clone();
+    fixture.selected_ok("answer", &json!({"schema":1,"answer":{"binding":request["binding"],"review":judged["review"],"answer":"approve","adjudicator":principal,"reason":"reviewed exact fixture"}}));
+    let claimed = fixture.selected_ok("claim", &json!({"schema":1,"binding":request["binding"]}));
+    assert_eq!(claimed["fresh_claim"], true);
+    write(&fixture.root.path().join("effect"), "one effect\n");
+    fixture.publish_selected("new");
+    let outcome = json!({"binding":request["binding"],"outcome":"completed","rationale":"fixture effect observed","queue_wall_ms":null,"judgement_wall_ms":null,"execution_wall_ms":1});
+    let complete = json!({"schema":1,"binding":request["binding"],"outcome":outcome});
+    let completed = fixture.selected_ok("complete", &complete);
+    assert_eq!(completed["outcome"], outcome);
+    assert_eq!(completed["fresh_claim"], false);
+    assert_eq!(fixture.selected_ok("complete", &complete), completed);
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join("effect")).expect("effect"),
+        "one effect\n"
+    );
+    let status = fixture.selected_ok("status", &json!({"schema":1,"binding":request["binding"],"resolve":claimed["claim"]["operation_id"]}));
+    assert_eq!(status["resolution"]["committed"], true);
+    assert_eq!(status["fresh_claim"], false);
+}
+
+/// New direct requests bind to the new checked snapshot without rewriting old rows.
+/// # Panics
+/// Panics only if the isolated fixture cannot be prepared or journal binding changes.
+/// ´claim:command:selected-policy-change-binds-new-requests-to-new-digest´
+/// ´test:unit:selected-policy-change-binds-new-requests-to-new-digest´
+#[test]
+fn selected_policy_change_binds_new_requests_to_new_digest() {
+    let fixture = Fixture::new();
+    let old_digest = fixture.publish_selected("old");
+    let old = fixture.request("printf old binding");
+    fixture.selected_ok("judge", &json!({"schema":1,"request":old}));
+    let new_digest = fixture.publish_selected("new");
+    let new = fixture.request("printf new binding");
+    fixture.selected_ok("judge", &json!({"schema":1,"request":new}));
+    let journal: Value = serde_json::from_slice(
+        &fs::read(fixture.root.path().join("state/command-requests.jsonl")).expect("journal"),
+    )
+    .expect("journal value");
+    assert_eq!(journal["rows"].as_array().expect("rows").len(), 2);
+    assert_eq!(journal["rows"][0]["snapshot_digest"], old_digest);
+    assert_eq!(journal["rows"][1]["snapshot_digest"], new_digest);
+    assert_ne!(old_digest, new_digest);
 }
 
 /// Current review grants one claim; lost acknowledgements and completion retries never grant another effect.
