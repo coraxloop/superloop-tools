@@ -400,15 +400,27 @@ fn stage_current_change(
             |row| row.current.get("body").cloned().unwrap_or(Value::Null),
         ),
     );
-    fields.insert(
-        "service_result".to_owned(),
+    let result_role = if next.service_result.as_ref()
+        == old
+            .as_ref()
+            .and_then(|request| request.service_result.as_ref())
+    {
         before.map_or(Value::Null, |row| {
             row.current
                 .get("service_result")
                 .cloned()
                 .unwrap_or(Value::Null)
-        }),
-    );
+        })
+    } else {
+        let result = next
+            .service_result
+            .as_ref()
+            .ok_or_else(|| failure("service result cannot be cleared"))?;
+        let role = format!("service-result/{ordinal}");
+        write.add_payload(&next.id, &role, result)?;
+        Value::String(role)
+    };
+    fields.insert("service_result".to_owned(), result_role);
     if before.is_none() {
         write.add_payload(&next.id, "body/0", &next.body)?;
     }
@@ -442,6 +454,302 @@ fn stage_current_change(
     write.adjust_kind_count(&next.kind, next.state.as_str(), 1)?;
     stage_run_summary(write, next, old.as_ref())?;
     Ok(ordinal)
+}
+
+/// A checked request mutation borrowed from the permission owner. A service
+/// stager can name a transition, but cannot open or commit the transaction.
+#[allow(dead_code)] // Service methods become callers when the subordinate module is wired.
+pub struct OwnerStage<'stage, 'store> {
+    write: &'stage mut Mutation<'store>,
+    operation_id: &'stage str,
+    named: Vec<String>,
+    outcomes: Vec<Value>,
+}
+
+#[allow(dead_code)] // The service module consumes the remaining constrained methods.
+impl OwnerStage<'_, '_> {
+    /// Read one checked current request under this mutation's exclusion.
+    pub(crate) fn request(&self, id: &str) -> Result<Option<CheckedRequest>, Error> {
+        self.write.request(id)
+    }
+
+    /// Compare a named complete current-row preimage before staging.
+    pub(crate) fn preimage(
+        &self,
+        id: &str,
+        expected: Option<&Value>,
+    ) -> Result<Option<CheckedRequest>, Error> {
+        checked_preimage(self.write, id, expected)
+    }
+
+    /// Stage an owner-validated named transition and its outcome reference.
+    /// The caller validates its domain transition before calling this method.
+    pub(crate) fn stage_current(
+        &mut self,
+        before: Option<&CheckedRequest>,
+        next: &Request,
+        journal_event: Option<&Value>,
+    ) -> Result<u64, Error> {
+        let ordinal =
+            stage_current_change(self.write, before, next, self.operation_id, journal_event)?;
+        self.named.push(next.id.clone());
+        self.outcomes
+            .push(json!({"request_id":next.id,"ordinal":ordinal}));
+        Ok(ordinal)
+    }
+
+    /// Ask the separately owned service module to stage one validated command.
+    /// Door contribution changes remain unavailable until their shared domain
+    /// calculation can be checked inside this transaction.
+    pub(crate) fn stage_service(
+        &mut self,
+        stager: &impl ServiceStager,
+        command: &ValidatedServiceCommand,
+        before: Option<&CheckedRequest>,
+    ) -> Result<StagedServiceAnswer, Error> {
+        service_staging_available(command.action())?;
+        stager.stage_service(self, command, before)
+    }
+}
+
+/// A service stage returns one of the existing closed domain results. The
+/// result is provisional until the common owner entry commits it.
+#[allow(dead_code)] // The service entry consumes this after the module is wired.
+pub struct StagedServiceAnswer {
+    result: ServiceResult,
+    newly_acquired: bool,
+}
+
+#[allow(dead_code)] // Constructors are used by the subordinate service module.
+impl StagedServiceAnswer {
+    pub(crate) const fn claimed(newly_acquired: bool) -> Self {
+        Self {
+            result: ServiceResult::Claimed(newly_acquired),
+            newly_acquired,
+        }
+    }
+
+    pub(crate) const fn completed() -> Self {
+        Self {
+            result: ServiceResult::Completed,
+            newly_acquired: false,
+        }
+    }
+
+    pub(crate) const fn waiter_gone() -> Self {
+        Self {
+            result: ServiceResult::WaiterGone,
+            newly_acquired: false,
+        }
+    }
+}
+
+#[allow(dead_code)] // Converted by the service entry when wired.
+enum ServiceResult {
+    Claimed(bool),
+    Completed,
+    WaiterGone,
+}
+
+#[allow(dead_code)] // Service results have the same closed forms as the installed helper.
+impl ServiceResult {
+    fn into_value(self) -> Value {
+        match self {
+            Self::Claimed(claimed) => json!({"claimed":claimed}),
+            Self::Completed => json!({"completed":true}),
+            Self::WaiterGone => json!({"waiter_gone":true}),
+        }
+    }
+}
+
+/// The owner validates the command and authority; the subordinate service
+/// module supplies only the domain transition within the borrowed stage.
+#[allow(dead_code)] // Implemented by the separately owned service module.
+pub trait ServiceStager {
+    fn stage_service(
+        &self,
+        stage: &mut OwnerStage<'_, '_>,
+        command: &ValidatedServiceCommand,
+        before: Option<&CheckedRequest>,
+    ) -> Result<StagedServiceAnswer, Error>;
+}
+
+/// The closed service document, validated before the stage receives it.
+#[allow(dead_code)] // The command is passed to the subordinate service module.
+pub struct ValidatedServiceCommand {
+    action: ServiceAction,
+    id: String,
+    claim: Option<String>,
+    result: Option<Value>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)] // Door and gateway service commands share this closed selector.
+pub enum ServiceAction {
+    DoorClaim,
+    DoorEffect,
+    GatewayClaim,
+    GatewayComplete,
+    GatewayWithdraw,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceEnvelopeWire {
+    schema: u32,
+    command: String,
+    operation_id: String,
+    preimages: BTreeMap<String, Option<Value>>,
+    document: Value,
+}
+
+/// A closed envelope whose named current row remains a precondition, not
+/// authority. The owner checks that row after replay lookup for fresh work.
+#[allow(dead_code)] // Consumed by helper dispatch after the service module is wired.
+pub struct ValidatedServiceEnvelope {
+    pub(crate) operation_id: String,
+    pub(crate) expected: Value,
+    pub(crate) command: ValidatedServiceCommand,
+    pub(crate) input: Value,
+}
+
+#[allow(dead_code)] // The private helper gains the selector after service wiring.
+impl ValidatedServiceEnvelope {
+    pub(crate) fn parse(input: &[u8]) -> Result<Self, Error> {
+        if input.len() > 64 * 1024 {
+            return Err(failure("service envelope too large"));
+        }
+        let value: Value = serde_json::from_slice(input).map_err(failure)?;
+        let wire: ServiceEnvelopeWire = serde_json::from_value(value.clone()).map_err(failure)?;
+        if wire.schema != 1
+            || wire.operation_id.len() != 32
+            || !wire
+                .operation_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(failure("service envelope schema or operation identity"));
+        }
+        let action = match wire.command.as_str() {
+            "claim" => ServiceAction::DoorClaim,
+            "effect" => ServiceAction::DoorEffect,
+            "gateway-claim" => ServiceAction::GatewayClaim,
+            "gateway-complete" => ServiceAction::GatewayComplete,
+            "gateway-withdraw" => ServiceAction::GatewayWithdraw,
+            "reply" => {
+                return Err(Error::new(
+                    "request-store-unavailable",
+                    "door reply evidence validation unavailable",
+                ));
+            }
+            _ => return Err(failure("service command")),
+        };
+        let command = ValidatedServiceCommand::parse(action, &wire.document)?;
+        if wire.preimages.len() != 1 {
+            return Err(failure("service preimage count"));
+        }
+        let expected = wire
+            .preimages
+            .get(command.id())
+            .and_then(Option::as_ref)
+            .cloned()
+            .ok_or_else(|| failure("service current preimage absent"))?;
+        if !expected.is_object() {
+            return Err(failure("service current preimage"));
+        }
+        Ok(Self {
+            operation_id: wire.operation_id,
+            expected,
+            command,
+            input: value,
+        })
+    }
+}
+
+fn service_staging_available(action: ServiceAction) -> Result<(), Error> {
+    if matches!(action, ServiceAction::DoorClaim | ServiceAction::DoorEffect) {
+        return Err(Error::new(
+            "request-store-unavailable",
+            "door contribution validation unavailable",
+        ));
+    }
+    Ok(())
+}
+
+#[allow(dead_code)] // Called when the service command is wired into the owner.
+impl ValidatedServiceCommand {
+    /// Decode the existing closed claim, completion and departure forms.
+    /// Door reply evidence awaits its domain schema and has no accepted form.
+    pub(crate) fn parse(action: ServiceAction, document: &Value) -> Result<Self, Error> {
+        let fields: &[&str] = match action {
+            ServiceAction::DoorClaim | ServiceAction::GatewayClaim => &["schema", "id", "claim"],
+            ServiceAction::DoorEffect | ServiceAction::GatewayComplete => {
+                &["schema", "id", "claim", "result"]
+            }
+            ServiceAction::GatewayWithdraw => &["schema", "id"],
+        };
+        if document["schema"] != 1
+            || !document.as_object().is_some_and(|object| {
+                object.len() == fields.len()
+                    && fields.iter().all(|field| object.contains_key(*field))
+            })
+        {
+            return Err(failure("service document fields"));
+        }
+        let id = document["id"]
+            .as_str()
+            .filter(|id| {
+                id.len() == 64
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+            .ok_or_else(|| failure("service request identity"))?;
+        let claim = if matches!(action, ServiceAction::GatewayWithdraw) {
+            None
+        } else {
+            Some(
+                document["claim"]
+                    .as_str()
+                    .filter(|claim| !claim.trim().is_empty())
+                    .ok_or_else(|| failure("service claim"))?
+                    .to_owned(),
+            )
+        };
+        let result = if matches!(
+            action,
+            ServiceAction::DoorEffect | ServiceAction::GatewayComplete
+        ) {
+            if !document["result"].is_object() {
+                return Err(failure("service result"));
+            }
+            Some(document["result"].clone())
+        } else {
+            None
+        };
+        Ok(Self {
+            action,
+            id: id.to_owned(),
+            claim,
+            result,
+        })
+    }
+
+    pub(crate) const fn action(&self) -> ServiceAction {
+        self.action
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn claim(&self) -> Option<&str> {
+        self.claim.as_deref()
+    }
+
+    pub(crate) const fn result(&self) -> Option<&Value> {
+        self.result.as_ref()
+    }
 }
 
 /// One current-state command. The permission owner interprets the command and
@@ -569,6 +877,60 @@ fn checked_change_authority(
     permission_authority(journal, caller, &previous, &changed)
 }
 
+fn checked_receiving_binding(caller: &CallerRole, request: &Request) -> Result<(), Error> {
+    let wrong_loop = matches!(
+        request.kind.as_str(),
+        "gateway-proposal" | "permission-case"
+    ) && request.body.get("loop_name").and_then(Value::as_str)
+        != caller.loop_name();
+    let wrong_scope = request.kind == "permission-case"
+        && request.body.get("scope").and_then(Value::as_str) != Some("loop");
+    if wrong_loop || wrong_scope {
+        return Err(Error::new("requests-authority", &request.id));
+    }
+    Ok(())
+}
+
+// Replay cannot use a caller's old preimage as authority: the successful
+// operation may already have changed that row. Read the checked current row,
+// or validate the filing document, before consulting the saved outcome.
+fn checked_receiving_change_authority(
+    caller: &CallerRole,
+    write: &Mutation<'_>,
+    command: AddressedChange<'_>,
+) -> Result<(), Error> {
+    let check_id = |id: &str| {
+        let before = write
+            .request(id)?
+            .ok_or_else(|| Error::new("requests-unknown-id", id))?;
+        checked_receiving_binding(caller, &checked_request(&before)?)
+    };
+    match command {
+        AddressedChange::File(record) => {
+            record.validate(&kinds())?;
+            checked_receiving_binding(caller, record)
+        }
+        AddressedChange::Triage(document) => {
+            let items = document["items"]
+                .as_array()
+                .ok_or_else(|| failure("triage items"))?;
+            for item in items {
+                let id = item["id"]
+                    .as_str()
+                    .ok_or_else(|| failure("triage identity"))?;
+                check_id(id)?;
+            }
+            Ok(())
+        }
+        AddressedChange::Review { id, .. } => check_id(id),
+        AddressedChange::Adjudicate(document) => check_id(
+            document["id"]
+                .as_str()
+                .ok_or_else(|| failure("adjudication identity"))?,
+        ),
+    }
+}
+
 fn addressed_caller(journal: &Journal, caller: &CallerRole) -> Result<(), Error> {
     if journal.scope != Scope::Loop
         || !caller.is_orchestrator()
@@ -637,6 +999,213 @@ fn approval_candidate(
     Ok(ApprovalStep::Select)
 }
 
+#[allow(dead_code)] // The service reply uses the invocation-only fields when wired.
+struct AddressedMutationAnswer {
+    result: Value,
+    replayed: bool,
+    fresh_claim: bool,
+}
+
+struct StagedMutationAnswer {
+    result: Value,
+    newly_acquired: bool,
+}
+
+// Every addressed writer uses this one owner-held transaction sequence. The
+// authority callback runs before outcome replay; the stage borrows the live
+// mutation and cannot commit or return a fresh-claim indication itself.
+#[allow(clippy::too_many_arguments)] // Authority, staging and admission share the transaction.
+fn run_addressed_mutation(
+    journal: &Journal,
+    nested: &dyn NestedSchemas,
+    operation_id: &str,
+    input: &Value,
+    due: Instant,
+    authorize: impl FnOnce(&Mutation<'_>) -> Result<(), Error>,
+    stage: impl FnOnce(&mut OwnerStage<'_, '_>) -> Result<Option<StagedMutationAnswer>, Error>,
+    admit: impl FnOnce(&request_core::serial::PreparedTotals) -> Result<(), Error>,
+) -> Result<Option<AddressedMutationAnswer>, Error> {
+    if operation_id.len() != 32
+        || !operation_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(failure("operation identity"));
+    }
+    let directory = journal.request_directory()?;
+    let _outer = super::request_lock::acquire(&directory, journal)?;
+    let store = request_core::serial::open(&directory)?;
+    let registry = kinds();
+    let evidence = PermissionEvidence { nested };
+    let domains = KindSchemas::new(&registry, &evidence);
+    let mut write = store.begin_mutation_until(&domains, due, Duration::from_millis(10))?;
+    authorize(&write)?;
+    if let Some(operation) = write.replay(operation_id, input)? {
+        let result = operation
+            .get("result")
+            .cloned()
+            .ok_or_else(|| Error::new("request-store-integrity", "saved result absent"))?;
+        return Ok(Some(AddressedMutationAnswer {
+            result,
+            replayed: true,
+            fresh_claim: false,
+        }));
+    }
+    let (staged, named, outcomes) = {
+        let mut owner_stage = OwnerStage {
+            write: &mut write,
+            operation_id,
+            named: Vec::new(),
+            outcomes: Vec::new(),
+        };
+        let Some(staged) = stage(&mut owner_stage)? else {
+            return Ok(None);
+        };
+        (staged, owner_stage.named, owner_stage.outcomes)
+    };
+    let generation_key = Key::new(
+        Table::Metadata,
+        vec![Field::String("generation".to_owned())],
+    )?;
+    let generation = write
+        .checked_row(&generation_key)?
+        .and_then(|value| value.as_u64())
+        .and_then(|value| value.checked_add(1))
+        .ok_or_else(|| failure("operation generation"))?;
+    let totals = write.prepare_totals()?;
+    admit(&totals)?;
+    let operation = json!({"input":input,
+        "generation":generation,"outcomes":outcomes,"result":staged.result});
+    write.add_operation(operation_id, &operation, &named)?;
+    write.commit()?;
+    Ok(Some(AddressedMutationAnswer {
+        result: staged.result,
+        replayed: false,
+        fresh_claim: staged.newly_acquired,
+    }))
+}
+
+#[allow(clippy::too_many_lines)] // Keep the four existing domain commands at one stage.
+fn stage_addressed_change(
+    stage: &mut OwnerStage<'_, '_>,
+    journal: &Journal,
+    caller: &CallerRole,
+    command: AddressedChange<'_>,
+    expected: &BTreeMap<String, Value>,
+) -> Result<Value, Error> {
+    let registry = kinds();
+    let operation_id = stage.operation_id;
+    match command {
+        AddressedChange::File(record) => {
+            record.validate(&registry)?;
+            if *record
+                != Request::filed(
+                    record.id.clone(),
+                    record.kind.clone(),
+                    record.body.clone(),
+                    record.worker.clone(),
+                    record.run.clone(),
+                    record.filed_ns,
+                )
+            {
+                return Err(failure("filing is not an undecided current request"));
+            }
+            checked_change_authority(journal, caller, command.name(), None, record)?;
+            if !expected.is_empty() {
+                return Err(failure("file requires an absent current preimage"));
+            }
+            stage.preimage(&record.id, None)?;
+            if record.kind == "permission-case"
+                && (record.body.get("event").and_then(Value::as_str) != Some("escalated")
+                    || record.body.get("event_id").and_then(Value::as_str)
+                        != Some(record.run.as_str())
+                    || record.id != request_core::request_id(record.run.as_bytes()))
+            {
+                return Err(failure("permission filing source binding"));
+            }
+            let journal_event = (record.kind == "permission-case").then_some(&record.body);
+            stage.stage_current(None, record, journal_event)?;
+            Ok(json!({"filed":1}))
+        }
+        AddressedChange::Triage(document) => {
+            let items = document["items"]
+                .as_array()
+                .ok_or_else(|| failure("triage items"))?;
+            let mut selected = Collection::default();
+            let mut befores = Vec::new();
+            for item in items {
+                let id = item["id"]
+                    .as_str()
+                    .ok_or_else(|| failure("triage identity"))?;
+                let prior = expected
+                    .get(id)
+                    .ok_or_else(|| failure("triage preimage absent"))?;
+                let before = stage
+                    .preimage(id, Some(prior))?
+                    .ok_or_else(|| Error::new("requests-unknown-id", id))?;
+                selected.requests.push(checked_request(&before)?);
+                befores.push(before);
+            }
+            let result = selected.triage(document, &registry)?;
+            for (before, next) in befores.iter().zip(&selected.requests) {
+                let old = checked_request(before)?;
+                checked_change_authority(journal, caller, command.name(), Some(&old), next)?;
+                let ordinal = stage_decided(stage.write, before, next, operation_id, caller)?;
+                stage.named.push(next.id.clone());
+                stage
+                    .outcomes
+                    .push(json!({"request_id":next.id,"ordinal":ordinal}));
+            }
+            Ok(result)
+        }
+        AddressedChange::Review { id, now_ns } => {
+            let prior = expected
+                .get(id)
+                .ok_or_else(|| failure("review preimage absent"))?;
+            let before = stage
+                .preimage(id, Some(prior))?
+                .ok_or_else(|| Error::new("requests-unknown-id", id))?;
+            let mut next = checked_request(&before)?;
+            next.review_at_with_index(now_ns, |review_id| {
+                let key = Key::new(
+                    Table::ReviewIds,
+                    vec![
+                        Field::String(id.to_owned()),
+                        Field::String(review_id.to_owned()),
+                    ],
+                )?;
+                Ok(stage.write.checked_row(&key)?.is_some())
+            })?;
+            let old = checked_request(&before)?;
+            checked_change_authority(journal, caller, command.name(), Some(&old), &next)?;
+            let ordinal = stage.stage_current(Some(&before), &next, None)?;
+            complete_request_result(stage.write, &next, ordinal)
+        }
+        AddressedChange::Adjudicate(document) => {
+            let id = document["id"]
+                .as_str()
+                .ok_or_else(|| failure("adjudication identity"))?;
+            let prior = expected
+                .get(id)
+                .ok_or_else(|| failure("adjudication preimage absent"))?;
+            let before = stage
+                .preimage(id, Some(prior))?
+                .ok_or_else(|| Error::new("requests-unknown-id", id))?;
+            let mut selected = Collection::default();
+            selected.requests.push(checked_request(&before)?);
+            let next = selected.adjudicate(document, &registry)?;
+            let old = checked_request(&before)?;
+            checked_change_authority(journal, caller, command.name(), Some(&old), &next)?;
+            let ordinal = stage_decided(stage.write, &before, &next, operation_id, caller)?;
+            stage.named.push(id.to_owned());
+            stage
+                .outcomes
+                .push(json!({"request_id":id,"ordinal":ordinal}));
+            complete_request_result(stage.write, &next, ordinal)
+        }
+    }
+}
+
 impl super::ReviewJournal {
     /// Ask one private custody-owner question under a held registered loop root.
     /// The registered-root and effective-owner checks admit this read without a
@@ -685,155 +1254,27 @@ impl super::ReviewJournal {
         admit: impl FnOnce(&request_core::serial::PreparedTotals) -> Result<(), Error>,
     ) -> Result<Value, Error> {
         addressed_caller(&self.journal, caller)?;
-        if operation_id.len() != 32
-            || !operation_id
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err(failure("operation identity"));
-        }
-        let directory = self.journal.request_directory()?;
-        let _outer = super::request_lock::acquire(&directory, &self.journal)?;
-        let store = request_core::serial::open(&directory)?;
-        let registry = kinds();
-        let evidence = PermissionEvidence { nested };
-        let domains = KindSchemas::new(&registry, &evidence);
-        let mut write = store.begin_mutation_until(&domains, due, Duration::from_millis(10))?;
-        let action = command.name();
-        let input = json!({"command":action,
+        let input = json!({"command":command.name(),
             "document":{"command":command.document(),"expected":expected}});
-        if let Some(operation) = write.replay(operation_id, &input)? {
-            return operation
-                .get("result")
-                .cloned()
-                .ok_or_else(|| Error::new("request-store-integrity", "saved result absent"));
-        }
-        let mut outcomes = Vec::new();
-        let mut named = Vec::new();
-        let result = match command {
-            AddressedChange::File(record) => {
-                record.validate(&registry)?;
-                if *record
-                    != Request::filed(
-                        record.id.clone(),
-                        record.kind.clone(),
-                        record.body.clone(),
-                        record.worker.clone(),
-                        record.run.clone(),
-                        record.filed_ns,
-                    )
-                {
-                    return Err(failure("filing is not an undecided current request"));
-                }
-                checked_change_authority(&self.journal, caller, action, None, record)?;
-                if !expected.is_empty() {
-                    return Err(failure("file requires an absent current preimage"));
-                }
-                checked_preimage(&write, &record.id, None)?;
-                if record.kind == "permission-case"
-                    && (record.body.get("event").and_then(Value::as_str) != Some("escalated")
-                        || record.body.get("event_id").and_then(Value::as_str)
-                            != Some(record.run.as_str())
-                        || record.id != request_core::request_id(record.run.as_bytes()))
-                {
-                    return Err(failure("permission filing source binding"));
-                }
-                let journal = (record.kind == "permission-case").then_some(&record.body);
-                let ordinal =
-                    stage_current_change(&mut write, None, record, operation_id, journal)?;
-                named.push(record.id.clone());
-                outcomes.push(json!({"request_id":record.id,"ordinal":ordinal}));
-                json!({"filed":1})
-            }
-            AddressedChange::Triage(document) => {
-                let items = document["items"]
-                    .as_array()
-                    .ok_or_else(|| failure("triage items"))?;
-                let mut selected = Collection::default();
-                let mut befores = Vec::new();
-                for item in items {
-                    let id = item["id"]
-                        .as_str()
-                        .ok_or_else(|| failure("triage identity"))?;
-                    let prior = expected
-                        .get(id)
-                        .ok_or_else(|| failure("triage preimage absent"))?;
-                    let before = checked_preimage(&write, id, Some(prior))?
-                        .ok_or_else(|| Error::new("requests-unknown-id", id))?;
-                    selected.requests.push(checked_request(&before)?);
-                    named.push(id.to_owned());
-                    befores.push(before);
-                }
-                let result = selected.triage(document, &registry)?;
-                for (before, next) in befores.iter().zip(&selected.requests) {
-                    let old = checked_request(before)?;
-                    checked_change_authority(&self.journal, caller, action, Some(&old), next)?;
-                    let ordinal = stage_decided(&mut write, before, next, operation_id, caller)?;
-                    outcomes.push(json!({"request_id":next.id,"ordinal":ordinal}));
-                }
-                result
-            }
-            AddressedChange::Review { id, now_ns } => {
-                let prior = expected
-                    .get(id)
-                    .ok_or_else(|| failure("review preimage absent"))?;
-                let before = checked_preimage(&write, id, Some(prior))?
-                    .ok_or_else(|| Error::new("requests-unknown-id", id))?;
-                let mut next = checked_request(&before)?;
-                next.review_at_with_index(now_ns, |review_id| {
-                    let key = Key::new(
-                        Table::ReviewIds,
-                        vec![
-                            Field::String(id.to_owned()),
-                            Field::String(review_id.to_owned()),
-                        ],
-                    )?;
-                    Ok(write.checked_row(&key)?.is_some())
-                })?;
-                let old = checked_request(&before)?;
-                checked_change_authority(&self.journal, caller, action, Some(&old), &next)?;
-                let ordinal =
-                    stage_current_change(&mut write, Some(&before), &next, operation_id, None)?;
-                named.push(id.to_owned());
-                outcomes.push(json!({"request_id":id,"ordinal":ordinal}));
-                complete_request_result(&write, &next, ordinal)?
-            }
-            AddressedChange::Adjudicate(document) => {
-                let id = document["id"]
-                    .as_str()
-                    .ok_or_else(|| failure("adjudication identity"))?;
-                let prior = expected
-                    .get(id)
-                    .ok_or_else(|| failure("adjudication preimage absent"))?;
-                let before = checked_preimage(&write, id, Some(prior))?
-                    .ok_or_else(|| Error::new("requests-unknown-id", id))?;
-                let mut selected = Collection::default();
-                selected.requests.push(checked_request(&before)?);
-                let next = selected.adjudicate(document, &registry)?;
-                let old = checked_request(&before)?;
-                checked_change_authority(&self.journal, caller, action, Some(&old), &next)?;
-                let ordinal = stage_decided(&mut write, &before, &next, operation_id, caller)?;
-                named.push(id.to_owned());
-                outcomes.push(json!({"request_id":id,"ordinal":ordinal}));
-                complete_request_result(&write, &next, ordinal)?
-            }
-        };
-        let generation_key = Key::new(
-            Table::Metadata,
-            vec![Field::String("generation".to_owned())],
-        )?;
-        let generation = write
-            .checked_row(&generation_key)?
-            .and_then(|value| value.as_u64())
-            .and_then(|value| value.checked_add(1))
-            .ok_or_else(|| failure("operation generation"))?;
-        let totals = write.prepare_totals()?;
-        admit(&totals)?;
-        let operation = json!({"input":input,
-            "generation":generation,"outcomes":outcomes,"result":result});
-        write.add_operation(operation_id, &operation, &named)?;
-        write.commit()?;
-        Ok(result)
+        let answer = run_addressed_mutation(
+            &self.journal,
+            nested,
+            operation_id,
+            &input,
+            due,
+            |write| checked_receiving_change_authority(caller, write, command),
+            |stage| {
+                let result =
+                    stage_addressed_change(stage, &self.journal, caller, command, expected)?;
+                Ok(Some(StagedMutationAnswer {
+                    result,
+                    newly_acquired: false,
+                }))
+            },
+            admit,
+        )?
+        .ok_or_else(|| Error::new("request-store-integrity", "current-state result absent"))?;
+        Ok(answer.result)
     }
 
     /// Consume the first eligible approval under the registered permission
@@ -2089,6 +2530,73 @@ mod addressed_tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    /// ´test:unit:service-stage-documents-are-closed-before-staging´
+    #[test]
+    fn service_stage_documents_are_closed_before_staging() {
+        let id = "a".repeat(64);
+        let claim = json!({"schema":1,"id":id,"claim":"claim-one"});
+        let gateway = ValidatedServiceCommand::parse(ServiceAction::GatewayClaim, &claim)
+            .expect("closed gateway claim");
+        assert_eq!(gateway.id(), id);
+        assert_eq!(gateway.claim(), Some("claim-one"));
+        assert!(gateway.result().is_none());
+        assert_eq!(gateway.action(), ServiceAction::GatewayClaim);
+
+        let mut extra = claim.clone();
+        extra["unexpected"] = json!(true);
+        assert!(ValidatedServiceCommand::parse(ServiceAction::GatewayClaim, &extra).is_err());
+        let empty_claim = json!({"schema":1,"id":id,"claim":" "});
+        assert!(ValidatedServiceCommand::parse(ServiceAction::GatewayClaim, &empty_claim).is_err());
+        let bad_result = json!({"schema":1,"id":id,"claim":"claim-one","result":"text"});
+        assert!(
+            ValidatedServiceCommand::parse(ServiceAction::GatewayComplete, &bad_result).is_err()
+        );
+        let withdrawal = json!({"schema":1,"id":id});
+        assert!(
+            ValidatedServiceCommand::parse(ServiceAction::GatewayWithdraw, &withdrawal).is_ok()
+        );
+        assert_eq!(
+            service_staging_available(ServiceAction::DoorClaim)
+                .expect_err("door calculation absent")
+                .class,
+            "request-store-unavailable"
+        );
+        assert_eq!(
+            service_staging_available(ServiceAction::DoorEffect)
+                .expect_err("door calculation absent")
+                .class,
+            "request-store-unavailable"
+        );
+        assert!(service_staging_available(ServiceAction::GatewayClaim).is_ok());
+
+        let mut preimages = serde_json::Map::new();
+        preimages.insert(id.clone(), json!({"id":id}));
+        let envelope = json!({"schema":1,"command":"gateway-claim",
+            "operation_id":"1".repeat(32),"preimages":preimages,"document":claim});
+        let bytes = serde_json::to_vec(&envelope).expect("closed envelope bytes");
+        let parsed = ValidatedServiceEnvelope::parse(&bytes).expect("closed envelope");
+        assert_eq!(parsed.command.action(), ServiceAction::GatewayClaim);
+        assert!(parsed.expected.is_object());
+        let mut extra = envelope;
+        extra["unexpected"] = json!(true);
+        assert!(
+            ValidatedServiceEnvelope::parse(
+                &serde_json::to_vec(&extra).expect("extra field bytes")
+            )
+            .is_err()
+        );
+
+        let claimed = StagedServiceAnswer::claimed(true);
+        assert!(claimed.newly_acquired);
+        assert_eq!(claimed.result.into_value(), json!({"claimed":true}));
+        let completed = StagedServiceAnswer::completed();
+        assert!(!completed.newly_acquired);
+        assert_eq!(completed.result.into_value(), json!({"completed":true}));
+        let withdrawn = StagedServiceAnswer::waiter_gone();
+        assert!(!withdrawn.newly_acquired);
+        assert_eq!(withdrawn.result.into_value(), json!({"waiter_gone":true}));
+    }
+
     fn permission_source() -> Value {
         json!({
             "schema":2,"event":"escalated","event_id":"event-one",
@@ -2903,6 +3411,37 @@ mod addressed_tests {
         );
         assert!(role.is_orchestrator());
         role
+    }
+
+    /// ´test:unit:addressed-replay-checks-permission-scope-before-outcome´
+    #[test]
+    fn addressed_replay_checks_permission_scope_before_outcome() {
+        let (directory, _) = empty_owner();
+        let caller = addressed_caller(directory.path());
+        let mut row = Request::filed(
+            "a".repeat(64),
+            "permission-case".to_owned(),
+            json!({"loop_name":"loop-one","scope":"loop"}),
+            "worker".to_owned(),
+            "R".to_owned(),
+            1,
+        );
+        assert!(checked_receiving_binding(&caller, &row).is_ok());
+        row.body["scope"] = json!("estate");
+        assert_eq!(
+            checked_receiving_binding(&caller, &row)
+                .expect_err("estate scope cannot replay under loop authority")
+                .class,
+            "requests-authority"
+        );
+        row.body["scope"] = json!("loop");
+        row.body["loop_name"] = json!("another-loop");
+        assert_eq!(
+            checked_receiving_binding(&caller, &row)
+                .expect_err("another loop cannot replay")
+                .class,
+            "requests-authority"
+        );
     }
 
     /// ´test:unit:addressed-owner-current-state-and-outcome-replay´
