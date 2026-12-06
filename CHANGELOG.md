@@ -30,6 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Report an installation-maintenance unlock failure as an error instead of a lock-destructor panic, preserving an earlier staging refusal and naming the completed phase; a staged report is not a successful installation check (``def:requeststore:program-selection``).
 - Distinguish active admission from another maintenance record in selection resume and activation refusals, and expose requested and published record identities separately in typed maintenance conflicts. Compatibility: no installed route uses this API yet; later callers can inspect the fields without parsing diagnostic text (``alg:requeststore:program-selection``).
 - Name a present but unusable retained wrapper and its failed check in verification refusals, with deployment-maintenance guidance; make the damaged-row witness check the candidate and cause. Compatibility: retained inspection forms and status codes are unchanged (``def:requeststore:program-selection``).
 - Make retained-set verification distinguish malformed and absent set references and direct the operator to listing; strengthen the restrictive-umask witness and dispatcher checks for damaged candidates. Compatibility: the read-only commands keep their existing forms and exit statuses (``def:requeststore:program-selection``).

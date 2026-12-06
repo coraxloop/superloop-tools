@@ -204,11 +204,21 @@ fn run_selection_root_establish(
         arguments,
     ) {
         Ok(_args) => {
-            let result = loop_home::app::caller_home(std::env::var_os("HOME").as_deref())
-                .map_err(|error| error.to_string())
-                .and_then(|home| {
-                    superloop_install::retirement::establish_owner_selection_directory(&home)
-                });
+            let home = match loop_home::app::caller_home(std::env::var_os("HOME").as_deref()) {
+                Ok(home) => home,
+                Err(error) => {
+                    return publish_control_text(
+                        format!(
+                            "superloop-install: selection_root_establish_refused: invalid HOME: {error}; ask the deployment owner to correct HOME before trying again\nlimits: no store selection, lock file or participant registration was created or changed\n"
+                        )
+                        .as_bytes(),
+                        started.elapsed(),
+                        1,
+                        "FAILED",
+                    );
+                }
+            };
+            let result = superloop_install::retirement::establish_owner_selection_directory(&home);
             match result {
                 Ok(report) => {
                     let outcome = if report.created {
@@ -219,7 +229,11 @@ fn run_selection_root_establish(
                     let path = match serde_json::to_string(&report.path) {
                         Ok(path) => path,
                         Err(_error) => {
-                            return publish_boundary_failure(INTERNAL_DIAGNOSTIC, started.elapsed(), 1);
+                            return publish_boundary_failure(
+                                INTERNAL_DIAGNOSTIC,
+                                started.elapsed(),
+                                1,
+                            );
                         }
                     };
                     publish_control_text(
@@ -233,15 +247,22 @@ fn run_selection_root_establish(
                         "ok",
                     )
                 }
-                Err(error) => publish_control_text(
-                    format!(
-                        "superloop-install: selection_root_establish_refused: {error}; ask the deployment owner to examine and correct custody before trying again\nlimits: no store selection, lock file or participant registration was created or changed\n"
+                Err(error) => {
+                    let direction = if error.starts_with("path must be absolute and normalized:") {
+                        "ask the deployment owner to correct HOME before trying again"
+                    } else {
+                        "ask the deployment owner to examine and correct custody before trying again"
+                    };
+                    publish_control_text(
+                        format!(
+                            "superloop-install: selection_root_establish_refused: {error}; {direction}\nlimits: no store selection, lock file or participant registration was created or changed\n"
+                        )
+                        .as_bytes(),
+                        started.elapsed(),
+                        1,
+                        "FAILED",
                     )
-                    .as_bytes(),
-                    started.elapsed(),
-                    1,
-                    "FAILED",
-                ),
+                }
             }
         }
         Err(exit) => publish_parse_exit(exit, started.elapsed()),

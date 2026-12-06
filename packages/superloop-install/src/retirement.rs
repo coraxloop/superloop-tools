@@ -117,6 +117,32 @@ impl RetainedInstallationGuard {
         self.inner.check_held()
     }
 
+    /// Consume the held guard and report an installation-lock unlock failure.
+    ///
+    /// # Errors
+    /// Reports the operating-system unlock cause; failure does not prove release.
+    pub fn release(self) -> Result<()> {
+        self.inner.release()
+    }
+
+    /// Release after an operation, retaining both an earlier error and a release error.
+    ///
+    /// # Errors
+    /// Reports either failure and names the phase completed before release.
+    pub fn finish<T>(self, result: Result<T>, completed_phase: &str) -> Result<T> {
+        let release = self.release();
+        match (result, release) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(primary), Ok(())) => Err(primary),
+            (Ok(_), Err(release)) => Err(format!(
+                "{release}; completed phase: {completed_phase}; examine remaining maintenance state before another maintenance operation"
+            )),
+            (Err(primary), Err(release)) => Err(format!(
+                "{primary}; {release}; completed phase: {completed_phase}; examine remaining maintenance state before another maintenance operation"
+            )),
+        }
+    }
+
     const fn root(&self) -> &File {
         self.inner.root()
     }
@@ -449,54 +475,62 @@ pub fn stage_retained_set(args: &RetainedSetArgs<'_>) -> Result<RetainedSetRepor
         return Err("staged closure differs from reviewed inventory".into());
     }
     let guard = RetainedInstallationGuard::acquire(args.retained_root, args.lock_timeout)?;
-    let retained = guard.root();
-    let destination = args.retained_root.join(&identity);
-    let report = RetainedSetReport {
-        build_identity: descriptor.build_identity.clone(),
-        byte_verification: "verified".into(),
-        file_count: expected.files.len(),
-        inventory_sha256: descriptor.inventory_sha256.clone(),
-        invocations: descriptor.invocations.clone(),
-        outcome: "staged".into(),
-        prerequisite_verification: "unverified".into(),
-        protocol: descriptor.protocol.clone(),
-        repository: expected.repository.clone(),
-        retained_directory: destination.clone(),
-        runtime_prerequisites: descriptor.runtime_prerequisites.clone(),
-        schema: 1,
-        set_identity: identity.clone(),
-        source_commit: expected.source_commit.clone(),
-        store_format: descriptor.store_format,
-    };
-    let report_bytes = serde_json::to_vec(&report).map_err(|error| error.to_string())?;
-    if let Some(existing) = filesystem::optional_directory(retained, Path::new(&identity))? {
-        filesystem::verify_retained_wrapper(
-            &existing,
-            &expected.files,
-            &inventory_bytes,
-            &descriptor_bytes,
-            &report_bytes,
-        )
-        .map_err(|error| {
-            format!(
-                "retained set {} cannot be verified: {error}; ask the deployment owner to restore it from reviewed evidence under maintenance",
-                destination.display()
+    let result = (|| {
+        let retained = guard.root();
+        let destination = args.retained_root.join(&identity);
+        let report = RetainedSetReport {
+            build_identity: descriptor.build_identity.clone(),
+            byte_verification: "verified".into(),
+            file_count: expected.files.len(),
+            inventory_sha256: descriptor.inventory_sha256.clone(),
+            invocations: descriptor.invocations.clone(),
+            outcome: "staged".into(),
+            prerequisite_verification: "unverified".into(),
+            protocol: descriptor.protocol.clone(),
+            repository: expected.repository.clone(),
+            retained_directory: destination.clone(),
+            runtime_prerequisites: descriptor.runtime_prerequisites.clone(),
+            schema: 1,
+            set_identity: identity.clone(),
+            source_commit: expected.source_commit.clone(),
+            store_format: descriptor.store_format,
+        };
+        let report_bytes = serde_json::to_vec(&report).map_err(|error| error.to_string())?;
+        if let Some(existing) = filesystem::optional_directory(retained, Path::new(&identity))? {
+            filesystem::verify_retained_wrapper(
+                &existing,
+                &expected.files,
+                &inventory_bytes,
+                &descriptor_bytes,
+                &report_bytes,
             )
-        })?;
+            .map_err(|error| {
+                format!(
+                    "retained set {} cannot be verified: {error}; ask the deployment owner to restore it from reviewed evidence under maintenance",
+                    destination.display()
+                )
+            })?;
+        } else {
+            filesystem::publish_retained_copy(
+                retained,
+                &staged,
+                &expected.files,
+                &identity,
+                &inventory_bytes,
+                &descriptor_bytes,
+                &report_bytes,
+            )?;
+        }
+        guard.check_held()?;
+        filesystem::publish(args.report, &report)?;
+        Ok(report)
+    })();
+    let completed_phase = if result.is_ok() {
+        "staging report publication"
     } else {
-        filesystem::publish_retained_copy(
-            retained,
-            &staged,
-            &expected.files,
-            &identity,
-            &inventory_bytes,
-            &descriptor_bytes,
-            &report_bytes,
-        )?;
-    }
-    guard.check_held()?;
-    filesystem::publish(args.report, &report)?;
-    Ok(report)
+        "staging attempt"
+    };
+    guard.finish(result, completed_phase)
 }
 
 #[derive(Debug, Serialize)]
@@ -1397,6 +1431,39 @@ mod retained_tests {
     }
 
     /// # Panics
+    /// Panics only if the isolated fixture or guard release contract fails.
+    /// ´test:unit:installation-guard-release-reports-unlock-and-retains-primary´
+    #[test]
+    fn installation_guard_release_reports_unlock_and_retains_primary() {
+        let fixture = Fixture::new();
+        let root = fixture.path("sets");
+        let mut guard = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
+            .expect("acquire installation guard");
+        guard.inner.fail_unlock_for_test();
+        let error = std::panic::catch_unwind(|| guard.finish(Ok(()), "staging report publication"))
+            .expect("failed unlock must not panic")
+            .expect_err("failed unlock must refuse completion");
+        assert!(error.contains("installation-maintenance guard unlock failed"));
+        assert!(error.contains("completed phase: staging report publication"));
+        assert!(error.contains("examine remaining maintenance state"));
+
+        let second = Fixture::new();
+        let root = second.path("sets");
+        let mut guard = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
+            .expect("reacquire installation guard");
+        guard.inner.fail_unlock_for_test();
+        let error = guard
+            .finish(
+                Err::<(), _>("earlier verification refused".into()),
+                "verification",
+            )
+            .expect_err("both failures must be reported");
+        assert!(error.contains("earlier verification refused"));
+        assert!(error.contains("installation-maintenance guard unlock failed"));
+        assert!(error.contains("completed phase: verification"));
+    }
+
+    /// # Panics
     /// Panics only if the isolated owner directory changes on a repeated establishment.
     /// ´test:unit:selection-directory-establishment-is-idempotent-and-keeps-ancestors-private´
     #[test]
@@ -1469,6 +1536,7 @@ mod retained_tests {
         symlink(&safe_home, linked_home.join(".config")).expect("linked ancestor");
         let error = establish_owner_selection_directory(&linked_home).expect_err("linked ancestor");
         assert!(error.contains("open selection directory component"));
+        assert!(error.contains(&linked_home.join(".config").display().to_string()));
         assert!(
             linked_home
                 .join(".config")
@@ -1483,10 +1551,12 @@ mod retained_tests {
     /// Panics only if the system directory changes owner during this isolated check.
     /// ´test:unit:selection-directory-establishment-refuses-another-owner-home´
     #[test]
+    #[allow(clippy::print_stderr)] // A skipped ownership witness must be visible to the test runner.
     fn selection_directory_establishment_refuses_another_owner_home() {
         let system_home = Path::new("/usr");
         let system_owner = fs::metadata(system_home).expect("system directory").uid();
         if system_owner == nix::unistd::Uid::effective().as_raw() {
+            eprintln!("skipped other-owner HOME witness: /usr is owned by this test user");
             return;
         }
         let error = establish_owner_selection_directory(system_home).expect_err("other owner");

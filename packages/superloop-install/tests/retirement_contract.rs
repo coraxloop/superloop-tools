@@ -247,11 +247,15 @@ fn retained_verify_names_present_unusable_wrapper() {
     fs::set_permissions(&sets, fs::Permissions::from_mode(0o700)).expect("private retained root");
     let set = "a".repeat(64);
     let wrapper = sets.join(&set);
-    for kind in ["regular file", "symlink"] {
+    for kind in ["regular file", "symlink", "unsafe directory"] {
         if kind == "regular file" {
             fs::write(&wrapper, b"not a wrapper").expect("regular candidate");
-        } else {
+        } else if kind == "symlink" {
             symlink(fixture.path("old"), &wrapper).expect("linked candidate");
+        } else {
+            fs::create_dir(&wrapper).expect("directory candidate");
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o775))
+                .expect("unsafe directory mode");
         }
         let output = fixture
             .command()
@@ -269,7 +273,11 @@ fn retained_verify_names_present_unusable_wrapper() {
             "{kind}: {text}"
         );
         assert!(
-            text.contains("failed check: open retained directory"),
+            text.contains(if kind == "unsafe directory" {
+                "failed check: directory must be caller-owned"
+            } else {
+                "failed check: open retained directory"
+            }),
             "{kind}: {text}"
         );
         assert!(
@@ -277,7 +285,11 @@ fn retained_verify_names_present_unusable_wrapper() {
             "{kind}: {text}"
         );
         assert!(text.contains("RUN-REPORT exit=1"), "{kind}: {text}");
-        fs::remove_file(&wrapper).expect("remove unusable candidate");
+        if kind == "unsafe directory" {
+            fs::remove_dir(&wrapper).expect("remove unsafe candidate");
+        } else {
+            fs::remove_file(&wrapper).expect("remove unusable candidate");
+        }
     }
 }
 
@@ -306,7 +318,11 @@ fn selection_root_establish_uses_entry_home_and_reports_custody() {
         .expect("establish command");
     success(&first);
     let text = String::from_utf8_lossy(&first.stdout);
-    assert!(text.contains(&format!("path={target:?}")), "stdout={text}");
+    let printed_path = serde_json::to_string(&target).expect("report path encoding");
+    assert!(
+        text.contains(&format!("path={printed_path}")),
+        "stdout={text}"
+    );
     assert!(
         text.contains(&format!("owner={}", nix::unistd::Uid::effective().as_raw())),
         "stdout={text}"
@@ -398,6 +414,11 @@ fn selection_root_establish_shares_entry_home_refusals() {
             text.contains("HOME must be a nonempty UTF-8 path"),
             "stdout={text}"
         );
+        assert!(
+            text.contains("correct HOME before trying again"),
+            "stdout={text}"
+        );
+        assert!(!text.contains("correct custody"), "stdout={text}");
         assert!(text.contains("RUN-REPORT exit=1"), "stdout={text}");
     }
 
@@ -415,6 +436,11 @@ fn selection_root_establish_shares_entry_home_refusals() {
         text.contains("path must be absolute and normalized"),
         "stdout={text}"
     );
+    assert!(
+        text.contains("correct HOME before trying again"),
+        "stdout={text}"
+    );
+    assert!(!text.contains("correct custody"), "stdout={text}");
     assert!(text.contains("RUN-REPORT exit=1"), "stdout={text}");
 }
 

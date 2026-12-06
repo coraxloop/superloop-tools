@@ -25,6 +25,8 @@ pub(super) struct RetainedMaintenanceGuard {
     root_path: PathBuf,
     root_identity: (u64, u64),
     lock_identity: (u64, u64),
+    #[cfg(test)]
+    fail_unlock_for_test: bool,
 }
 
 impl RetainedMaintenanceGuard {
@@ -39,8 +41,15 @@ impl RetainedMaintenanceGuard {
             root_path: root_path.to_path_buf(),
             root_identity: (root_info.dev(), root_info.ino()),
             lock_identity: (lock_info.dev(), lock_info.ino()),
+            #[cfg(test)]
+            fail_unlock_for_test: false,
         };
-        guard.check_held()?;
+        if let Err(primary) = guard.check_held() {
+            return Err(match guard.release() {
+                Ok(()) => primary,
+                Err(release) => format!("{primary}; {release}"),
+            });
+        }
         Ok(guard)
     }
 
@@ -77,6 +86,39 @@ impl RetainedMaintenanceGuard {
             ));
         }
         Ok(())
+    }
+
+    pub(super) fn release(self) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_unlock_for_test {
+            return self.release_with(|lock| Err((lock, Errno::EIO)));
+        }
+        self.release_with(Flock::unlock)
+    }
+
+    fn release_with(
+        self,
+        unlock: impl FnOnce(Flock<File>) -> std::result::Result<File, (Flock<File>, Errno)>,
+    ) -> Result<()> {
+        match unlock(self.lock) {
+            Ok(file) => {
+                drop(file);
+                Ok(())
+            }
+            Err((lock, cause)) => {
+                // Flock's Drop retries unlock and panics on failure. Keep the
+                // descriptor and any lock until process exit; its release is unknown.
+                std::mem::forget(lock);
+                Err(format!(
+                    "installation-maintenance guard unlock failed: {cause}"
+                ))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn fail_unlock_for_test(&mut self) {
+        self.fail_unlock_for_test = true;
     }
 }
 
@@ -155,7 +197,12 @@ pub(super) fn establish_selection_directory(owner_home: &Path) -> Result<Selecti
                 }
                 next
             }
-            Err(cause) => return Err(error("open selection directory component", cause)),
+            Err(cause) => {
+                return Err(error(
+                    &format!("open selection directory component {}", next_path.display()),
+                    cause,
+                ));
+            }
         };
         let observed = next
             .metadata()
