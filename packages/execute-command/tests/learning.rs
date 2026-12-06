@@ -1,7 +1,8 @@
 use execute_command::learning::{
-    CheckedContributionRows, DoorContributionError, DoorContributionView, DoorEffect,
-    DoorRequestView, Feedback, LearnedCapacityOutcome, LearnedCapacityReason, LearnedCapacityView,
-    ShapeCounts, calculate_door_record_contributions, derive_learned_capacity,
+    CheckedContributionRows, CheckedLearnedRows, DoorContributionError, DoorContributionView,
+    DoorEffect, DoorLearnedHistoryRow, DoorRequestView, Feedback, LearnedCapacityOutcome,
+    LearnedCapacityReason, LearnedCapacityView, ShapeCounts, calculate_door_contributions,
+    calculate_door_record_contributions, derive_learned_capacity,
 };
 use execute_command::record::{
     CompletionDisposition, EffectPublication, HookRecordFailure, ReviewState,
@@ -654,4 +655,721 @@ fn door_learned_capacity_counts_group_punctuation_and_replacement() {
             index_bytes: encoded(&one),
         }),
     );
+}
+
+/// ´test:integration:door-learned-first-and-later-label-keep-one-credit-and-source´
+#[test]
+fn door_learned_first_and_later_label_keep_one_credit_and_source() {
+    // legacy door updater:index_judgement:2905-2929; serial learned_evidence row.
+    let prediction = serde_json::json!({"decision":"undecided","reason":"look"});
+    let none = serde_json::Value::Null;
+    let label = serde_json::json!({"treatment":"allow","reason":"reviewed"});
+    let unlabelled = DoorRequestView {
+        feedback: Feedback {
+            would_do: None,
+            ..door_record().feedback
+        },
+        ..door_record()
+    };
+    let labelled = DoorRequestView {
+        feedback: Feedback {
+            adjudicated: true,
+            treatment: Some(Judgement::Allow),
+            labelled_at: Some(20),
+            ..unlabelled.feedback
+        },
+        ..unlabelled
+    };
+    let prior = serde_json::json!({"allow":0,"refuse":0,"history":[{
+        "id":"request-1","filed_at":"10","would_do":prediction,"label":null
+    }],"citations":[]});
+    let before = DoorLearnedHistoryRow {
+        filed_at: "10",
+        would_do: &prediction,
+        label: &none,
+        source_ordinal: 0,
+    };
+    let after = DoorLearnedHistoryRow {
+        label: &label,
+        source_ordinal: 1,
+        ..before
+    };
+    let result = calculate_door_contributions(
+        DoorContributionView {
+            before: Some(unlabelled),
+            after: labelled,
+        },
+        checked_mode(),
+        CheckedLearnedRows {
+            before: Some(before),
+            after,
+            prior_group: Some(&prior),
+            available: true,
+            group_count: Some(1),
+            index_bytes: Some(260),
+            retirement: false,
+        },
+    )
+    .expect("first label");
+    assert_eq!(result.record.new_shape.counts.labels_after_undecided, 1);
+    assert_eq!(result.learned.old_evidence, None);
+    let evidence = result.learned.new_evidence.expect("new evidence");
+    assert_eq!(evidence.target.label_class, "allow");
+    assert_eq!(evidence.target.request_id, "request-1");
+    assert_eq!(evidence.source_request_id, "request-1");
+    assert_eq!(evidence.source_ordinal, 1);
+    assert_eq!(
+        result.learned.group,
+        Some(serde_json::json!({
+            "allow":1,"refuse":0,
+            "history":[{"id":"request-1","filed_at":"10",
+                "would_do":{"decision":"undecided","reason":"look"},
+                "label":{"treatment":"allow","reason":"reviewed"}}],
+            "citations":["request-1"]
+        }))
+    );
+
+    let later = calculate_door_contributions(
+        DoorContributionView {
+            before: Some(labelled),
+            after: labelled,
+        },
+        checked_mode(),
+        CheckedLearnedRows {
+            before: Some(after),
+            after: DoorLearnedHistoryRow {
+                source_ordinal: 2,
+                ..after
+            },
+            prior_group: result.learned.group.as_ref(),
+            available: true,
+            group_count: Some(1),
+            index_bytes: Some(400),
+            retirement: false,
+        },
+    )
+    .expect("later label");
+    let group = later.learned.group.expect("bounded group");
+    assert_eq!(group["allow"], 1);
+    assert_eq!(group["citations"], serde_json::json!(["request-1"]));
+    assert_eq!(group["history"].as_array().expect("history").len(), 1);
+    assert_eq!(later.learned.old_evidence.expect("old").source_ordinal, 1);
+    assert_eq!(later.learned.new_evidence.expect("new").source_ordinal, 2);
+}
+
+/// ´test:integration:door-learned-first-request-materializes-one-checked-group´
+#[test]
+fn door_learned_first_request_materializes_one_checked_group() {
+    // Corrected S1: undecided is valid; the serial row uses (class, operation, shape).
+    let prediction = serde_json::json!({"decision":"undecided","reason":"look"});
+    let null = serde_json::Value::Null;
+    let after = DoorRequestView {
+        id: "run:a",
+        class: "c",
+        operation: "read",
+        shape_key: "s",
+        feedback: Feedback {
+            adjudicated: false,
+            enforced: false,
+            would_do: None,
+            treatment: None,
+            labelled_at: None,
+        },
+        ..door_record()
+    };
+    let result = calculate_door_contributions(
+        DoorContributionView {
+            before: None,
+            after,
+        },
+        checked_mode(),
+        CheckedLearnedRows {
+            before: None,
+            after: DoorLearnedHistoryRow {
+                filed_at: "10",
+                would_do: &prediction,
+                label: &null,
+                source_ordinal: 0,
+            },
+            prior_group: None,
+            available: true,
+            group_count: Some(0),
+            index_bytes: Some(24),
+            retirement: false,
+        },
+    )
+    .expect("first group");
+    assert_eq!(result.record.new_shape.shape.class, "c");
+    assert_eq!(result.record.new_shape.shape.operation, "read");
+    assert_eq!(result.record.new_shape.counts.would_undecided, 1);
+    assert_eq!(result.learned.new_evidence, None);
+    assert_eq!(
+        result.learned.capacity,
+        LearnedCapacityOutcome::Updated {
+            group_count: 1,
+            index_bytes: 194,
+        }
+    );
+    assert_eq!(
+        result.learned.group,
+        Some(serde_json::json!({
+            "allow":0,"refuse":0,"citations":[],
+            "history":[{"id":"run:a","filed_at":"10",
+                "would_do":{"decision":"undecided","reason":"look"},"label":null}]
+        }))
+    );
+}
+
+/// ´test:integration:door-learned-history-orders-truncates-and-retains-retirement´
+#[test]
+fn door_learned_history_orders_truncates_and_retains_retirement() {
+    // legacy door updater:index_judgement:2913-2933; table L4-L6.
+    let prediction = serde_json::json!({"decision":"allow","reason":"look"});
+    let null = serde_json::Value::Null;
+    let prior = serde_json::json!({"allow":0,"refuse":0,"citations":[],"history":[
+        {"id":"a","filed_at":"10","would_do":prediction,"label":null},
+        {"id":"b","filed_at":"20","would_do":prediction,"label":null},
+        {"id":"c","filed_at":"20","would_do":prediction,"label":null},
+        {"id":"d","filed_at":"x","would_do":prediction,"label":null}
+    ]});
+    let after = DoorRequestView {
+        id: "e",
+        ..door_record()
+    };
+    let row = DoorLearnedHistoryRow {
+        filed_at: "30",
+        would_do: &prediction,
+        label: &null,
+        source_ordinal: 0,
+    };
+    let result = calculate_door_contributions(
+        DoorContributionView {
+            before: None,
+            after,
+        },
+        checked_mode(),
+        CheckedLearnedRows {
+            before: None,
+            after: row,
+            prior_group: Some(&prior),
+            available: true,
+            group_count: Some(1),
+            index_bytes: Some(1000),
+            retirement: false,
+        },
+    )
+    .expect("ordered group");
+    let group = result.learned.group.expect("group");
+    let ids: Vec<_> = group["history"]
+        .as_array()
+        .expect("history")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, ["e", "c", "b", "a", "d"]);
+    let retired = calculate_door_contributions(
+        DoorContributionView {
+            before: Some(after),
+            after,
+        },
+        checked_mode(),
+        CheckedLearnedRows {
+            before: Some(row),
+            after: row,
+            prior_group: Some(&group),
+            available: true,
+            group_count: Some(1),
+            index_bytes: Some(1000),
+            retirement: true,
+        },
+    )
+    .expect("retirement");
+    assert_eq!(retired.learned.group, None);
+    assert_eq!(
+        retired.learned.capacity,
+        LearnedCapacityOutcome::NoGroupUpdate
+    );
+}
+
+/// ´test:integration:door-learned-retirement-retains-labelled-evidence´
+#[test]
+fn door_learned_retirement_retains_labelled_evidence() {
+    // The legacy door updater retains first-label credit and citations on retirement.
+    let prediction = serde_json::json!({"decision":"allow","reason":"look"});
+    let label = serde_json::json!({"treatment":"allow","reason":"reviewed"});
+    let request = DoorRequestView {
+        feedback: Feedback {
+            adjudicated: true,
+            enforced: true,
+            would_do: Some(Judgement::Allow),
+            treatment: Some(Judgement::Allow),
+            labelled_at: Some(20),
+        },
+        owner_state: Some("adjudicated"),
+        ..door_record()
+    };
+    let row = DoorLearnedHistoryRow {
+        filed_at: "10",
+        would_do: &prediction,
+        label: &label,
+        source_ordinal: 1,
+    };
+    let prior = serde_json::json!({"allow":1,"refuse":0,
+        "history":[{"id":"request-1","filed_at":"10",
+            "would_do":{"decision":"allow","reason":"look"},
+            "label":{"treatment":"allow","reason":"reviewed"}}],
+        "citations":["request-1"]});
+    let result = calculate_door_contributions(
+        DoorContributionView {
+            before: Some(request),
+            after: request,
+        },
+        checked_mode(),
+        CheckedLearnedRows {
+            before: Some(row),
+            after: row,
+            prior_group: Some(&prior),
+            available: true,
+            group_count: Some(1),
+            index_bytes: Some(300),
+            retirement: true,
+        },
+    )
+    .expect("retired evidence");
+    assert_eq!(
+        result.learned.capacity,
+        LearnedCapacityOutcome::NoGroupUpdate
+    );
+    assert_eq!(result.learned.group, None);
+    assert_eq!(result.learned.old_evidence, result.learned.new_evidence);
+    let evidence = result.learned.new_evidence.expect("retained citation");
+    assert_eq!(evidence.target.label_class, "allow");
+    assert_eq!(evidence.source_ordinal, 1);
+}
+
+/// ´test:integration:door-learned-history-bound-is-measured-after-truncation´
+#[test]
+fn door_learned_history_bound_is_measured_after_truncation() {
+    // Serial-policy-export history paragraph; legacy door updater:2842-2846 measures the same array.
+    let group = |suffix: &str| {
+        let history: Vec<_> = (1..=8)
+            .map(|number| {
+                let reason = if number == 1 {
+                    format!("{}{suffix}", "\u{1}".repeat(1_358))
+                } else {
+                    "\u{1}".repeat(1_349)
+                };
+                serde_json::json!({
+                    "id":format!("request-{number}"),"filed_at":number.to_string(),
+                    "would_do":{"decision":"allow","reason":reason},"label":null
+                })
+            })
+            .collect();
+        serde_json::json!({"allow":0,"refuse":0,"citations":[],"history":history})
+    };
+    let at_bound = group("a");
+    let over_bound = group("aa");
+    assert_eq!(
+        serde_json::to_vec(&at_bound["history"])
+            .expect("bytes")
+            .len(),
+        65_536
+    );
+    assert_eq!(
+        serde_json::to_vec(&over_bound["history"])
+            .expect("bytes")
+            .len(),
+        65_537
+    );
+    let input = LearnedCapacityView {
+        available: true,
+        group_count: Some(0),
+        index_bytes: Some(24),
+        class: "c",
+        operation: "read",
+        shape_key: "s",
+        prior_group: None,
+        proposed_group: Some(&at_bound),
+    };
+    assert!(matches!(
+        derive_learned_capacity(input),
+        Ok(LearnedCapacityOutcome::Updated { .. })
+    ));
+    assert_eq!(
+        derive_learned_capacity(LearnedCapacityView {
+            proposed_group: Some(&over_bound),
+            ..input
+        }),
+        Ok(LearnedCapacityOutcome::Unavailable(
+            LearnedCapacityReason::GroupHistoryByteCapacity
+        ))
+    );
+    assert_eq!(
+        derive_learned_capacity(LearnedCapacityView {
+            group_count: Some(1),
+            index_bytes: Some(200_000),
+            prior_group: Some(&over_bound),
+            proposed_group: Some(&at_bound),
+            ..input
+        }),
+        Err(DoorContributionError::InvalidCommittedState)
+    );
+}
+
+/// ´test:integration:door-learned-unavailable-and-citation-bound-keep-evidence-separate´
+#[test]
+fn door_learned_unavailable_and_citation_bound_keep_evidence_separate() {
+    // legacy door updater:2830-2850,2899-2911; serial auxiliary-state availability paragraph.
+    let prediction = serde_json::json!({"decision":"allow","reason":"look"});
+    let label = serde_json::json!({"treatment":"refuse","reason":"reviewed"});
+    let row = DoorLearnedHistoryRow {
+        filed_at: "20",
+        would_do: &prediction,
+        label: &label,
+        source_ordinal: 3,
+    };
+    let after = DoorRequestView {
+        feedback: Feedback {
+            adjudicated: true,
+            enforced: true,
+            would_do: Some(Judgement::Allow),
+            treatment: Some(Judgement::Refuse),
+            labelled_at: Some(20),
+        },
+        ..door_record()
+    };
+    let unavailable = calculate_door_contributions(
+        DoorContributionView {
+            before: None,
+            after,
+        },
+        checked_mode(),
+        CheckedLearnedRows {
+            before: None,
+            after: row,
+            prior_group: None,
+            available: false,
+            group_count: None,
+            index_bytes: None,
+            retirement: false,
+        },
+    )
+    .expect("canonical evidence remains");
+    assert_eq!(unavailable.learned.group, None);
+    assert_eq!(
+        unavailable.learned.capacity,
+        LearnedCapacityOutcome::NoGroupUpdate
+    );
+    assert_eq!(unavailable.record.new_shape.counts.corrections, 1);
+    assert_eq!(
+        unavailable
+            .learned
+            .new_evidence
+            .expect("canonical label")
+            .target
+            .label_class,
+        "refuse"
+    );
+    let valid_id = "a".repeat(160);
+    let invalid_id = "a".repeat(161);
+    for (id, accepted) in [(&valid_id, true), (&invalid_id, false)] {
+        let candidate = calculate_door_contributions(
+            DoorContributionView {
+                before: None,
+                after: DoorRequestView { id, ..after },
+            },
+            checked_mode(),
+            CheckedLearnedRows {
+                before: None,
+                after: row,
+                prior_group: None,
+                available: true,
+                group_count: Some(0),
+                index_bytes: Some(24),
+                retirement: false,
+            },
+        );
+        assert_eq!(candidate.is_ok(), accepted);
+        if accepted {
+            assert_eq!(
+                candidate
+                    .expect("valid citation")
+                    .learned
+                    .group
+                    .expect("group")["citations"][0],
+                id.as_str()
+            );
+        }
+    }
+}
+
+/// ´test:integration:door-learned-candidate-capacity-does-not-install-oversized-history´
+#[test]
+fn door_learned_candidate_capacity_does_not_install_oversized_history() {
+    // Record history-capacity paragraph; legacy door updater:2913-2929 orders then keeps eight.
+    let escaped = "\u{1}".repeat(1_500);
+    let prediction = serde_json::json!({"decision":"allow","reason":escaped});
+    let null = serde_json::Value::Null;
+    let history: Vec<_> = (1..=7)
+        .map(|number| {
+            serde_json::json!({
+                "id":format!("request-{number}"),"filed_at":number.to_string(),
+                "would_do":prediction,"label":null
+            })
+        })
+        .collect();
+    let prior = serde_json::json!({"allow":0,"refuse":0,"citations":[],"history":history});
+    assert!(
+        serde_json::to_vec(&prior["history"])
+            .expect("prior bytes")
+            .len()
+            <= 65_536
+    );
+    let after = DoorRequestView {
+        id: "request-8",
+        ..door_record()
+    };
+    let row = DoorLearnedHistoryRow {
+        filed_at: "8",
+        would_do: &prediction,
+        label: &null,
+        source_ordinal: 0,
+    };
+    let result = calculate_door_contributions(
+        DoorContributionView {
+            before: None,
+            after,
+        },
+        checked_mode(),
+        CheckedLearnedRows {
+            before: None,
+            after: row,
+            prior_group: Some(&prior),
+            available: true,
+            group_count: Some(1),
+            index_bytes: Some(64_000),
+            retirement: false,
+        },
+    )
+    .expect("capacity outcome");
+    assert_eq!(
+        result.learned.capacity,
+        LearnedCapacityOutcome::Unavailable(LearnedCapacityReason::GroupHistoryByteCapacity)
+    );
+    assert_eq!(result.learned.group, None);
+    assert_eq!(result.record.new_shape.counts.requests, 1);
+}
+
+/// ´test:integration:door-learned-history-keeps-newest-eight´
+#[test]
+fn door_learned_history_keeps_newest_eight() {
+    // legacy door updater:index_judgement:2918-2929; table L5.
+    let prediction = serde_json::json!({"decision":"allow","reason":"look"});
+    let prior_prediction = serde_json::json!({
+        "decision":"allow","reason":"\u{1}".repeat(1_349)
+    });
+    let null = serde_json::Value::Null;
+    let history: Vec<_> = (1..=8)
+        .map(|number| {
+            serde_json::json!({
+                "id":format!("request-{number}"),"filed_at":number.to_string(),
+                "would_do":prior_prediction,"label":null
+            })
+        })
+        .collect();
+    assert_eq!(
+        serde_json::to_vec(&history).expect("eight bytes").len(),
+        65_481
+    );
+    let mut untruncated = history.clone();
+    untruncated.push(serde_json::json!({
+        "id":"request-9","filed_at":"9","would_do":prediction,"label":null
+    }));
+    assert_eq!(
+        serde_json::to_vec(&untruncated).expect("nine bytes").len(),
+        65_576
+    );
+    let prior = serde_json::json!({"allow":0,"refuse":0,"citations":[],"history":history});
+    let after = DoorRequestView {
+        id: "request-9",
+        ..door_record()
+    };
+    let row = DoorLearnedHistoryRow {
+        filed_at: "9",
+        would_do: &prediction,
+        label: &null,
+        source_ordinal: 0,
+    };
+    let result = calculate_door_contributions(
+        DoorContributionView {
+            before: None,
+            after,
+        },
+        checked_mode(),
+        CheckedLearnedRows {
+            before: None,
+            after: row,
+            prior_group: Some(&prior),
+            available: true,
+            group_count: Some(1),
+            index_bytes: Some(66_000),
+            retirement: false,
+        },
+    )
+    .expect("eight-entry history");
+    let group = result.learned.group.expect("group");
+    let ids: Vec<_> = group["history"]
+        .as_array()
+        .expect("history")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "request-9",
+            "request-8",
+            "request-7",
+            "request-6",
+            "request-5",
+            "request-4",
+            "request-3",
+            "request-2"
+        ]
+    );
+    assert!(matches!(
+        result.learned.capacity,
+        LearnedCapacityOutcome::Updated { .. }
+    ));
+}
+
+/// ´test:integration:door-learned-evidence-moves-with-classification-and-label´
+#[test]
+fn door_learned_evidence_moves_with_classification_and_label() {
+    // Serial learned_evidence key and the door updater's later-label credit rule.
+    let prediction = serde_json::json!({"decision":"allow","reason":"look"});
+    let allow = serde_json::json!({"treatment":"allow","reason":"first"});
+    let refuse = serde_json::json!({"treatment":"refuse","reason":"later"});
+    let before = DoorRequestView {
+        feedback: Feedback {
+            adjudicated: true,
+            enforced: true,
+            would_do: Some(Judgement::Allow),
+            treatment: Some(Judgement::Allow),
+            labelled_at: Some(10),
+        },
+        owner_state: Some("adjudicated"),
+        ..door_record()
+    };
+    let after = DoorRequestView {
+        class: "workspace",
+        operation: "compute-workspace",
+        shape_key: "shape-b",
+        feedback: Feedback {
+            treatment: Some(Judgement::Refuse),
+            labelled_at: Some(20),
+            ..before.feedback
+        },
+        ..before
+    };
+    let prior = serde_json::json!({"allow":0,"refuse":0,"history":[],"citations":[]});
+    let result = calculate_door_contributions(
+        DoorContributionView {
+            before: Some(before),
+            after,
+        },
+        checked_mode(),
+        CheckedLearnedRows {
+            before: Some(DoorLearnedHistoryRow {
+                filed_at: "10",
+                would_do: &prediction,
+                label: &allow,
+                source_ordinal: 1,
+            }),
+            after: DoorLearnedHistoryRow {
+                filed_at: "10",
+                would_do: &prediction,
+                label: &refuse,
+                source_ordinal: 2,
+            },
+            prior_group: Some(&prior),
+            available: true,
+            group_count: Some(1),
+            index_bytes: Some(100),
+            retirement: false,
+        },
+    )
+    .expect("changed classification");
+    let old = result.learned.old_evidence.expect("old key");
+    let new = result.learned.new_evidence.expect("new key");
+    assert_eq!(
+        (
+            old.target.shape.class.as_str(),
+            old.target.shape.operation.as_str(),
+            old.target.shape.shape_key.as_str(),
+            old.target.label_class,
+            old.source_ordinal
+        ),
+        ("compute", "compute", "shape-a", "allow", 1)
+    );
+    assert_eq!(
+        (
+            new.target.shape.class.as_str(),
+            new.target.shape.operation.as_str(),
+            new.target.shape.shape_key.as_str(),
+            new.target.label_class,
+            new.source_ordinal
+        ),
+        ("workspace", "compute-workspace", "shape-b", "refuse", 2)
+    );
+    let group = result.learned.group.expect("candidate group");
+    assert_eq!(
+        (group["allow"].as_u64(), group["refuse"].as_u64()),
+        (Some(0), Some(0))
+    );
+    assert_eq!(group["history"][0]["id"], "request-1");
+    assert_eq!(group["history"][0]["label"]["treatment"], "refuse");
+}
+
+/// ´test:integration:door-learned-calculation-returns-both-index-capacity-reasons´
+#[test]
+fn door_learned_calculation_returns_both_index_capacity_reasons() {
+    // Serial-policy-export capacity paragraph; the door table's L9 and L10.
+    let prediction = serde_json::json!({"decision":"allow","reason":"look"});
+    let null = serde_json::Value::Null;
+    let after = door_record();
+    let row = DoorLearnedHistoryRow {
+        filed_at: "10",
+        would_do: &prediction,
+        label: &null,
+        source_ordinal: 0,
+    };
+    for (count, bytes, reason) in [
+        (512, 4_000_000, LearnedCapacityReason::ShapeIndexCapacity),
+        (511, 4_194_303, LearnedCapacityReason::IndexByteCapacity),
+    ] {
+        let result = calculate_door_contributions(
+            DoorContributionView {
+                before: None,
+                after,
+            },
+            checked_mode(),
+            CheckedLearnedRows {
+                before: None,
+                after: row,
+                prior_group: None,
+                available: true,
+                group_count: Some(count),
+                index_bytes: Some(bytes),
+                retirement: false,
+            },
+        )
+        .expect("capacity outcome");
+        assert_eq!(
+            result.learned.capacity,
+            LearnedCapacityOutcome::Unavailable(reason)
+        );
+        assert_eq!(result.learned.group, None);
+        assert_eq!(result.record.new_shape.counts.requests, 1);
+    }
 }

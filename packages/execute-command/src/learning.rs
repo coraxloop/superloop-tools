@@ -3,7 +3,7 @@
 //! Callers retain journals and authorized policy publication; historical effects
 //! are never replayed and a successful exit is not authority.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::record::{EffectPublication, publication_pending};
 use crate::request::Judgement;
@@ -106,7 +106,6 @@ pub struct DoorContributionView<'a> {
 }
 
 /// The checked mode row needed for the unresolved-correction predicate.
-/// A later learned update will add its affected checked group to this view.
 #[derive(Clone, Copy, Debug)]
 pub struct CheckedContributionRows {
     pub before_mode_setting: Option<(bool, Option<u128>)>,
@@ -176,7 +175,7 @@ pub struct DoorSummaryContribution {
     pub unpublished: bool,
 }
 
-/// The record portion of the shared calculation; learned updates follow separately.
+/// The record portion of the shared calculation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DoorRecordContribution {
     pub old_shape: Option<TargetedShapeContribution>,
@@ -202,7 +201,6 @@ pub enum ContributionSide {
 }
 
 /// Checked learned-index totals and the one affected group encoding.
-/// The complete learned update will calculate the proposed group itself.
 #[derive(Clone, Copy, Debug)]
 pub struct LearnedCapacityView<'a> {
     pub available: bool,
@@ -223,11 +221,67 @@ pub enum LearnedCapacityOutcome {
     Unavailable(LearnedCapacityReason),
 }
 
-/// The two retained capacity reasons of the legacy learned index.
+/// Capacity reasons retained by the bounded learned projection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LearnedCapacityReason {
     ShapeIndexCapacity,
     IndexByteCapacity,
+    GroupHistoryByteCapacity,
+}
+
+/// One checked door history element, retaining its exact validated JSON fields.
+#[derive(Clone, Copy, Debug)]
+pub struct DoorLearnedHistoryRow<'a> {
+    pub filed_at: &'a str,
+    pub would_do: &'a Value,
+    pub label: &'a Value,
+    pub source_ordinal: u64,
+}
+
+/// The checked affected learned row and the domain values of its transition.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckedLearnedRows<'a> {
+    pub before: Option<DoorLearnedHistoryRow<'a>>,
+    pub after: DoorLearnedHistoryRow<'a>,
+    pub prior_group: Option<&'a Value>,
+    pub available: bool,
+    pub group_count: Option<u64>,
+    pub index_bytes: Option<u64>,
+    /// Retirement retains learned evidence without rewriting the bounded group.
+    pub retirement: bool,
+}
+
+/// The row key is derived from the checked request and its current label.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LearnedEvidenceTarget {
+    pub shape: ShapeRowTarget,
+    pub label_class: &'static str,
+    pub request_id: String,
+}
+
+/// The immutable history reference stored in the learned-evidence row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LearnedEvidenceContribution {
+    pub target: LearnedEvidenceTarget,
+    pub source_request_id: String,
+    pub source_ordinal: u64,
+}
+
+/// The candidate bounded group is present only when learning remains available.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DoorLearnedContribution {
+    pub target: ShapeRowTarget,
+    pub old_evidence: Option<LearnedEvidenceContribution>,
+    pub new_evidence: Option<LearnedEvidenceContribution>,
+    pub group: Option<Value>,
+    pub capacity: LearnedCapacityOutcome,
+}
+
+/// Every door-specific contribution for one checked request transition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DoorContribution {
+    pub record: DoorRecordContribution,
+    pub learned: DoorLearnedContribution,
 }
 
 fn checked_group_bytes(
@@ -241,6 +295,24 @@ fn checked_group_bytes(
         });
     }
     let bytes = serde_json::to_vec(value).map_err(|_| match side {
+        ContributionSide::Committed => DoorContributionError::InvalidCommittedState,
+        ContributionSide::Proposed => DoorContributionError::ProposedValueConflict,
+    })?;
+    u64::try_from(bytes.len()).map_err(|_| DoorContributionError::Arithmetic(side))
+}
+
+fn checked_history_bytes(
+    value: &Value,
+    side: ContributionSide,
+) -> Result<u64, DoorContributionError> {
+    let rows = value
+        .get("history")
+        .and_then(Value::as_array)
+        .ok_or(match side {
+            ContributionSide::Committed => DoorContributionError::InvalidCommittedState,
+            ContributionSide::Proposed => DoorContributionError::ProposedValueConflict,
+        })?;
+    let bytes = serde_json::to_vec(rows).map_err(|_| match side {
         ContributionSide::Committed => DoorContributionError::InvalidCommittedState,
         ContributionSide::Proposed => DoorContributionError::ProposedValueConflict,
     })?;
@@ -310,9 +382,7 @@ fn capacity_after_change(
 }
 
 /// Derive capacity from the checked total and the affected group's canonical encoding.
-///
-/// This is the capacity portion only: it does not validate or construct a learned
-/// group. The complete learned calculation will supply its proposed group.
+/// The candidate history is measured after ordering and eight-entry truncation.
 ///
 /// # Errors
 /// Refuses inconsistent checked totals, malformed group values or arithmetic overflow.
@@ -356,10 +426,22 @@ pub fn derive_learned_capacity(
         .prior_group
         .map(|value| checked_group_bytes(value, ContributionSide::Committed))
         .transpose()?;
+    if let Some(group) = view.prior_group
+        && checked_history_bytes(group, ContributionSide::Committed)? > 65_536
+    {
+        return Err(DoorContributionError::InvalidCommittedState);
+    }
     let new = view
         .proposed_group
         .map(|value| checked_group_bytes(value, ContributionSide::Proposed))
         .transpose()?;
+    if let Some(group) = view.proposed_group
+        && checked_history_bytes(group, ContributionSide::Proposed)? > 65_536
+    {
+        return Ok(LearnedCapacityOutcome::Unavailable(
+            LearnedCapacityReason::GroupHistoryByteCapacity,
+        ));
+    }
     let (next_count, next_bytes) = capacity_after_change(count, bytes, key_bytes, old, new)?;
     if next_count > 512 {
         Ok(LearnedCapacityOutcome::Unavailable(
@@ -501,5 +583,219 @@ pub fn calculate_door_record_contributions(
         new_shape,
         old_summary: old.map(|(_, summary)| summary),
         new_summary,
+    })
+}
+
+fn learned_evidence(
+    request: DoorRequestView<'_>,
+    history: DoorLearnedHistoryRow<'_>,
+) -> Option<LearnedEvidenceContribution> {
+    let label_class = match request.feedback.treatment {
+        Some(Judgement::Allow) => "allow",
+        Some(Judgement::Refuse) => "refuse",
+        None | Some(Judgement::Refer) => return None,
+    };
+    Some(LearnedEvidenceContribution {
+        target: LearnedEvidenceTarget {
+            shape: ShapeRowTarget {
+                class: request.class.to_owned(),
+                operation: request.operation.to_owned(),
+                shape_key: request.shape_key.to_owned(),
+            },
+            label_class,
+            request_id: request.id.to_owned(),
+        },
+        source_request_id: request.id.to_owned(),
+        source_ordinal: history.source_ordinal,
+    })
+}
+
+fn validate_learned_history_row(
+    request: DoorRequestView<'_>,
+    row: DoorLearnedHistoryRow<'_>,
+    side: ContributionSide,
+) -> Result<(), DoorContributionError> {
+    let fault = match side {
+        ContributionSide::Committed => DoorContributionError::InvalidCommittedState,
+        ContributionSide::Proposed => DoorContributionError::ProposedValueConflict,
+    };
+    if request.id.is_empty()
+        || request.id.len() > 160
+        || row.filed_at.is_empty()
+        || !row.would_do.is_object()
+    {
+        return Err(fault);
+    }
+    let prediction = match request.feedback.would_do {
+        Some(Judgement::Allow) => "allow",
+        Some(Judgement::Refuse) => "refuse",
+        Some(Judgement::Refer) => "refer",
+        None => "undecided",
+    };
+    if row.would_do["decision"] != prediction {
+        return Err(fault);
+    }
+    let treatment = match request.feedback.treatment {
+        Some(Judgement::Allow) => Some("allow"),
+        Some(Judgement::Refuse) => Some("refuse"),
+        None => None,
+        Some(Judgement::Refer) => return Err(fault),
+    };
+    if treatment.is_some_and(|value| row.label["treatment"] != value)
+        || treatment.is_none() && !row.label.is_null()
+    {
+        return Err(fault);
+    }
+    Ok(())
+}
+
+fn checked_prior_group(value: &Value) -> Result<Value, DoorContributionError> {
+    let Some(group) = value.as_object() else {
+        return Err(DoorContributionError::InvalidCommittedState);
+    };
+    if group.len() != 4
+        || !["allow", "refuse", "history", "citations"]
+            .iter()
+            .all(|field| group.contains_key(*field))
+        || value["allow"].as_u64().is_none()
+        || value["refuse"].as_u64().is_none()
+        || value["history"]
+            .as_array()
+            .is_none_or(|rows| rows.len() > 8)
+        || value["citations"]
+            .as_array()
+            .is_none_or(|rows| rows.len() > 8)
+        || value["citations"].as_array().is_some_and(|rows| {
+            rows.iter().any(|id| {
+                id.as_str()
+                    .is_none_or(|id| id.len() > 160 || id.trim().is_empty())
+            })
+        })
+        || checked_history_bytes(value, ContributionSide::Committed)? > 65_536
+    {
+        return Err(DoorContributionError::InvalidCommittedState);
+    }
+    Ok(value.clone())
+}
+
+fn update_bounded_group(
+    request: DoorRequestView<'_>,
+    before: Option<DoorRequestView<'_>>,
+    row: DoorLearnedHistoryRow<'_>,
+    prior: Option<&Value>,
+) -> Result<Value, DoorContributionError> {
+    let mut group = prior
+        .map(checked_prior_group)
+        .transpose()?
+        .unwrap_or_else(|| json!({"allow":0,"refuse":0,"history":[],"citations":[]}));
+    if let Some(treatment) = request.feedback.treatment
+        && before.is_none_or(|old| old.feedback.treatment.is_none())
+    {
+        let key = match treatment {
+            Judgement::Allow => "allow",
+            Judgement::Refuse => "refuse",
+            Judgement::Refer => return Err(DoorContributionError::ProposedValueConflict),
+        };
+        let credit = group[key]
+            .as_u64()
+            .and_then(|count| count.checked_add(1))
+            .ok_or(DoorContributionError::Arithmetic(
+                ContributionSide::Proposed,
+            ))?;
+        group[key] = json!(credit);
+        let citations = group["citations"]
+            .as_array_mut()
+            .ok_or(DoorContributionError::InvalidCommittedState)?;
+        citations.insert(0, json!(request.id));
+        citations.truncate(8);
+    }
+    let history = group["history"]
+        .as_array_mut()
+        .ok_or(DoorContributionError::InvalidCommittedState)?;
+    history.retain(|old| old["id"] != request.id);
+    history.push(json!({"id":request.id,"filed_at":row.filed_at,
+        "would_do":row.would_do,"label":row.label}));
+    history.sort_by(|a, b| {
+        let time = |value: &Value| {
+            value["filed_at"]
+                .as_str()
+                .and_then(|text| text.parse::<u128>().ok())
+                .unwrap_or(0)
+        };
+        time(b)
+            .cmp(&time(a))
+            .then_with(|| b["id"].as_str().cmp(&a["id"].as_str()))
+    });
+    history.truncate(8);
+    Ok(group)
+}
+
+/// Calculate the record, learned evidence and bounded group from checked inputs.
+/// This reads no storage. The owner compares the targets and values before staging.
+///
+/// # Errors
+/// Refuses inconsistent checked evidence, invalid stored groups and arithmetic faults.
+pub fn calculate_door_contributions(
+    view: DoorContributionView<'_>,
+    checked: CheckedContributionRows,
+    learned: CheckedLearnedRows<'_>,
+) -> Result<DoorContribution, DoorContributionError> {
+    let record = calculate_door_record_contributions(view, checked)?;
+    if learned.retirement
+        && view.before.is_none_or(|before| {
+            before.feedback != view.after.feedback
+                || before.class != view.after.class
+                || before.operation != view.after.operation
+                || before.shape_key != view.after.shape_key
+        })
+    {
+        return Err(DoorContributionError::ProposedValueConflict);
+    }
+    if let (Some(before), Some(history)) = (view.before, learned.before) {
+        validate_learned_history_row(before, history, ContributionSide::Committed)?;
+    } else if view.before.is_some() != learned.before.is_some() {
+        return Err(DoorContributionError::ProposedValueConflict);
+    }
+    validate_learned_history_row(view.after, learned.after, ContributionSide::Proposed)?;
+    let old_evidence = view
+        .before
+        .zip(learned.before)
+        .and_then(|(request, history)| learned_evidence(request, history));
+    let new_evidence = if learned.retirement {
+        old_evidence.clone()
+    } else {
+        learned_evidence(view.after, learned.after)
+    };
+    let target = record.new_shape.shape.clone();
+    let (group, capacity) = if learned.retirement || !learned.available {
+        if !learned.available && (learned.group_count.is_some() || learned.index_bytes.is_some()) {
+            return Err(DoorContributionError::InvalidCommittedState);
+        }
+        (None, LearnedCapacityOutcome::NoGroupUpdate)
+    } else {
+        let candidate =
+            update_bounded_group(view.after, view.before, learned.after, learned.prior_group)?;
+        let outcome = derive_learned_capacity(LearnedCapacityView {
+            available: learned.available,
+            group_count: learned.group_count,
+            index_bytes: learned.index_bytes,
+            class: view.after.class,
+            operation: view.after.operation,
+            shape_key: view.after.shape_key,
+            prior_group: learned.prior_group,
+            proposed_group: Some(&candidate),
+        })?;
+        let group = matches!(outcome, LearnedCapacityOutcome::Updated { .. }).then_some(candidate);
+        (group, outcome)
+    };
+    Ok(DoorContribution {
+        record,
+        learned: DoorLearnedContribution {
+            target,
+            old_evidence,
+            new_evidence,
+            group,
+            capacity,
+        },
     })
 }
