@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::time::Instant;
 
+#[cfg(test)]
+use request_core::serial::{CheckedRequest, Mutation};
 use request_core::serial::{Field, Key, KeyPrefix, KindSchemas, NestedSchemas, ReadOpened, Table};
 use request_core::{Collection, Error, Request, transaction::Transaction};
 use serde::{Deserialize, Serialize};
@@ -129,6 +131,165 @@ pub fn addressed_answer(
             )
         }
     }
+}
+
+// The addressed writer's named-write sequence is witnessed before dispatch switches formats.
+#[cfg(test)]
+fn checked_request(row: &CheckedRequest) -> Result<Request, Error> {
+    let mut current = row
+        .current
+        .as_object()
+        .cloned()
+        .ok_or_else(|| failure("checked current shape"))?;
+    current.remove("history_tip");
+    current.remove("logical_bytes");
+    current.insert("body".to_owned(), row.body.clone());
+    current.insert(
+        "service_result".to_owned(),
+        row.service_result.clone().unwrap_or(Value::Null),
+    );
+    let history = if current.get("review").is_some_and(Value::is_null) {
+        Vec::new()
+    } else {
+        vec![
+            current
+                .get("review")
+                .cloned()
+                .ok_or_else(|| failure("checked review absent"))?,
+        ]
+    };
+    current.insert("review_history".to_owned(), Value::Array(history));
+    let request: Request = serde_json::from_value(Value::Object(current)).map_err(failure)?;
+    request.validate(&kinds())?;
+    Ok(request)
+}
+
+#[cfg(test)]
+fn stage_run_summary(
+    write: &mut Mutation<'_>,
+    next: &Request,
+    old: Option<&Request>,
+) -> Result<(), Error> {
+    let run_key = Key::new(Table::Runs, vec![Field::String(next.run.clone())])?;
+    let prior_run = write.checked_row(&run_key)?;
+    let mut run = prior_run.clone().unwrap_or_else(|| {
+        json!({"state":"live","custody":format!(".launch-{}",next.run),
+            "live":0,"pending":0,"corrections":0,"unpublished":0,"logical_bytes":0})
+    });
+    let live_delta = u64::from(old.is_none());
+    let old_pending = old.is_some_and(|row| row.state.pending());
+    let pending_delta = i64::from(next.state.pending()) - i64::from(old_pending);
+    let live = run
+        .get("live")
+        .and_then(Value::as_u64)
+        .and_then(|live| live.checked_add(live_delta))
+        .ok_or_else(|| failure("run live count overflow"))?;
+    let pending = run
+        .get("pending")
+        .and_then(Value::as_u64)
+        .and_then(|pending| pending.checked_add_signed(pending_delta))
+        .ok_or_else(|| failure("run pending count overflow"))?;
+    let fields = run
+        .as_object_mut()
+        .ok_or_else(|| failure("run summary shape"))?;
+    fields.insert("live".to_owned(), Value::from(live));
+    fields.insert("pending".to_owned(), Value::from(pending));
+    write.set_run(&next.run, prior_run.as_ref(), &run)
+}
+
+/// Stage one fixture-validated filing or current-state change through the named
+/// request, history, membership and summary writes. The caller retains the
+/// transaction until it has staged its operation outcome and commits it.
+///
+/// # Errors
+/// Refuses a changed filing identity, invalid transition or damaged stored row.
+#[cfg(test)]
+fn stage_current_change(
+    write: &mut Mutation<'_>,
+    before: Option<&CheckedRequest>,
+    next: &Request,
+    operation_id: &str,
+    journal_event: Option<&Value>,
+) -> Result<u64, Error> {
+    next.validate(&kinds())?;
+    let old = before.map(checked_request).transpose()?;
+    if let Some(old) = &old
+        && (old.id != next.id
+            || old.kind != next.kind
+            || old.body != next.body
+            || old.worker != next.worker
+            || old.run != next.run
+            || old.filed_ns != next.filed_ns)
+    {
+        return Err(Error::new("requests-conflict", &next.id));
+    }
+    let ordinal = before
+        .map(|row| {
+            row.current
+                .get("history_tip")
+                .unwrap_or(&Value::Null)
+                .as_u64()
+                .and_then(|tip| tip.checked_add(1))
+                .ok_or_else(|| failure("history ordinal exhausted"))
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let mut current = serde_json::to_value(next).map_err(failure)?;
+    let fields = current
+        .as_object_mut()
+        .ok_or_else(|| failure("current projection"))?;
+    fields.remove("review_history");
+    fields.insert("history_tip".to_owned(), Value::from(ordinal));
+    fields.insert("logical_bytes".to_owned(), Value::from(0));
+    fields.insert(
+        "body".to_owned(),
+        before.map_or_else(
+            || Value::from("body/0"),
+            |row| row.current.get("body").cloned().unwrap_or(Value::Null),
+        ),
+    );
+    fields.insert(
+        "service_result".to_owned(),
+        before.map_or(Value::Null, |row| {
+            row.current
+                .get("service_result")
+                .cloned()
+                .unwrap_or(Value::Null)
+        }),
+    );
+    if before.is_none() {
+        write.add_payload(&next.id, "body/0", &next.body)?;
+    }
+    write.set_current(&next.id, before.map(|row| &row.current), &current)?;
+    let event = json!({"operation_id":operation_id,"previous":ordinal.checked_sub(1),
+        "current":current,"journal":journal_event});
+    write.append_history(&next.id, ordinal, &event)?;
+    if old.as_ref().and_then(|row| row.review.as_ref()) != next.review.as_ref()
+        && let Some(review) = next.review.as_ref()
+    {
+        write.add_review_id(&next.id, &review.review_id, ordinal)?;
+    }
+    if let Some(old) = &old {
+        if old.state.pending() {
+            write.set_pending(&old.kind, old.state.as_str(), old.filed_ns, &old.id, false)?;
+        }
+        write.adjust_kind_count(&old.kind, old.state.as_str(), -1)?;
+    } else {
+        write.add_run_member(&next.run, &next.id)?;
+        write.adjust_live_count(1)?;
+    }
+    if next.state.pending() {
+        write.set_pending(
+            &next.kind,
+            next.state.as_str(),
+            next.filed_ns,
+            &next.id,
+            true,
+        )?;
+    }
+    write.adjust_kind_count(&next.kind, next.state.as_str(), 1)?;
+    stage_run_summary(write, next, old.as_ref())?;
+    Ok(ordinal)
 }
 
 impl super::ReviewJournal {
@@ -1284,6 +1445,7 @@ mod index_tests;
 #[cfg(test)]
 mod addressed_tests {
     use super::*;
+    use std::fs::File;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1328,8 +1490,14 @@ mod addressed_tests {
         }
 
         fn valid(&self, domain: request_core::serial::DomainValue<'_>, value: &Value) -> bool {
-            matches!(domain, request_core::serial::DomainValue::ModeSettings)
-                && value.as_array().is_some_and(Vec::is_empty)
+            match domain {
+                request_core::serial::DomainValue::ModeSettings => {
+                    value.as_array().is_some_and(Vec::is_empty)
+                }
+                request_core::serial::DomainValue::Payload { .. }
+                | request_core::serial::DomainValue::DecisionAnswer { .. } => value.is_object(),
+                _ => false,
+            }
         }
 
         fn body(&self, kind: &str, body: &Value) -> bool {
@@ -1372,6 +1540,384 @@ mod addressed_tests {
             &serde_json::to_vec(&query).expect("closed question"),
             Instant::now() + Duration::from_secs(5),
         )
+    }
+
+    fn at<'a>(answer: &'a Value, path: &str) -> &'a Value {
+        answer.pointer(path).expect("closed answer path")
+    }
+
+    fn populated_owner(
+        extra_doors: usize,
+    ) -> (FixtureRoot, super::super::ReviewJournal, Vec<String>) {
+        let (directory, review) = empty_owner();
+        let root = File::open(directory.path()).expect("registered fixture descriptor");
+        let store = request_core::serial::open(&root).expect("checked fixture store");
+        let registry = kinds();
+        let domains = KindSchemas::new(&registry, &EmptyDomains);
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(120),
+                Duration::from_millis(10),
+            )
+            .expect("fixture mutation");
+        let mut ids = Vec::new();
+        let mut rows = vec![
+            (1, "door-after-effect", "shared-run", "", ""),
+            (2, "gateway-proposal", "shared-run", "alpha", "a"),
+            (3, "gateway-proposal", "other-run", "alpha", "b"),
+            (4, "gateway-proposal", "other-run", "beta", "a"),
+        ];
+        rows.extend(
+            (0..extra_doors).map(|offset| (offset + 5, "door-after-effect", "shared-run", "", "")),
+        );
+        for (number, kind, run, loop_name, gateway) in rows {
+            let id = format!("{number:064x}");
+            let body = if kind == "door-after-effect" {
+                json!({"source_id":"door:one","record":{"id":"door:one"}})
+            } else {
+                json!({"schema":1,"loop_name":loop_name,"gateway_id":gateway.repeat(64),
+                    "registration_digest":"a".repeat(64),"proposal":{
+                        "schema":1,"lane":"worker","seq":number,"argv":["true"],
+                        "reason":"fixture","queued_unix_ms":1,"timeout_seconds":1}})
+            };
+            let current = json!({"id":id,"kind":kind,"worker":"actor","run":run,
+                "filed_ns":1,"state":"filed","waiter_gone":false,"body":"body/0",
+                "decision":null,"decision_state":null,"review":null,
+                "service_claim":null,"service_result":null,"history_tip":0,
+                "logical_bytes":0});
+            let event = json!({"operation_id":"1".repeat(32),"previous":null,
+                "current":current,"journal":null});
+            write.add_payload(&id, "body/0", &body).expect("body");
+            write.set_current(&id, None, &current).expect("current");
+            write.append_history(&id, 0, &event).expect("initial event");
+            write
+                .set_pending(kind, "filed", 1, &id, true)
+                .expect("pending");
+            write.add_run_member(run, &id).expect("run membership");
+            write
+                .adjust_kind_count(kind, "filed", 1)
+                .expect("kind count");
+            ids.push(id);
+        }
+        write
+            .set_run(
+                "shared-run",
+                None,
+                &json!({"state":"live","custody":".launch-shared-run",
+                "live":2 + extra_doors,"pending":2 + extra_doors,
+                "corrections":0,"unpublished":0,"logical_bytes":0}),
+            )
+            .expect("shared run");
+        write
+            .set_run(
+                "other-run",
+                None,
+                &json!({"state":"live","custody":".launch-other-run",
+                "live":2,"pending":2,"corrections":0,"unpublished":0,"logical_bytes":0}),
+            )
+            .expect("other run");
+        write
+            .adjust_live_count(4 + i64::try_from(extra_doors).expect("bounded fixture count"))
+            .expect("live count");
+        write.commit().expect("populated fixture commit");
+        (directory, review, ids)
+    }
+
+    /// ´test:unit:addressed-populated-owner-selects-checked-rows´
+    #[test]
+    fn addressed_populated_owner_selects_checked_rows() {
+        let (_directory, review, ids) = populated_owner(0);
+        let door = ids.first().expect("door identity");
+        let gateway = ids.get(1).expect("gateway identity");
+        let other_gateway = ids.get(2).expect("other gateway identity");
+        let named = ask(
+            &review,
+            &json!({"schema":1,"query":"rows","ids":[door,other_gateway]}),
+        )
+        .expect("named rows");
+        assert_eq!(
+            at(&named, "/rows/0/record/current/kind"),
+            "door-after-effect"
+        );
+        assert_eq!(at(&named, "/rows/1/record/body/loop_name"), "alpha");
+        let run = ask(
+            &review,
+            &json!({"schema":1,"query":"run-rows",
+            "run":"shared-run","cursor":null}),
+        )
+        .expect("selected run");
+        assert_eq!(at(&run, "/rows").as_array().expect("rows").len(), 2);
+        assert_eq!(at(&run, "/rows/0/current/id").as_str(), Some(door.as_str()));
+        assert_eq!(
+            at(&run, "/rows/1/current/id").as_str(),
+            Some(gateway.as_str())
+        );
+        assert_eq!(at(&run, "/cursor"), &Value::Null);
+        let pending = ask(
+            &review,
+            &json!({"schema":1,"query":"pending","cursor":null}),
+        )
+        .expect("pending members");
+        assert_eq!(at(&pending, "/rows").as_array().expect("rows").len(), 4);
+        let history = ask(
+            &review,
+            &json!({"schema":1,"query":"history",
+            "id":door,"cursor":null}),
+        )
+        .expect("selected history");
+        assert_eq!(at(&history, "/events").as_array().expect("events").len(), 1);
+        assert_eq!(
+            at(&history, "/events/0/current/id").as_str(),
+            Some(door.as_str())
+        );
+    }
+
+    /// ´test:unit:addressed-populated-run-pages-keep-their-selection´
+    #[test]
+    fn addressed_populated_run_pages_keep_their_selection() {
+        let (_directory, review, ids) = populated_owner(256);
+        let door = ids.first().expect("door identity");
+        let gateway = ids.get(1).expect("gateway identity");
+        let other_gateway = ids.get(2).expect("other gateway identity");
+        let foreign_gateway = ids.get(3).expect("foreign gateway identity");
+        let first = ask(
+            &review,
+            &json!({"schema":1,"query":"run-rows",
+            "run":"shared-run","cursor":null}),
+        )
+        .expect("first page");
+        assert_eq!(at(&first, "/rows").as_array().expect("rows").len(), 256);
+        assert_eq!(at(&first, "/complete"), &Value::Bool(false));
+        let continuation = at(&first, "/cursor").as_str().expect("exclusive last key");
+        let second = ask(
+            &review,
+            &json!({"schema":1,"query":"run-rows",
+            "run":"shared-run","cursor":continuation}),
+        )
+        .expect("next page");
+        assert_eq!(at(&second, "/rows").as_array().expect("rows").len(), 2);
+        assert_eq!(at(&second, "/complete"), &Value::Bool(true));
+        assert_eq!(at(&second, "/cursor"), &Value::Null);
+        let selected = at(&first, "/rows")
+            .as_array()
+            .expect("first rows")
+            .iter()
+            .chain(at(&second, "/rows").as_array().expect("second rows"))
+            .map(|row| at(row, "/current/id").as_str().expect("selected id"))
+            .collect::<Vec<_>>();
+        assert_eq!(selected.len(), 258);
+        assert!(selected.contains(&door.as_str()));
+        assert!(selected.contains(&gateway.as_str()));
+        assert!(!selected.contains(&other_gateway.as_str()));
+        assert!(!selected.contains(&foreign_gateway.as_str()));
+    }
+
+    /// ´test:unit:addressed-named-writes-stage-filing-and-current-transitions´
+    #[test]
+    fn addressed_named_writes_stage_filing_and_current_transitions() {
+        let (directory, _review, ids) = populated_owner(0);
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let store = request_core::serial::open(&root).expect("checked store");
+        let registry = kinds();
+        let domains = KindSchemas::new(&registry, &EmptyDomains);
+        let new_id = "f".repeat(64);
+        let new = Request::filed(
+            new_id.clone(),
+            "door-after-effect".to_owned(),
+            json!({"source_id":"door:new","record":{"id":"door:new"}}),
+            "actor".to_owned(),
+            "shared-run".to_owned(),
+            2,
+        );
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("filing mutation");
+        assert_eq!(
+            stage_current_change(&mut write, None, &new, &"5".repeat(32), None),
+            Ok(0)
+        );
+        write.commit().expect("filed batch");
+        let id = ids.first().expect("selected identity");
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("triage mutation");
+        let filed = write.request(&new_id).expect("checked filed row");
+        assert_eq!(filed.as_ref().map(|row| &row.body), Some(&new.body));
+        let prior = write
+            .request(id)
+            .expect("checked current")
+            .expect("selected row");
+        let mut decided = checked_request(&prior).expect("domain row");
+        decided
+            .triage_decision(
+                request_core::Decision {
+                    answer: json!({"outcome":"allow"}),
+                    reason: "owner triage".to_owned(),
+                },
+                &registry,
+            )
+            .expect("valid triage");
+        assert_eq!(
+            stage_current_change(&mut write, Some(&prior), &decided, &"6".repeat(32), None),
+            Ok(1)
+        );
+        write.commit().expect("triage batch");
+        let write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("decision read");
+        let after = write
+            .request(id)
+            .expect("checked decision")
+            .expect("decided row");
+        assert_eq!(
+            after.current.get("state"),
+            Some(&Value::from("triage-decided"))
+        );
+        assert_eq!(after.current.get("history_tip"), Some(&Value::from(1)));
+    }
+
+    /// ´test:unit:addressed-review-binds-its-indexed-identity-in-one-batch´
+    #[test]
+    fn addressed_review_binds_its_indexed_identity_in_one_batch() {
+        let (directory, _review, ids) = populated_owner(0);
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let store = request_core::serial::open(&root).expect("checked store");
+        let registry = kinds();
+        let domains = KindSchemas::new(&registry, &EmptyDomains);
+        let id = ids.first().expect("door identity");
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("mark mutation");
+        let filed = write.request(id).expect("checked row").expect("filed row");
+        let mut marked = checked_request(&filed).expect("domain row");
+        marked.mark_for_review().expect("mark filed row");
+        stage_current_change(&mut write, Some(&filed), &marked, &"7".repeat(32), None)
+            .expect("marked transition");
+        write.commit().expect("marked batch");
+
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("review mutation");
+        let prior = write
+            .request(id)
+            .expect("checked mark")
+            .expect("marked row");
+        let mut reviewed = checked_request(&prior).expect("domain row");
+        reviewed
+            .review_at_with_index(100, |candidate| {
+                let key = Key::new(
+                    Table::ReviewIds,
+                    vec![
+                        Field::String(id.clone()),
+                        Field::String(candidate.to_owned()),
+                    ],
+                )?;
+                Ok(write.checked_row(&key)?.is_some())
+            })
+            .expect("fresh indexed review");
+        let review_id = reviewed.review.as_ref().expect("review").review_id.clone();
+        stage_current_change(&mut write, Some(&prior), &reviewed, &"8".repeat(32), None)
+            .expect("review transition");
+        write.commit().expect("review and binding batch");
+
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("adjudication mutation");
+        let prior = write
+            .request(id)
+            .expect("checked review")
+            .expect("reviewed row");
+        let mut decided = checked_request(&prior).expect("domain row");
+        let decision = request_core::Decision {
+            answer: json!({"outcome":"refuse"}),
+            reason: "owner adjudication".to_owned(),
+        };
+        assert_eq!(
+            decided
+                .adjudicate_review("stale", decision.clone(), &registry)
+                .expect_err("stale review")
+                .class,
+            "requests-review-id"
+        );
+        decided
+            .adjudicate_review(&review_id, decision, &registry)
+            .expect("current review");
+        stage_current_change(&mut write, Some(&prior), &decided, &"9".repeat(32), None)
+            .expect("adjudicated transition");
+        write.commit().expect("adjudication batch");
+    }
+
+    /// ´test:unit:addressed-transition-refuses-a-stale-current-preimage´
+    #[test]
+    fn addressed_transition_refuses_a_stale_current_preimage() {
+        let (directory, _review, ids) = populated_owner(0);
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let store = request_core::serial::open(&root).expect("checked store");
+        let registry = kinds();
+        let domains = KindSchemas::new(&registry, &EmptyDomains);
+        let id = ids.first().expect("door identity");
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("first mutation");
+        let filed = write.request(id).expect("checked row").expect("filed row");
+        let mut marked = checked_request(&filed).expect("domain row");
+        marked.mark_for_review().expect("mark row");
+        stage_current_change(&mut write, Some(&filed), &marked, &"a".repeat(32), None)
+            .expect("first transition");
+        write.commit().expect("first batch");
+        let generation = store.generation().expect("generation");
+
+        let mut stale = checked_request(&filed).expect("old domain row");
+        stale
+            .triage_decision(
+                request_core::Decision {
+                    answer: json!({"outcome":"allow"}),
+                    reason: "stale triage".to_owned(),
+                },
+                &registry,
+            )
+            .expect("old row transition");
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("second mutation");
+        let error = stage_current_change(&mut write, Some(&filed), &stale, &"b".repeat(32), None)
+            .expect_err("stale preimage");
+        assert_eq!(error.class, "request-store-conflict");
+        drop(write);
+        assert_eq!(store.generation(), Ok(generation));
     }
 
     #[derive(Debug, Deserialize, PartialEq)]
