@@ -28,6 +28,33 @@ pub(super) enum CustodyFault {
     Unestablished,
 }
 
+#[cfg(test)]
+type StatInspector = fn(&OwnedFd) -> Result<FileStat, Errno>;
+
+/// A selection refusal retains the custody subcause until the command boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PolicySelectionRefusal {
+    Snapshot(SnapshotRefusal),
+    Custody(CustodyFault),
+}
+
+impl PolicySelectionRefusal {
+    /// Render the existing public class and bounded detail at the command boundary.
+    pub(super) fn into_command_error(self) -> Error {
+        match self {
+            Self::Snapshot(refusal) => public_snapshot_refusal(refusal),
+            Self::Custody(CustodyFault::Observed) => Error::named(
+                "execute-command-snapshot-custody",
+                "published policy object custody check failed; ask the provisioning principal to restore the required custody",
+            ),
+            Self::Custody(CustodyFault::Unestablished) => Error::named(
+                "execute-command-snapshot-custody",
+                "published policy object custody could not be established; ask the provisioning principal to establish the required custody",
+            ),
+        }
+    }
+}
+
 const fn custody_open_fault(error: Errno) -> ObjectReadFault {
     match error {
         Errno::ELOOP | Errno::EXDEV | Errno::ENOTDIR => {
@@ -192,6 +219,8 @@ pub(super) struct PolicyObjects {
     root: String,
     owner: u32,
     gid: u32,
+    #[cfg(test)]
+    inspect_first: Option<StatInspector>,
 }
 
 impl PolicyObjects {
@@ -219,14 +248,13 @@ impl PolicyObjects {
             root,
             owner,
             gid,
+            #[cfg(test)]
+            inspect_first: None,
         })
     }
 
     /// Validate the retained snapshot before asking for the selected objects.
-    pub(super) fn select(
-        &self,
-        key: &MatchKey,
-    ) -> Result<SelectedPolicy<ObjectReadFault>, SnapshotRefusal> {
+    fn select(&self, key: &MatchKey) -> Result<SelectedPolicy<ObjectReadFault>, SnapshotRefusal> {
         self.select_observed(key, |_| {})
     }
 
@@ -234,8 +262,8 @@ impl PolicyObjects {
     pub(super) fn select_public(
         &self,
         key: &MatchKey,
-    ) -> Result<SelectedPolicy<ObjectReadFault>, Error> {
-        public_selection(self.select(key).map_err(public_snapshot_refusal)?)
+    ) -> Result<SelectedPolicy<ObjectReadFault>, PolicySelectionRefusal> {
+        public_selection(self.select(key).map_err(PolicySelectionRefusal::Snapshot)?)
     }
 
     fn select_observed(
@@ -254,7 +282,13 @@ impl PolicyObjects {
         after_read: impl FnMut(PolicyObjectKind),
         open_content: impl FnMut(&OwnedFd, &Path) -> Result<OwnedFd, Errno>,
     ) -> Result<SelectedPolicy<ObjectReadFault>, SnapshotRefusal> {
-        self.select_with_checks(key, after_read, open_content, |file| fstat(file))
+        self.select_with_checks(key, after_read, open_content, |file| {
+            #[cfg(test)]
+            if let Some(inspect) = self.inspect_first {
+                return inspect(file);
+            }
+            fstat(file)
+        })
     }
 
     fn select_with_checks(
@@ -312,20 +346,15 @@ pub(super) fn public_snapshot_refusal(refusal: SnapshotRefusal) -> Error {
 
 fn public_selection(
     selected: SelectedPolicy<ObjectReadFault>,
-) -> Result<SelectedPolicy<ObjectReadFault>, Error> {
-    if matches!(
-        &selected.learned,
-        execute_command::snapshot::SelectedLearned::Unavailable(
-            execute_command::snapshot::LearnedUnavailable::Read {
-                cause: ObjectReadFault::UnsafeCustody(_),
-                ..
-            }
-        )
-    ) {
-        Err(Error::named(
-            "execute-command-snapshot-custody",
-            "published policy object custody is unsafe or could not be established; ask the provisioning principal to restore or establish the required custody",
-        ))
+) -> Result<SelectedPolicy<ObjectReadFault>, PolicySelectionRefusal> {
+    if let execute_command::snapshot::SelectedLearned::Unavailable(
+        execute_command::snapshot::LearnedUnavailable::Read {
+            cause: ObjectReadFault::UnsafeCustody(cause),
+            ..
+        },
+    ) = &selected.learned
+    {
+        Err(PolicySelectionRefusal::Custody(*cause))
     } else {
         Ok(selected)
     }

@@ -80,6 +80,7 @@ impl Fixture {
             root: ROOT.to_owned(),
             owner: nix::unistd::geteuid().as_raw(),
             gid: nix::unistd::getegid().as_raw(),
+            inspect_first: None,
         };
         Self {
             _temp: temp,
@@ -205,10 +206,15 @@ fn policy_objects_check_custody_before_content() {
         Some(ObjectReadFault::UnsafeCustody(CustodyFault::Observed))
     );
     let refusal = fixture.reader.select_public(&key()).unwrap_err();
+    assert_eq!(
+        refusal,
+        PolicySelectionRefusal::Custody(CustodyFault::Observed)
+    );
+    let refusal = refusal.into_command_error();
     assert_eq!(refusal.rule, "execute-command-snapshot-custody");
     assert_eq!(
         refusal.detail,
-        "published policy object custody is unsafe or could not be established; ask the provisioning principal to restore or establish the required custody"
+        "published policy object custody check failed; ask the provisioning principal to restore the required custody"
     );
     assert_eq!(
         fs::metadata(&fixture.manifest_path)
@@ -273,8 +279,13 @@ fn policy_objects_refuse_unestablished_custody() {
         read_fault(&selected),
         Some(ObjectReadFault::UnsafeCustody(CustodyFault::Observed))
     );
+    let refusal = public_selection(selected).unwrap_err();
     assert_eq!(
-        public_selection(selected).unwrap_err().rule,
+        refusal,
+        PolicySelectionRefusal::Custody(CustodyFault::Observed)
+    );
+    assert_eq!(
+        refusal.into_command_error().rule,
         "execute-command-snapshot-custody"
     );
 
@@ -302,7 +313,7 @@ fn policy_objects_refuse_unestablished_custody() {
 /// ´test:unit:policy-objects-refuse-unestablished-metadata´
 #[test]
 fn policy_objects_refuse_unestablished_metadata() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
     let selected = fixture
         .reader
         .select_with_checks(
@@ -317,8 +328,20 @@ fn policy_objects_refuse_unestablished_metadata() {
         Some(ObjectReadFault::UnsafeCustody(CustodyFault::Unestablished))
     );
     assert_eq!(
-        public_selection(selected).unwrap_err().rule,
-        "execute-command-snapshot-custody"
+        public_selection(selected).unwrap_err(),
+        PolicySelectionRefusal::Custody(CustodyFault::Unestablished)
+    );
+    fixture.reader.inspect_first = Some(|_| Err(Errno::EIO));
+    let refusal = fixture.reader.select_public(&key()).unwrap_err();
+    assert_eq!(
+        refusal,
+        PolicySelectionRefusal::Custody(CustodyFault::Unestablished)
+    );
+    let refusal = refusal.into_command_error();
+    assert_eq!(refusal.rule, "execute-command-snapshot-custody");
+    assert_eq!(
+        refusal.detail,
+        "published policy object custody could not be established; ask the provisioning principal to establish the required custody"
     );
 }
 
@@ -345,10 +368,15 @@ fn policy_objects_keep_forbidden_open_custody() {
             "{error}"
         );
         let refusal = public_selection(selected).unwrap_err();
+        assert_eq!(
+            refusal,
+            PolicySelectionRefusal::Custody(CustodyFault::Observed)
+        );
+        let refusal = refusal.into_command_error();
         assert_eq!(refusal.rule, "execute-command-snapshot-custody");
         assert_eq!(
             refusal.detail,
-            "published policy object custody is unsafe or could not be established; ask the provisioning principal to restore or establish the required custody"
+            "published policy object custody check failed; ask the provisioning principal to restore the required custody"
         );
         assert!(!fixture.manifest_path.exists());
     }
@@ -491,6 +519,10 @@ fn policy_objects_bound_read_and_preserve_typed_faults() {
         fixture.reader.select(&key()),
         Err(SnapshotRefusal::Binding(BindingMember::Root))
     ));
+    assert_eq!(
+        fixture.reader.select_public(&key()).unwrap_err(),
+        PolicySelectionRefusal::Snapshot(SnapshotRefusal::Binding(BindingMember::Root))
+    );
     assert!(!fixture.objects.exists());
     assert!(matches!(
         public_snapshot_refusal(SnapshotRefusal::Shape),

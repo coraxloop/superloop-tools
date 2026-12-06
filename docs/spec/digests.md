@@ -745,8 +745,8 @@ This index locates every matching line in the tracked corpus outside this docume
 |``packages/superloop/src/command/agent.rs:87,205,328,332,351``|D136; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
 |``packages/superloop/src/command/judgement.rs:12,131,156``|D137; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
 |``packages/superloop/src/command/policy.rs:207,208``|D135; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
-|``packages/superloop/src/command/policy/objects/tests.rs:59,60,64,67,68,72,388,400,445,446,449,471,472,475,481``|Controlled fixture/oracle/reference evidence for the selected-object binding; no independent production authority.|
-|``packages/superloop/src/command/policy/objects.rs:84,92,109,123,273,280``|D268; descriptor-bound adapter retains and selects the authenticated digest reference.|
+|``packages/superloop/src/command/policy/objects/tests.rs:59,60,64,67,68,72,416,428,473,474,477,499,500,503,509``|Controlled fixture/oracle/reference evidence for the selected-object binding; no independent production authority.|
+|``packages/superloop/src/command/policy/objects.rs:111,119,136,150,307,314``|D268; descriptor-bound adapter retains and selects the authenticated digest reference.|
 |``packages/superloop/src/command/protocol_tests.rs:46,107,248,329``|Controlled fixture/oracle/reference evidence for this package’s inventoried uses; no independent production authority. Preserve algorithm vectors and reader-shape fixtures until the associated migration.|
 |``packages/superloop/src/command/store.rs:24,43,68,281,530,737``|D138, D139; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
 |``packages/superloop/src/session.rs:205,233,236,241,243``|D140; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
