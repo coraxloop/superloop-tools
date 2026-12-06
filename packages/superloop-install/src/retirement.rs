@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 use serde::{Deserialize, Serialize};
@@ -283,6 +283,15 @@ fn inspect_retained(
     identity: &str,
     full: bool,
 ) -> Result<RetainedSetReport> {
+    inspect_retained_with_descriptor(root, root_path, identity, full).map(|(report, _)| report)
+}
+
+fn inspect_retained_with_descriptor(
+    root: &File,
+    root_path: &Path,
+    identity: &str,
+    full: bool,
+) -> Result<(RetainedSetReport, RetainedSetDescriptor)> {
     if !full_lower_hex(identity) {
         return Err("published wrapper name must be a full lowercase set identity".into());
     }
@@ -316,11 +325,11 @@ fn inspect_retained(
         protocol: descriptor.protocol.clone(),
         repository: inventory.repository.clone(),
         retained_directory: root_path.join(identity),
-        runtime_prerequisites: descriptor.runtime_prerequisites,
+        runtime_prerequisites: descriptor.runtime_prerequisites.clone(),
         schema: 1,
         set_identity: identity.into(),
         source_commit: inventory.source_commit.clone(),
-        store_format: descriptor.store_format,
+        store_format: descriptor.store_format.clone(),
     };
     if report != expected {
         return Err("staging report differs from carried descriptor or inventory".into());
@@ -329,7 +338,7 @@ fn inspect_retained(
         return Err("retained payload differs from carried inventory bytes or modes".into());
     }
     filesystem::named_directory_still_matches(root, Path::new(identity), &wrapper)?;
-    Ok(report)
+    Ok((report, descriptor))
 }
 
 /// A canonical descriptor binds the reviewed inventory and fixed invocation contract.
@@ -345,6 +354,280 @@ struct RetainedSetDescriptor {
     runtime_prerequisites: Vec<String>,
     schema: u32,
     store_format: String,
+}
+
+/// Expected identity and exact reviewed inventory digest for installation verification.
+#[derive(Debug, Parser)]
+#[command(name = "superloop-install retained-install-verify")]
+pub struct RetainedInstallVerifyArgs {
+    #[arg(long)]
+    pub retained_root: PathBuf,
+    #[arg(long)]
+    pub set: String,
+    #[arg(long)]
+    pub inventory_sha256: String,
+}
+
+/// Context observed by the installer, not supplied by an operator flag.
+#[derive(Clone, Debug, Serialize)]
+pub struct PrerequisiteContext {
+    pub process_id: u32,
+    pub effective_user_id: u32,
+}
+
+impl PrerequisiteContext {
+    /// Observe the current installer process.
+    #[must_use]
+    pub fn current() -> Self {
+        Self {
+            process_id: std::process::id(),
+            effective_user_id: nix::unistd::Uid::effective().as_raw(),
+        }
+    }
+}
+
+/// A check result is tied to one declared description and observed context.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PrerequisiteStatus {
+    Passed,
+    Failed,
+    Unsupported,
+}
+
+/// One current-invocation prerequisite observation.
+#[derive(Debug, Serialize)]
+pub struct PrerequisiteResult {
+    pub position: usize,
+    pub description: String,
+    pub check_name: String,
+    pub observation: String,
+    pub context: PrerequisiteContext,
+    pub status: PrerequisiteStatus,
+}
+
+/// Injected checks see the verified descriptor and expected reference; descriptions are data.
+pub trait RuntimePrerequisiteChecker {
+    fn implementation(&self) -> &'static str;
+    fn check(
+        &self,
+        set: &str,
+        inventory_sha256: &str,
+        descriptor: &RetainedDescriptorView<'_>,
+        context: &PrerequisiteContext,
+        position: usize,
+        description: &str,
+    ) -> PrerequisiteResult;
+}
+
+/// Validated descriptor facts available to a checker under the held guard.
+pub struct RetainedDescriptorView<'a> {
+    pub build_identity: &'a str,
+    pub invocations: &'a [RetainedInvocation],
+    pub store_format: &'a str,
+    pub protocol: &'a str,
+    pub runtime_prerequisites: &'a [String],
+}
+
+/// Conservative production implementation until reviewed recognizers exist.
+pub struct ProductionPrerequisiteChecker;
+
+impl RuntimePrerequisiteChecker for ProductionPrerequisiteChecker {
+    fn implementation(&self) -> &'static str {
+        "superloop-install-production-v1"
+    }
+
+    fn check(
+        &self,
+        _set: &str,
+        _inventory_sha256: &str,
+        _descriptor: &RetainedDescriptorView<'_>,
+        context: &PrerequisiteContext,
+        position: usize,
+        description: &str,
+    ) -> PrerequisiteResult {
+        PrerequisiteResult {
+            position,
+            description: description.into(),
+            check_name: "no-reviewed-recognizer".into(),
+            observation: "no reviewed production recognizer for this description and context"
+                .into(),
+            context: context.clone(),
+            status: PrerequisiteStatus::Unsupported,
+        }
+    }
+}
+
+/// Current observation, separate from the immutable staging report.
+#[derive(Debug, Serialize)]
+pub struct InstallationVerificationReport {
+    pub operation: &'static str,
+    pub outcome: &'static str,
+    pub retained_root: PathBuf,
+    pub wrapper_path: PathBuf,
+    pub set_identity: String,
+    pub inventory_sha256: String,
+    pub repository: Option<String>,
+    pub source_commit: Option<String>,
+    pub build_identity: Option<String>,
+    pub invocations: Vec<RetainedInvocation>,
+    pub store_format: Option<String>,
+    pub protocol: Option<String>,
+    pub byte_verification: &'static str,
+    pub file_count: Option<usize>,
+    pub prerequisite_results: Vec<PrerequisiteResult>,
+    pub prerequisite_verification: &'static str,
+    pub declared_prerequisite_count: Option<usize>,
+    pub installer_implementation: &'static str,
+    pub checker_implementation: &'static str,
+    /// Seconds since the Unix epoch, observed in UTC.
+    pub observation_utc_unix_seconds: u64,
+    pub elapsed_seconds: f64,
+    pub failed_phase: Option<&'static str>,
+    pub cause: Option<String>,
+    pub limits: &'static str,
+}
+
+/// Check a retained set under the held installation guard and release it fallibly.
+/// The returned report is historical; it grants no reusable guard-bound evidence.
+pub fn retained_install_verify_with(
+    args: &RetainedInstallVerifyArgs,
+    checker: &impl RuntimePrerequisiteChecker,
+    context: &PrerequisiteContext,
+    timeout: Duration,
+) -> InstallationVerificationReport {
+    let started = Instant::now();
+    let mut report = InstallationVerificationReport {
+        operation: "retained-install-verify",
+        outcome: "failed",
+        retained_root: args.retained_root.clone(),
+        wrapper_path: args.retained_root.join(&args.set),
+        set_identity: args.set.clone(),
+        inventory_sha256: args.inventory_sha256.clone(),
+        repository: None,
+        source_commit: None,
+        build_identity: None,
+        invocations: Vec::new(),
+        store_format: None,
+        protocol: None,
+        byte_verification: "unverified",
+        file_count: None,
+        prerequisite_results: Vec::new(),
+        prerequisite_verification: "unverified",
+        declared_prerequisite_count: None,
+        installer_implementation: env!("CARGO_PKG_VERSION"),
+        checker_implementation: checker.implementation(),
+        observation_utc_unix_seconds: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_secs()),
+        elapsed_seconds: 0.0,
+        failed_phase: None,
+        cause: None,
+        limits: "No selection or registration changed; no retirement eligibility was established. Empty prerequisites mean zero declared checks, not a comprehensive runtime survey. This observation does not prove participant dispatch, service drainage, application behaviour, or continuing compatibility.",
+    };
+    if !full_lower_hex(&args.set) || !full_lower_hex(&args.inventory_sha256) {
+        report.failed_phase = Some("reference");
+        report.cause = Some("set identity and inventory digest must be full lowercase SHA-256 values; obtain the expected reference from reviewed deployment inputs".into());
+    } else {
+        match RetainedInstallationGuard::acquire(&args.retained_root, timeout) {
+            Err(error) => {
+                report.failed_phase = Some("guard-acquire");
+                report.cause = Some(error);
+            }
+            Ok(guard) => {
+                let check = verify_under_guard(&guard, args, checker, context, &mut report);
+                let release = guard.release();
+                if let Err(error) = check {
+                    if report.failed_phase.is_none() {
+                        report.failed_phase = Some(if report.byte_verification == "verified" {
+                            "prerequisites"
+                        } else {
+                            "retained-closure"
+                        });
+                    }
+                    report.cause = Some(error);
+                }
+                if let Err(error) = release {
+                    let earlier = report.cause.take();
+                    report.failed_phase = Some("guard-release");
+                    report.cause = Some(earlier.map_or_else(|| format!("{error}; completed phase: verification; examine remaining maintenance state before another maintenance operation"), |primary| format!("{primary}; {error}; completed phase: verification; examine remaining maintenance state before another maintenance operation")));
+                } else if report.cause.is_none() {
+                    report.outcome = "verified";
+                }
+            }
+        }
+    }
+    report.elapsed_seconds = started.elapsed().as_secs_f64();
+    report
+}
+
+fn verify_under_guard(
+    guard: &RetainedInstallationGuard,
+    args: &RetainedInstallVerifyArgs,
+    checker: &impl RuntimePrerequisiteChecker,
+    context: &PrerequisiteContext,
+    report: &mut InstallationVerificationReport,
+) -> Result<()> {
+    guard.check_held()?;
+    let root = guard.root();
+    let (observed, descriptor) =
+        inspect_retained_with_descriptor(root, &args.retained_root, &args.set, true)?;
+    if observed.inventory_sha256 != args.inventory_sha256 {
+        report.failed_phase = Some("reference");
+        return Err(
+            "carried inventory digest differs from the independently expected digest".into(),
+        );
+    }
+    report.repository = Some(observed.repository);
+    report.source_commit = Some(observed.source_commit);
+    report.build_identity = Some(descriptor.build_identity.clone());
+    report.invocations.clone_from(&descriptor.invocations);
+    report.store_format = Some(descriptor.store_format.clone());
+    report.protocol = Some(descriptor.protocol.clone());
+    report.byte_verification = "verified";
+    report.file_count = Some(observed.file_count);
+    report.declared_prerequisite_count = Some(descriptor.runtime_prerequisites.len());
+    let view = RetainedDescriptorView {
+        build_identity: &descriptor.build_identity,
+        invocations: &descriptor.invocations,
+        store_format: &descriptor.store_format,
+        protocol: &descriptor.protocol,
+        runtime_prerequisites: &descriptor.runtime_prerequisites,
+    };
+    for (position, description) in descriptor.runtime_prerequisites.iter().enumerate() {
+        let result = checker.check(
+            &args.set,
+            &args.inventory_sha256,
+            &view,
+            context,
+            position,
+            description,
+        );
+        if result.position != position || result.description != *description {
+            return Err("checker returned an observation for another prerequisite".into());
+        }
+        report.prerequisite_results.push(result);
+    }
+    guard.check_held()?;
+    if report
+        .prerequisite_results
+        .iter()
+        .any(|result| result.status == PrerequisiteStatus::Failed)
+    {
+        report.prerequisite_verification = "failed";
+        return Err(
+            "runtime incompatibility: resolve the named failed check and rerun verification".into(),
+        );
+    }
+    if report
+        .prerequisite_results
+        .iter()
+        .any(|result| result.status == PrerequisiteStatus::Unsupported)
+    {
+        return Err("unsupported prerequisite: ask deployment maintenance for a supported production check for the exact description and context".into());
+    }
+    report.prerequisite_verification = "verified";
+    Ok(())
 }
 
 /// Immutable evidence of a published candidate, not present serving eligibility.
@@ -968,6 +1251,135 @@ mod retained_tests {
         fn stage(&self, timeout: Duration) -> Result<RetainedSetReport> {
             self.stage_with(timeout, &Self::invocations())
         }
+    }
+
+    struct FixtureChecker(PrerequisiteStatus);
+
+    impl RuntimePrerequisiteChecker for FixtureChecker {
+        fn implementation(&self) -> &'static str {
+            "injected-fixture"
+        }
+
+        fn check(
+            &self,
+            set: &str,
+            inventory_sha256: &str,
+            descriptor: &RetainedDescriptorView<'_>,
+            context: &PrerequisiteContext,
+            position: usize,
+            description: &str,
+        ) -> PrerequisiteResult {
+            assert_eq!(descriptor.runtime_prerequisites[position], description);
+            assert!(full_lower_hex(set));
+            assert!(full_lower_hex(inventory_sha256));
+            PrerequisiteResult {
+                position,
+                description: description.into(),
+                check_name: "fixture-observation".into(),
+                observation: "injected fixture measurement".into(),
+                context: context.clone(),
+                status: self.0.clone(),
+            }
+        }
+    }
+
+    /// ´test:unit:installation-verification-reports-injected-and-production-prerequisite-outcomes´
+    #[test]
+    fn installation_verification_reports_injected_and_production_prerequisite_outcomes() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let staged = fixture.stage(Duration::from_secs(1)).expect("stage");
+        let args = RetainedInstallVerifyArgs {
+            retained_root: fixture.path("sets"),
+            set: staged.set_identity,
+            inventory_sha256: staged.inventory_sha256,
+        };
+        let context = PrerequisiteContext::current();
+        for (status, outcome, aggregate) in [
+            (PrerequisiteStatus::Passed, "verified", "verified"),
+            (PrerequisiteStatus::Failed, "failed", "failed"),
+            (PrerequisiteStatus::Unsupported, "failed", "unverified"),
+        ] {
+            let report = retained_install_verify_with(
+                &args,
+                &FixtureChecker(status.clone()),
+                &context,
+                Duration::from_secs(1),
+            );
+            assert_eq!(report.outcome, outcome);
+            assert_eq!(report.byte_verification, "verified");
+            assert_eq!(report.prerequisite_verification, aggregate);
+            assert_eq!(report.declared_prerequisite_count, Some(1));
+            assert_eq!(report.prerequisite_results[0].status, status);
+            assert_eq!(report.prerequisite_results[0].description, "system libc");
+        }
+        let production = retained_install_verify_with(
+            &args,
+            &ProductionPrerequisiteChecker,
+            &context,
+            Duration::from_secs(1),
+        );
+        assert_eq!(production.outcome, "failed");
+        assert_eq!(
+            production.prerequisite_results[0].status,
+            PrerequisiteStatus::Unsupported
+        );
+        assert!(
+            production
+                .cause
+                .as_deref()
+                .unwrap_or_default()
+                .contains("supported production check")
+        );
+    }
+
+    /// ´test:unit:installation-verification-refuses-wrong-expected-digest-and-damaged-closure´
+    #[test]
+    fn installation_verification_refuses_wrong_expected_digest_and_damaged_closure() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let staged = fixture.stage(Duration::from_secs(1)).expect("stage");
+        let mut args = RetainedInstallVerifyArgs {
+            retained_root: fixture.path("sets"),
+            set: staged.set_identity,
+            inventory_sha256: "f".repeat(64),
+        };
+        let wrong = retained_install_verify_with(
+            &args,
+            &FixtureChecker(PrerequisiteStatus::Passed),
+            &PrerequisiteContext::current(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(wrong.outcome, "failed");
+        assert_eq!(wrong.byte_verification, "unverified");
+        assert!(
+            wrong
+                .cause
+                .as_deref()
+                .unwrap_or_default()
+                .contains("independently expected digest")
+        );
+        args.inventory_sha256 = staged.inventory_sha256;
+        fs::write(
+            staged.retained_directory.join("payload/bin/hook"),
+            b"damaged",
+        )
+        .expect("damage copied payload");
+        let damaged = retained_install_verify_with(
+            &args,
+            &FixtureChecker(PrerequisiteStatus::Passed),
+            &PrerequisiteContext::current(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(damaged.outcome, "failed");
+        assert_eq!(damaged.byte_verification, "unverified");
+        assert!(
+            damaged
+                .cause
+                .as_deref()
+                .unwrap_or_default()
+                .contains("payload differs")
+        );
     }
 
     /// # Panics

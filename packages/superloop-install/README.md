@@ -10,6 +10,7 @@ superloop-install inventory --stage PATH --prefix PATH --repository NAME --sourc
 superloop-install retire --old-inventory PATH --new-inventory PATH --prefix PATH [--destdir PATH] --recovery PATH --report PATH [--destination RELATIVE_PATH]...
 superloop-install retained-list --retained-root PATH
 superloop-install retained-verify --retained-root PATH --set SET_ID
+superloop-install retained-install-verify --retained-root PATH --set SET_ID --inventory-sha256 DIGEST
 superloop-install selection-root-establish
 ```
 
@@ -70,6 +71,16 @@ RUN-REPORT exit=0 wall=0.001s verdict=ok
 ```
 
 Run `retained-verify` once per set identity to read and check the wrapper, its descriptor and exact carried inventory binding, custody and modes, and every payload file's bytes. It does not execute programs or check runtime prerequisites. Without an independently trusted expected set reference, this establishes consistency with the carried inventory, not review approval. A missing or malformed set identity exits 1 and points to `retained-list` to inspect candidates. A damaged set exits 1 with its wrapper and failed check; leave it for deployment maintenance rather than overwriting it.
+
+Run `retained-install-verify` with the exact identity and inventory digest from independently reviewed deployment inputs. It takes the installation-maintenance guard, checks the complete closure and the declared runtime prerequisites in this process's context, then releases the guard. It emits a current JSON report through the normal command renderer. Exit 0 means these checks and release succeeded; exit 1 covers a refused reference, damaged closure, failed or unsupported prerequisite, or failed release; malformed flags use the dispatcher's usage exit. The report's `failed_phase` and `cause` distinguish those cases. A production checker has no reviewed prerequisite recognizers yet: a nonempty declaration is `unsupported` and requires deployment maintenance to add a recognizer for that exact description and execution context. An empty list reports zero declared checks. This command does not mutate the staging report, change a selection or registration, or establish retirement eligibility. The report is a historical observation, not reusable held evidence. Its `observation_utc_unix_seconds` is seconds since the Unix epoch in UTC.
+
+For a set with no declared prerequisites, a successful output includes this excerpt (other JSON fields omitted):
+
+```text
+$ superloop-install retained-install-verify --retained-root /srv/tools/retained --set aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --inventory-sha256 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+{"operation":"retained-install-verify","outcome":"verified",...,"byte_verification":"verified","prerequisite_results":[],"prerequisite_verification":"verified","declared_prerequisite_count":0,...,"failed_phase":null,"cause":null,"limits":"No selection or registration changed; no retirement eligibility was established. Empty prerequisites mean zero declared checks, not a comprehensive runtime survey. This observation does not prove participant dispatch, service drainage, application behaviour, or continuing compatibility."}
+RUN-REPORT exit=0 ...
+```
 
 ```text
 $ superloop-install retained-verify --retained-root /srv/tools/retained --set aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

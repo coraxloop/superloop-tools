@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Add guarded retained installation verification through `superloop-install retained-install-verify`, with exact expected references, injectable runtime prerequisite checks and a current report. Production verification conservatively refuses unrecognized descriptions. Compatibility: `retained-verify` remains read-only and unchanged (``def:requeststore:program-selection``).
 - Record the source routes for all five store-selection participant categories, their owning packages and source locators, the reproducible searches and the inspected landing parent. Compatibility: documentation only; the census claims no live harness registration or selected admission (``tab:requeststore:program-selection-participants``).
 - Add a checked, bounded lifetime-lease wait independent of a published exclusion, so maintenance can drain admitted users while leaving a damaged selection copy untouched. Compatibility: no installed route uses this operation yet (``inv:requeststore:program-selection-lock-order``, ``inv:requeststore:selection-lifetime-exclusion``).
 - Expose the owner-wide selection directory establishment through `superloop-install selection-root-establish`, using the entry's HOME validation and reporting created or already-valid custody without changing store selections or registrations. Compatibility: no existing command form changes (``def:requeststore:program-selection``).

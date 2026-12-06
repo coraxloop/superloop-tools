@@ -76,6 +76,9 @@ fn run_main(started: Instant) -> ExitCode {
         Some("retained-verify") => {
             return run_retained_verify(arguments.into_iter().skip(1), started);
         }
+        Some("retained-install-verify") => {
+            return run_retained_install_verify(arguments.into_iter().skip(1), started);
+        }
         Some("selection-root-establish") => {
             return run_selection_root_establish(arguments.into_iter().skip(1), started);
         }
@@ -192,6 +195,37 @@ fn run_retained_verify(
                 started.elapsed(), 1, "FAILED"
             ),
         },
+        Err(exit) => publish_parse_exit(exit, started.elapsed()),
+    }
+}
+
+fn run_retained_install_verify(
+    arguments: impl Iterator<Item = std::ffi::OsString>,
+    started: Instant,
+) -> ExitCode {
+    use superloop_install::retirement::{
+        PrerequisiteContext, ProductionPrerequisiteChecker, RetainedInstallVerifyArgs,
+        retained_install_verify_with,
+    };
+    match parse_args_from::<RetainedInstallVerifyArgs, _, _>(arguments) {
+        Ok(args) => {
+            let report = retained_install_verify_with(
+                &args,
+                &ProductionPrerequisiteChecker,
+                &PrerequisiteContext::current(),
+                Duration::from_secs(30),
+            );
+            let status = u8::from(report.outcome != "verified");
+            match serde_json::to_string(&report) {
+                Ok(text) => publish_control_text(
+                    format!("{text}\n").as_bytes(),
+                    started.elapsed(),
+                    status,
+                    if status == 0 { "ok" } else { "FAILED" },
+                ),
+                Err(_error) => publish_boundary_failure(INTERNAL_DIAGNOSTIC, started.elapsed(), 1),
+            }
+        }
         Err(exit) => publish_parse_exit(exit, started.elapsed()),
     }
 }

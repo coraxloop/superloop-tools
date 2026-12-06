@@ -163,7 +163,21 @@ fn retained_read_only_commands_report_staged_verified_and_damaged_evidence() {
         lock_timeout: Duration::from_secs(1),
     })
     .expect("stage set");
+    let without_prerequisites = stage_without_prerequisites(&fixture, &reviewed, &source, &sets);
+    let staging_bytes = fs::read(
+        without_prerequisites
+            .retained_directory
+            .join("staging-report.json"),
+    )
+    .expect("immutable staging report");
     fs::remove_dir_all(&source).expect("remove source");
+    check_installation_command(
+        &runner,
+        &sets,
+        &staged,
+        &without_prerequisites,
+        &staging_bytes,
+    );
     let listed = runner
         .command()
         .arg("retained-list")
@@ -200,6 +214,121 @@ fn retained_read_only_commands_report_staged_verified_and_damaged_evidence() {
 }
 
 /// # Panics
+/// Panics only if the disposable reviewed fixture cannot stage a second descriptor.
+fn stage_without_prerequisites(
+    fixture: &tempfile::TempDir,
+    reviewed: &Path,
+    source: &Path,
+    sets: &Path,
+) -> superloop_install::retirement::RetainedSetReport {
+    stage_retained_set(&RetainedSetArgs {
+        inventory: reviewed,
+        stage: source,
+        retained_root: sets,
+        report: &fixture.path().join("empty-report.json"),
+        build_identity: "fixture-build-empty",
+        invocations: &[RetainedInvocation {
+            program: PathBuf::from("bin/hook"),
+            arguments: vec!["--fixture".into()],
+        }],
+        store_format: "serial-v1",
+        protocol: "fixture-v1",
+        runtime_prerequisites: &[],
+        lock_timeout: Duration::from_secs(1),
+    })
+    .expect("stage set with no declared prerequisites")
+}
+
+/// # Panics
+/// Panics only if the disposable command fixture does not produce its expected report.
+fn check_installation_command(
+    runner: &Fixture,
+    sets: &Path,
+    staged: &superloop_install::retirement::RetainedSetReport,
+    without_prerequisites: &superloop_install::retirement::RetainedSetReport,
+    staging_bytes: &[u8],
+) {
+    let installed = runner
+        .command()
+        .arg("retained-install-verify")
+        .arg("--retained-root")
+        .arg(sets)
+        .arg("--set")
+        .arg(&without_prerequisites.set_identity)
+        .arg("--inventory-sha256")
+        .arg(&without_prerequisites.inventory_sha256)
+        .output()
+        .expect("installation verification command");
+    success(&installed);
+    let text = String::from_utf8_lossy(&installed.stdout);
+    assert!(text.contains("\"outcome\":\"verified\""));
+    assert!(text.contains("\"declared_prerequisite_count\":0"));
+    assert!(text.contains("\"prerequisite_verification\":\"verified\""));
+    assert!(text.contains("RUN-REPORT exit=0"));
+    assert_eq!(
+        fs::read(
+            without_prerequisites
+                .retained_directory
+                .join("staging-report.json")
+        )
+        .expect("staging report after verification"),
+        staging_bytes
+    );
+    let unsupported = runner
+        .command()
+        .arg("retained-install-verify")
+        .arg("--retained-root")
+        .arg(sets)
+        .arg("--set")
+        .arg(&staged.set_identity)
+        .arg("--inventory-sha256")
+        .arg(&staged.inventory_sha256)
+        .output()
+        .expect("unsupported production check");
+    assert!(!unsupported.status.success());
+    let text = String::from_utf8_lossy(&unsupported.stdout);
+    assert!(text.contains("\"status\":\"unsupported\""));
+    assert!(text.contains("\"outcome\":\"failed\""));
+    assert!(text.contains("RUN-REPORT exit=1"));
+    let report: Value = serde_json::from_str(text.lines().next().expect("JSON report line"))
+        .expect("structured installation report");
+    assert_eq!(
+        report["prerequisite_results"][0]["context"]["effective_user_id"],
+        nix::unistd::Uid::effective().as_raw()
+    );
+    assert!(
+        report["prerequisite_results"][0]["context"]["process_id"]
+            .as_u64()
+            .is_some_and(|pid| pid > 0)
+    );
+    let wrong_reference = runner
+        .command()
+        .arg("retained-install-verify")
+        .arg("--retained-root")
+        .arg(sets)
+        .arg("--set")
+        .arg(&staged.set_identity)
+        .arg("--inventory-sha256")
+        .arg("f".repeat(64))
+        .output()
+        .expect("wrong expected digest");
+    assert_eq!(wrong_reference.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&wrong_reference.stdout).contains("\"failed_phase\":\"reference\"")
+    );
+    let malformed = runner
+        .command()
+        .arg("retained-install-verify")
+        .arg("--retained-root")
+        .arg(sets)
+        .arg("--set")
+        .arg(&staged.set_identity)
+        .output()
+        .expect("missing digest flag");
+    assert_eq!(malformed.status.code(), Some(2));
+}
+
+/// # Panics
 /// Panics only if the disposable wrapper cannot be damaged or its refusal is incomplete.
 fn check_damaged_retained_candidate(runner: &Fixture, sets: &Path, identity: &str, wrapper: &Path) {
     fs::write(wrapper.join("set.json"), b"broken").expect("damage descriptor");
@@ -215,7 +344,7 @@ fn check_damaged_retained_candidate(runner: &Fixture, sets: &Path, identity: &st
     assert!(text.contains("status=damaged failed_check="));
     assert!(text.contains(&format!("candidate name=\"{identity}\" status=damaged")));
     assert!(text.contains("read retained set descriptor"));
-    assert!(text.contains("retained-list published=0 incomplete=0 damaged=1"));
+    assert!(text.contains("retained-list published=1 incomplete=0 damaged=1"));
     assert!(text.contains("RUN-REPORT exit=0"));
 
     let damaged_verify = runner
