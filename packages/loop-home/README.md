@@ -56,6 +56,50 @@ The recorded candidate is published by ``publish_candidate_excluded`` while admi
 
 ``SelectionRoot::observe_recovery`` checks the existing stable locks and records the exact selection bytes, including confirmed absence or a damaged copy, under installation maintenance and publication exclusive, and releases publication before it returns. The caller releases installation maintenance and its request-store locks before ``SelectionRoot::wait_exclusive_lease`` waits within the maintenance ceiling without reading or replacing the selection document. With the exclusive lifetime lease retained, the caller reacquires installation maintenance and calls ``recover_excluded``; it rechecks the conversion authority, guard, observed document and published store under publication exclusive before replacement. A missing stable lock refuses as missing and an unsafe one as invalid, without creating or replacing either, and a timeout or changed document leaves the copy untouched (`[TOOLS-inv:requeststore:program-selection-lock-order]`), (`[TOOLS-inv:requeststore:selection-lifetime-exclusion]`).
 
+**Source-route census: inspection and method.**
+
+- Inspected landing parent: `fc3f7c55d8ad474ae594ab91c8963fccb48f137c`.
+- Inspected tree: `8a05243eb2b0da59a870148900e3bdf84a57ca8d`.
+- Scope: production Rust under `packages/`, with matching fixtures classified separately. The five rows of the participant table (`[TOOLS-tab:requeststore:program-selection-participants]`) supplied the completeness checklist. An installer maintenance command is recorded as a publisher of a route, not counted as another admitted participant merely because it has a dispatcher word.
+- Measured result: the twelve searches below return 519 matches against the stamped landing parent. Source inspection cannot supply the live-registration observations owed separately by operations or the affected loop.
+
+The initial literal searches are reproducible with `BASE` set to the inspected commit; their output includes test matches, which must be marked as fixtures rather than silently counted as production routes:
+
+```sh
+BASE=fc3f7c55d8ad474ae594ab91c8963fccb48f137c
+git grep -n -E 'PERMISSION_TRIAGE_HOOK_BIN|RoutedJournal::from_environment|from_registered_descriptor' "$BASE" -- packages/superloop-claude-hook/src packages/permission-triage/src
+git grep -n -E '"requests"|"gateway"|"install-door"|Command::new\(&self.helper\)|SUPERLOOP_GATEWAY_SERVICE_BIN' "$BASE" -- packages/superloop-lane/src/main.rs packages/superloop-lane/src/gateway_dispatch.rs packages/superloop-lane/src/requests/channel_client.rs packages/lane-gateway/src/channel.rs
+git grep -n -E 'policy::read\(|capture_registered\(|snapshot.json|PolicySnapshot::decode' "$BASE" -- packages/superloop/src packages/superloop-lane/src/requests
+git grep -n -E 'door-service|door.toml|ExecStart|fn serve_socket|fn serve_one' "$BASE" -- packages/superloop-lane/src/install_door.rs packages/superloop-lane/src/door.rs packages/superloop-lane/src/bin/door-service.rs
+```
+
+Then trace dispatch and publication paths that a literal store or executable name need not reveal:
+
+```sh
+git grep -n -E '"enter"|Action::Enter|fn enter_loop_entry' "$BASE" -- packages/loop-home/src/app.rs
+git grep -n -E '"requests"|"gateway"|"install-door"' "$BASE" -- packages/superloop-lane/src/main.rs
+git grep -n -E 'permission-triage.env|PERMISSION_TRIAGE_HOOK_BIN' "$BASE" -- packages/permission-triage/src/bin/permission-triage-assemble.rs
+git grep -n -E 'open_for_snapshot|publish_snapshot|direct_snapshot' "$BASE" -- packages/superloop-lane/src/requests
+git grep -n -E 'Gateway::from_environment|gateway.serve|Command::new\(&self.helper\)' "$BASE" -- packages/lane-gateway/src
+git grep -n -E 'PolicySnapshot|SelectedPolicy|read_selected_group' "$BASE" -- packages/superloop/src packages/execute-command/src
+git grep -n -E 'snapshot.json|command-requests.jsonl|requests-helper|permission-triage-hook|gateway-service|door-service' "$BASE" -- packages
+git grep -n -E 'Store::open\(|Journal::from_registered_descriptor|PolicySnapshot::decode' "$BASE" -- packages
+```
+
+**Existing source routes.**
+
+|Participant in the record|Current route and owning package|Source witness and selection status|
+|-------------------------|--------------------------------|-----------------------------------|
+|Permission hook|`superloop-claude-hook` chooses its instance and hook paths from compiled values or its inherited HOME and starts `permission-triage-hook`; `permission-triage` owns the hook's routed journal.|`packages/superloop-claude-hook/src/permission.rs:27-65`; `packages/permission-triage/src/hook_entry.rs:12-32`; `packages/permission-triage/src/journal.rs:626-629`. The assembler writes the instance route at `packages/permission-triage/src/bin/permission-triage-assemble.rs:1686,1978`. Source does not show a live harness registration or a selected-set admission on this route.|
+|Owner commands and helper|The generic `superloop enter` route is owned by `loop-home`; `superloop-lane requests` opens the legacy owner store; `permission-triage` owns `requests-helper` and its registered journal reads and mutations.|`packages/loop-home/src/app.rs:248-264,769-778`; `packages/superloop-lane/src/main.rs:426`; `packages/superloop-lane/src/requests/commands.rs:219,261-333`; `packages/permission-triage/src/bin/requests-helper.rs:68-71,310-317`. No installed entry dispatch selects an S1 set yet, as `packages/loop-home/README.md:45-49` states.|
+|Door|`superloop-lane` installs the per-loop stub and door service, serves the socket in that package, and invokes the permission owner's helper through its channel client.|`packages/superloop-lane/src/install_door.rs:1187-1195,1859-1954`; `packages/superloop-lane/src/bin/door-service.rs:2-27`; `packages/superloop-lane/src/door.rs:4777-4789`; `packages/superloop-lane/src/requests/channel_client.rs:180`. The service and run pins are current-route evidence, not proof of selection admission or live service registration.|
+|Gateway|`superloop-lane gateway` execs an absolute `gateway-service` path from its environment or compiled setting; `lane-gateway` owns the service and invokes the permission owner's helper through its channel.|`packages/superloop-lane/src/main.rs:1034-1035`; `packages/superloop-lane/src/gateway_dispatch.rs:9-21`; `packages/lane-gateway/src/bin/gateway-service.rs:34-61`; `packages/lane-gateway/src/channel.rs:169`. The protected selection binding is S3 work; source alone does not establish a live service unit.|
+|Direct policy readers|`superloop command` is the production direct reader of `policy/snapshot.json` and opens its separate direct-request journal; `superloop` owns the present registered-root and policy checks, while `execute-command` owns neutral snapshot decoding. The schema-two object adapter is present but inactive.|`packages/superloop/src/command.rs:203-246`; `packages/superloop/src/command/policy.rs:108-169`; `packages/superloop/src/command/store.rs:18,232-234`; `packages/superloop/src/command/policy/objects.rs:227-251`; `packages/execute-command/src/snapshot.rs:425`. `packages/superloop/README.md:21,27` states the current production and inactive routes. `execute-command` is a library consumer, not an independent selector.|
+
+The literal searches did not expose the generic `loop-home` `enter` dispatch or `superloop-lane`'s top-level requests dispatch as complete route edges. The table-driven follow-up found them in `app.rs` and `main.rs`. It also found the assembler's `permission-triage.env` publication, the direct command's `command-requests.jsonl` journal, and the `requests publish-snapshot` publisher (`packages/superloop-lane/src/requests/commands.rs:292`), whose roles are not proved by searching for snapshot reads alone. A broad source sweep found `packages/loop-home/src/mail/migration_control.rs:111-114` naming door and hook programs for mail migration; that inventory is not a request-store access route. `GrantSnapshot` in workspace planning is a different snapshot, and test-only `PolicySnapshot::decode` matches are not direct-reader routes.
+
+All five participant categories have a source route. No additional admitted participant category was established by this inspection. The owner command `requests publish-snapshot` is a separately named producer route within the owner-commands category. The current source cannot answer whether any unobserved external harness registration reaches another route. That is a live observation for the authorized holder, not an inference from this table.
+
 ## Registry and refusals · `sec:loophome:registry-and-refusals`
 
 Status 2 identifies a refusal. Before podman is called, the tool reads and validates the whole registry and refuses invalid names, unknown loops, an unreadable or malformed TOML registry, a wrong namespace or major version, an unknown key at any level, a missing or malformed name, `uid`, `launch` or `session`, a malformed or invalid `runs_root`, a UID outside 1000–65535, duplicate names or UIDs, an absolute or dotted `launch`, an empty `session`, absent entry commands, invalid command-line forms, a nondirectory custody tier, and an unset, empty or non-UTF-8 `HOME`. Commands that require workers also refuse an absent or invalid allocation ledger, a missing loop table, an out-of-range block or overlapping blocks. Unavailable Podman resolution for ordinary entry, bridges, `driver-launch` or `provision` also refuses with status 2; `verify` reports an unavailable fixed route with status 1. Every such pre-entry failure writes one diagnostic line to standard error.
