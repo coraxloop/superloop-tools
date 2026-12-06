@@ -8,6 +8,8 @@
 superloop-install --map PATH [--root PATH] [--build-root PATH] [--shape-root PATH] [--registry PATH] [--destdir PATH] [--release-tag TAG --release-commit COMMIT] [--dry-run]
 superloop-install inventory --stage PATH --prefix PATH --repository NAME --source-commit COMMIT --report PATH
 superloop-install retire --old-inventory PATH --new-inventory PATH --prefix PATH [--destdir PATH] --recovery PATH --report PATH [--destination RELATIVE_PATH]...
+superloop-install retained-list --retained-root PATH
+superloop-install retained-verify --retained-root PATH --set SET_ID
 ```
 
 `--map` is required for the map-install form. Repository input paths resolve below `MESON_SOURCE_ROOT` when Meson supplies it, or the process working directory otherwise. `--root` substitutes an absolute destination boundary, chiefly for staging and tests; for a registry map it is a parent beneath which each loop name gets a root. `--build-root` is the absolute boundary for build outputs and their records. `--registry` substitutes a registry file; `RULEBOOK_INSTALL_REGISTRY` is its environment fallback for Meson install scripts. `--destdir` or Meson's `DESTDIR` stages the resolved roots beneath an absolute directory, creating their missing prefix after preflight. An install given `--root`, `--destdir` or `DESTDIR` is a staging install and any other is live, because existing staging callers such as the permission-triage deploy dry run pass `--root` without a release identity; the Meson install scripts pass none of the three, so a live `meson install` keeps both the release and the domain checks. `--release-tag` and `--release-commit` must occur together; a live install requires them, while a staging install without them reports `untagged`. `--dry-run` performs the complete parse, render, path, type, mode, and state preflight and reports predicted outcomes without creating directories, backups, temporary files, or targets.
@@ -37,6 +39,35 @@ The library's ``stage_retained_set`` prepares a second, separately addressed clo
 ``inventory_sha256`` is the full SHA-256 of the exact reviewed ``inventory.json`` bytes. The wrapper name and ``set_identity`` are the full SHA-256 of the UTF-8 bytes ``superloop-retained-program-set-v1``, a zero byte and the canonical ``set.json`` bytes. The descriptor binds the inventory digest, build identity, ordered invocations and arguments, format, protocol and ordered runtime prerequisites. The protected selection or conversion record supplies the independent expected reference; self-consistency alone does not grant review approval. A repeated call checks the existing wrapper rather than replacing its carried staging report. The report records verified payload bytes, unverified prerequisites and outcome ``staged``. Staging neither installs nor selects the set. The record requires external prerequisites to be verified before installation or return (`[TOOLS-def:requeststore:program-selection]`).
 
 The stable ``.installation-maintenance.lock`` file lives directly in that retained root, is owner-owned at exact mode 0644 even under a restrictive umask and remains in place across set publication. Staging acquires its exclusive advisory lock with a caller-supplied bound after checking the independent source inventory and holds the guard through retained publication and report writing. A refused copy removes its incomplete private sibling; an interruption may leave one for deployment reconciliation. A damaged published directory is named in the refusal and requires the deployment owner to restore it from reviewed evidence under maintenance. The root is installation custody, separate from a store's publication and lifetime locks. This operation does not read or write a selection, registration or live store; the later reference-changing publication and retirement connection waits for the selection owner's reference API (`[TOOLS-alg:requeststore:program-selection]`). A staged closure and its fixture report alone do not prove a live participant is still on its original route.
+
+The library's ``RetainedInstallationGuard::acquire`` holds the retained root and stable lock descriptors together. ``check_held`` compares both held identities with their current names and refuses a replaced root or lock; staging checks again before its report is published. This guard supplies installation custody only. It makes no runtime-prerequisite claim and does not by itself authorize a selection change or retirement.
+
+``establish_owner_selection_directory`` is the separate, owner-side library operation for the shared selection directory. From a checked absolute owner home it uses loop-home's owner-side path derivation, creates missing ``.config`` and ``loops`` ancestors at private mode 0700 and the final ``program-selections.d`` at mode 0755, and checks the result with loop-home's selection-root reader. Existing valid directories are left as they are; a linked or replaceable ancestor or an existing wrong-mode root refuses without changing that root. Ordinary selection reads create nothing. No dispatcher command or installation report invokes this operation yet (`[TOOLS-def:requeststore:program-selection]`).
+
+## Read-only retained-set inspection · `sec:rulebookinstall:retained-inspection`
+
+Run `retained-list` against the deployment owner's retained root to see published staged wrappers, incomplete private siblings and damaged candidates. It reads the carried metadata only. Every candidate gets a row; a damaged row names its failed check and does not prevent other rows. A successful enumeration exits 0 even when it reports damaged or incomplete rows: that status means the listing completed, not that every set is healthy. An unsafe or unavailable root exits 1. Its `recorded_bytes` and `recorded_prerequisites` fields are historical staging observations.
+
+```text
+$ superloop-install retained-list --retained-root /srv/tools/retained
+candidate name="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" status=published-staged set=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa recorded_bytes=verified recorded_prerequisites=unverified format="serial-v1" protocol="fixture-v1"
+candidate name=".retained-interrupted" status=incomplete-private check=unpublished-private-sibling
+retained-list published=1 incomplete=1 damaged=0
+limits: listing reads recorded staging metadata only; it proves no fresh payload or runtime check, installation, selection or retirement eligibility
+summary unchanged=0 new=0 changed=0 refused=0 dry_run=no wall=0.001s last_completed=none
+RUN-REPORT exit=0 wall=0.001s verdict=ok
+```
+
+Run `retained-verify` once per set identity to read and check the wrapper, its descriptor and exact carried inventory binding, custody and modes, and every payload file's bytes. It does not execute programs or check runtime prerequisites. Without an independently trusted expected set reference, this establishes consistency with the carried inventory, not review approval. A damaged set exits 1 with its wrapper and failed check; leave it for deployment maintenance rather than overwriting it.
+
+```text
+$ superloop-install retained-verify --retained-root /srv/tools/retained --set aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+retained-verify set=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa inventory_sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb build_identity="fixture-build" format="serial-v1" protocol="fixture-v1" files=9 byte_verification=verified runtime_prerequisites=unverified
+invocations=[{"arguments":["--fixture"],"program":"bin/hook"}] prerequisites=["system libc"]
+limits: verification compares this set with its carried inventory; it proves no independent review approval, runtime compatibility, installation, selection or retirement eligibility
+summary unchanged=0 new=0 changed=0 refused=0 dry_run=no wall=0.004s last_completed=none
+RUN-REPORT exit=0 wall=0.004s verdict=ok
+```
 
 The `retire` form compares old and new inventories with equal repository and prefix identities. It selects only old destinations absent from the new release; repeated `--destination` options narrow that set. With `--destdir`, every managed path is staged beneath that directory. The recovery directory and JSON report must be outside the managed prefix, and the report must be outside recovery. Use absolute paths, a caller-owned staging tree with no group or other write permissions, and a separate recovery parent on the same filesystem. An absent recovery directory is created with mode `0700`.
 

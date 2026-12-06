@@ -3,6 +3,7 @@
 mod filesystem;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -92,6 +93,195 @@ pub struct RetainedSetArgs<'a> {
     pub lock_timeout: Duration,
 }
 
+/// Held installation maintenance bound to the named retained root and lock inode.
+pub struct RetainedInstallationGuard {
+    inner: filesystem::RetainedMaintenanceGuard,
+}
+
+impl RetainedInstallationGuard {
+    /// Acquire bounded installation maintenance over a checked retained root.
+    ///
+    /// # Errors
+    /// Refuses unsafe custody, a damaged lock, a timeout or changed root/lock identity.
+    pub fn acquire(retained_root: &Path, timeout: Duration) -> Result<Self> {
+        Ok(Self {
+            inner: filesystem::RetainedMaintenanceGuard::acquire(retained_root, timeout)?,
+        })
+    }
+
+    /// Check that the stable names still identify this guard's held root and lock.
+    ///
+    /// # Errors
+    /// Refuses a replaced or unavailable root or installation lock.
+    pub fn check_held(&self) -> Result<()> {
+        self.inner.check_held()
+    }
+
+    const fn root(&self) -> &File {
+        self.inner.root()
+    }
+}
+
+/// Establish the deployment owner's derived selection directory once.
+/// Missing intermediate directories are owner-private; existing directories are not modified.
+///
+/// # Errors
+/// Refuses an unsafe owner home, replaceable ancestor, linked component or wrong root mode.
+pub fn establish_owner_selection_directory(owner_home: &Path) -> Result<PathBuf> {
+    filesystem::establish_selection_directory(owner_home)
+}
+
+/// List retained candidates without changing the retained root.
+#[derive(Debug, Parser)]
+#[command(name = "superloop-install retained-list")]
+pub struct RetainedListArgs {
+    #[arg(long)]
+    pub retained_root: PathBuf,
+}
+
+/// Verify one retained candidate against its carried inventory.
+#[derive(Debug, Parser)]
+#[command(name = "superloop-install retained-verify")]
+pub struct RetainedVerifyArgs {
+    #[arg(long)]
+    pub retained_root: PathBuf,
+    #[arg(long)]
+    pub set: String,
+}
+
+/// Enumeration is read-only and records historical observations, not fresh checks.
+///
+/// # Errors
+/// Refuses an unsafe or unavailable retained root.
+pub fn retained_list(args: &RetainedListArgs) -> Result<String> {
+    let root = filesystem::directory(&args.retained_root)?;
+    let mut output = String::new();
+    let mut published = 0_usize;
+    let mut incomplete = 0_usize;
+    let mut damaged = 0_usize;
+    for name in filesystem::directory_entries(&root)? {
+        if name == ".installation-maintenance.lock" {
+            continue;
+        }
+        let display = name
+            .to_str()
+            .map_or_else(
+                || serde_json::to_string(name.as_encoded_bytes()),
+                serde_json::to_string,
+            )
+            .map_err(|error| error.to_string())?;
+        if name.as_encoded_bytes().starts_with(b".retained-") {
+            incomplete += 1;
+            writeln!(output, "candidate name={display} status=incomplete-private check=unpublished-private-sibling")
+                .map_err(|error| error.to_string())?;
+            continue;
+        }
+        let check = name
+            .to_str()
+            .ok_or_else(|| "candidate name is not UTF-8".to_string())
+            .and_then(|identity| inspect_retained(&root, &args.retained_root, identity, false));
+        match check {
+            Ok(report) => {
+                published += 1;
+                writeln!(output, "candidate name={display} status=published-staged set={} recorded_bytes={} recorded_prerequisites={} format={:?} protocol={:?}", report.set_identity, report.byte_verification, report.prerequisite_verification, report.store_format, report.protocol)
+                    .map_err(|error| error.to_string())?;
+            }
+            Err(error) => {
+                damaged += 1;
+                let check = serde_json::to_string(&error).map_err(|error| error.to_string())?;
+                writeln!(output, "candidate name={display} status=damaged failed_check={check}; ask the deployment owner to inspect it under maintenance")
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    writeln!(
+        output,
+        "retained-list published={published} incomplete={incomplete} damaged={damaged}"
+    )
+    .map_err(|error| error.to_string())?;
+    output.push_str("limits: listing reads recorded staging metadata only; it proves no fresh payload or runtime check, installation, selection or retirement eligibility\n");
+    Ok(output)
+}
+
+/// Verify one retained wrapper's carried bindings and every payload byte, read-only.
+///
+/// # Errors
+/// Refuses a damaged wrapper or a name that does not match its descriptor identity.
+pub fn retained_verify(args: &RetainedVerifyArgs) -> Result<String> {
+    let root = filesystem::directory(&args.retained_root)?;
+    let report = inspect_retained(&root, &args.retained_root, &args.set, true).map_err(|error| {
+        format!("retained set {} failed check: {error}; ask the deployment owner to restore it from reviewed evidence under maintenance", args.retained_root.join(&args.set).display())
+    })?;
+    let invocations =
+        serde_json::to_string(&report.invocations).map_err(|error| error.to_string())?;
+    let prerequisites =
+        serde_json::to_string(&report.runtime_prerequisites).map_err(|error| error.to_string())?;
+    Ok(format!(
+        "retained-verify set={} inventory_sha256={} build_identity={:?} format={:?} protocol={:?} files={} byte_verification=verified runtime_prerequisites=unverified\ninvocations={invocations} prerequisites={prerequisites}\nlimits: verification compares this set with its carried inventory; it proves no independent review approval, runtime compatibility, installation, selection or retirement eligibility\n",
+        report.set_identity,
+        report.inventory_sha256,
+        report.build_identity,
+        report.store_format,
+        report.protocol,
+        report.file_count
+    ))
+}
+
+fn inspect_retained(
+    root: &File,
+    root_path: &Path,
+    identity: &str,
+    full: bool,
+) -> Result<RetainedSetReport> {
+    if !full_lower_hex(identity) {
+        return Err("published wrapper name must be a full lowercase set identity".into());
+    }
+    let wrapper = filesystem::optional_directory(root, Path::new(identity))?
+        .ok_or("published wrapper is absent")?;
+    let (inventory_bytes, descriptor_bytes, report_bytes) =
+        filesystem::retained_metadata(&wrapper)?;
+    let inventory: Inventory = serde_json::from_slice(&inventory_bytes)
+        .map_err(|error| format!("read carried inventory: {error}"))?;
+    inventory_validate(&inventory)?;
+    let descriptor = canonical_descriptor(&descriptor_bytes, &inventory)?;
+    if descriptor.inventory_sha256 != filesystem::digest(&inventory_bytes) {
+        return Err("descriptor inventory digest differs from carried exact bytes".into());
+    }
+    if set_identity(&descriptor_bytes) != identity {
+        return Err("wrapper name differs from framed descriptor identity".into());
+    }
+    let report: RetainedSetReport = serde_json::from_slice(&report_bytes)
+        .map_err(|error| format!("read staging report: {error}"))?;
+    if serde_json::to_vec(&report).map_err(|error| error.to_string())? != report_bytes {
+        return Err("staging report is not canonical JSON".into());
+    }
+    let expected = RetainedSetReport {
+        build_identity: descriptor.build_identity.clone(),
+        byte_verification: "verified".into(),
+        file_count: inventory.files.len(),
+        inventory_sha256: descriptor.inventory_sha256.clone(),
+        invocations: descriptor.invocations.clone(),
+        outcome: "staged".into(),
+        prerequisite_verification: "unverified".into(),
+        protocol: descriptor.protocol.clone(),
+        repository: inventory.repository.clone(),
+        retained_directory: root_path.join(identity),
+        runtime_prerequisites: descriptor.runtime_prerequisites,
+        schema: 1,
+        set_identity: identity.into(),
+        source_commit: inventory.source_commit.clone(),
+        store_format: descriptor.store_format,
+    };
+    if report != expected {
+        return Err("staging report differs from carried descriptor or inventory".into());
+    }
+    if full && filesystem::retained_payload(&wrapper)? != inventory.files {
+        return Err("retained payload differs from carried inventory bytes or modes".into());
+    }
+    filesystem::named_directory_still_matches(root, Path::new(identity), &wrapper)?;
+    Ok(report)
+}
+
 /// A canonical descriptor binds the reviewed inventory and fixed invocation contract.
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -156,15 +346,24 @@ fn validate_descriptor(descriptor: &RetainedSetDescriptor, inventory: &Inventory
     }
     for invocation in &descriptor.invocations {
         filesystem::relative(&invocation.program)?;
-        if !inventory
+        match inventory
             .files
             .iter()
-            .any(|entry| entry.destination == invocation.program && entry.mode & 0o111 != 0)
+            .find(|entry| entry.destination == invocation.program)
         {
-            return Err(format!(
-                "invocation executable absent from reviewed inventory: {}",
-                invocation.program.display()
-            ));
+            None => {
+                return Err(format!(
+                    "invocation executable absent from reviewed inventory: {}",
+                    invocation.program.display()
+                ));
+            }
+            Some(entry) if entry.mode & 0o111 == 0 => {
+                return Err(format!(
+                    "invocation target is not executable in reviewed inventory: {}",
+                    invocation.program.display()
+                ));
+            }
+            Some(_) => {}
         }
     }
     Ok(())
@@ -225,8 +424,8 @@ pub fn stage_retained_set(args: &RetainedSetArgs<'_>) -> Result<RetainedSetRepor
     if actual != expected.files {
         return Err("staged closure differs from reviewed inventory".into());
     }
-    let retained = filesystem::directory(args.retained_root)?;
-    let _guard = filesystem::maintenance_guard(&retained, args.lock_timeout)?;
+    let guard = RetainedInstallationGuard::acquire(args.retained_root, args.lock_timeout)?;
+    let retained = guard.root();
     let destination = args.retained_root.join(&identity);
     let report = RetainedSetReport {
         build_identity: descriptor.build_identity.clone(),
@@ -246,7 +445,7 @@ pub fn stage_retained_set(args: &RetainedSetArgs<'_>) -> Result<RetainedSetRepor
         store_format: descriptor.store_format,
     };
     let report_bytes = serde_json::to_vec(&report).map_err(|error| error.to_string())?;
-    if let Some(existing) = filesystem::optional_directory(&retained, Path::new(&identity))? {
+    if let Some(existing) = filesystem::optional_directory(retained, Path::new(&identity))? {
         filesystem::verify_retained_wrapper(
             &existing,
             &expected.files,
@@ -262,7 +461,7 @@ pub fn stage_retained_set(args: &RetainedSetArgs<'_>) -> Result<RetainedSetRepor
         })?;
     } else {
         filesystem::publish_retained_copy(
-            &retained,
+            retained,
             &staged,
             &expected.files,
             &identity,
@@ -271,6 +470,7 @@ pub fn stage_retained_set(args: &RetainedSetArgs<'_>) -> Result<RetainedSetRepor
             &report_bytes,
         )?;
     }
+    guard.check_held()?;
     filesystem::publish(args.report, &report)?;
     Ok(report)
 }
@@ -606,7 +806,7 @@ pub fn retire(args: &RetireArgs) -> Result<usize> {
 mod retained_tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 
     struct Fixture {
         root: tempfile::TempDir,
@@ -768,6 +968,28 @@ mod retained_tests {
                 .expect("carried report"),
             serde_json::to_vec(report).expect("canonical report")
         );
+    }
+
+    /// # Panics
+    /// Panics only if the staged fixture loses recursive lexical JSON key order.
+    /// ´test:unit:retained-wrapper-metadata-has-independent-canonical-order´
+    #[test]
+    fn retained_wrapper_metadata_has_independent_canonical_order() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let report = fixture
+            .stage(Duration::from_secs(1))
+            .expect("stage wrapper");
+        for name in ["set.json", "staging-report.json"] {
+            let bytes = fs::read(report.retained_directory.join(name)).expect("carried metadata");
+            let sorted: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("closed metadata JSON");
+            assert_eq!(
+                bytes,
+                serde_json::to_vec(&sorted).expect("sorted canonical JSON"),
+                "{name} keys must be recursively lexical independently of struct field order"
+            );
+        }
     }
 
     /// # Panics
@@ -986,7 +1208,8 @@ mod retained_tests {
         fixture.inventory();
         let root = filesystem::directory(&fixture.path("sets")).expect("retained root");
         let held =
-            filesystem::maintenance_guard(&root, Duration::from_secs(1)).expect("first guard");
+            filesystem::maintenance_guard(&root, &fixture.path("sets"), Duration::from_secs(1))
+                .expect("first guard");
         let error = fixture
             .stage(Duration::from_millis(40))
             .expect_err("lock contention");
@@ -1057,7 +1280,9 @@ mod retained_tests {
         let error = fixture
             .stage(Duration::from_secs(1))
             .expect_err("nonexecutable hook");
-        assert!(error.contains("invocation executable absent from reviewed inventory: bin/hook"));
+        assert!(
+            error.contains("invocation target is not executable in reviewed inventory: bin/hook")
+        );
         assert!(
             fs::read_dir(fixture.path("sets"))
                 .expect("retained root")
@@ -1071,10 +1296,28 @@ mod retained_tests {
     /// ´test:unit:maintenance-lock-has-exact-mode-and-refuses-existing-wrong-mode´
     #[test]
     fn maintenance_lock_has_exact_mode_and_refuses_existing_wrong_mode() {
+        if std::env::var_os("SUPERLOOP_INSTALL_RESTRICTIVE_UMASK_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().expect("test image"))
+                .arg("--exact")
+                .arg("retirement::retained_tests::maintenance_lock_has_exact_mode_and_refuses_existing_wrong_mode")
+                .arg("--nocapture")
+                .env("SUPERLOOP_INSTALL_RESTRICTIVE_UMASK_CHILD", "1")
+                .output()
+                .expect("run restrictive-umask witness");
+            assert!(
+                result.status.success(),
+                "stdout={} stderr={}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
         let fixture = Fixture::new();
         let root = filesystem::directory(&fixture.path("sets")).expect("retained root");
-        let guard = filesystem::maintenance_guard(&root, Duration::from_secs(1))
-            .expect("maintenance guard");
+        let guard =
+            filesystem::maintenance_guard(&root, &fixture.path("sets"), Duration::from_secs(1))
+                .expect("maintenance guard");
         let lock = fixture.path("sets/.installation-maintenance.lock");
         assert_eq!(
             fs::metadata(&lock)
@@ -1086,8 +1329,191 @@ mod retained_tests {
         );
         drop(guard);
         fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).expect("wrong mode");
-        let error = filesystem::maintenance_guard(&root, Duration::from_secs(1))
-            .expect_err("wrong-mode refusal");
+        let error =
+            filesystem::maintenance_guard(&root, &fixture.path("sets"), Duration::from_secs(1))
+                .expect_err("wrong-mode refusal");
         assert!(error.contains("must have mode 0644"));
+        assert!(error.contains(&lock.display().to_string()));
+        assert!(error.contains("deployment owner"));
+    }
+
+    /// # Panics
+    /// Panics only if held installation custody survives a replaced stable name.
+    /// ´test:unit:installation-guard-refuses-replaced-root-and-lock-names´
+    #[test]
+    fn installation_guard_refuses_replaced_root_and_lock_names() {
+        let fixture = Fixture::new();
+        let root = fixture.path("sets");
+        let guard = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
+            .expect("held installation guard");
+        guard.check_held().expect("unchanged root and lock");
+        fs::rename(&root, fixture.path("moved-sets")).expect("move held root");
+        fs::create_dir(&root).expect("replace retained root");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+            .expect("private replacement root");
+        let error = guard.check_held().expect_err("replaced root refusal");
+        assert!(error.contains("no longer names the held installation root"));
+        drop(guard);
+
+        let guard = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
+            .expect("replacement root guard");
+        let lock = root.join(".installation-maintenance.lock");
+        fs::rename(&lock, root.join("former-lock")).expect("move held lock");
+        fs::write(&lock, b"replacement").expect("replace lock");
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).expect("replacement mode");
+        let error = guard.check_held().expect_err("replaced lock refusal");
+        assert!(error.contains("no longer names the held mode-0644 lock"));
+    }
+
+    /// # Panics
+    /// Panics only if the isolated owner directory changes on a repeated establishment.
+    /// ´test:unit:selection-directory-establishment-is-idempotent-and-keeps-ancestors-private´
+    #[test]
+    fn selection_directory_establishment_is_idempotent_and_keeps_ancestors_private() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let home = fixture.path().join("owner");
+        fs::create_dir(&home).expect("owner home");
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("private owner home");
+        let target = home.join(".config/loops/program-selections.d");
+        assert_eq!(
+            establish_owner_selection_directory(&home).expect("establish"),
+            target
+        );
+        for parent in [home.join(".config"), home.join(".config/loops")] {
+            assert_eq!(
+                fs::metadata(parent).expect("private ancestor").mode() & 0o777,
+                0o700
+            );
+        }
+        let before = fs::metadata(&target).expect("selection root");
+        assert_eq!(before.mode() & 0o777, 0o755);
+        assert_eq!(
+            establish_owner_selection_directory(&home).expect("repeat"),
+            target
+        );
+        let after = fs::metadata(&target).expect("same root");
+        assert_eq!(
+            (before.dev(), before.ino(), before.mode()),
+            (after.dev(), after.ino(), after.mode())
+        );
+    }
+
+    /// # Panics
+    /// Panics only if unsafe existing selection custody is accepted or changed.
+    /// ´test:unit:selection-directory-establishment-refuses-unsafe-existing-custody´
+    #[test]
+    fn selection_directory_establishment_refuses_unsafe_existing_custody() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let replaceable = fixture.path().join("replaceable");
+        let home = replaceable.join("owner");
+        fs::create_dir(&replaceable).expect("parent");
+        fs::create_dir(&home).expect("owner home");
+        fs::set_permissions(&replaceable, fs::Permissions::from_mode(0o777))
+            .expect("replaceable parent");
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("private owner home");
+        let error = establish_owner_selection_directory(&home).expect_err("replaceable ancestor");
+        assert!(error.contains("replaceable ancestor"));
+        assert!(!home.join(".config").exists());
+
+        let safe_home = fixture.path().join("safe-owner");
+        fs::create_dir(&safe_home).expect("safe home");
+        fs::set_permissions(&safe_home, fs::Permissions::from_mode(0o700))
+            .expect("private safe home");
+        let target = safe_home.join(".config/loops/program-selections.d");
+        fs::create_dir_all(&target).expect("existing selection root");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).expect("wrong mode");
+        let error = establish_owner_selection_directory(&safe_home).expect_err("wrong root mode");
+        assert!(error.contains("mode 0755"));
+        assert_eq!(
+            fs::metadata(target).expect("unchanged root").mode() & 0o777,
+            0o700
+        );
+
+        let linked_home = fixture.path().join("linked-owner");
+        fs::create_dir(&linked_home).expect("linked owner home");
+        fs::set_permissions(&linked_home, fs::Permissions::from_mode(0o700))
+            .expect("private linked owner home");
+        symlink(&safe_home, linked_home.join(".config")).expect("linked ancestor");
+        let error = establish_owner_selection_directory(&linked_home).expect_err("linked ancestor");
+        assert!(error.contains("open selection directory component"));
+        assert!(
+            linked_home
+                .join(".config")
+                .symlink_metadata()
+                .expect("unchanged link")
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    /// # Panics
+    /// Panics only if the isolated retained-set reader differs from the fixture.
+    /// ´test:unit:retained-set-lists-and-verifies-after-source-removal´
+    #[test]
+    fn retained_set_lists_and_verifies_after_source_removal() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let set = fixture.stage(Duration::from_secs(1)).expect("stage");
+        fs::remove_dir_all(fixture.path("source")).expect("remove staging source");
+        let listed = retained_list(&RetainedListArgs {
+            retained_root: fixture.path("sets"),
+        })
+        .expect("list");
+        assert!(listed.contains("status=published-staged"));
+        assert!(listed.contains("recorded_bytes=verified"));
+        assert!(listed.contains("proves no fresh payload"));
+        let verified = retained_verify(&RetainedVerifyArgs {
+            retained_root: fixture.path("sets"),
+            set: set.set_identity,
+        })
+        .expect("verify");
+        assert!(verified.contains("byte_verification=verified"));
+        assert!(verified.contains("runtime_prerequisites=unverified"));
+        assert!(verified.contains("no independent review approval"));
+    }
+
+    /// # Panics
+    /// Panics only if damaged and incomplete fixture candidates are misclassified.
+    /// ´test:unit:retained-list-keeps-damaged-and-incomplete-candidates-visible´
+    #[test]
+    fn retained_list_keeps_damaged_and_incomplete_candidates_visible() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let good = fixture.stage(Duration::from_secs(1)).expect("stage");
+        fs::create_dir(fixture.path("sets/.retained-interrupted")).expect("private sibling");
+        let bad = fixture.path(&format!("sets/{}", "b".repeat(64)));
+        fs::create_dir(&bad).expect("damaged candidate");
+        let listed = retained_list(&RetainedListArgs {
+            retained_root: fixture.path("sets"),
+        })
+        .expect("list");
+        assert!(listed.contains(&good.set_identity));
+        assert!(listed.contains("status=incomplete-private"));
+        assert!(listed.contains("status=damaged"));
+        assert!(listed.contains("retained-list published=1 incomplete=1 damaged=1"));
+    }
+
+    /// # Panics
+    /// Panics only if the read-only verification misses changed payload bytes.
+    /// ´test:unit:retained-verification-refuses-payload-damage-without-mutating-it´
+    #[test]
+    fn retained_verification_refuses_payload_damage_without_mutating_it() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let set = fixture.stage(Duration::from_secs(1)).expect("stage");
+        let path = set.retained_directory.join("payload/data");
+        fs::write(&path, b"damaged bytes").expect("damage");
+        let listed = retained_list(&RetainedListArgs {
+            retained_root: fixture.path("sets"),
+        })
+        .expect("list metadata");
+        assert!(listed.contains("status=published-staged"));
+        let error = retained_verify(&RetainedVerifyArgs {
+            retained_root: fixture.path("sets"),
+            set: set.set_identity,
+        })
+        .expect_err("damaged payload");
+        assert!(error.contains("retained payload differs"));
+        assert_eq!(fs::read(path).expect("unchanged damage"), b"damaged bytes");
     }
 }

@@ -4,6 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::Value;
+use std::time::Duration;
+use superloop_install::retirement::{
+    InventoryArgs, RetainedInvocation, RetainedSetArgs, inventory, stage_retained_set,
+};
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -110,6 +114,81 @@ fn success(output: &Output) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// ´test:integration:retained-read-only-commands-report-staged-and-verified-evidence´
+#[test]
+fn retained_read_only_commands_report_staged_and_verified_evidence() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let runner = Fixture::new();
+    let source = fixture.path().join("source");
+    let sets = fixture.path().join("sets");
+    let program = source.join("opt/tools/bin/hook");
+    fs::create_dir_all(program.parent().expect("parent")).expect("stage");
+    fs::create_dir(&sets).expect("sets");
+    for path in [
+        &source,
+        &source.join("opt"),
+        &source.join("opt/tools"),
+        &source.join("opt/tools/bin"),
+        &sets,
+    ] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("custody");
+    }
+    fs::write(&program, b"program").expect("program");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).expect("executable");
+    let reviewed = fixture.path().join("reviewed.json");
+    inventory(&InventoryArgs {
+        stage: source.clone(),
+        prefix: PathBuf::from("/opt/tools"),
+        repository: "fixture".into(),
+        source_commit: "a".repeat(40),
+        report: reviewed.clone(),
+    })
+    .expect("inventory");
+    let staged = stage_retained_set(&RetainedSetArgs {
+        inventory: &reviewed,
+        stage: &source,
+        retained_root: &sets,
+        report: &fixture.path().join("report.json"),
+        build_identity: "fixture-build",
+        invocations: &[RetainedInvocation {
+            program: PathBuf::from("bin/hook"),
+            arguments: vec!["--fixture".into()],
+        }],
+        store_format: "serial-v1",
+        protocol: "fixture-v1",
+        runtime_prerequisites: &["system libc".into()],
+        lock_timeout: Duration::from_secs(1),
+    })
+    .expect("stage set");
+    fs::remove_dir_all(&source).expect("remove source");
+    let listed = runner
+        .command()
+        .arg("retained-list")
+        .arg("--retained-root")
+        .arg(&sets)
+        .output()
+        .expect("list command");
+    success(&listed);
+    let text = String::from_utf8_lossy(&listed.stdout);
+    assert!(text.contains("status=published-staged"));
+    assert!(text.contains("proves no fresh payload"));
+    assert!(text.contains("RUN-REPORT exit=0"));
+    let verified = runner
+        .command()
+        .arg("retained-verify")
+        .arg("--retained-root")
+        .arg(&sets)
+        .arg("--set")
+        .arg(&staged.set_identity)
+        .output()
+        .expect("verify command");
+    success(&verified);
+    let text = String::from_utf8_lossy(&verified.stdout);
+    assert!(text.contains("byte_verification=verified"));
+    assert!(text.contains("runtime_prerequisites=unverified"));
+    assert!(text.contains("RUN-REPORT exit=0"));
 }
 
 /// ´test:integration:staged-retirement-preserves-identity-and-second-invocation-changes-nothing´

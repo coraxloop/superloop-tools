@@ -72,6 +72,10 @@ fn run_main(started: Instant) -> ExitCode {
     match arguments.get(1).and_then(|argument| argument.to_str()) {
         Some("inventory") => return run_inventory(arguments.into_iter().skip(1), started),
         Some("retire") => return run_retirement(arguments.into_iter().skip(1), started),
+        Some("retained-list") => return run_retained_list(arguments.into_iter().skip(1), started),
+        Some("retained-verify") => {
+            return run_retained_verify(arguments.into_iter().skip(1), started);
+        }
         _ => {}
     }
     let args = match parse_args_from::<Args, _, _>(std::env::args_os()) {
@@ -153,6 +157,38 @@ fn run_retirement(
         Ok(args) => {
             publish_retirement_result(superloop_install::retirement::retire(&args), started)
         }
+        Err(exit) => publish_parse_exit(exit, started.elapsed()),
+    }
+}
+
+fn run_retained_list(
+    arguments: impl Iterator<Item = std::ffi::OsString>,
+    started: Instant,
+) -> ExitCode {
+    match parse_args_from::<superloop_install::retirement::RetainedListArgs, _, _>(arguments) {
+        Ok(args) => match superloop_install::retirement::retained_list(&args) {
+            Ok(text) => publish_control_text(text.as_bytes(), started.elapsed(), 0, "ok"),
+            Err(error) => publish_control_text(
+                format!("superloop-install: retained_list_refused: {error}\nlimits: listing proved no payload or runtime check, installation, selection or retirement eligibility\n").as_bytes(),
+                started.elapsed(), 1, "FAILED"
+            ),
+        },
+        Err(exit) => publish_parse_exit(exit, started.elapsed()),
+    }
+}
+
+fn run_retained_verify(
+    arguments: impl Iterator<Item = std::ffi::OsString>,
+    started: Instant,
+) -> ExitCode {
+    match parse_args_from::<superloop_install::retirement::RetainedVerifyArgs, _, _>(arguments) {
+        Ok(args) => match superloop_install::retirement::retained_verify(&args) {
+            Ok(text) => publish_control_text(text.as_bytes(), started.elapsed(), 0, "ok"),
+            Err(error) => publish_control_text(
+                format!("superloop-install: retained_verify_refused: {error}\nlimits: verification proved no independent review approval, runtime compatibility, installation, selection or retirement eligibility\n").as_bytes(),
+                started.elapsed(), 1, "FAILED"
+            ),
+        },
         Err(exit) => publish_parse_exit(exit, started.elapsed()),
     }
 }

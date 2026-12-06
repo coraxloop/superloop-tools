@@ -4,7 +4,7 @@ use std::io::{Read as _, Seek as _, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
@@ -15,6 +15,70 @@ use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 
 use super::{Entry, Result};
+
+const INSTALLATION_LOCK_NAME: &str = ".installation-maintenance.lock";
+
+/// A held installation lock tied to its retained root and stable lock name.
+pub(super) struct RetainedMaintenanceGuard {
+    root: File,
+    lock: Flock<File>,
+    root_path: PathBuf,
+    root_identity: (u64, u64),
+    lock_identity: (u64, u64),
+}
+
+impl RetainedMaintenanceGuard {
+    pub(super) fn acquire(root_path: &Path, timeout: Duration) -> Result<Self> {
+        let root = directory(root_path)?;
+        let lock = maintenance_guard(&root, root_path, timeout)?;
+        let root_info = owned_directory(&root)?;
+        let lock_info = owned_file(&lock)?;
+        let guard = Self {
+            root,
+            lock,
+            root_path: root_path.to_path_buf(),
+            root_identity: (root_info.dev(), root_info.ino()),
+            lock_identity: (lock_info.dev(), lock_info.ino()),
+        };
+        guard.check_held()?;
+        Ok(guard)
+    }
+
+    pub(super) const fn root(&self) -> &File {
+        &self.root
+    }
+
+    pub(super) fn check_held(&self) -> Result<()> {
+        let held_root = owned_directory(&self.root)?;
+        let named_root = directory(&self.root_path)?;
+        let named_info = owned_directory(&named_root)?;
+        if (held_root.dev(), held_root.ino()) != self.root_identity
+            || (named_info.dev(), named_info.ino()) != self.root_identity
+        {
+            return Err(format!(
+                "retained root {} no longer names the held installation root",
+                self.root_path.display()
+            ));
+        }
+        let held_lock = owned_file(&self.lock)?;
+        let named_lock = fstatat(
+            &self.root,
+            INSTALLATION_LOCK_NAME,
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .map_err(|cause| error("inspect installation maintenance lock name", cause))?;
+        if (held_lock.dev(), held_lock.ino()) != self.lock_identity
+            || (named_lock.st_dev, named_lock.st_ino) != self.lock_identity
+            || held_lock.mode() & 0o777 != 0o644
+        {
+            return Err(format!(
+                "installation maintenance lock {} no longer names the held mode-0644 lock",
+                self.root_path.join(INSTALLATION_LOCK_NAME).display()
+            ));
+        }
+        Ok(())
+    }
+}
 
 pub(super) fn absolute(path: &Path) -> Result<()> {
     if !path.is_absolute()
@@ -29,6 +93,93 @@ pub(super) fn absolute(path: &Path) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn ancestor_replaceable(parent: &Metadata, child_owner: u32, owner: u32) -> bool {
+    let mode = parent.mode() & 0o7777;
+    ![0, 65534, owner].contains(&parent.uid())
+        || (mode & 0o022 != 0 && (mode & 0o1000 == 0 || ![0, 65534, owner].contains(&child_owner)))
+}
+
+/// Establish only the owner's derived selection directory and missing private ancestors.
+pub(super) fn establish_selection_directory(owner_home: &Path) -> Result<PathBuf> {
+    absolute(owner_home)?;
+    let target = loop_home::program_selection::selection_root_path(owner_home);
+    let owner = Uid::effective().as_raw();
+    let mut current =
+        File::open("/").map_err(|cause| error("open selection root anchor", cause))?;
+    let mut current_path = PathBuf::from("/");
+    let mut previous = current
+        .metadata()
+        .map_err(|cause| error("inspect selection root anchor", cause))?;
+    for component in target.components().skip(1) {
+        let Component::Normal(name) = component else {
+            return Err("selection directory has a dotted component".into());
+        };
+        let next_path = current_path.join(name);
+        let leaf = next_path == target;
+        let next = match directory_child(&current, Path::new(name)) {
+            Ok(next) => next,
+            Err(Errno::ENOENT) => {
+                if !next_path.starts_with(owner_home) || next_path == owner_home {
+                    return Err(format!(
+                        "owner home ancestor is absent: {}",
+                        next_path.display()
+                    ));
+                }
+                if ancestor_replaceable(&previous, owner, owner) {
+                    return Err(format!(
+                        "selection directory has a replaceable ancestor: {}",
+                        current_path.display()
+                    ));
+                }
+                let created = match mkdirat(&current, Path::new(name), Mode::S_IRWXU) {
+                    Ok(()) => true,
+                    Err(Errno::EEXIST) => false,
+                    Err(cause) => return Err(error("create selection directory component", cause)),
+                };
+                let next = directory_child(&current, Path::new(name))
+                    .map_err(|cause| error("open created selection directory", cause))?;
+                if created && leaf {
+                    next.set_permissions(fs::Permissions::from_mode(0o755))
+                        .map_err(|cause| error("set selection directory mode", cause))?;
+                }
+                if created {
+                    next.sync_all()
+                        .map_err(|cause| error("sync selection directory", cause))?;
+                    current
+                        .sync_all()
+                        .map_err(|cause| error("sync selection directory parent", cause))?;
+                }
+                next
+            }
+            Err(cause) => return Err(error("open selection directory component", cause)),
+        };
+        let observed = next
+            .metadata()
+            .map_err(|cause| error("inspect selection directory component", cause))?;
+        if ancestor_replaceable(&previous, observed.uid(), owner) {
+            return Err(format!(
+                "selection directory has a replaceable ancestor: {}",
+                current_path.display()
+            ));
+        }
+        if next_path == owner_home {
+            owned_directory(&next)?;
+        }
+        if leaf && (observed.uid() != owner || observed.mode() & 0o7777 != 0o755) {
+            return Err(format!(
+                "selection directory {} must be owner-owned at mode 0755",
+                target.display()
+            ));
+        }
+        previous = observed;
+        current_path = next_path;
+        current = next;
+    }
+    loop_home::program_selection::SelectionRoot::open_bound(&target, owner)
+        .map_err(|cause| format!("check established selection directory: {cause}"))?;
+    Ok(target)
 }
 
 pub(super) fn relative(path: &Path) -> Result<()> {
@@ -70,9 +221,13 @@ pub(super) fn optional_directory(parent: &File, name: &Path) -> Result<Option<Fi
     }
 }
 
-pub(super) fn maintenance_guard(root: &File, timeout: Duration) -> Result<Flock<File>> {
+pub(super) fn maintenance_guard(
+    root: &File,
+    root_path: &Path,
+    timeout: Duration,
+) -> Result<Flock<File>> {
     owned_directory(root)?;
-    let name = ".installation-maintenance.lock";
+    let name = INSTALLATION_LOCK_NAME;
     let (descriptor, created) = match openat(
         root,
         name,
@@ -109,7 +264,10 @@ pub(super) fn maintenance_guard(root: &File, timeout: Duration) -> Result<Flock<
                     })?;
                 }
                 if owned_file(&guard)?.mode() & 0o777 != 0o644 {
-                    return Err("installation maintenance lock must have mode 0644".into());
+                    return Err(format!(
+                        "installation maintenance lock {} must have mode 0644; retry after another staging attempt finishes, or ask the deployment owner to repair its mode under maintenance",
+                        root_path.join(name).display()
+                    ));
                 }
                 return Ok(guard);
             }
@@ -460,7 +618,7 @@ pub(super) fn read_file_bytes(path: &Path) -> Result<Vec<u8>> {
     read_owned_bytes(&read_file(path)?)
 }
 
-fn directory_entries(root: &File) -> Result<Vec<OsString>> {
+pub(super) fn directory_entries(root: &File) -> Result<Vec<OsString>> {
     let descriptor = dup(root).map_err(|cause| error("duplicate directory", cause))?;
     let mut directory =
         nix::dir::Dir::from_fd(descriptor).map_err(|cause| error("enumerate directory", cause))?;
@@ -482,7 +640,7 @@ pub(super) fn inventory(root: &File, relative_root: &Path) -> Result<Vec<Entry>>
     inventory_checked(root, relative_root, None)
 }
 
-fn retained_inventory(root: &File) -> Result<Vec<Entry>> {
+pub(super) fn retained_inventory(root: &File) -> Result<Vec<Entry>> {
     inventory_checked(root, Path::new(""), Some(0o755))
 }
 
@@ -534,6 +692,22 @@ pub(super) fn verify_retained_wrapper(
     descriptor_bytes: &[u8],
     report_bytes: &[u8],
 ) -> Result<()> {
+    let (actual_inventory, actual_descriptor, actual_report) = retained_metadata(wrapper)?;
+    if actual_inventory != inventory_bytes
+        || actual_descriptor != descriptor_bytes
+        || actual_report != report_bytes
+    {
+        return Err("retained metadata differs from reviewed bytes".into());
+    }
+    let payload = directory_child(wrapper, Path::new("payload"))
+        .map_err(|cause| error("open retained payload", cause))?;
+    if retained_inventory(&payload)? != entries {
+        return Err("retained payload differs from reviewed inventory".into());
+    }
+    Ok(())
+}
+
+pub(super) fn retained_metadata(wrapper: &File) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let before = owned_directory(wrapper)?;
     if before.mode() & 0o777 != 0o755 {
         return Err("retained wrapper must have mode 0755".into());
@@ -553,29 +727,41 @@ pub(super) fn verify_retained_wrapper(
     {
         return Err("retained wrapper must contain exactly four members".into());
     }
-    for (name, expected) in [
-        ("inventory.json", inventory_bytes),
-        ("set.json", descriptor_bytes),
-        ("staging-report.json", report_bytes),
-    ] {
+    let read = |name| -> Result<Vec<u8>> {
         let file = optional_file(wrapper, Path::new(name))?
             .ok_or_else(|| format!("retained metadata missing: {name}"))?;
         if owned_file(&file)?.mode() & 0o777 != 0o644 {
             return Err(format!("retained metadata {name} must have mode 0644"));
         }
-        if read_owned_bytes(&file)? != expected {
-            return Err(format!(
-                "retained metadata {name} differs from reviewed bytes"
-            ));
-        }
-    }
+        read_owned_bytes(&file)
+    };
+    let inventory = read("inventory.json")?;
+    let descriptor = read("set.json")?;
+    let report = read("staging-report.json")?;
     let payload = directory_child(wrapper, Path::new("payload"))
         .map_err(|cause| error("open retained payload", cause))?;
-    if retained_inventory(&payload)? != entries {
-        return Err("retained payload differs from reviewed inventory".into());
+    let payload_info = owned_directory(&payload)?;
+    if payload_info.mode() & 0o777 != 0o755 {
+        return Err("retained payload directory must have mode 0755".into());
     }
     if !stable(&before, &owned_directory(wrapper)?) {
-        return Err("retained wrapper changed during verification".into());
+        return Err("retained wrapper changed during metadata reading".into());
+    }
+    Ok((inventory, descriptor, report))
+}
+
+pub(super) fn retained_payload(wrapper: &File) -> Result<Vec<Entry>> {
+    let payload = directory_child(wrapper, Path::new("payload"))
+        .map_err(|cause| error("open retained payload", cause))?;
+    retained_inventory(&payload)
+}
+
+pub(super) fn named_directory_still_matches(root: &File, name: &Path, held: &File) -> Result<()> {
+    let opened = owned_directory(held)?;
+    let named = fstatat(root, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+        .map_err(|cause| error("inspect retained wrapper name", cause))?;
+    if named.st_dev != opened.dev() || named.st_ino != opened.ino() {
+        return Err("retained wrapper name changed during inspection".into());
     }
     Ok(())
 }
