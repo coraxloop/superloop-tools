@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -278,6 +279,143 @@ fn retained_verify_names_present_unusable_wrapper() {
         assert!(text.contains("RUN-REPORT exit=1"), "{kind}: {text}");
         fs::remove_file(&wrapper).expect("remove unusable candidate");
     }
+}
+
+/// # Panics
+/// Panics only if the disposable fixture cannot be prepared or establishment differs from its report.
+/// ´test:integration:selection-root-establish-uses-entry-home-and-reports-custody´
+#[test]
+fn selection_root_establish_uses_entry_home_and_reports_custody() {
+    let fixture = Fixture::new();
+    let home = fixture.path("owner-home");
+    fs::create_dir(&home).expect("owner home");
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("private home");
+    let target = home.join(".config/loops/program-selections.d");
+    let validated = loop_home::app::caller_home(Some(home.as_os_str())).expect("entry HOME");
+    assert_eq!(validated, home);
+    assert_eq!(
+        loop_home::program_selection::selection_root_path(&validated),
+        target
+    );
+
+    let first = fixture
+        .command()
+        .arg("selection-root-establish")
+        .env("HOME", &home)
+        .output()
+        .expect("establish command");
+    success(&first);
+    let text = String::from_utf8_lossy(&first.stdout);
+    assert!(text.contains(&format!("path={target:?}")), "stdout={text}");
+    assert!(
+        text.contains(&format!("owner={}", nix::unistd::Uid::effective().as_raw())),
+        "stdout={text}"
+    );
+    assert!(text.contains("mode=0755 outcome=created"), "stdout={text}");
+    assert!(text.contains(
+        "no store selection, lock file or participant registration was created or changed"
+    ));
+    let before = fs::metadata(&target).expect("selection directory");
+    for path in [home.join(".config"), home.join(".config/loops")] {
+        assert_eq!(
+            fs::metadata(path).expect("private ancestor").mode() & 0o777,
+            0o700
+        );
+    }
+    let second = fixture
+        .command()
+        .arg("selection-root-establish")
+        .env("HOME", &home)
+        .output()
+        .expect("repeat command");
+    success(&second);
+    let text = String::from_utf8_lossy(&second.stdout);
+    assert!(
+        text.contains("mode=0755 outcome=already-valid"),
+        "stdout={text}"
+    );
+    let after = fs::metadata(&target).expect("same directory");
+    assert_eq!(
+        (before.dev(), before.ino(), before.mode()),
+        (after.dev(), after.ino(), after.mode())
+    );
+
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).expect("unsafe mode");
+    let unsafe_root = fixture
+        .command()
+        .arg("selection-root-establish")
+        .env("HOME", &home)
+        .output()
+        .expect("unsafe command");
+    assert!(!unsafe_root.status.success());
+    let text = String::from_utf8_lossy(&unsafe_root.stdout);
+    assert!(
+        text.contains("must be owner-owned at mode 0755"),
+        "stdout={text}"
+    );
+    assert!(
+        text.contains("deployment owner to examine and correct custody"),
+        "stdout={text}"
+    );
+    assert!(text.contains("RUN-REPORT exit=1"), "stdout={text}");
+    assert_eq!(
+        fs::metadata(&target).expect("unchanged root").mode() & 0o777,
+        0o700
+    );
+
+    let override_attempt = fixture
+        .command()
+        .args(["selection-root-establish", "--root", "/tmp/elsewhere"])
+        .env("HOME", &home)
+        .output()
+        .expect("override command");
+    assert_eq!(override_attempt.status.code(), Some(2));
+}
+
+/// # Panics
+/// Panics only if an invalid fixture HOME is accepted or its refusal is incomplete.
+/// ´test:integration:selection-root-establish-shares-entry-home-refusals´
+#[test]
+fn selection_root_establish_shares_entry_home_refusals() {
+    let fixture = Fixture::new();
+    for home in [
+        None,
+        Some(std::ffi::OsString::from("")),
+        Some(std::ffi::OsString::from_vec(vec![0xff])),
+    ] {
+        assert!(loop_home::app::caller_home(home.as_deref()).is_err());
+        let mut command = fixture.command();
+        command.arg("selection-root-establish");
+        if let Some(value) = &home {
+            command.env("HOME", value);
+        } else {
+            command.env_remove("HOME");
+        }
+        let output = command.output().expect("invalid HOME command");
+        assert!(!output.status.success());
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains("HOME must be a nonempty UTF-8 path"),
+            "stdout={text}"
+        );
+        assert!(text.contains("RUN-REPORT exit=1"), "stdout={text}");
+    }
+
+    let relative = std::ffi::OsString::from("relative-home");
+    assert!(loop_home::app::caller_home(Some(&relative)).is_ok());
+    let output = fixture
+        .command()
+        .arg("selection-root-establish")
+        .env("HOME", &relative)
+        .output()
+        .expect("relative HOME command");
+    assert!(!output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("path must be absolute and normalized"),
+        "stdout={text}"
+    );
+    assert!(text.contains("RUN-REPORT exit=1"), "stdout={text}");
 }
 
 /// ´test:integration:retained-verify-names-invalid-and-absent-set-references´

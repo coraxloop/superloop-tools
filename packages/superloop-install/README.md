@@ -10,6 +10,7 @@ superloop-install inventory --stage PATH --prefix PATH --repository NAME --sourc
 superloop-install retire --old-inventory PATH --new-inventory PATH --prefix PATH [--destdir PATH] --recovery PATH --report PATH [--destination RELATIVE_PATH]...
 superloop-install retained-list --retained-root PATH
 superloop-install retained-verify --retained-root PATH --set SET_ID
+superloop-install selection-root-establish
 ```
 
 `--map` is required for the map-install form. Repository input paths resolve below `MESON_SOURCE_ROOT` when Meson supplies it, or the process working directory otherwise. `--root` substitutes an absolute destination boundary, chiefly for staging and tests; for a registry map it is a parent beneath which each loop name gets a root. `--build-root` is the absolute boundary for build outputs and their records. `--registry` substitutes a registry file; `RULEBOOK_INSTALL_REGISTRY` is its environment fallback for Meson install scripts. `--destdir` or Meson's `DESTDIR` stages the resolved roots beneath an absolute directory, creating their missing prefix after preflight. An install given `--root`, `--destdir` or `DESTDIR` is a staging install and any other is live, because existing staging callers such as the permission-triage deploy dry run pass `--root` without a release identity; the Meson install scripts pass none of the three, so a live `meson install` keeps both the release and the domain checks. `--release-tag` and `--release-commit` must occur together; a live install requires them, while a staging install without them reports `untagged`. `--dry-run` performs the complete parse, render, path, type, mode, and state preflight and reports predicted outcomes without creating directories, backups, temporary files, or targets.
@@ -42,7 +43,17 @@ The stable ``.installation-maintenance.lock`` file lives directly in that retain
 
 The library's ``RetainedInstallationGuard::acquire`` holds the retained root and stable lock descriptors together. ``check_held`` compares both held identities with their current names and refuses a replaced root or lock; staging checks again before its report is published. This guard supplies installation custody only. It makes no runtime-prerequisite claim and does not by itself authorize a selection change or retirement.
 
-``establish_owner_selection_directory`` is the separate, owner-side library operation for the shared selection directory. From a checked absolute owner home it uses loop-home's owner-side path derivation, creates missing ``.config`` and ``loops`` ancestors at private mode 0700 and the final ``program-selections.d`` at mode 0755, and checks the result with loop-home's selection-root reader. Existing valid directories are left as they are; a linked or replaceable ancestor or an existing wrong-mode root refuses without changing that root. Ordinary selection reads create nothing. No dispatcher command or installation report invokes this operation yet (`[TOOLS-def:requeststore:program-selection]`).
+Run `selection-root-establish` once as the deployment owner to establish the shared selection directory. It takes HOME from its own process through `loop-home`'s entry validation and fixed selection-root derivation; there is no root override. That HOME validation checks only a nonempty UTF-8 value. The installer separately checks an absolute normalized path, owner, mode and ancestors before establishing the directory. Missing ``.config`` and ``loops`` ancestors are created at private mode 0700 and the final ``program-selections.d`` at mode 0755. An existing valid directory is left unchanged; unsafe existing custody refuses with deployment-owner guidance. Ordinary selection reads create nothing. The command creates no store selection, lock file or participant registration (`[TOOLS-def:requeststore:program-selection]`).
+
+```text
+$ superloop-install selection-root-establish
+selection-root-establish path="/home/deploy/.config/loops/program-selections.d" owner=1001 mode=0755 outcome=created
+limits: no store selection, lock file or participant registration was created or changed
+summary unchanged=0 new=0 changed=0 refused=0 dry_run=no wall=0.001s last_completed=none
+RUN-REPORT exit=0 wall=0.001s verdict=ok
+```
+
+A repeated command reports `outcome=already-valid` and exits 0 without changing the existing directory or its private ancestors. Unsafe custody or an invalid HOME exits 1; malformed invocation uses the dispatcher's usage status.
 
 ## Read-only retained-set inspection · `sec:rulebookinstall:retained-inspection`
 

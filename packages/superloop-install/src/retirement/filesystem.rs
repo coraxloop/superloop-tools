@@ -14,7 +14,7 @@ use nix::unistd::{Uid, UnlinkatFlags, dup, unlinkat};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 
-use super::{Entry, Result};
+use super::{Entry, Result, SelectionDirectoryReport};
 
 const INSTALLATION_LOCK_NAME: &str = ".installation-maintenance.lock";
 
@@ -102,10 +102,11 @@ fn ancestor_replaceable(parent: &Metadata, child_owner: u32, owner: u32) -> bool
 }
 
 /// Establish only the owner's derived selection directory and missing private ancestors.
-pub(super) fn establish_selection_directory(owner_home: &Path) -> Result<PathBuf> {
+pub(super) fn establish_selection_directory(owner_home: &Path) -> Result<SelectionDirectoryReport> {
     absolute(owner_home)?;
     let target = loop_home::program_selection::selection_root_path(owner_home);
     let owner = Uid::effective().as_raw();
+    let mut created_leaf = false;
     let mut current =
         File::open("/").map_err(|cause| error("open selection root anchor", cause))?;
     let mut current_path = PathBuf::from("/");
@@ -143,6 +144,7 @@ pub(super) fn establish_selection_directory(owner_home: &Path) -> Result<PathBuf
                 if created && leaf {
                     next.set_permissions(fs::Permissions::from_mode(0o755))
                         .map_err(|cause| error("set selection directory mode", cause))?;
+                    created_leaf = true;
                 }
                 if created {
                     next.sync_all()
@@ -179,7 +181,15 @@ pub(super) fn establish_selection_directory(owner_home: &Path) -> Result<PathBuf
     }
     loop_home::program_selection::SelectionRoot::open_bound(&target, owner)
         .map_err(|cause| format!("check established selection directory: {cause}"))?;
-    Ok(target)
+    let observed = current
+        .metadata()
+        .map_err(|cause| error("inspect established selection directory", cause))?;
+    Ok(SelectionDirectoryReport {
+        path: target,
+        owner: observed.uid(),
+        mode: observed.mode() & 0o7777,
+        created: created_leaf,
+    })
 }
 
 pub(super) fn relative(path: &Path) -> Result<()> {

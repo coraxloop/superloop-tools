@@ -172,7 +172,11 @@ fn take_global_options(arguments: &mut Vec<String>) -> bool {
     json
 }
 
-pub(crate) fn caller_home(home: Option<&OsStr>) -> Result<PathBuf, LoopError> {
+/// Interpret HOME as the entry does; this checks only nonempty UTF-8, not path custody.
+///
+/// # Errors
+/// Refuses a missing, empty or non-UTF-8 HOME value.
+pub fn caller_home(home: Option<&OsStr>) -> Result<PathBuf, LoopError> {
     home.and_then(OsStr::to_str)
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)

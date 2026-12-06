@@ -122,12 +122,26 @@ impl RetainedInstallationGuard {
     }
 }
 
+/// Observed result of an owner-side selection directory establishment.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SelectionDirectoryReport {
+    pub path: PathBuf,
+    pub owner: u32,
+    pub mode: u32,
+    pub created: bool,
+}
+
+/// Establish the fixed owner-wide selection directory derived from this process's HOME.
+#[derive(Debug, Parser)]
+#[command(name = "superloop-install selection-root-establish")]
+pub struct SelectionRootEstablishArgs {}
+
 /// Establish the deployment owner's derived selection directory once.
 /// Missing intermediate directories are owner-private; existing directories are not modified.
 ///
 /// # Errors
 /// Refuses an unsafe owner home, replaceable ancestor, linked component or wrong root mode.
-pub fn establish_owner_selection_directory(owner_home: &Path) -> Result<PathBuf> {
+pub fn establish_owner_selection_directory(owner_home: &Path) -> Result<SelectionDirectoryReport> {
     filesystem::establish_selection_directory(owner_home)
 }
 
@@ -1392,10 +1406,11 @@ mod retained_tests {
         fs::create_dir(&home).expect("owner home");
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("private owner home");
         let target = home.join(".config/loops/program-selections.d");
-        assert_eq!(
-            establish_owner_selection_directory(&home).expect("establish"),
-            target
-        );
+        let established = establish_owner_selection_directory(&home).expect("establish");
+        assert_eq!(established.path, target);
+        assert_eq!(established.owner, nix::unistd::Uid::effective().as_raw());
+        assert_eq!(established.mode, 0o755);
+        assert!(established.created);
         for parent in [home.join(".config"), home.join(".config/loops")] {
             assert_eq!(
                 fs::metadata(parent).expect("private ancestor").mode() & 0o777,
@@ -1404,10 +1419,11 @@ mod retained_tests {
         }
         let before = fs::metadata(&target).expect("selection root");
         assert_eq!(before.mode() & 0o777, 0o755);
-        assert_eq!(
-            establish_owner_selection_directory(&home).expect("repeat"),
-            target
-        );
+        let repeated = establish_owner_selection_directory(&home).expect("repeat");
+        assert_eq!(repeated.path, target);
+        assert_eq!(repeated.owner, established.owner);
+        assert_eq!(repeated.mode, 0o755);
+        assert!(!repeated.created);
         let after = fs::metadata(&target).expect("same root");
         assert_eq!(
             (before.dev(), before.ino(), before.mode()),
@@ -1461,6 +1477,20 @@ mod retained_tests {
                 .file_type()
                 .is_symlink()
         );
+    }
+
+    /// # Panics
+    /// Panics only if the system directory changes owner during this isolated check.
+    /// ´test:unit:selection-directory-establishment-refuses-another-owner-home´
+    #[test]
+    fn selection_directory_establishment_refuses_another_owner_home() {
+        let system_home = Path::new("/usr");
+        let system_owner = fs::metadata(system_home).expect("system directory").uid();
+        if system_owner == nix::unistd::Uid::effective().as_raw() {
+            return;
+        }
+        let error = establish_owner_selection_directory(system_home).expect_err("other owner");
+        assert!(error.contains("caller-owned"), "{error}");
     }
 
     /// # Panics
