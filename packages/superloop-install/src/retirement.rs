@@ -6,9 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
+use loop_home::program_selection::{InvocationIdentity, ProgramSetRef};
 use serde::{Deserialize, Serialize};
 
 type Result<T> = std::result::Result<T, String>;
@@ -96,6 +98,7 @@ pub struct RetainedSetArgs<'a> {
 /// Held installation maintenance bound to the named retained root and lock inode.
 pub struct RetainedInstallationGuard {
     inner: filesystem::RetainedMaintenanceGuard,
+    acquisition: Arc<()>,
 }
 
 /// Installation lock whose release failed.
@@ -142,6 +145,7 @@ impl RetainedInstallationGuard {
     pub fn acquire(retained_root: &Path, timeout: Duration) -> Result<Self> {
         Ok(Self {
             inner: filesystem::RetainedMaintenanceGuard::acquire(retained_root, timeout)?,
+            acquisition: Arc::new(()),
         })
     }
 
@@ -181,6 +185,10 @@ impl RetainedInstallationGuard {
 
     const fn root(&self) -> &File {
         self.inner.root()
+    }
+
+    fn root_path(&self) -> &Path {
+        self.inner.root_path()
     }
 }
 
@@ -539,6 +547,243 @@ impl RuntimePrerequisiteChecker for ProductionPrerequisiteChecker {
     }
 }
 
+/// Per-set byte and runtime evidence prepared during one installation acquisition.
+/// The owned data can be kept beside a guard; it only yields a publication view for
+/// the same uninterrupted acquisition.
+#[derive(Debug)]
+pub struct PreparedRetainedSet {
+    acquisition: Weak<()>,
+    retained_root: PathBuf,
+    reference: ProgramSetRef,
+    format: String,
+    protocol: String,
+    invocations: Vec<InvocationIdentity>,
+    file_count: usize,
+    checker_implementation: &'static str,
+    context: PrerequisiteContext,
+    prerequisite_results: Vec<PrerequisiteResult>,
+}
+
+/// Short-lived access to prepared data, tied to the guard that checked it.
+pub struct HeldPreparedSet<'g> {
+    guard: &'g RetainedInstallationGuard,
+    data: &'g PreparedRetainedSet,
+}
+
+impl PreparedRetainedSet {
+    /// Borrow the prepared set only through its original, still-held acquisition.
+    ///
+    /// # Errors
+    /// Refuses a different or released guard, changed root or lock, or wrong reference.
+    pub fn view<'g>(
+        &'g self,
+        guard: &'g RetainedInstallationGuard,
+        reference: &ProgramSetRef,
+    ) -> Result<HeldPreparedSet<'g>> {
+        guard.check_held()?;
+        let same_acquisition = self
+            .acquisition
+            .upgrade()
+            .is_some_and(|acquisition| Arc::ptr_eq(&acquisition, &guard.acquisition));
+        if !same_acquisition || self.retained_root != guard.root_path() {
+            return Err("prepared set belongs to another or released installation guard".into());
+        }
+        if &self.reference != reference {
+            return Err(
+                "prepared set differs from requested set identity or inventory digest".into(),
+            );
+        }
+        Ok(HeldPreparedSet { guard, data: self })
+    }
+}
+
+impl HeldPreparedSet<'_> {
+    fn check_held(&self) -> Result<()> {
+        self.guard.check_held()
+    }
+
+    /// Return the exact types consumed by the selection descriptor constructor.
+    /// No wrapper scan, prerequisite check or lock acquisition occurs here.
+    ///
+    /// # Errors
+    /// Refuses a changed retained-root or installation-lock identity.
+    pub fn descriptor_parts(
+        &self,
+    ) -> Result<(ProgramSetRef, String, String, Vec<InvocationIdentity>)> {
+        self.check_held()?;
+        Ok((
+            self.data.reference.clone(),
+            self.data.format.clone(),
+            self.data.protocol.clone(),
+            self.data.invocations.clone(),
+        ))
+    }
+
+    /// # Errors
+    /// Refuses a changed retained-root or installation-lock identity.
+    pub fn retained_root(&self) -> Result<&Path> {
+        self.check_held()?;
+        Ok(&self.data.retained_root)
+    }
+
+    /// # Errors
+    /// Refuses a changed retained-root or installation-lock identity.
+    pub fn checked_file_count(&self) -> Result<usize> {
+        self.check_held()?;
+        Ok(self.data.file_count)
+    }
+
+    /// # Errors
+    /// Refuses a changed retained-root or installation-lock identity.
+    pub fn checker_implementation(&self) -> Result<&'static str> {
+        self.check_held()?;
+        Ok(self.data.checker_implementation)
+    }
+
+    /// # Errors
+    /// Refuses a changed retained-root or installation-lock identity.
+    pub fn context(&self) -> Result<&PrerequisiteContext> {
+        self.check_held()?;
+        Ok(&self.data.context)
+    }
+
+    /// # Errors
+    /// Refuses a changed retained-root or installation-lock identity.
+    pub fn prerequisite_results(&self) -> Result<&[PrerequisiteResult]> {
+        self.check_held()?;
+        Ok(&self.data.prerequisite_results)
+    }
+}
+
+/// Prepare one retained set under an existing installation guard.
+///
+/// Each call checks full retained bytes and every declared runtime prerequisite.
+/// Several sets may be prepared in one acquisition. The caller releases the guard
+/// fallibly when its protected work ends.
+///
+/// # Errors
+/// Refuses a changed guard, damaged closure, wrong reference or format, or a
+/// failed, unsupported or mismatched prerequisite observation.
+pub fn prepare_retained_set(
+    guard: &RetainedInstallationGuard,
+    reference: &ProgramSetRef,
+    checker: &impl RuntimePrerequisiteChecker,
+    context: &PrerequisiteContext,
+) -> Result<PreparedRetainedSet> {
+    if !full_lower_hex(&reference.identity) || !full_lower_hex(&reference.inventory_sha256) {
+        return Err(
+            "set identity and inventory digest must be full lowercase SHA-256 values".into(),
+        );
+    }
+    guard.check_held()?;
+    let (observed, descriptor) = inspect_retained_with_descriptor(
+        guard.root(),
+        guard.root_path(),
+        &reference.identity,
+        true,
+    )?;
+    if observed.inventory_sha256 != reference.inventory_sha256 {
+        return Err(
+            "carried inventory digest differs from the independently expected digest".into(),
+        );
+    }
+    if !matches!(
+        descriptor.store_format.as_str(),
+        "legacy_journal" | "serial_v1"
+    ) {
+        return Err(format!(
+            "unknown descriptor store_format {}",
+            descriptor.store_format
+        ));
+    }
+    let view = RetainedDescriptorView {
+        build_identity: &descriptor.build_identity,
+        invocations: &descriptor.invocations,
+        store_format: &descriptor.store_format,
+        protocol: &descriptor.protocol,
+        runtime_prerequisites: &descriptor.runtime_prerequisites,
+    };
+    let mut prerequisite_results = Vec::with_capacity(descriptor.runtime_prerequisites.len());
+    for (position, description) in descriptor.runtime_prerequisites.iter().enumerate() {
+        let result = checked_prerequisite_observation(
+            checker,
+            reference,
+            &view,
+            context,
+            position,
+            description,
+        )?;
+        prerequisite_results.push(result);
+    }
+    guard.check_held()?;
+    if prerequisite_results
+        .iter()
+        .any(|result| result.status == PrerequisiteStatus::Failed)
+    {
+        return Err("runtime incompatibility: a declared prerequisite failed".into());
+    }
+    if prerequisite_results
+        .iter()
+        .any(|result| result.status == PrerequisiteStatus::Unsupported)
+    {
+        return Err("unsupported prerequisite: a reviewed production check is required".into());
+    }
+    let invocations = descriptor
+        .invocations
+        .into_iter()
+        .map(|invocation| {
+            Ok(InvocationIdentity {
+                program: invocation
+                    .program
+                    .to_str()
+                    .ok_or("retained invocation path is not UTF-8")?
+                    .into(),
+                arguments: invocation.arguments,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    guard.check_held()?;
+    Ok(PreparedRetainedSet {
+        acquisition: Arc::downgrade(&guard.acquisition),
+        retained_root: guard.root_path().to_path_buf(),
+        reference: reference.clone(),
+        format: descriptor.store_format,
+        protocol: descriptor.protocol,
+        invocations,
+        file_count: observed.file_count,
+        checker_implementation: checker.implementation(),
+        context: context.clone(),
+        prerequisite_results,
+    })
+}
+
+fn checked_prerequisite_observation(
+    checker: &impl RuntimePrerequisiteChecker,
+    reference: &ProgramSetRef,
+    descriptor: &RetainedDescriptorView<'_>,
+    context: &PrerequisiteContext,
+    position: usize,
+    description: &str,
+) -> Result<PrerequisiteResult> {
+    let result = checker.check(
+        &reference.identity,
+        &reference.inventory_sha256,
+        descriptor,
+        context,
+        position,
+        description,
+    );
+    if result.position != position
+        || result.description != description
+        || result.context != *context
+    {
+        return Err(
+            "checker returned an observation for another prerequisite or execution context".into(),
+        );
+    }
+    Ok(result)
+}
+
 /// Current observation, separate from the immutable staging report.
 #[derive(Debug, Serialize)]
 pub struct InstallationVerificationReport {
@@ -733,24 +978,19 @@ fn verify_under_guard(
         protocol: &descriptor.protocol,
         runtime_prerequisites: &descriptor.runtime_prerequisites,
     };
+    let reference = ProgramSetRef {
+        identity: args.set.clone(),
+        inventory_sha256: args.inventory_sha256.clone(),
+    };
     for (position, description) in descriptor.runtime_prerequisites.iter().enumerate() {
-        let result = checker.check(
-            &args.set,
-            &args.inventory_sha256,
+        let result = checked_prerequisite_observation(
+            checker,
+            &reference,
             &view,
             context,
             position,
             description,
-        );
-        if result.position != position
-            || result.description != *description
-            || result.context != *context
-        {
-            return Err(
-                "checker returned an observation for another prerequisite or execution context"
-                    .into(),
-            );
-        }
+        )?;
         report.prerequisite_results.push(result);
     }
     report.failed_phase = Some("guard-check");
@@ -1723,6 +1963,189 @@ mod retained_tests {
                 );
             }
         }
+    }
+
+    /// # Panics
+    /// Panics only if the disposable sets share evidence or a wrong reference is accepted.
+    /// ´test:unit:prepared-retained-sets-keep-separate-references-in-one-acquisition´
+    #[test]
+    fn prepared_retained_sets_keep_separate_references_in_one_acquisition() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let first = fixture
+            .stage(Duration::from_secs(1))
+            .expect("first staged set");
+        let mut other_invocations = Fixture::invocations();
+        other_invocations[0].arguments.push("--other".into());
+        let second = fixture
+            .stage_with(Duration::from_secs(1), &other_invocations)
+            .expect("second staged set");
+        assert_ne!(first.set_identity, second.set_identity);
+        let first_reference = ProgramSetRef {
+            identity: first.set_identity,
+            inventory_sha256: first.inventory_sha256,
+        };
+        let second_reference = ProgramSetRef {
+            identity: second.set_identity,
+            inventory_sha256: second.inventory_sha256,
+        };
+        let root = fixture.path("sets");
+        let guard = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
+            .expect("held maintenance");
+        let context = PrerequisiteContext::current();
+        let checker = FixtureChecker(PrerequisiteStatus::Passed);
+        let first_prepared = prepare_retained_set(&guard, &first_reference, &checker, &context)
+            .expect("first prepared");
+        let second_prepared = prepare_retained_set(&guard, &second_reference, &checker, &context)
+            .expect("second prepared");
+        let first_view = first_prepared
+            .view(&guard, &first_reference)
+            .expect("first held view");
+        let second_view = second_prepared
+            .view(&guard, &second_reference)
+            .expect("second held view");
+        assert_eq!(first_view.retained_root().expect("held root"), root);
+        assert_eq!(first_view.checked_file_count().expect("held files"), 9);
+        assert_eq!(first_view.context().expect("held context"), &context);
+        assert_eq!(
+            first_view
+                .prerequisite_results()
+                .expect("held checks")
+                .len(),
+            1
+        );
+        assert_eq!(
+            first_view.checker_implementation().expect("held checker"),
+            "injected-fixture"
+        );
+        let (first_parts, first_format, _, first_vectors) =
+            first_view.descriptor_parts().expect("first parts");
+        let (second_parts, second_format, _, second_vectors) =
+            second_view.descriptor_parts().expect("second parts");
+        assert_eq!(first_parts, first_reference);
+        assert_eq!(second_parts, second_reference);
+        assert_eq!(first_format, "serial_v1");
+        assert_eq!(second_format, "serial_v1");
+        assert_ne!(first_vectors[0], second_vectors[0]);
+        assert_eq!(second_vectors[0].arguments, vec!["--fixture", "--other"]);
+        assert!(first_prepared.view(&guard, &second_reference).is_err());
+        let wrong_digest = ProgramSetRef {
+            inventory_sha256: "0".repeat(64),
+            ..first_reference.clone()
+        };
+        assert!(first_prepared.view(&guard, &wrong_digest).is_err());
+        assert!(prepare_retained_set(&guard, &wrong_digest, &checker, &context).is_err());
+        guard.release().expect("release maintenance");
+    }
+
+    /// # Panics
+    /// Panics only if a replacement stable name is accepted for prepared evidence.
+    /// ´test:unit:prepared-retained-set-refuses-changed-guard-identities´
+    #[test]
+    fn prepared_retained_set_refuses_changed_guard_identities() {
+        for replace_root in [false, true] {
+            let fixture = Fixture::new();
+            fixture.inventory();
+            let staged = fixture.stage(Duration::from_secs(1)).expect("staged set");
+            let reference = ProgramSetRef {
+                identity: staged.set_identity,
+                inventory_sha256: staged.inventory_sha256,
+            };
+            let root = fixture.path("sets");
+            let guard = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
+                .expect("held maintenance");
+            let prepared = prepare_retained_set(
+                &guard,
+                &reference,
+                &FixtureChecker(PrerequisiteStatus::Passed),
+                &PrerequisiteContext::current(),
+            )
+            .expect("prepared set");
+            let view = prepared
+                .view(&guard, &reference)
+                .expect("initial held view");
+            if replace_root {
+                fs::rename(&root, fixture.path("moved-sets")).expect("rename retained root");
+                fs::create_dir(&root).expect("replace retained root");
+            } else {
+                let lock = root.join(".installation-maintenance.lock");
+                fs::rename(&lock, root.join("old-lock")).expect("rename lock");
+                fs::write(&lock, b"").expect("replace lock");
+                fs::set_permissions(&lock, fs::Permissions::from_mode(0o644))
+                    .expect("replacement lock mode");
+            }
+            assert!(prepared.view(&guard, &reference).is_err());
+            assert!(view.descriptor_parts().is_err());
+            assert!(view.prerequisite_results().is_err());
+            guard.release().expect("release old guard");
+        }
+    }
+
+    /// # Panics
+    /// Panics only if old evidence survives release or a new acquisition skips checks.
+    /// ´test:unit:prepared-retained-set-expires-and-rechecks-after-reacquisition´
+    #[test]
+    fn prepared_retained_set_expires_and_rechecks_after_reacquisition() {
+        use std::cell::Cell;
+
+        struct CountingChecker(Cell<usize>);
+        impl RuntimePrerequisiteChecker for CountingChecker {
+            fn implementation(&self) -> &'static str {
+                "counting-fixture"
+            }
+
+            fn check(
+                &self,
+                _set: &str,
+                _inventory_sha256: &str,
+                _descriptor: &RetainedDescriptorView<'_>,
+                context: &PrerequisiteContext,
+                position: usize,
+                description: &str,
+            ) -> PrerequisiteResult {
+                self.0.set(self.0.get() + 1);
+                PrerequisiteResult {
+                    position,
+                    description: description.into(),
+                    check_name: "counting-fixture".into(),
+                    observation: "checked now".into(),
+                    context: context.clone(),
+                    status: PrerequisiteStatus::Passed,
+                }
+            }
+        }
+
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let staged = fixture.stage(Duration::from_secs(1)).expect("staged set");
+        let reference = ProgramSetRef {
+            identity: staged.set_identity.clone(),
+            inventory_sha256: staged.inventory_sha256,
+        };
+        let root = fixture.path("sets");
+        let checker = CountingChecker(Cell::new(0));
+        let context = PrerequisiteContext::current();
+        let first_guard = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
+            .expect("first acquisition");
+        let old = prepare_retained_set(&first_guard, &reference, &checker, &context)
+            .expect("first preparation");
+        assert_eq!(checker.0.get(), 1);
+        first_guard.release().expect("release first guard");
+        let second_guard = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
+            .expect("second acquisition");
+        assert!(old.view(&second_guard, &reference).is_err());
+        let fresh = prepare_retained_set(&second_guard, &reference, &checker, &context)
+            .expect("fresh preparation");
+        assert_eq!(checker.0.get(), 2);
+        assert!(fresh.view(&second_guard, &reference).is_ok());
+        second_guard.release().expect("release second guard");
+        let executable = root.join(staged.set_identity).join("payload/bin/hook");
+        fs::write(executable, b"tampered bytes").expect("change retained payload");
+        let third_guard = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
+            .expect("third acquisition");
+        assert!(prepare_retained_set(&third_guard, &reference, &checker, &context).is_err());
+        assert_eq!(checker.0.get(), 2);
+        third_guard.release().expect("release third guard");
     }
 
     /// ´test:unit:installation-verification-refuses-wrong-expected-digest-and-damaged-closure´

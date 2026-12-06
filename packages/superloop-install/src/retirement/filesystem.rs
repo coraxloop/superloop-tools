@@ -60,6 +60,10 @@ impl RetainedMaintenanceGuard {
         &self.root
     }
 
+    pub(super) fn root_path(&self) -> &Path {
+        &self.root_path
+    }
+
     pub(super) fn check_held(&self) -> Result<()> {
         let held_root = owned_directory(&self.root)?;
         let named_root = directory(&self.root_path)?;
