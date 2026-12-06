@@ -1196,6 +1196,12 @@ pub(super) mod tests {
                     let first = scope.index_page(&prefix, None, &kinds, &nested)?;
                     assert_eq!(first.members.len(), PAGE_ROWS);
                     let after = first.continuation.expect("first chunk is incomplete");
+                    expired.set(true);
+                    let refusal = scope
+                        .index_page(&prefix, Some(&after), &kinds, &nested)
+                        .expect_err("expired scope cannot complete the second chunk");
+                    assert_eq!(refusal.class, "request-store-unavailable");
+                    expired.set(false);
                     let prior_run = scope.row(&run_key, &domains)?.expect("run summary");
                     let mut next_run = prior_run.clone();
                     next_run["live"] = json!(259);
@@ -1217,12 +1223,6 @@ pub(super) mod tests {
                         second.members[1].request.current["id"],
                         format!("{:064x}", 257)
                     );
-                    expired.set(true);
-                    let refusal = scope
-                        .index_page(&prefix, Some(&after), &kinds, &nested)
-                        .expect_err("expired scope cannot renew for another chunk");
-                    assert_eq!(refusal.class, "request-store-unavailable");
-                    expired.set(false);
                     Ok(())
                 },
             )
@@ -1540,6 +1540,39 @@ pub(super) mod tests {
         assert_eq!(error.class, "request-store-unavailable");
         assert_eq!(error.detail, "membership inspection deadline");
         assert!(mutation.commit().is_err());
+        assert_eq!(writer.generation(), Ok(1));
+    }
+
+    /// ´test:unit:member-inspection-byte-bound-refuses-whole-batch´
+    #[test]
+    fn member_inspection_byte_bound_refuses_whole_batch() {
+        let (temp, _reader) = indexed_requests();
+        let root = File::open(temp.path()).expect("root descriptor");
+        let writer = open(&root).expect("writer");
+        let kinds = [Kind {
+            name: "permission-case",
+            service: false,
+            body,
+            answer,
+        }];
+        let nested = super::super::open::tests::FixtureDomains;
+        let domains = KindSchemas::new(&kinds, &nested);
+        let prefix = KeyPrefix::new(Table::RunMembers, vec![Field::String("run".into())])
+            .expect("run prefix");
+        let mut mutation = writer.begin_mutation(&domains).expect("mutation");
+        mutation
+            .set_attempt(
+                "incomplete",
+                &Value::Null,
+                &json!({"phase":"incomplete","run":"run","reason":"repair","rollback":"not-required","at_unix_ns":1}),
+            )
+            .expect("staged write before inspection");
+        let error = mutation
+            .inspect_members_with_deadline(&prefix, Instant::now(), 0, |_| false, |_| Ok(true))
+            .expect_err("selected answer cannot fit zero-byte bound");
+        assert_eq!(error.class, "request-store-unavailable");
+        assert_eq!(error.detail, "complete membership answer exceeds bound");
+        assert!(mutation.commit().is_err(), "refusal poisons staged write");
         assert_eq!(writer.generation(), Ok(1));
     }
 

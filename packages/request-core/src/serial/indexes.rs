@@ -3590,6 +3590,99 @@ mod tests {
         );
     }
 
+    struct DifferingInterpretation {
+        reject: &'static str,
+    }
+
+    impl NestedSchemas for DifferingInterpretation {
+        fn kind(&self, name: &str) -> Option<bool> {
+            FixtureDomains.kind(name)
+        }
+
+        fn valid(&self, domain: DomainValue<'_>, value: &Value) -> bool {
+            FixtureDomains.valid(domain, value)
+        }
+
+        fn body(&self, kind: &str, body: &Value) -> bool {
+            FixtureDomains.body(kind, body)
+        }
+
+        fn answer(&self, kind: &str, body: &Value, answer: &Value) -> bool {
+            FixtureDomains.answer(kind, body, answer)
+        }
+
+        fn door_class(&self, kind: &str, body: &Value) -> Option<String> {
+            FixtureDomains.door_class(kind, body)
+        }
+
+        fn permission_escalation(
+            &self,
+            journal: &Value,
+        ) -> Result<Option<PermissionEscalation>, crate::Error> {
+            if self.reject == "escalation" {
+                Err(crate::Error::new(
+                    "request-store-conflict",
+                    "owner escalation differs",
+                ))
+            } else {
+                FixtureDomains.permission_escalation(journal)
+            }
+        }
+
+        fn permission_followup(
+            &self,
+            journal: &Value,
+        ) -> Result<Option<PermissionFollowup>, crate::Error> {
+            if self.reject == "followup" {
+                Err(crate::Error::new(
+                    "request-store-conflict",
+                    "owner followup differs",
+                ))
+            } else {
+                FixtureDomains.permission_followup(journal)
+            }
+        }
+    }
+
+    /// ´test:unit:committed-escalation-interpretation-difference-is-integrity´
+    #[test]
+    fn committed_escalation_interpretation_difference_is_integrity() {
+        let (_temp, opened, prefix, _keys, _values) = approval_fixture(1);
+        let owner = DifferingInterpretation {
+            reject: "escalation",
+        };
+        let mut write = opened.begin_mutation(&owner).expect("write lock");
+        let error = write
+            .select_approval(&prefix, |_| Ok(super::super::ApprovalStep::Select))
+            .expect_err("committed escalation interpretation differs");
+        let id = crate::request_id(b"first");
+        let source_key =
+            Key::new(Table::History, vec![name(&id), Field::Unsigned(0)]).expect("source key");
+        assert_eq!(error.class, "request-store-integrity");
+        assert!(
+            error
+                .detail
+                .contains(&super::super::key_handle(&source_key.encode()))
+        );
+        assert_eq!(opened.generation(), Ok(2));
+    }
+
+    /// ´test:unit:proposed-followup-interpretation-difference-is-conflict´
+    #[test]
+    fn proposed_followup_interpretation_difference_is_conflict() {
+        let (_temp, opened, _prefix, keys, values) = approval_fixture(1);
+        let owner = DifferingInterpretation { reject: "followup" };
+        let mut write = opened.begin_mutation(&owner).expect("write lock");
+        write
+            .change_approval(&keys[0], Some(&values[0]), None)
+            .expect("remove approval");
+        append_consumption(&mut write, "first");
+        let error = write.commit().expect_err("proposed followup differs");
+        assert_eq!(error.class, "request-store-conflict");
+        assert!(error.detail.contains(&crate::request_id(b"first")));
+        assert_eq!(opened.generation(), Ok(2));
+    }
+
     struct NoPermissionCorrelation;
 
     impl NestedSchemas for NoPermissionCorrelation {

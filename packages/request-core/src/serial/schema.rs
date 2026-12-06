@@ -58,7 +58,10 @@ pub trait NestedSchemas {
     /// Interpret a checked permission journal object after `valid` accepted it.
     /// `None` means the validated object is not an escalation. An owner without
     /// this interpretation refuses rather than silently treating every object
-    /// as unrelated evidence.
+    /// as unrelated evidence. Return `request-store-schema` when the object's
+    /// meaning cannot be established; the engine passes that class through.
+    /// It classes any other refusal by whether the interpreted object was
+    /// proposed in this batch or was already committed.
     ///
     /// # Errors
     /// Refuses an object whose permission meaning cannot be established.
@@ -71,6 +74,9 @@ pub trait NestedSchemas {
 
     /// Interpret a validated disposition or consumption. `None` means it is
     /// neither; an unavailable interpretation refuses rather than skipping it.
+    /// Return `request-store-schema` when meaning cannot be established; the
+    /// engine passes that class through and classes other refusals from the
+    /// interpreted object's proposed or committed provenance.
     ///
     /// # Errors
     /// Refuses an object whose permission meaning cannot be established.
@@ -83,6 +89,9 @@ pub trait NestedSchemas {
 
     /// Check the owner's source and disposition correlations, optionally
     /// including the consumption. All arguments are checked journal objects.
+    /// Return `request-store-schema` when their meaning cannot be established;
+    /// the engine passes that class through. Any other refusal is a correlation
+    /// verdict, which the engine classes from the compared operands' provenance.
     ///
     /// # Errors
     /// Refuses a missing or contradictory domain correlation.

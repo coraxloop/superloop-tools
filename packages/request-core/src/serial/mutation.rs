@@ -49,7 +49,7 @@ fn escalation_agreement_fault(check: &str, key: &Key, id: &str, proposed: bool) 
     }
 }
 
-fn correlation_agreement_fault(
+fn permission_agreement_fault(
     error: Error,
     check: &str,
     key: &Key,
@@ -524,7 +524,18 @@ impl Mutation<'_> {
         if event["journal"].is_null() {
             return Ok(None);
         }
-        let interpretation = self.domains.permission_escalation(&event["journal"])?;
+        let interpretation = self
+            .domains
+            .permission_escalation(&event["journal"])
+            .map_err(|error| {
+                permission_agreement_fault(
+                    error,
+                    "permission escalation interpretation differs",
+                    key,
+                    id,
+                    proposed,
+                )
+            })?;
         if let Some(identity) = &interpretation
             && (identity.canonical_request_id != crate::request_id(identity.event_id.as_bytes())
                 || identity.canonical_request_id != *id
@@ -554,7 +565,18 @@ impl Mutation<'_> {
         if event["journal"].is_null() {
             return Ok(None);
         }
-        let meaning = self.domains.permission_followup(&event["journal"])?;
+        let meaning = self
+            .domains
+            .permission_followup(&event["journal"])
+            .map_err(|error| {
+                permission_agreement_fault(
+                    error,
+                    "permission followup interpretation differs",
+                    key,
+                    id,
+                    proposed,
+                )
+            })?;
         if let Some(meaning) = &meaning
             && (meaning.canonical_request_id != crate::request_id(meaning.event_id.as_bytes())
                 || meaning.canonical_request_id != *id
@@ -1381,7 +1403,7 @@ impl Mutation<'_> {
                     self.domains
                         .permission_correlates(&source["journal"], &event["journal"], None)
                         .map_err(|error| {
-                            correlation_agreement_fault(
+                            permission_agreement_fault(
                                 error,
                                 "permission disposition differs",
                                 &key,
@@ -1536,7 +1558,7 @@ impl Mutation<'_> {
                 self.domains
                     .permission_correlates(&source["journal"], &disposition["journal"], None)
                     .map_err(|error| {
-                        correlation_agreement_fault(
+                        permission_agreement_fault(
                             error,
                             "approval disposition correlation differs",
                             &disposition_key,
@@ -1551,7 +1573,7 @@ impl Mutation<'_> {
                         Some(&consumption.event["journal"]),
                     )
                     .map_err(|error| {
-                        correlation_agreement_fault(
+                        permission_agreement_fault(
                             error,
                             "approval consumption differs",
                             &consumption.key,
