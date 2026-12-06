@@ -1,6 +1,8 @@
 //! Owned reads from short snapshots of a descriptor-held read-only database.
 
 use std::cell::Cell;
+#[cfg(test)]
+use std::cell::RefCell;
 use std::ops::Bound;
 use std::time::{Duration, Instant};
 
@@ -142,6 +144,13 @@ pub struct IndexPage {
     pub continuation: Option<Key>,
 }
 
+/// The checked leftmost pending member and its filing instant from the index key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OldestPending {
+    pub filed_ns: u64,
+    pub member: IndexedRequest,
+}
+
 struct SelectedRow {
     key: Key,
     index_value: Option<Value>,
@@ -151,6 +160,112 @@ struct SelectedRow {
 struct SelectedPage {
     rows: Vec<SelectedRow>,
     continuation: Option<Key>,
+}
+
+#[allow(clippy::too_many_arguments)] // The shared walker takes the scope's read, deadline and trace.
+fn selected_page_in_read(
+    read: &ReadTransaction,
+    identity: &str,
+    prefix: &KeyPrefix,
+    after: Option<&Key>,
+    kinds: &[Kind<'_>],
+    nested: &dyn NestedSchemas,
+    due: Instant,
+    budget: PageBudget<impl FnMut(Instant) -> bool>,
+    trace_key: &dyn Fn(&Key),
+) -> Result<SelectedPage, Error> {
+    let PageBudget { rows, mut expired } = budget;
+    let table_kind = prefix.table();
+    if after.is_some_and(|key| key.table() != table_kind) {
+        return Err(unavailable("request page key table"));
+    }
+    let (lower, upper) = prefix.bounds();
+    let after_bytes = after.map(Key::encode);
+    if after_bytes
+        .as_ref()
+        .is_some_and(|bytes| bytes < &lower || bytes >= &upper)
+    {
+        return Err(unavailable("request page continuation"));
+    }
+    let start = after_bytes
+        .as_deref()
+        .map_or(Bound::Included(lower.as_slice()), Bound::Excluded);
+    let table = match read.open_table(TableDefinition::<&[u8], &[u8]>::new(table_kind.name())) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => {
+            return Ok(SelectedPage {
+                rows: Vec::new(),
+                continuation: None,
+            });
+        }
+        Err(error) => return Err(unavailable(error)),
+    };
+    let domains = KindSchemas::new(kinds, nested);
+    let mut rows_out = Vec::new();
+    let mut bytes = 0_usize;
+    let mut more = false;
+    let range = (start, Bound::Excluded(upper.as_slice()));
+    for item in table.range(range).map_err(unavailable)? {
+        if !rows_out.is_empty() && expired(due) {
+            more = true;
+            break;
+        }
+        let (key_guard, value_guard) = item.map_err(unavailable)?;
+        let encoded = key_guard.value();
+        let selected = checked(identity, table_kind, encoded, value_guard.value(), &domains)?;
+        let key = Key::decode(table_kind, encoded)?;
+        trace_key(&key);
+        let (request, index_value) =
+            selected_request(read, identity, &key, selected, &domains, trace_key)?;
+        let index_bytes = index_value
+            .as_ref()
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(unavailable)?
+            .map_or(0, |value| encoded.len().saturating_add(value.len()));
+        let size = request_bytes(&request)?.saturating_add(index_bytes);
+        if !rows_out.is_empty()
+            && (rows_out.len() == rows || bytes.saturating_add(size) > PAGE_BYTES)
+        {
+            more = true;
+            break;
+        }
+        bytes = bytes.saturating_add(size);
+        rows_out.push(SelectedRow {
+            key,
+            index_value,
+            request,
+        });
+    }
+    let continuation = if more {
+        rows_out.last().map(|row| row.key.clone())
+    } else {
+        None
+    };
+    Ok(SelectedPage {
+        rows: rows_out,
+        continuation,
+    })
+}
+
+fn index_page_from_selected(selected: SelectedPage) -> Result<IndexPage, Error> {
+    let members = selected
+        .rows
+        .into_iter()
+        .map(|row| {
+            Ok(IndexedRequest {
+                key: row.key,
+                index_value: row
+                    .index_value
+                    .ok_or_else(|| unavailable("selected index value absent"))?,
+                request: row.request,
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    Ok(IndexPage {
+        members,
+        continuation: selected.continuation,
+    })
 }
 
 /// One owned page of a named request's immutable history.
@@ -168,15 +283,28 @@ pub struct ReadScope<'a> {
     identity: &'a str,
     due: Instant,
     expired: &'a dyn Fn(Instant) -> bool,
+    #[cfg(test)]
+    accessed_keys: RefCell<Vec<Key>>,
 }
 
 impl ReadScope<'_> {
+    #[cfg(test)]
+    fn record_key(&self, key: &Key) {
+        self.accessed_keys.borrow_mut().push(key.clone());
+    }
+
+    #[cfg(not(test))]
+    const fn record_key(&self, _key: &Key) {
+        let _ = self;
+    }
+
     /// Fetch one checked row without starting a second snapshot.
     ///
     /// # Errors
     /// Refuses a deadline, damaged selected row, invalid domain value or I/O.
     pub fn row(&self, key: &Key, domains: &dyn NestedSchemas) -> Result<Option<Value>, Error> {
         deadline(self.due, self.expired)?;
+        self.record_key(key);
         let value = row(&self.read, self.identity, key, domains)?;
         deadline(self.due, self.expired)?;
         Ok(value)
@@ -197,6 +325,104 @@ impl ReadScope<'_> {
         self.row(&key, &domains)?
             .map(|current| request_from_current(current, &domains, |key| self.row(key, &domains)))
             .transpose()
+    }
+
+    /// Read one checked index page from this scope's unchanged snapshot.
+    /// A continuation means that the selected prefix is not yet complete.
+    ///
+    /// # Errors
+    /// Refuses a deadline, invalid prefix or continuation, damaged member or I/O.
+    pub fn index_page(
+        &self,
+        prefix: &KeyPrefix,
+        after: Option<&Key>,
+        kinds: &[Kind<'_>],
+        nested: &dyn NestedSchemas,
+    ) -> Result<IndexPage, Error> {
+        deadline(self.due, self.expired)?;
+        if !matches!(
+            prefix.table(),
+            Table::Pending | Table::RunMembers | Table::Unresolved
+        ) {
+            return Err(unavailable("request index page key table"));
+        }
+        let selected = selected_page_in_read(
+            &self.read,
+            self.identity,
+            prefix,
+            after,
+            kinds,
+            nested,
+            self.due,
+            PageBudget::new(PAGE_ROWS, |due| (self.expired)(due)),
+            &|key| self.record_key(key),
+        )?;
+        index_page_from_selected(selected)
+    }
+
+    /// Read the checked leftmost member of one kind and state pending prefix.
+    /// The filing instant comes from the ordered key, without scanning later members.
+    ///
+    /// # Errors
+    /// Refuses a deadline, invalid prefix, damaged leftmost member or I/O.
+    pub fn oldest_pending(
+        &self,
+        prefix: &KeyPrefix,
+        kinds: &[Kind<'_>],
+        nested: &dyn NestedSchemas,
+    ) -> Result<Option<OldestPending>, Error> {
+        deadline(self.due, self.expired)?;
+        if prefix.table() != Table::Pending || prefix.field_count() != 2 {
+            return Err(unavailable("oldest pending prefix"));
+        }
+        let (lower, upper) = prefix.bounds();
+        let table = match self
+            .read
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(Table::Pending.name()))
+        {
+            Ok(table) => table,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(unavailable(error)),
+        };
+        let range = (
+            Bound::Included(lower.as_slice()),
+            Bound::Excluded(upper.as_slice()),
+        );
+        let Some(item) = table.range(range).map_err(unavailable)?.next() else {
+            return Ok(None);
+        };
+        let (key_guard, value_guard) = item.map_err(unavailable)?;
+        let key = Key::decode(Table::Pending, key_guard.value())?;
+        self.record_key(&key);
+        let domains = KindSchemas::new(kinds, nested);
+        let selected = checked(
+            self.identity,
+            Table::Pending,
+            key_guard.value(),
+            value_guard.value(),
+            &domains,
+        )?;
+        let (request, index_value) = selected_request(
+            &self.read,
+            self.identity,
+            &key,
+            selected,
+            &domains,
+            &|key| self.record_key(key),
+        )?;
+        let Some(Field::Unsigned(filed_ns)) = key.fields.get(2) else {
+            return Err(integrity(&key, "pending filing instant"));
+        };
+        deadline(self.due, self.expired)?;
+        Ok(Some(OldestPending {
+            filed_ns: *filed_ns,
+            member: IndexedRequest {
+                key,
+                index_value: index_value
+                    .ok_or_else(|| unavailable("selected index value absent"))?,
+                request,
+            },
+        }))
     }
 }
 
@@ -240,11 +466,14 @@ fn selected_request(
     key: &Key,
     selected: Value,
     domains: &dyn NestedSchemas,
+    trace_key: &dyn Fn(&Key),
 ) -> Result<(CheckedRequest, Option<Value>), Error> {
     let id_field = match key.table() {
         Table::Requests => {
-            let request =
-                request_from_current(selected, domains, |key| row(read, identity, key, domains))?;
+            let request = request_from_current(selected, domains, |key| {
+                trace_key(key);
+                row(read, identity, key, domains)
+            })?;
             return Ok((request, None));
         }
         Table::Pending => 3,
@@ -256,6 +485,7 @@ fn selected_request(
         return Err(integrity(key, "member identity"));
     };
     let request_key = Key::new(Table::Requests, vec![Field::String(id.clone())])?;
+    trace_key(&request_key);
     let current = row(read, identity, &request_key, domains)?
         .ok_or_else(|| integrity(key, "member current absent"))?;
     if key.table() == Table::Pending
@@ -274,11 +504,14 @@ fn selected_request(
             return Err(integrity(key, "run member differs from current"));
         }
     }
-    let request = request_from_current(current, domains, |key| row(read, identity, key, domains))?;
+    let request = request_from_current(current, domains, |key| {
+        trace_key(key);
+        row(read, identity, key, domains)
+    })?;
     Ok((request, Some(selected)))
 }
 
-fn request_bytes(request: &CheckedRequest) -> Result<usize, Error> {
+pub(super) fn request_bytes(request: &CheckedRequest) -> Result<usize, Error> {
     let current = serde_json::to_vec(&request.current)
         .map_err(unavailable)?
         .len();
@@ -363,6 +596,8 @@ impl ReadOpened {
             identity: &self.identity,
             due,
             expired: &expired,
+            #[cfg(test)]
+            accessed_keys: RefCell::new(Vec::new()),
         };
         let result = operation(&scope)?;
         deadline(due, &expired)?;
@@ -502,23 +737,7 @@ impl ReadOpened {
             return Err(unavailable("request index page key table"));
         }
         let selected = self.selected_page_bounded(prefix, after, kinds, nested, due, budget)?;
-        let members = selected
-            .rows
-            .into_iter()
-            .map(|row| {
-                Ok(IndexedRequest {
-                    key: row.key,
-                    index_value: row
-                        .index_value
-                        .ok_or_else(|| unavailable("selected index value absent"))?,
-                    request: row.request,
-                })
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        Ok(IndexPage {
-            members,
-            continuation: selected.continuation,
-        })
+        index_page_from_selected(selected)
     }
 
     fn selected_page_bounded(
@@ -530,85 +749,18 @@ impl ReadOpened {
         due: Instant,
         budget: PageBudget<impl FnMut(Instant) -> bool>,
     ) -> Result<SelectedPage, Error> {
-        let PageBudget { rows, mut expired } = budget;
-        let due = bounded_due(due);
-        let table_kind = prefix.table();
-        if after.is_some_and(|key| key.table() != table_kind) {
-            return Err(unavailable("request page key table"));
-        }
-        let (lower, upper) = prefix.bounds();
-        let after_bytes = after.map(Key::encode);
-        if after_bytes
-            .as_ref()
-            .is_some_and(|bytes| bytes < &lower || bytes >= &upper)
-        {
-            return Err(unavailable("request page continuation"));
-        }
-        let start = after_bytes
-            .as_deref()
-            .map_or(Bound::Included(lower.as_slice()), Bound::Excluded);
         let read = self.database.begin_read().map_err(unavailable)?;
-        let table = match read.open_table(TableDefinition::<&[u8], &[u8]>::new(table_kind.name())) {
-            Ok(table) => table,
-            Err(TableError::TableDoesNotExist(_)) => {
-                return Ok(SelectedPage {
-                    rows: Vec::new(),
-                    continuation: None,
-                });
-            }
-            Err(error) => return Err(unavailable(error)),
-        };
-        let domains = KindSchemas::new(kinds, nested);
-        let mut rows_out = Vec::new();
-        let mut bytes = 0_usize;
-        let mut more = false;
-        let range = (start, Bound::Excluded(upper.as_slice()));
-        for item in table.range(range).map_err(unavailable)? {
-            if !rows_out.is_empty() && expired(due) {
-                more = true;
-                break;
-            }
-            let (key_guard, value_guard) = item.map_err(unavailable)?;
-            let encoded = key_guard.value();
-            let selected = checked(
-                &self.identity,
-                table_kind,
-                encoded,
-                value_guard.value(),
-                &domains,
-            )?;
-            let key = Key::decode(table_kind, encoded)?;
-            let (request, index_value) =
-                selected_request(&read, &self.identity, &key, selected, &domains)?;
-            let index_bytes = index_value
-                .as_ref()
-                .map(serde_json::to_vec)
-                .transpose()
-                .map_err(unavailable)?
-                .map_or(0, |value| encoded.len().saturating_add(value.len()));
-            let size = request_bytes(&request)?.saturating_add(index_bytes);
-            if !rows_out.is_empty()
-                && (rows_out.len() == rows || bytes.saturating_add(size) > PAGE_BYTES)
-            {
-                more = true;
-                break;
-            }
-            bytes = bytes.saturating_add(size);
-            rows_out.push(SelectedRow {
-                key,
-                index_value,
-                request,
-            });
-        }
-        let continuation = if more {
-            rows_out.last().map(|row| row.key.clone())
-        } else {
-            None
-        };
-        Ok(SelectedPage {
-            rows: rows_out,
-            continuation,
-        })
+        selected_page_in_read(
+            &read,
+            &self.identity,
+            prefix,
+            after,
+            kinds,
+            nested,
+            bounded_due(due),
+            budget,
+            &|_| {},
+        )
     }
 
     /// Read checked history for one request from a fresh short snapshot.
@@ -895,7 +1047,32 @@ pub(super) mod tests {
         assert!(resumed.continuation.is_none());
     }
 
-    fn indexed_requests() -> (tempfile::TempDir, ReadOpened) {
+    fn append_indexed_request(
+        mutation: &mut super::super::Mutation<'_>,
+        number: u64,
+        filed_ns: u64,
+    ) -> u64 {
+        let id = format!("{number:064x}");
+        let mut current = json!({
+            "id":id,"kind":"permission-case","worker":"actor","run":"run","filed_ns":filed_ns,
+            "state":"filed","waiter_gone":false,"body":"body/0","decision":null,
+            "decision_state":null,"review":null,"service_claim":null,"service_result":null,
+            "history_tip":0,"logical_bytes":0,
+        });
+        let body = json!({"allowed":true});
+        let (history, charge) =
+            super::super::open::tests::charged_initial(&mut current, &body, &"1".repeat(32));
+        mutation.add_payload(&id, "body/0", &body).expect("body");
+        mutation.set_current(&id, None, &current).expect("current");
+        mutation.append_history(&id, 0, &history).expect("history");
+        mutation
+            .set_pending("permission-case", "filed", filed_ns, &id, true)
+            .expect("pending");
+        mutation.add_run_member("run", &id).expect("run member");
+        charge
+    }
+
+    fn indexed_requests_with_count(count: u64) -> (tempfile::TempDir, ReadOpened) {
         let temp = tempfile::tempdir().expect("fixture root");
         super::super::open::tests::fixture(temp.path());
         let root = File::open(temp.path()).expect("root descriptor");
@@ -910,29 +1087,12 @@ pub(super) mod tests {
         let domains = KindSchemas::new(&kinds, &nested);
         let mut mutation = writer.begin_mutation(&domains).expect("write lock");
         let mut run_charge = 0;
-        for number in 0..3 {
-            let id = format!("{number:064x}");
-            let mut current = json!({
-                "id":id,"kind":"permission-case","worker":"actor","run":"run","filed_ns":1,
-                "state":"filed","waiter_gone":false,"body":"body/0","decision":null,
-                "decision_state":null,"review":null,"service_claim":null,"service_result":null,
-                "history_tip":0,"logical_bytes":0,
-            });
-            let body = json!({"allowed":true});
-            let (history, charge) =
-                super::super::open::tests::charged_initial(&mut current, &body, &"1".repeat(32));
-            run_charge += charge;
-            mutation.add_payload(&id, "body/0", &body).expect("body");
-            mutation.set_current(&id, None, &current).expect("current");
-            mutation.append_history(&id, 0, &history).expect("history");
-            mutation
-                .set_pending("permission-case", "filed", 1, &id, true)
-                .expect("pending");
-            mutation.add_run_member("run", &id).expect("run member");
+        for number in 0..count {
+            run_charge += append_indexed_request(&mut mutation, number, 1);
             if number == 0 {
                 mutation
                     .change_unresolved(
-                        &id,
+                        &format!("{number:064x}"),
                         None,
                         Some(
                             &json!({"claim":true,"effect":false,"reply":false,"publication":false}),
@@ -942,15 +1102,23 @@ pub(super) mod tests {
             }
         }
         mutation
-            .set_run("run", None, &json!({"state":"live","custody":".launch-run","live":3,"pending":3,"corrections":0,"unpublished":0,"logical_bytes":run_charge}))
+            .set_run("run", None, &json!({"state":"live","custody":".launch-run","live":count,"pending":count,"corrections":0,"unpublished":0,"logical_bytes":run_charge}))
             .expect("run charge");
         assert_eq!(
-            mutation.adjust_kind_count("permission-case", "filed", 3),
-            Ok(3)
+            mutation.adjust_kind_count(
+                "permission-case",
+                "filed",
+                i64::try_from(count).expect("fixture count fits"),
+            ),
+            Ok(count)
         );
         assert_eq!(mutation.commit(), Ok(1));
         let reader = open_read_only(&root).expect("reader");
         (temp, reader)
+    }
+
+    fn indexed_requests() -> (tempfile::TempDir, ReadOpened) {
+        indexed_requests_with_count(3)
     }
 
     /// ´test:unit:checked-read-scope-keeps-one-snapshot´
@@ -991,6 +1159,478 @@ pub(super) mod tests {
                 .class,
             "request-store-unavailable"
         );
+    }
+
+    /// ´test:unit:scoped-index-chunks-keep-snapshot-and-deadline´
+    #[test]
+    #[allow(clippy::too_many_lines)] // The second chunk is read across one committed transition.
+    fn scoped_index_chunks_keep_snapshot_and_deadline() {
+        let (temp, reader) = indexed_requests_with_count(258);
+        let root = File::open(temp.path()).expect("root descriptor");
+        let writer = open(&root).expect("writer");
+        let kinds = [Kind {
+            name: "permission-case",
+            service: false,
+            body,
+            answer,
+        }];
+        let nested = super::super::open::tests::FixtureDomains;
+        let domains = KindSchemas::new(&kinds, &nested);
+        let prefix = KeyPrefix::new(
+            Table::Pending,
+            vec![
+                Field::String("permission-case".into()),
+                Field::String("filed".into()),
+            ],
+        )
+        .expect("pending prefix");
+        let run_key =
+            Key::new(Table::Runs, vec![Field::String("run".into())]).expect("run summary key");
+        let due = Instant::now();
+        let expired = Cell::new(false);
+        reader
+            .with_scope_with_deadline(
+                due,
+                |_| expired.get(),
+                |scope| {
+                    let first = scope.index_page(&prefix, None, &kinds, &nested)?;
+                    assert_eq!(first.members.len(), PAGE_ROWS);
+                    let after = first.continuation.expect("first chunk is incomplete");
+                    let prior_run = scope.row(&run_key, &domains)?.expect("run summary");
+                    let mut next_run = prior_run.clone();
+                    next_run["live"] = json!(259);
+                    next_run["pending"] = json!(259);
+                    next_run["logical_bytes"] = json!(0);
+                    let mut mutation = writer.begin_mutation(&domains)?;
+                    append_indexed_request(&mut mutation, 258, 2);
+                    mutation.set_run("run", Some(&prior_run), &next_run)?;
+                    assert_eq!(
+                        mutation.adjust_kind_count("permission-case", "filed", 1)?,
+                        259
+                    );
+                    assert_eq!(mutation.commit()?, 2);
+
+                    let second = scope.index_page(&prefix, Some(&after), &kinds, &nested)?;
+                    assert_eq!(second.members.len(), 2);
+                    assert!(second.continuation.is_none());
+                    assert_eq!(
+                        second.members[1].request.current["id"],
+                        format!("{:064x}", 257)
+                    );
+                    expired.set(true);
+                    let refusal = scope
+                        .index_page(&prefix, Some(&after), &kinds, &nested)
+                        .expect_err("expired scope cannot renew for another chunk");
+                    assert_eq!(refusal.class, "request-store-unavailable");
+                    expired.set(false);
+                    Ok(())
+                },
+            )
+            .expect("one scoped snapshot");
+        reader
+            .with_scope_with_deadline(
+                due,
+                |_| false,
+                |scope| {
+                    let first = scope.index_page(&prefix, None, &kinds, &nested)?;
+                    let after = first.continuation.expect("fresh first chunk");
+                    let second = scope.index_page(&prefix, Some(&after), &kinds, &nested)?;
+                    assert_eq!(second.members.len(), 3);
+                    assert_eq!(
+                        second.members[2].request.current["id"],
+                        format!("{:064x}", 258)
+                    );
+                    Ok(())
+                },
+            )
+            .expect("fresh snapshot sees committed member");
+    }
+
+    /// ´test:unit:oldest-pending-shares-summary-snapshot-and-reads-only-leftmost´
+    #[test]
+    #[allow(clippy::too_many_lines)] // One transition shows both sides of the snapshot.
+    fn oldest_pending_shares_summary_snapshot_and_reads_only_leftmost() {
+        let (temp, reader) = indexed_requests();
+        let root = File::open(temp.path()).expect("root descriptor");
+        let writer = open(&root).expect("writer");
+        let kinds = [Kind {
+            name: "permission-case",
+            service: false,
+            body,
+            answer,
+        }];
+        let nested = super::super::open::tests::FixtureDomains;
+        let domains = KindSchemas::new(&kinds, &nested);
+        let prefix = KeyPrefix::new(
+            Table::Pending,
+            vec![
+                Field::String("permission-case".into()),
+                Field::String("filed".into()),
+            ],
+        )
+        .expect("pending prefix");
+        let empty = KeyPrefix::new(
+            Table::Pending,
+            vec![
+                Field::String("permission-case".into()),
+                Field::String("marked".into()),
+            ],
+        )
+        .expect("empty pending prefix");
+        let count_key = Key::new(
+            Table::Policy,
+            vec![
+                Field::String("counts".into()),
+                Field::String("permission-case".into()),
+                Field::String("filed".into()),
+            ],
+        )
+        .expect("count key");
+        let run_key =
+            Key::new(Table::Runs, vec![Field::String("run".into())]).expect("run summary key");
+        let due = Instant::now();
+        reader
+            .with_scope_with_deadline(
+                due,
+                |_| false,
+                |scope| {
+                    assert_eq!(scope.row(&count_key, &domains)?, Some(json!(3)));
+                    let oldest = scope
+                        .oldest_pending(&prefix, &kinds, &nested)?
+                        .expect("first pending member");
+                    assert_eq!(oldest.filed_ns, 1);
+                    assert_eq!(oldest.member.request.current["id"], format!("{:064x}", 0));
+                    assert!(scope.oldest_pending(&empty, &kinds, &nested)?.is_none());
+                    let prior_run = scope.row(&run_key, &domains)?.expect("run summary");
+                    let mut next_run = prior_run.clone();
+                    next_run["live"] = json!(4);
+                    next_run["pending"] = json!(4);
+                    next_run["logical_bytes"] = json!(0);
+                    let mut mutation = writer.begin_mutation(&domains)?;
+                    append_indexed_request(&mut mutation, 3, 0);
+                    mutation.set_run("run", Some(&prior_run), &next_run)?;
+                    assert_eq!(
+                        mutation.adjust_kind_count("permission-case", "filed", 1)?,
+                        4
+                    );
+                    assert_eq!(mutation.commit()?, 2);
+                    assert_eq!(scope.row(&count_key, &domains)?, Some(json!(3)));
+                    assert_eq!(
+                        scope
+                            .oldest_pending(&prefix, &kinds, &nested)?
+                            .expect("old snapshot oldest")
+                            .member
+                            .request
+                            .current["id"],
+                        format!("{:064x}", 0)
+                    );
+                    let accessed = scope.accessed_keys.borrow();
+                    assert!(accessed.iter().all(|key| key.table() != Table::History));
+                    assert!(
+                        accessed
+                            .iter()
+                            .filter(|key| key.table() == Table::Pending)
+                            .all(|key| key.fields.get(3)
+                                == Some(&Field::String(format!("{:064x}", 0))))
+                    );
+                    Ok(())
+                },
+            )
+            .expect("one summary and oldest snapshot");
+        reader
+            .with_scope_with_deadline(
+                due,
+                |_| false,
+                |scope| {
+                    assert_eq!(scope.row(&count_key, &domains)?, Some(json!(4)));
+                    let oldest = scope
+                        .oldest_pending(&prefix, &kinds, &nested)?
+                        .expect("new oldest member");
+                    assert_eq!(oldest.filed_ns, 0);
+                    assert_eq!(oldest.member.request.current["id"], format!("{:064x}", 3));
+                    Ok(())
+                },
+            )
+            .expect("fresh summary and oldest snapshot");
+    }
+
+    /// ´test:unit:oldest-pending-refuses-damaged-leftmost´
+    #[test]
+    fn oldest_pending_refuses_damaged_leftmost() {
+        let (temp, reader) = indexed_requests();
+        let root = File::open(temp.path()).expect("root descriptor");
+        let writer = open(&root).expect("writer");
+        let prefix = KeyPrefix::new(
+            Table::Pending,
+            vec![
+                Field::String("permission-case".into()),
+                Field::String("filed".into()),
+            ],
+        )
+        .expect("pending prefix");
+        let key = Key::new(
+            Table::Pending,
+            vec![
+                Field::String("permission-case".into()),
+                Field::String("filed".into()),
+                Field::Unsigned(1),
+                Field::String(format!("{:064x}", 0)),
+            ],
+        )
+        .expect("first pending key");
+        let encoded = key.encode();
+        let write = writer.database.begin_write().expect("raw fixture write");
+        let mut table = write
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(Table::Pending.name()))
+            .expect("pending table");
+        let mut raw = table
+            .get(encoded.as_slice())
+            .expect("first pending lookup")
+            .expect("first pending value")
+            .value()
+            .to_vec();
+        let last = raw.len() - 1;
+        raw[last] ^= 1;
+        table
+            .insert(encoded.as_slice(), raw.as_slice())
+            .expect("stale checksum fixture");
+        drop(table);
+        write.commit().expect("damaged fixture committed");
+        let kinds = [Kind {
+            name: "permission-case",
+            service: false,
+            body,
+            answer,
+        }];
+        let nested = super::super::open::tests::FixtureDomains;
+        let error = reader
+            .with_scope_with_deadline(
+                Instant::now(),
+                |_| false,
+                |scope| scope.oldest_pending(&prefix, &kinds, &nested),
+            )
+            .expect_err("damaged leftmost refuses without skipping");
+        assert_eq!(error.class, "request-store-integrity");
+        assert!(error.detail.contains(&key_handle(&encoded)));
+    }
+
+    /// ´test:unit:complete-member-inspection-keeps-exclusion-and-owned-selection´
+    #[test]
+    #[allow(clippy::too_many_lines)] // The fixture checks the selection, trace and held exclusion.
+    fn complete_member_inspection_keeps_exclusion_and_owned_selection() {
+        let (temp, _reader) = indexed_requests();
+        let root = File::open(temp.path()).expect("root descriptor");
+        let writer = open(&root).expect("first writer");
+        let peer = open(&root).expect("second writer");
+        let kinds = [Kind {
+            name: "permission-case",
+            service: false,
+            body,
+            answer,
+        }];
+        let nested = super::super::open::tests::FixtureDomains;
+        let domains = KindSchemas::new(&kinds, &nested);
+        let prefix = KeyPrefix::new(Table::RunMembers, vec![Field::String("run".into())])
+            .expect("run prefix");
+        let mut mutation = writer.begin_mutation(&domains).expect("held mutation");
+        let mut visited = Vec::new();
+        let selected = mutation
+            .inspect_members(
+                &prefix,
+                Instant::now() + Duration::from_secs(30),
+                1024 * 1024,
+                |member| {
+                    let id = member.request.current["id"]
+                        .as_str()
+                        .expect("checked identity");
+                    visited.push(id.to_owned());
+                    Ok(id != format!("{:064x}", 1))
+                },
+            )
+            .expect("complete selected run");
+        assert_eq!(visited.len(), 3);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].request.current["id"], format!("{:064x}", 0));
+        assert_eq!(selected[1].request.current["id"], format!("{:064x}", 2));
+        assert_eq!(mutation.take_accessed_ranges(), vec![prefix.bounds()]);
+        let accessed = mutation.take_accessed_keys();
+        assert_eq!(
+            accessed
+                .iter()
+                .filter(|key| key.table() == Table::RunMembers)
+                .count(),
+            3
+        );
+        assert!(accessed.iter().all(|key| key.table() != Table::History));
+        let mut checks = 0;
+        let refusal = peer
+            .begin_mutation_with_deadline(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(7),
+                |_| {
+                    checks += 1;
+                    checks >= 3
+                },
+                |_| {},
+            )
+            .err()
+            .expect("commit exclusion remains held after traversal");
+        assert_eq!(refusal.class, "request-store-unavailable");
+        mutation
+            .set_attempt(
+                "incomplete",
+                &Value::Null,
+                &json!({"phase":"incomplete","run":"run","reason":"repair","rollback":"not-required","at_unix_ns":1}),
+            )
+            .expect("write after complete inspection");
+        assert_eq!(mutation.commit(), Ok(2));
+    }
+
+    /// ´test:unit:member-inspection-refuses-last-member-and-deadline´
+    #[test]
+    fn member_inspection_refuses_last_member_and_deadline() {
+        let (temp, _reader) = indexed_requests();
+        let root = File::open(temp.path()).expect("root descriptor");
+        let writer = open(&root).expect("writer");
+        let kinds = [Kind {
+            name: "permission-case",
+            service: false,
+            body,
+            answer,
+        }];
+        let nested = super::super::open::tests::FixtureDomains;
+        let domains = KindSchemas::new(&kinds, &nested);
+        let prefix = KeyPrefix::new(Table::RunMembers, vec![Field::String("run".into())])
+            .expect("run prefix");
+        let mut mutation = writer.begin_mutation(&domains).expect("first mutation");
+        let error = mutation
+            .inspect_members(
+                &prefix,
+                Instant::now() + Duration::from_secs(30),
+                1024 * 1024,
+                |member| {
+                    if member.request.current["id"] == format!("{:064x}", 2) {
+                        Err(Error::new(
+                            "request-store-conflict",
+                            "last selected member refused",
+                        ))
+                    } else {
+                        Ok(true)
+                    }
+                },
+            )
+            .expect_err("last member refusal prevents complete selection");
+        assert_eq!(error.detail, "last selected member refused");
+        assert!(mutation.commit().is_err());
+        let mut mutation = writer.begin_mutation(&domains).expect("second mutation");
+        let mut checks = 0;
+        let error = mutation
+            .inspect_members_with_deadline(
+                &prefix,
+                Instant::now(),
+                1024 * 1024,
+                |_| {
+                    checks += 1;
+                    checks >= 3
+                },
+                |_| Ok(true),
+            )
+            .expect_err("deadline between selected members refuses");
+        assert_eq!(error.class, "request-store-unavailable");
+        assert_eq!(error.detail, "membership inspection deadline");
+        assert!(mutation.commit().is_err());
+        assert_eq!(writer.generation(), Ok(1));
+    }
+
+    /// ´test:unit:member-inspection-sees-staged-selection-changes´
+    #[test]
+    #[allow(clippy::too_many_lines)] // The three selections share one staged transaction.
+    fn member_inspection_sees_staged_selection_changes() {
+        let (temp, _reader) = indexed_requests();
+        let root = File::open(temp.path()).expect("root descriptor");
+        let writer = open(&root).expect("writer");
+        let kinds = [Kind {
+            name: "permission-case",
+            service: false,
+            body,
+            answer,
+        }];
+        let nested = super::super::open::tests::FixtureDomains;
+        let domains = KindSchemas::new(&kinds, &nested);
+        let prefix = KeyPrefix::new(
+            Table::Pending,
+            vec![
+                Field::String("permission-case".into()),
+                Field::String("filed".into()),
+            ],
+        )
+        .expect("pending prefix");
+        let due = Instant::now() + Duration::from_secs(30);
+        let mut mutation = writer.begin_mutation(&domains).expect("mutation");
+        mutation
+            .set_attempt(
+                "incomplete",
+                &Value::Null,
+                &json!({"phase":"incomplete","run":"run","reason":"repair","rollback":"not-required","at_unix_ns":1}),
+            )
+            .expect("unselected policy change");
+        let select_all = |_: &super::super::IndexedRequest| Ok(true);
+        assert_eq!(
+            mutation
+                .inspect_members(&prefix, due, 1024 * 1024, select_all)
+                .expect("unrelated change leaves selection")
+                .len(),
+            3
+        );
+        mutation
+            .set_pending("permission-case", "filed", 1, &format!("{:064x}", 1), false)
+            .expect("remove selected member");
+        assert_eq!(
+            mutation
+                .inspect_members(&prefix, due, 1024 * 1024, select_all)
+                .expect("removed member absent")
+                .len(),
+            2
+        );
+        append_indexed_request(&mut mutation, 3, 1);
+        let selected = mutation
+            .inspect_members(&prefix, due, 1024 * 1024, select_all)
+            .expect("added member present");
+        assert_eq!(selected.len(), 3);
+        assert_eq!(selected[2].request.current["id"], format!("{:064x}", 3));
+        drop(mutation);
+        assert_eq!(writer.generation(), Ok(1));
+    }
+
+    /// ´test:unit:complete-member-inspection-has-no-legacy-row-ceiling´
+    #[test]
+    fn complete_member_inspection_has_no_legacy_row_ceiling() {
+        let (temp, _reader) = indexed_requests_with_count(4097);
+        let root = File::open(temp.path()).expect("root descriptor");
+        let writer = open(&root).expect("writer");
+        let kinds = [Kind {
+            name: "permission-case",
+            service: false,
+            body,
+            answer,
+        }];
+        let nested = super::super::open::tests::FixtureDomains;
+        let domains = KindSchemas::new(&kinds, &nested);
+        let prefix = KeyPrefix::new(Table::RunMembers, vec![Field::String("run".into())])
+            .expect("run prefix");
+        let mut mutation = writer.begin_mutation(&domains).expect("mutation");
+        let selected = mutation
+            .inspect_members_with_deadline(
+                &prefix,
+                Instant::now(),
+                64 * 1024 * 1024,
+                |_| false,
+                |_| Ok(true),
+            )
+            .expect("complete selection above legacy row limit");
+        assert_eq!(selected.len(), 4097);
+        assert_eq!(mutation.take_accessed_ranges(), vec![prefix.bounds()]);
     }
 
     /// ´test:unit:write-context-refuses-invalid-payload-in-either-call-order´

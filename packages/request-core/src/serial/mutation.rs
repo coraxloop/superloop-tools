@@ -317,6 +317,7 @@ impl Opened {
             touched_payloads: BTreeSet::new(),
             touched_pending: BTreeSet::new(),
             touched_run_members: BTreeSet::new(),
+            touched_unresolved: BTreeSet::new(),
             touched_operations: BTreeSet::new(),
             #[cfg(test)]
             accessed_keys: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
@@ -351,6 +352,7 @@ pub struct Mutation<'a> {
     touched_payloads: BTreeSet<(String, String)>,
     touched_pending: BTreeSet<Vec<u8>>,
     touched_run_members: BTreeSet<Vec<u8>>,
+    touched_unresolved: BTreeSet<Vec<u8>>,
     touched_operations: BTreeSet<String>,
     #[cfg(test)]
     accessed_keys: std::rc::Rc<std::cell::RefCell<Vec<Key>>>,
@@ -714,6 +716,152 @@ impl Mutation<'_> {
         })
     }
 
+    fn inspected_member(&self, key: Key, value: Value) -> Result<super::IndexedRequest, Error> {
+        let id_field = match key.table() {
+            Table::Pending => 3,
+            Table::RunMembers => 1,
+            Table::Unresolved => 0,
+            _ => return Err(conflict("selected index table")),
+        };
+        let Some(Field::String(id)) = key.fields.get(id_field) else {
+            return Err(conflict("selected member identity"));
+        };
+        let id = id.clone();
+        let encoded = key.encode();
+        let proposed = self.previous_requests.contains_key(&id)
+            || match key.table() {
+                Table::Pending => self.touched_pending.contains(&encoded),
+                Table::RunMembers => self.touched_run_members.contains(&encoded),
+                Table::Unresolved => self.touched_unresolved.contains(&encoded),
+                _ => false,
+            };
+        let request = self.request(&id)?.ok_or_else(|| {
+            escalation_agreement_fault("selected member current absent", &key, &id, proposed)
+        })?;
+        if key.table() == Table::Pending && pending_key(&request.current)?.as_ref() != Some(&key) {
+            return Err(escalation_agreement_fault(
+                "selected pending member differs",
+                &key,
+                &id,
+                proposed,
+            ));
+        }
+        if key.table() == Table::RunMembers
+            && let Some(Field::String(run)) = key.fields.first()
+            && request.current["run"].as_str() != Some(run.as_str())
+        {
+            return Err(escalation_agreement_fault(
+                "selected run member differs",
+                &key,
+                &id,
+                proposed,
+            ));
+        }
+        Ok(super::IndexedRequest {
+            key,
+            index_value: value,
+            request,
+        })
+    }
+
+    /// Inspect a complete checked index prefix while retaining this write
+    /// transaction and its commit exclusion. The callback selects members and
+    /// may refuse; only a successful return certifies a complete selection.
+    /// The caller supplies its operation deadline and owned-answer byte bound.
+    ///
+    /// # Errors
+    /// Refuses an invalid index prefix, deadline, damaged member, callback
+    /// refusal, answer bound or engine failure. A refusal poisons the mutation.
+    pub fn inspect_members(
+        &mut self,
+        prefix: &KeyPrefix,
+        due: Instant,
+        max_owned_bytes: usize,
+        select: impl FnMut(&super::IndexedRequest) -> Result<bool, Error>,
+    ) -> Result<Vec<super::IndexedRequest>, Error> {
+        self.inspect_members_with_deadline(
+            prefix,
+            due,
+            max_owned_bytes,
+            |due| Instant::now() >= due,
+            select,
+        )
+    }
+
+    pub(super) fn inspect_members_with_deadline(
+        &mut self,
+        prefix: &KeyPrefix,
+        due: Instant,
+        max_owned_bytes: usize,
+        mut expired: impl FnMut(Instant) -> bool,
+        mut select: impl FnMut(&super::IndexedRequest) -> Result<bool, Error>,
+    ) -> Result<Vec<super::IndexedRequest>, Error> {
+        self.guarded(|this| {
+            if !matches!(
+                prefix.table(),
+                Table::Pending | Table::RunMembers | Table::Unresolved
+            ) {
+                return Err(Error::new("request-store-schema", "selected index prefix"));
+            }
+            if expired(due) {
+                return Err(unavailable("membership inspection deadline"));
+            }
+            let (lower, upper) = prefix.bounds();
+            #[cfg(test)]
+            this.accessed_ranges
+                .borrow_mut()
+                .push((lower.clone(), upper.clone()));
+            let table = this
+                .transaction
+                .open_table(definition(prefix.table()))
+                .map_err(unavailable)?;
+            let range = (
+                Bound::Included(lower.as_slice()),
+                Bound::Excluded(upper.as_slice()),
+            );
+            let mut selected = Vec::new();
+            let mut owned_bytes = 0_usize;
+            for entry in table.range(range).map_err(unavailable)? {
+                if expired(due) {
+                    return Err(unavailable("membership inspection deadline"));
+                }
+                let (key_guard, value_guard) = entry.map_err(unavailable)?;
+                let encoded = key_guard.value();
+                let value = checked(
+                    this.identity,
+                    prefix.table(),
+                    encoded,
+                    value_guard.value(),
+                    this.domains,
+                )?;
+                let key = Key::decode(prefix.table(), encoded)?;
+                #[cfg(test)]
+                this.accessed_keys.borrow_mut().push(key.clone());
+                let member = this.inspected_member(key, value)?;
+                if select(&member)? {
+                    let value_bytes = serde_json::to_vec(&member.index_value)
+                        .map_err(unavailable)?
+                        .len();
+                    let size = super::read::request_bytes(&member.request)?
+                        .checked_add(member.key.encode().len())
+                        .and_then(|bytes| bytes.checked_add(value_bytes))
+                        .ok_or_else(|| unavailable("membership answer size"))?;
+                    owned_bytes = owned_bytes
+                        .checked_add(size)
+                        .ok_or_else(|| unavailable("membership answer size"))?;
+                    if owned_bytes > max_owned_bytes {
+                        return Err(unavailable("complete membership answer exceeds bound"));
+                    }
+                    selected.push(member);
+                }
+            }
+            if expired(due) {
+                return Err(unavailable("membership inspection deadline"));
+            }
+            Ok(selected)
+        })
+    }
+
     /// Read a request and its selected payloads from this transaction's state.
     ///
     /// # Errors
@@ -1007,6 +1155,9 @@ impl Mutation<'_> {
             if let Some(Field::String(id)) = key.fields.get(1) {
                 self.touched_requests.insert(id.clone());
             }
+        }
+        if key.table() == Table::Unresolved {
+            self.touched_unresolved.insert(key.encode());
         }
         if key.table() == Table::Operations
             && let Field::String(id) = &key.fields[0]
