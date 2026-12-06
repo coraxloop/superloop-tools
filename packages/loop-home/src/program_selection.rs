@@ -4597,6 +4597,26 @@ mod tests {
     #[test]
     #[allow(unsafe_code)]
     fn selection_descendant_lease_requires_explicit_handoff() {
+        if std::env::var_os("SUPERLOOP_SELECTION_HANDOFF_CHILD").is_none() {
+            let output = Command::new(std::env::current_exe().expect("test image"))
+                .args([
+                    "--exact",
+                    "program_selection::tests::selection_descendant_lease_requires_explicit_handoff",
+                    "--nocapture",
+                ])
+                .env("SUPERLOOP_SELECTION_HANDOFF_CHILD", "1")
+                .output()
+                .expect("isolated handoff witness");
+            assert!(
+                output.status.success(),
+                "isolated handoff witness: {output:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+                "isolated handoff witness selected no test: {output:?}"
+            );
+            return;
+        }
         let fixture = Fixture::new();
         fixture.prepare_admission();
         let root =
@@ -5711,6 +5731,26 @@ mod tests {
     /// ´test:unit:selection-shared-lease-handoff-before-release´
     #[test]
     fn selection_shared_lease_handoff_before_release() {
+        if std::env::var_os("SUPERLOOP_SELECTION_HANDOFF_RELEASE_CHILD").is_none() {
+            let output = Command::new(std::env::current_exe().expect("test image"))
+                .args([
+                    "--exact",
+                    "program_selection::tests::selection_shared_lease_handoff_before_release",
+                    "--nocapture",
+                ])
+                .env("SUPERLOOP_SELECTION_HANDOFF_RELEASE_CHILD", "1")
+                .output()
+                .expect("isolated handoff release witness");
+            assert!(
+                output.status.success(),
+                "isolated handoff release witness: {output:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+                "isolated handoff release witness selected no test: {output:?}"
+            );
+            return;
+        }
         let fixture = Fixture::new();
         fixture.prepare_admission();
         let path = fixture.selection.join("alpha.selection.lease.lock");
