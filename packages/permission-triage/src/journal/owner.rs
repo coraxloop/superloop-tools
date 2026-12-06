@@ -3,11 +3,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-#[cfg(test)]
-use request_core::serial::{CheckedRequest, Mutation};
-use request_core::serial::{Field, Key, KeyPrefix, KindSchemas, NestedSchemas, ReadOpened, Table};
+use request_core::serial::{ApprovalStep, ApprovalVisit, CheckedRequest, Mutation};
+use request_core::serial::{
+    DomainValue, Field, Key, KeyPrefix, KindSchemas, NestedSchemas, PermissionEscalation,
+    PermissionFollowup, PermissionFollowupKind, ReadOpened, Table,
+};
 use request_core::{Collection, Error, Request, transaction::Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,6 +17,119 @@ use sha2::{Digest as _, Sha256};
 
 use super::{CallerRole, Journal, Scope};
 use crate::requests::{AddressedQuery, SNAPSHOT_SCHEMA, failure, kinds};
+
+/// Keep permission-event meaning with the journal owner while another domain
+/// supplies validation for its own nested request values.
+struct PermissionEvidence<'a> {
+    nested: &'a dyn NestedSchemas,
+}
+
+impl NestedSchemas for PermissionEvidence<'_> {
+    fn kind(&self, name: &str) -> Option<bool> {
+        self.nested.kind(name)
+    }
+
+    fn valid(&self, domain: DomainValue<'_>, value: &Value) -> bool {
+        if matches!(domain, DomainValue::PermissionJournal) {
+            value
+                .as_object()
+                .is_some_and(|object| super::validate_record(object).is_ok())
+        } else {
+            self.nested.valid(domain, value)
+        }
+    }
+
+    fn body(&self, kind: &str, body: &Value) -> bool {
+        self.nested.body(kind, body)
+    }
+
+    fn answer(&self, kind: &str, body: &Value, answer: &Value) -> bool {
+        self.nested.answer(kind, body, answer)
+    }
+
+    fn door_class(&self, kind: &str, body: &Value) -> Option<String> {
+        self.nested.door_class(kind, body)
+    }
+
+    fn permission_escalation(
+        &self,
+        journal: &Value,
+    ) -> Result<Option<PermissionEscalation>, Error> {
+        let object = journal
+            .as_object()
+            .ok_or_else(|| Error::new("request-store-schema", "permission journal object"))?;
+        super::validate_record(object)
+            .map_err(|error| Error::new("request-store-schema", error.to_string()))?;
+        if journal["event"] != "escalated" {
+            return Ok(None);
+        }
+        let event_id = journal["event_id"]
+            .as_str()
+            .ok_or_else(|| Error::new("request-store-schema", "escalation event identity"))?;
+        Ok(Some(PermissionEscalation {
+            event_id: event_id.to_owned(),
+            canonical_request_id: request_core::request_id(event_id.as_bytes()),
+        }))
+    }
+
+    fn permission_followup(&self, journal: &Value) -> Result<Option<PermissionFollowup>, Error> {
+        let object = journal
+            .as_object()
+            .ok_or_else(|| Error::new("request-store-schema", "permission journal object"))?;
+        super::validate_record(object)
+            .map_err(|error| Error::new("request-store-schema", error.to_string()))?;
+        let kind = match journal["event"].as_str() {
+            Some("disposition") => PermissionFollowupKind::Disposition {
+                eligible: journal["outcome"] == "adjudicated-approved"
+                    && journal["adjudicator_role"] == "orchestrator"
+                    && journal["source_scope"] == "loop",
+            },
+            Some("approval-consumed") => PermissionFollowupKind::Consumption,
+            _ => return Ok(None),
+        };
+        let event_id = journal["event_id"]
+            .as_str()
+            .ok_or_else(|| Error::new("request-store-schema", "followup event identity"))?;
+        Ok(Some(PermissionFollowup {
+            event_id: event_id.to_owned(),
+            canonical_request_id: request_core::request_id(event_id.as_bytes()),
+            kind,
+        }))
+    }
+
+    fn permission_correlates(
+        &self,
+        source: &Value,
+        disposition: &Value,
+        consumption: Option<&Value>,
+    ) -> Result<(), Error> {
+        let (Some(source), Some(disposition)) = (source.as_object(), disposition.as_object())
+        else {
+            return Err(Error::new(
+                "request-store-schema",
+                "permission correlation objects",
+            ));
+        };
+        if !super::disposition_matches_source(disposition, source) {
+            return Err(Error::new(
+                "requests-permission",
+                "approval disposition correlation mismatch",
+            ));
+        }
+        if let Some(consumption) = consumption {
+            let consumption = consumption
+                .as_object()
+                .ok_or_else(|| Error::new("request-store-schema", "approval consumption object"))?;
+            if !super::consumption_matches_source(consumption, source) {
+                return Err(Error::new(
+                    "requests-permission",
+                    "approval consumption correlation mismatch",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 
 fn addressed_cursor(key: &Key) -> Result<String, Error> {
     let mut text = String::new();
@@ -133,8 +248,8 @@ pub fn addressed_answer(
     }
 }
 
-// The addressed writer's named-write sequence is witnessed before dispatch switches formats.
-#[cfg(test)]
+// Rehydrate only the checked current row and its latest review. Earlier history
+// remains in the engine and is never needed for a current-state transition.
 fn checked_request(row: &CheckedRequest) -> Result<Request, Error> {
     let mut current = row
         .current
@@ -164,7 +279,45 @@ fn checked_request(row: &CheckedRequest) -> Result<Request, Error> {
     Ok(request)
 }
 
-#[cfg(test)]
+// Review and adjudication still return the complete common Request result.
+// Rebuild only this named request's review list for that explicit answer;
+// transitions above use the checked current row and its latest review only.
+fn complete_request_result(
+    write: &Mutation<'_>,
+    next: &Request,
+    ordinal: u64,
+) -> Result<Value, Error> {
+    let mut complete = next.clone();
+    complete.review_history.clear();
+    for index in 0..=ordinal {
+        let key = Key::new(
+            Table::History,
+            vec![Field::String(next.id.clone()), Field::Unsigned(index)],
+        )?;
+        let event = write
+            .checked_row(&key)?
+            .ok_or_else(|| Error::new("request-store-integrity", "named result history absent"))?;
+        let review_value = event
+            .pointer("/current/review")
+            .ok_or_else(|| Error::new("request-store-integrity", "named result review absent"))?;
+        if !review_value.is_null() {
+            let review: request_core::Review =
+                serde_json::from_value(review_value.clone()).map_err(failure)?;
+            if complete.review_history.last() != Some(&review) {
+                complete.review_history.push(review);
+            }
+        }
+    }
+    if complete.review_history.last() != next.review.as_ref() {
+        return Err(Error::new(
+            "request-store-integrity",
+            "named result review differs from current request",
+        ));
+    }
+    complete.validate(&kinds())?;
+    serde_json::to_value(complete).map_err(failure)
+}
+
 fn stage_run_summary(
     write: &mut Mutation<'_>,
     next: &Request,
@@ -197,13 +350,12 @@ fn stage_run_summary(
     write.set_run(&next.run, prior_run.as_ref(), &run)
 }
 
-/// Stage one fixture-validated filing or current-state change through the named
+/// Stage one owner-validated filing or current-state change through the named
 /// request, history, membership and summary writes. The caller retains the
 /// transaction until it has staged its operation outcome and commits it.
 ///
 /// # Errors
 /// Refuses a changed filing identity, invalid transition or damaged stored row.
-#[cfg(test)]
 fn stage_current_change(
     write: &mut Mutation<'_>,
     before: Option<&CheckedRequest>,
@@ -292,6 +444,199 @@ fn stage_current_change(
     Ok(ordinal)
 }
 
+/// One current-state command. The permission owner interprets the command and
+/// its caller; a supplied record or selector does not confer authority.
+#[derive(Clone, Copy)]
+pub enum AddressedChange<'a> {
+    File(&'a Request),
+    Triage(&'a Value),
+    Review { id: &'a str, now_ns: u64 },
+    Adjudicate(&'a Value),
+}
+
+impl AddressedChange<'_> {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::File(_) => "file",
+            Self::Triage(_) => "triage",
+            Self::Review { .. } => "review",
+            Self::Adjudicate(_) => "adjudicate",
+        }
+    }
+
+    fn document(&self) -> Value {
+        match self {
+            Self::File(record) => json!({"record":record}),
+            Self::Triage(document) | Self::Adjudicate(document) => (*document).clone(),
+            Self::Review { id, now_ns } => json!({"id":id,"now_ns":now_ns}),
+        }
+    }
+}
+
+fn checked_preimage(
+    write: &Mutation<'_>,
+    id: &str,
+    expected: Option<&Value>,
+) -> Result<Option<CheckedRequest>, Error> {
+    let before = write.request(id)?;
+    if before.as_ref().map(|row| &row.current) != expected {
+        return Err(Error::new(
+            "request-store-conflict",
+            format!("current preimage changed for {id}"),
+        ));
+    }
+    Ok(before)
+}
+
+fn approval_member(
+    write: &mut Mutation<'_>,
+    request: &Request,
+    disposition_ordinal: u64,
+) -> Result<(), Error> {
+    let source = &request.body;
+    let string = |field: &str| {
+        source[field]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| failure(format!("approval source {field}")))
+    };
+    let optional = |field: &str| source[field].as_str().map(str::to_owned);
+    let event_id = string("event_id")?;
+    let order = write.allocate_approval_order()?;
+    let key = Key::new(
+        Table::Approvals,
+        vec![
+            Field::String(string("scope")?),
+            Field::String(string("loop_name")?),
+            Field::String(string("role")?),
+            Field::String(string("tool")?),
+            Field::String(string("cwd")?),
+            Field::String(string("request_digest")?),
+            Field::String(string("general_rubric_digest")?),
+            Field::OptionalString(optional("owner_rubric_digest")),
+            Field::OptionalString(optional("domain_rubric_digest")),
+            Field::Unsigned(order),
+            Field::String(event_id),
+        ],
+    )?;
+    let value = json!({"source":{"request_id":request.id,"ordinal":0},
+        "disposition":{"request_id":request.id,"ordinal":disposition_ordinal}});
+    write.change_approval(&key, None, Some(&value))
+}
+
+fn stage_decided(
+    write: &mut Mutation<'_>,
+    before: &CheckedRequest,
+    next: &Request,
+    operation_id: &str,
+    caller: &CallerRole,
+) -> Result<u64, Error> {
+    let first_decision =
+        before.current.get("decision").is_some_and(Value::is_null) && next.decision.is_some();
+    let disposition = if next.kind == "permission-case" && first_decision {
+        Some(super::requests::disposition(next, caller)?)
+    } else {
+        None
+    };
+    let ordinal = stage_current_change(
+        write,
+        Some(before),
+        next,
+        operation_id,
+        disposition.as_ref(),
+    )?;
+    if disposition
+        .as_ref()
+        .is_some_and(|row| row["outcome"] == "adjudicated-approved")
+    {
+        approval_member(write, next, ordinal)?;
+    }
+    Ok(ordinal)
+}
+
+fn checked_change_authority(
+    journal: &Journal,
+    caller: &CallerRole,
+    action: &str,
+    before: Option<&Request>,
+    next: &Request,
+) -> Result<(), Error> {
+    let mut previous = Collection::default();
+    previous.requests.extend(before.cloned());
+    let mut changed = Collection::default();
+    changed.requests.push(next.clone());
+    gateway_authority(journal, caller, action, &previous, &changed)?;
+    permission_authority(journal, caller, &previous, &changed)
+}
+
+fn addressed_caller(journal: &Journal, caller: &CallerRole) -> Result<(), Error> {
+    if journal.scope != Scope::Loop
+        || !caller.is_orchestrator()
+        || journal.registered_root.is_none()
+        || caller
+            .entry()
+            .and_then(crate::role::RegistryEntry::state_root)
+            != journal.registered_root.as_deref()
+    {
+        return Err(failure("adjudicator has no registered loop authority"));
+    }
+    Ok(())
+}
+
+fn approval_match_prefix(request: &super::ApprovalRequest<'_>) -> Result<KeyPrefix, Error> {
+    let loop_name = request
+        .role()
+        .loop_name()
+        .ok_or_else(|| failure("approval request has no loop name"))?;
+    KeyPrefix::new(
+        Table::Approvals,
+        vec![
+            Field::String(request.scope().as_str().to_owned()),
+            Field::String(loop_name.to_owned()),
+            Field::String("orchestrator".to_owned()),
+            Field::String(request.tool().to_owned()),
+            Field::String(request.cwd().to_owned()),
+            Field::String(request.request_digest().to_owned()),
+            Field::String(request.general_rubric_digest().to_owned()),
+            Field::OptionalString(request.owner_rubric_digest().map(str::to_owned)),
+            Field::OptionalString(request.domain_rubric_digest().map(str::to_owned)),
+        ],
+    )
+}
+
+fn approval_journal(value: &Value) -> Result<&serde_json::Map<String, Value>, Error> {
+    value
+        .get("journal")
+        .and_then(Value::as_object)
+        .ok_or_else(|| Error::new("request-store-integrity", "approval evidence absent"))
+}
+
+fn approval_candidate(
+    candidate: &ApprovalVisit,
+    request: &super::ApprovalRequest<'_>,
+    loop_name: &str,
+) -> Result<ApprovalStep, Error> {
+    let source = approval_journal(candidate.source())?;
+    let disposition = approval_journal(candidate.disposition())?;
+    if !super::candidate_has_unconsumed_approval(&[disposition], &[], source, loop_name)
+        .map_err(failure)?
+    {
+        return Ok(ApprovalStep::Continue);
+    }
+    super::validate_approval_binding(source, request).map_err(failure)?;
+    let decided = candidate
+        .current()
+        .pointer("/decision/answer/outcome")
+        .and_then(Value::as_str);
+    if decided != disposition.get("outcome").and_then(Value::as_str) {
+        return Err(Error::new(
+            "request-store-integrity",
+            "approval decision differs from disposition",
+        ));
+    }
+    Ok(ApprovalStep::Select)
+}
+
 impl super::ReviewJournal {
     /// Ask one private custody-owner question under a held registered loop root.
     /// The registered-root and effective-owner checks admit this read without a
@@ -314,7 +659,299 @@ impl super::ReviewJournal {
         }
         let root = self.journal.request_directory()?;
         let read = request_core::serial::open_read_only(&root)?;
-        addressed_answer(&read, nested, input, due)
+        addressed_answer(&read, &PermissionEvidence { nested }, input, due)
+    }
+
+    /// Apply one current-state command under the registered permission owner's
+    /// custody lock. The preimages are complete checked current rows supplied by
+    /// the owner; an operation identity permits reconciliation after a lost reply.
+    /// The calling domain checks the engine-prepared request and run totals for
+    /// its existing admission limits before the outcome is recorded.
+    /// This callable path does not change installed helper dispatch.
+    ///
+    /// # Errors
+    /// Refuses unregistered authority, stale named rows, invalid transitions,
+    /// damaged evidence or an uncommittable batch. A commit I/O failure retains
+    /// the engine's distinct uncertain-outcome class.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // Keep authority, staging and the single commit boundary together.
+    pub fn addressed_change(
+        &self,
+        caller: &CallerRole,
+        nested: &dyn NestedSchemas,
+        command: AddressedChange<'_>,
+        expected: &BTreeMap<String, Value>,
+        operation_id: &str,
+        due: Instant,
+        admit: impl FnOnce(&request_core::serial::PreparedTotals) -> Result<(), Error>,
+    ) -> Result<Value, Error> {
+        addressed_caller(&self.journal, caller)?;
+        if operation_id.len() != 32
+            || !operation_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(failure("operation identity"));
+        }
+        let directory = self.journal.request_directory()?;
+        let _outer = super::request_lock::acquire(&directory, &self.journal)?;
+        let store = request_core::serial::open(&directory)?;
+        let registry = kinds();
+        let evidence = PermissionEvidence { nested };
+        let domains = KindSchemas::new(&registry, &evidence);
+        let mut write = store.begin_mutation_until(&domains, due, Duration::from_millis(10))?;
+        let action = command.name();
+        let input = json!({"command":action,
+            "document":{"command":command.document(),"expected":expected}});
+        if let Some(operation) = write.replay(operation_id, &input)? {
+            return operation
+                .get("result")
+                .cloned()
+                .ok_or_else(|| Error::new("request-store-integrity", "saved result absent"));
+        }
+        let mut outcomes = Vec::new();
+        let mut named = Vec::new();
+        let result = match command {
+            AddressedChange::File(record) => {
+                record.validate(&registry)?;
+                if *record
+                    != Request::filed(
+                        record.id.clone(),
+                        record.kind.clone(),
+                        record.body.clone(),
+                        record.worker.clone(),
+                        record.run.clone(),
+                        record.filed_ns,
+                    )
+                {
+                    return Err(failure("filing is not an undecided current request"));
+                }
+                checked_change_authority(&self.journal, caller, action, None, record)?;
+                if !expected.is_empty() {
+                    return Err(failure("file requires an absent current preimage"));
+                }
+                checked_preimage(&write, &record.id, None)?;
+                if record.kind == "permission-case"
+                    && (record.body.get("event").and_then(Value::as_str) != Some("escalated")
+                        || record.body.get("event_id").and_then(Value::as_str)
+                            != Some(record.run.as_str())
+                        || record.id != request_core::request_id(record.run.as_bytes()))
+                {
+                    return Err(failure("permission filing source binding"));
+                }
+                let journal = (record.kind == "permission-case").then_some(&record.body);
+                let ordinal =
+                    stage_current_change(&mut write, None, record, operation_id, journal)?;
+                named.push(record.id.clone());
+                outcomes.push(json!({"request_id":record.id,"ordinal":ordinal}));
+                json!({"filed":1})
+            }
+            AddressedChange::Triage(document) => {
+                let items = document["items"]
+                    .as_array()
+                    .ok_or_else(|| failure("triage items"))?;
+                let mut selected = Collection::default();
+                let mut befores = Vec::new();
+                for item in items {
+                    let id = item["id"]
+                        .as_str()
+                        .ok_or_else(|| failure("triage identity"))?;
+                    let prior = expected
+                        .get(id)
+                        .ok_or_else(|| failure("triage preimage absent"))?;
+                    let before = checked_preimage(&write, id, Some(prior))?
+                        .ok_or_else(|| Error::new("requests-unknown-id", id))?;
+                    selected.requests.push(checked_request(&before)?);
+                    named.push(id.to_owned());
+                    befores.push(before);
+                }
+                let result = selected.triage(document, &registry)?;
+                for (before, next) in befores.iter().zip(&selected.requests) {
+                    let old = checked_request(before)?;
+                    checked_change_authority(&self.journal, caller, action, Some(&old), next)?;
+                    let ordinal = stage_decided(&mut write, before, next, operation_id, caller)?;
+                    outcomes.push(json!({"request_id":next.id,"ordinal":ordinal}));
+                }
+                result
+            }
+            AddressedChange::Review { id, now_ns } => {
+                let prior = expected
+                    .get(id)
+                    .ok_or_else(|| failure("review preimage absent"))?;
+                let before = checked_preimage(&write, id, Some(prior))?
+                    .ok_or_else(|| Error::new("requests-unknown-id", id))?;
+                let mut next = checked_request(&before)?;
+                next.review_at_with_index(now_ns, |review_id| {
+                    let key = Key::new(
+                        Table::ReviewIds,
+                        vec![
+                            Field::String(id.to_owned()),
+                            Field::String(review_id.to_owned()),
+                        ],
+                    )?;
+                    Ok(write.checked_row(&key)?.is_some())
+                })?;
+                let old = checked_request(&before)?;
+                checked_change_authority(&self.journal, caller, action, Some(&old), &next)?;
+                let ordinal =
+                    stage_current_change(&mut write, Some(&before), &next, operation_id, None)?;
+                named.push(id.to_owned());
+                outcomes.push(json!({"request_id":id,"ordinal":ordinal}));
+                complete_request_result(&write, &next, ordinal)?
+            }
+            AddressedChange::Adjudicate(document) => {
+                let id = document["id"]
+                    .as_str()
+                    .ok_or_else(|| failure("adjudication identity"))?;
+                let prior = expected
+                    .get(id)
+                    .ok_or_else(|| failure("adjudication preimage absent"))?;
+                let before = checked_preimage(&write, id, Some(prior))?
+                    .ok_or_else(|| Error::new("requests-unknown-id", id))?;
+                let mut selected = Collection::default();
+                selected.requests.push(checked_request(&before)?);
+                let next = selected.adjudicate(document, &registry)?;
+                let old = checked_request(&before)?;
+                checked_change_authority(&self.journal, caller, action, Some(&old), &next)?;
+                let ordinal = stage_decided(&mut write, &before, &next, operation_id, caller)?;
+                named.push(id.to_owned());
+                outcomes.push(json!({"request_id":id,"ordinal":ordinal}));
+                complete_request_result(&write, &next, ordinal)?
+            }
+        };
+        let generation_key = Key::new(
+            Table::Metadata,
+            vec![Field::String("generation".to_owned())],
+        )?;
+        let generation = write
+            .checked_row(&generation_key)?
+            .and_then(|value| value.as_u64())
+            .and_then(|value| value.checked_add(1))
+            .ok_or_else(|| failure("operation generation"))?;
+        let totals = write.prepare_totals()?;
+        admit(&totals)?;
+        let operation = json!({"input":input,
+            "generation":generation,"outcomes":outcomes,"result":result});
+        write.add_operation(operation_id, &operation, &named)?;
+        write.commit()?;
+        Ok(result)
+    }
+
+    /// Consume the first eligible approval under the registered permission
+    /// owner's transaction, retaining its correlated consumption and the
+    /// issuing verdict. A repeated operation reads its committed answer; a
+    /// fresh operation after consumption grants no second approval. This path
+    /// is callable but not yet selected by the installed hook.
+    ///
+    /// # Errors
+    /// Refuses unregistered authority, damaged reached evidence, an invalid
+    /// binding, failed admission or a batch the engine cannot commit.
+    #[allow(clippy::too_many_lines)] // Selection, paired evidence and the commit share one exclusion.
+    pub fn addressed_consume_approval(
+        &self,
+        request: &super::ApprovalRequest<'_>,
+        nested: &dyn NestedSchemas,
+        operation_id: &str,
+        due: Instant,
+        admit: impl FnOnce(&request_core::serial::PreparedTotals) -> Result<(), Error>,
+    ) -> Result<Option<String>, Error> {
+        if request.scope() != Scope::Loop || !request.role().is_orchestrator() {
+            return Ok(None);
+        }
+        addressed_caller(&self.journal, request.role())?;
+        if request.mode() != super::Mode::Enforce {
+            return Err(failure("consuming approval requires enforce mode"));
+        }
+        if operation_id.len() != 32
+            || !operation_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(failure("operation identity"));
+        }
+        let verdict = super::escalation_value(request.verdict()).map_err(failure)?;
+        let input = json!({"command":"consume-approval","document":{
+            "verdict":verdict,"tool_use_id":request.tool_use_id(),
+            "request_digest":request.request_digest(),"tool":request.tool(),
+            "cwd":request.cwd(),"command":request.command(),
+            "general_rubric_digest":request.general_rubric_digest(),
+            "owner_rubric_digest":request.owner_rubric_digest(),
+            "domain_rubric_digest":request.domain_rubric_digest(),
+            "loop_name":request.role().loop_name()}});
+        let directory = self.journal.request_directory()?;
+        let _outer = super::request_lock::acquire(&directory, &self.journal)?;
+        let store = request_core::serial::open(&directory)?;
+        let registry = kinds();
+        let evidence = PermissionEvidence { nested };
+        let domains = KindSchemas::new(&registry, &evidence);
+        let mut write = store.begin_mutation_until(&domains, due, Duration::from_millis(10))?;
+        if let Some(operation) = write.replay(operation_id, &input)? {
+            return operation
+                .get("result")
+                .and_then(Value::as_str)
+                .map(|event| Some(event.to_owned()))
+                .ok_or_else(|| {
+                    Error::new("request-store-integrity", "saved approval result absent")
+                });
+        }
+        let prefix = approval_match_prefix(request)?;
+        let loop_name = request
+            .role()
+            .loop_name()
+            .ok_or_else(|| failure("approval request has no loop name"))?;
+        let Some(selected) = write.select_approval(&prefix, |candidate| {
+            approval_candidate(candidate, request, loop_name)
+        })?
+        else {
+            return Ok(None);
+        };
+        let source = approval_journal(selected.source())?;
+        let event_id = selected.correlation().event_id.clone();
+        let request_id = selected.correlation().canonical_request_id.clone();
+        let before = write
+            .request(&request_id)?
+            .ok_or_else(|| Error::new("request-store-integrity", "approval request absent"))?;
+        if before.current != *selected.current() {
+            return Err(Error::new(
+                "request-store-integrity",
+                "approval current row changed during selection",
+            ));
+        }
+        let next = checked_request(&before)?;
+        let consumption = super::approval_consumed_value(source, request).map_err(failure)?;
+        write.change_approval(selected.key(), Some(selected.value()), None)?;
+        stage_current_change(
+            &mut write,
+            Some(&before),
+            &next,
+            operation_id,
+            Some(&consumption),
+        )?;
+        let after = write
+            .request(&request_id)?
+            .ok_or_else(|| Error::new("request-store-integrity", "approval request absent"))?;
+        let ordinal = stage_current_change(
+            &mut write,
+            Some(&after),
+            &next,
+            operation_id,
+            Some(&verdict),
+        )?;
+        let generation_key = Key::new(
+            Table::Metadata,
+            vec![Field::String("generation".to_owned())],
+        )?;
+        let generation = write
+            .checked_row(&generation_key)?
+            .and_then(|value| value.as_u64())
+            .and_then(|value| value.checked_add(1))
+            .ok_or_else(|| failure("operation generation"))?;
+        let totals = write.prepare_totals()?;
+        admit(&totals)?;
+        let operation = json!({"input":input,"generation":generation,
+            "outcomes":[{"request_id":request_id,"ordinal":ordinal}],"result":event_id});
+        write.add_operation(operation_id, &operation, &[request_id])?;
+        write.commit()?;
+        Ok(Some(event_id))
     }
 }
 
@@ -1443,12 +2080,647 @@ impl Journal {
 mod index_tests;
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)] // Fixture JSON has fixed fields and an absent one must fail visibly.
 mod addressed_tests {
     use super::*;
     use std::fs::File;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn permission_source() -> Value {
+        json!({
+            "schema":2,"event":"escalated","event_id":"event-one",
+            "recorded_at":"2026-09-03T00:00:00.000000000Z","tool_use_id":"use-one",
+            "request_digest":"a".repeat(64),"tool":"Bash","cwd":"/workspace/project",
+            "command":"printf one","classification":"suspicious","reason":"fixture",
+            "scope":"loop","mode":"enforce","would_be_decision":"deny",
+            "emitted_decision":"deny","general_rubric_digest":"b".repeat(64),
+            "owner_rubric_digest":null,"domain_rubric_digest":null,
+            "role":"orchestrator","loop_name":"loop-one","stale_session":false,
+            "model_status":"success","wall_ms":0,"model_wall_ms":0
+        })
+    }
+
+    /// ´test:unit:permission-evidence-interprets-checked-journal-correlations´
+    #[test]
+    fn permission_evidence_interprets_checked_journal_correlations() {
+        let domains = PermissionEvidence {
+            nested: &EmptyDomains,
+        };
+        let source = permission_source();
+        assert!(domains.valid(DomainValue::PermissionJournal, &source));
+        let escalation = domains
+            .permission_escalation(&source)
+            .expect("checked escalation")
+            .expect("escalation interpretation");
+        assert_eq!(escalation.event_id, "event-one");
+        assert_eq!(
+            escalation.canonical_request_id,
+            request_core::request_id(b"event-one")
+        );
+
+        let mut disposition = source.clone();
+        disposition["event"] = json!("disposition");
+        disposition["outcome"] = json!("adjudicated-approved");
+        disposition["adjudicator_role"] = json!("orchestrator");
+        disposition["adjudicator_loop_name"] = json!("loop-one");
+        disposition["source_scope"] = json!("loop");
+        assert!(domains.valid(DomainValue::PermissionJournal, &disposition));
+        assert_eq!(
+            domains
+                .permission_followup(&disposition)
+                .expect("checked disposition")
+                .map(|followup| followup.kind),
+            Some(PermissionFollowupKind::Disposition { eligible: true })
+        );
+        assert!(
+            domains
+                .permission_correlates(&source, &disposition, None)
+                .is_ok()
+        );
+
+        let mut consumption = source.clone();
+        consumption["event"] = json!("approval-consumed");
+        consumption["classification"] = json!("routine-superloop");
+        consumption["model_status"] = json!("journal-approval");
+        consumption["source_scope"] = json!("loop");
+        assert!(domains.valid(DomainValue::PermissionJournal, &consumption));
+        assert_eq!(
+            domains
+                .permission_followup(&consumption)
+                .expect("checked consumption")
+                .map(|followup| followup.kind),
+            Some(PermissionFollowupKind::Consumption)
+        );
+        assert!(
+            domains
+                .permission_correlates(&source, &disposition, Some(&consumption))
+                .is_ok()
+        );
+        disposition["tool"] = json!("another-tool");
+        assert!(
+            domains
+                .permission_correlates(&source, &disposition, None)
+                .is_err()
+        );
+    }
+
+    /// ´test:unit:permission-evidence-commits-a-canonical-initial-source´
+    #[test]
+    fn permission_evidence_commits_a_canonical_initial_source() {
+        let (directory, review) = empty_owner();
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let source = permission_source();
+        let id = request_core::request_id(b"event-one");
+        let filed_ns = request_core::parse_utc_time("2026-09-03T00:00:00.000000000Z")
+            .expect("canonical fixture time");
+        let request = Request::filed(
+            id.clone(),
+            "permission-case".to_owned(),
+            source.clone(),
+            "orchestrator".to_owned(),
+            "event-one".to_owned(),
+            filed_ns,
+        );
+        assert_eq!(
+            review.addressed_change(
+                &addressed_caller(directory.path()),
+                &ChangeDomains,
+                AddressedChange::File(&request),
+                &BTreeMap::new(),
+                &"c".repeat(32),
+                Instant::now() + Duration::from_secs(30),
+                |_| Ok(()),
+            ),
+            Ok(json!({"filed":1}))
+        );
+        let read = request_core::serial::open_read_only(&root).expect("checked reader");
+        let saved = read
+            .request(
+                &id,
+                &kinds(),
+                &ChangeDomains,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect("checked source")
+            .expect("filed source");
+        assert_eq!(saved.body, source);
+        assert_eq!(saved.current["run"], "event-one");
+    }
+
+    /// ´test:unit:addressed-owner-requires-a-registered-orchestrator´
+    #[test]
+    fn addressed_owner_requires_a_registered_orchestrator() {
+        let (directory, review) = empty_owner();
+        let door = Request::filed(
+            "a".repeat(64),
+            "door-after-effect".to_owned(),
+            json!({"source_id":"R:1","record":{"id":"R:1"}}),
+            "worker".to_owned(),
+            "R".to_owned(),
+            1,
+        );
+        let due = Instant::now() + Duration::from_secs(30);
+        let refusal = review
+            .addressed_change(
+                &CallerRole::Unknown,
+                &ChangeDomains,
+                AddressedChange::File(&door),
+                &BTreeMap::new(),
+                &"7".repeat(32),
+                due,
+                |_| Ok(()),
+            )
+            .expect_err("the direct owner command requires an orchestrator even for a door row");
+        assert_eq!(refusal.class, "requests-permission");
+        let source = permission_source();
+        let permission = Request::filed(
+            request_core::request_id(b"event-one"),
+            "permission-case".to_owned(),
+            source,
+            "orchestrator".to_owned(),
+            "event-one".to_owned(),
+            request_core::parse_utc_time("2026-09-03T00:00:00.000000000Z").expect("source time"),
+        );
+        let refusal = review
+            .addressed_change(
+                &CallerRole::Unknown,
+                &ChangeDomains,
+                AddressedChange::File(&permission),
+                &BTreeMap::new(),
+                &"8".repeat(32),
+                due,
+                |_| Ok(()),
+            )
+            .expect_err("permission filing also needs the registered orchestrator");
+        assert_eq!(refusal.class, "requests-permission");
+        let root = File::open(directory.path()).expect("registered descriptor");
+        assert_eq!(
+            request_core::serial::open(&root)
+                .expect("store")
+                .generation(),
+            Ok(0)
+        );
+    }
+
+    /// ´test:unit:addressed-permission-decision-binds-the-approval-member´
+    #[test]
+    #[allow(clippy::too_many_lines)] // The fixture files, decides and consumes one canonical source.
+    fn addressed_permission_decision_binds_the_approval_member() {
+        let (directory, review) = empty_owner();
+        let caller = addressed_caller(directory.path());
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let source = permission_source();
+        let id = request_core::request_id(b"event-one");
+        let filed = Request::filed(
+            id.clone(),
+            "permission-case".to_owned(),
+            source.clone(),
+            "orchestrator".to_owned(),
+            "event-one".to_owned(),
+            request_core::parse_utc_time("2026-09-03T00:00:00.000000000Z").expect("source time"),
+        );
+        let due = || Instant::now() + Duration::from_secs(30);
+        review
+            .addressed_change(
+                &caller,
+                &ChangeDomains,
+                AddressedChange::File(&filed),
+                &BTreeMap::new(),
+                &"d".repeat(32),
+                due(),
+                |_| Ok(()),
+            )
+            .expect("canonical source filing");
+        let reader = request_core::serial::open_read_only(&root).expect("checked reader");
+        let current = reader
+            .request(&id, &kinds(), &ChangeDomains, due())
+            .expect("checked source")
+            .expect("source row")
+            .current;
+        let expected = BTreeMap::from([(id.clone(), current)]);
+        let triage = json!({"schema":1,"items":[{"id":id,"decision":{
+            "answer":{"outcome":"adjudicated-approved",
+                "request_digest":source["request_digest"]},"reason":"approved"}}]});
+        review
+            .addressed_change(
+                &caller,
+                &ChangeDomains,
+                AddressedChange::Triage(&triage),
+                &expected,
+                &"e".repeat(32),
+                due(),
+                |_| Ok(()),
+            )
+            .expect("decision and approval member");
+        let store = request_core::serial::open(&root).expect("checked store");
+        let evidence = PermissionEvidence {
+            nested: &ChangeDomains,
+        };
+        let registry = kinds();
+        let domains = KindSchemas::new(&registry, &evidence);
+        let mut write = store
+            .begin_mutation_until(&domains, due(), Duration::from_millis(10))
+            .expect("checked approval selection");
+        let prefix = KeyPrefix::new(
+            Table::Approvals,
+            vec![
+                Field::String("loop".to_owned()),
+                Field::String("loop-one".to_owned()),
+                Field::String("orchestrator".to_owned()),
+                Field::String("Bash".to_owned()),
+                Field::String("/workspace/project".to_owned()),
+                Field::String("a".repeat(64)),
+                Field::String("b".repeat(64)),
+                Field::OptionalString(None),
+                Field::OptionalString(None),
+            ],
+        )
+        .expect("complete approval prefix");
+        let selected = write
+            .select_approval(&prefix, |_| Ok(request_core::serial::ApprovalStep::Select))
+            .expect("checked selection")
+            .expect("approval member");
+        assert_eq!(selected.source()["journal"]["event_id"], "event-one");
+        assert_eq!(
+            selected.disposition()["journal"]["outcome"],
+            "adjudicated-approved"
+        );
+        assert_eq!(
+            selected.current()["decision"]["answer"]["outcome"],
+            "adjudicated-approved"
+        );
+        drop(write);
+        let verdict = crate::hook::addressed_approval_verdict_fixture();
+        let approval = crate::hook::addressed_approval_request_fixture(&caller, &verdict);
+        let operation_id = "f".repeat(32);
+        assert_eq!(
+            review.addressed_consume_approval(
+                &approval,
+                &ChangeDomains,
+                &operation_id,
+                due(),
+                |_| Ok(())
+            ),
+            Ok(Some("event-one".to_owned()))
+        );
+        assert_eq!(
+            review.addressed_consume_approval(
+                &approval,
+                &ChangeDomains,
+                &operation_id,
+                due(),
+                |_| Ok(())
+            ),
+            Ok(Some("event-one".to_owned())),
+            "a lost reply reads the saved result"
+        );
+        assert_eq!(
+            review.addressed_consume_approval(
+                &approval,
+                &ChangeDomains,
+                &"9".repeat(32),
+                due(),
+                |_| Ok(())
+            ),
+            Ok(None),
+            "another operation cannot consume the mark twice"
+        );
+        let read = request_core::serial::open_read_only(&root).expect("checked reader");
+        let saved = read
+            .request(&id, &kinds(), &ChangeDomains, due())
+            .expect("checked source")
+            .expect("source row");
+        assert_eq!(saved.current["history_tip"], 3);
+        let mut write = store
+            .begin_mutation_until(&domains, due(), Duration::from_millis(10))
+            .expect("checked approval selection");
+        assert_eq!(
+            write
+                .select_approval(&prefix, |_| Ok(ApprovalStep::Select))
+                .expect("post-consumption lookup")
+                .map(|visit| visit.key().clone()),
+            None
+        );
+    }
+
+    struct ChangeDomains;
+
+    impl NestedSchemas for ChangeDomains {
+        fn kind(&self, name: &str) -> Option<bool> {
+            EmptyDomains.kind(name)
+        }
+
+        fn valid(&self, domain: DomainValue<'_>, value: &Value) -> bool {
+            match domain {
+                DomainValue::OperationDocument {
+                    command: "file" | "triage" | "review" | "adjudicate" | "consume-approval",
+                } => value.is_object(),
+                DomainValue::OperationResult {
+                    command: "file" | "triage" | "review" | "adjudicate",
+                } => value.is_object() || value.is_null(),
+                DomainValue::OperationResult {
+                    command: "consume-approval",
+                } => value.is_string(),
+                _ => EmptyDomains.valid(domain, value),
+            }
+        }
+
+        fn body(&self, kind: &str, body: &Value) -> bool {
+            EmptyDomains.body(kind, body)
+        }
+
+        fn answer(&self, kind: &str, body: &Value, answer: &Value) -> bool {
+            EmptyDomains.answer(kind, body, answer)
+        }
+
+        fn door_class(&self, kind: &str, body: &Value) -> Option<String> {
+            EmptyDomains.door_class(kind, body)
+        }
+    }
+
+    fn addressed_caller(root: &Path) -> CallerRole {
+        let entry = format!(
+            "LOOP_NAME=loop-one\nLOOP_CWD=/workspace/project\nLOOP_SID=main\nLOOP_STATE_ROOT={}\n",
+            root.display()
+        );
+        let entries = BTreeMap::from([("loop-one.env".to_owned(), entry.into_bytes())]);
+        let registry = crate::parse_registry(b"loop-one.env\n", &entries);
+        let role = crate::resolve_role(
+            Some(&registry),
+            4_000_000_000,
+            "main",
+            "/workspace/project",
+            None,
+            false,
+        );
+        assert!(role.is_orchestrator());
+        role
+    }
+
+    /// ´test:unit:addressed-owner-current-state-and-outcome-replay´
+    #[allow(clippy::too_many_lines)] // Keep the command sequence and its replay evidence together.
+    #[test]
+    fn addressed_owner_current_state_and_outcome_replay() {
+        let (directory, review) = empty_owner();
+        let caller = addressed_caller(directory.path());
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let reader = request_core::serial::open_read_only(&root).expect("checked reader");
+        let id = "a".repeat(64);
+        let filed = Request::filed(
+            id.clone(),
+            "door-after-effect".to_owned(),
+            json!({"source_id":"R:1","record":{"id":"R:1"}}),
+            "worker".to_owned(),
+            "R".to_owned(),
+            1,
+        );
+        let due = || Instant::now() + Duration::from_secs(30);
+        let first = "1".repeat(32);
+        let admission = review
+            .addressed_change(
+                &caller,
+                &ChangeDomains,
+                AddressedChange::File(&filed),
+                &BTreeMap::new(),
+                &first,
+                due(),
+                |totals| {
+                    assert!(totals.requests.contains_key(&id));
+                    assert!(totals.runs.contains_key("R"));
+                    Err(Error::new("requests-limit", "fixture admission refusal"))
+                },
+            )
+            .expect_err("domain admission aborts the batch");
+        assert_eq!(admission.class, "requests-limit");
+        assert_eq!(
+            reader.request(&id, &kinds(), &ChangeDomains, due()),
+            Ok(None)
+        );
+        assert_eq!(
+            review.addressed_change(
+                &caller,
+                &ChangeDomains,
+                AddressedChange::File(&filed),
+                &BTreeMap::new(),
+                &first,
+                due(),
+                |_| Ok(()),
+            ),
+            Ok(json!({"filed":1}))
+        );
+        assert_eq!(
+            review.addressed_change(
+                &caller,
+                &ChangeDomains,
+                AddressedChange::File(&filed),
+                &BTreeMap::new(),
+                &first,
+                due(),
+                |_| Ok(()),
+            ),
+            Ok(json!({"filed":1})),
+            "a lost filing reply replays its committed outcome"
+        );
+        let reused = review
+            .addressed_change(
+                &caller,
+                &ChangeDomains,
+                AddressedChange::Review {
+                    id: &id,
+                    now_ns: 1_800_000_000_000_000_000,
+                },
+                &BTreeMap::new(),
+                &first,
+                due(),
+                |_| Ok(()),
+            )
+            .expect_err("changed input under committed operation identity");
+        assert_eq!(reused.class, "request-store-conflict");
+        let saved = reader
+            .request(&id, &kinds(), &ChangeDomains, due())
+            .expect("checked filing")
+            .expect("filed row");
+        let expected = BTreeMap::from([(id.clone(), saved.current)]);
+        let triage = json!({"schema":1,"items":[{"id":id,"mark_for_review":true}]});
+        assert_eq!(
+            review
+                .addressed_change(
+                    &caller,
+                    &ChangeDomains,
+                    AddressedChange::Triage(&triage),
+                    &expected,
+                    &"2".repeat(32),
+                    due(),
+                    |_| Ok(()),
+                )
+                .expect("mark under current preimage")["marked"],
+            1
+        );
+        let error = review
+            .addressed_change(
+                &caller,
+                &ChangeDomains,
+                AddressedChange::Triage(&triage),
+                &expected,
+                &"3".repeat(32),
+                due(),
+                |_| Ok(()),
+            )
+            .expect_err("stale current preimage");
+        assert_eq!(error.class, "request-store-conflict");
+        let marked = reader
+            .request(&id, &kinds(), &ChangeDomains, due())
+            .expect("checked marking")
+            .expect("marked row");
+        let expected = BTreeMap::from([(id.clone(), marked.current)]);
+        let reviewed = review
+            .addressed_change(
+                &caller,
+                &ChangeDomains,
+                AddressedChange::Review {
+                    id: &id,
+                    now_ns: 1_800_000_000_000_000_000,
+                },
+                &expected,
+                &"4".repeat(32),
+                due(),
+                |_| Ok(()),
+            )
+            .expect("indexed review");
+        assert_eq!(reviewed["review_history"].as_array().map(Vec::len), Some(1));
+        let saved = reader
+            .request(&id, &kinds(), &ChangeDomains, due())
+            .expect("checked review")
+            .expect("reviewed row");
+        let expected = BTreeMap::from([(id.clone(), saved.current)]);
+        let reviewed_again = review
+            .addressed_change(
+                &caller,
+                &ChangeDomains,
+                AddressedChange::Review {
+                    id: &id,
+                    now_ns: 1_800_000_000_000_000_010,
+                },
+                &expected,
+                &"a".repeat(32),
+                due(),
+                |_| Ok(()),
+            )
+            .expect("another indexed review");
+        assert_eq!(
+            reviewed_again["review_history"].as_array().map(Vec::len),
+            Some(2)
+        );
+        let review_id = reviewed_again["review"]["review_id"]
+            .as_str()
+            .expect("current review identity");
+        let saved = reader
+            .request(&id, &kinds(), &ChangeDomains, due())
+            .expect("checked later review")
+            .expect("later reviewed row");
+        let expected = BTreeMap::from([(id.clone(), saved.current)]);
+        let adjudication = json!({"schema":1,"id":id,"review_id":review_id,
+            "decision":{"answer":{"outcome":"allow"},"reason":"approved"}});
+        let mut stale = adjudication.clone();
+        stale["review_id"] = reviewed["review"]["review_id"].clone();
+        let refusal = review
+            .addressed_change(
+                &caller,
+                &ChangeDomains,
+                AddressedChange::Adjudicate(&stale),
+                &expected,
+                &"5".repeat(32),
+                due(),
+                |_| Ok(()),
+            )
+            .expect_err("stale review cannot decide");
+        assert_eq!(refusal.class, "requests-review-id");
+        let decided = review
+            .addressed_change(
+                &caller,
+                &ChangeDomains,
+                AddressedChange::Adjudicate(&adjudication),
+                &expected,
+                &"6".repeat(32),
+                due(),
+                |_| Ok(()),
+            )
+            .expect("current adjudication");
+        assert_eq!(decided["state"], "adjudicated");
+        assert_eq!(decided["review_history"].as_array().map(Vec::len), Some(2));
+    }
+
+    /// ´test:unit:addressed-owner-refuses-a-late-bad-member-atomically´
+    #[test]
+    fn addressed_owner_refuses_a_late_bad_member_atomically() {
+        let (directory, review) = empty_owner();
+        let caller = addressed_caller(directory.path());
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let due = || Instant::now() + Duration::from_secs(30);
+        let ids = ["a".repeat(64), "b".repeat(64)];
+        for (index, id) in ids.iter().enumerate() {
+            let source = format!("R:{index}");
+            let filed = Request::filed(
+                id.clone(),
+                "door-after-effect".to_owned(),
+                json!({"source_id":source,"record":{"id":source}}),
+                "worker".to_owned(),
+                "R".to_owned(),
+                1,
+            );
+            review
+                .addressed_change(
+                    &caller,
+                    &ChangeDomains,
+                    AddressedChange::File(&filed),
+                    &BTreeMap::new(),
+                    &format!("{index:032x}"),
+                    due(),
+                    |_| Ok(()),
+                )
+                .expect("filing");
+        }
+        let reader = request_core::serial::open_read_only(&root).expect("checked reader");
+        let mut expected = BTreeMap::new();
+        for id in &ids {
+            let row = reader
+                .request(id, &kinds(), &ChangeDomains, due())
+                .expect("checked row")
+                .expect("filed row");
+            expected.insert(id.clone(), row.current);
+        }
+        let triage = json!({"schema":1,"items":[
+            {"id":ids[0],"mark_for_review":true},
+            {"id":ids[1],"decision":{"answer":{"outcome":"invalid"},"reason":"bad"}}
+        ]});
+        let failure = review
+            .addressed_change(
+                &caller,
+                &ChangeDomains,
+                AddressedChange::Triage(&triage),
+                &expected,
+                &"f".repeat(32),
+                due(),
+                |_| Ok(()),
+            )
+            .expect_err("bad final member refuses batch");
+        assert_eq!(failure.class, "requests-answer");
+        for id in &ids {
+            let row = reader
+                .request(id, &kinds(), &ChangeDomains, due())
+                .expect("checked row")
+                .expect("unchanged row");
+            assert_eq!(row.current, expected[id]);
+        }
+        assert_eq!(
+            request_core::serial::open(&root)
+                .expect("checked store")
+                .generation(),
+            Ok(2)
+        );
+    }
     use std::time::Duration;
 
     static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);

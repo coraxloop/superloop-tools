@@ -465,6 +465,57 @@ impl ApprovalRequest<'_> {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn addressed_approval_verdict_fixture() -> EscalationRecord {
+    EscalationRecord {
+        event_id: "event-two".to_owned(),
+        recorded_at: "2026-09-03T00:00:01.000000000Z".to_owned(),
+        recorded_at_valid: true,
+        tool_use_id: Some("use-two".to_owned()),
+        request_digest: Some("a".repeat(64)),
+        tool: Some("Bash".to_owned()),
+        cwd: Some("/workspace/project".to_owned()),
+        command: Some("printf one".to_owned()),
+        reason: "one approved request".to_owned(),
+        classification: Some("routine-superloop".to_owned()),
+        scope: Scope::Loop,
+        mode: Mode::Enforce,
+        would_be_decision: PermissionDecision::Allow,
+        emitted_decision: Some(PermissionDecision::Allow),
+        general_rubric_digest: "b".repeat(64),
+        owner_rubric_digest: None,
+        role: "orchestrator".to_owned(),
+        loop_name: Some("loop-one".to_owned()),
+        stale_session: false,
+        domain_rubric_digest: None,
+        model_status: "journal-approval".to_owned(),
+        wall_ms: 0,
+        model_wall_ms: Some(0),
+    }
+}
+
+#[cfg(test)]
+pub(crate) const fn addressed_approval_request_fixture<'a>(
+    role: &'a CallerRole,
+    verdict: &'a EscalationRecord,
+) -> ApprovalRequest<'a> {
+    const REQUEST_DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const RUBRIC_DIGEST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    ApprovalRequest {
+        tool_use_id: "use-two",
+        request_digest: REQUEST_DIGEST,
+        tool: "Bash",
+        cwd: "/workspace/project",
+        command: "printf one",
+        role,
+        general_rubric_digest: RUBRIC_DIGEST,
+        owner_rubric_digest: None,
+        domain_rubric_digest: None,
+        mode: Mode::Enforce,
+        verdict,
+    }
+}
+
 impl HookOutcome {
     /// Structured hook response.
     #[must_use]
