@@ -855,12 +855,87 @@ pub(super) fn retained_payload(wrapper: &File) -> Result<Vec<Entry>> {
     retained_inventory(&payload)
 }
 
+pub(super) fn retained_payload_root(wrapper: &File) -> Result<File> {
+    let payload = directory_child(wrapper, Path::new("payload"))
+        .map_err(|cause| error("open retained payload", cause))?;
+    if owned_directory(&payload)?.mode() & 0o777 != 0o755 {
+        return Err("retained payload directory must have mode 0755".into());
+    }
+    Ok(payload)
+}
+
+pub(super) fn pin_retained_file_with(
+    payload: &File,
+    entry: &Entry,
+    after_open: impl FnOnce(),
+) -> Result<File> {
+    relative(&entry.destination)?;
+    let parent = entry
+        .destination
+        .parent()
+        .ok_or("retained file parent missing")?;
+    let mut current = payload
+        .try_clone()
+        .map_err(|cause| error("clone retained payload descriptor", cause))?;
+    for component in parent.components() {
+        if let Component::Normal(name) = component {
+            current = directory_child(&current, Path::new(name))
+                .map_err(|cause| error("open retained file parent", cause))?;
+            if owned_directory(&current)?.mode() & 0o777 != 0o755 {
+                return Err(format!(
+                    "retained file parent must have mode 0755: {}",
+                    entry.destination.display()
+                ));
+            }
+        }
+    }
+    let leaf = Path::new(
+        entry
+            .destination
+            .file_name()
+            .ok_or("retained file name missing")?,
+    );
+    let before = fstatat(&current, leaf, AtFlags::AT_SYMLINK_NOFOLLOW)
+        .map_err(|cause| error("inspect retained file name", cause))?;
+    let file = optional_file(&current, leaf)?.ok_or("retained file is absent")?;
+    after_open();
+    let opened = owned_file(&file)?;
+    let named = fstatat(&current, leaf, AtFlags::AT_SYMLINK_NOFOLLOW)
+        .map_err(|cause| error("reinspect retained file name", cause))?;
+    if opened.mode() & 0o777 != entry.mode
+        || before.st_dev != opened.dev()
+        || before.st_ino != opened.ino()
+        || named.st_dev != opened.dev()
+        || named.st_ino != opened.ino()
+        || named.st_mode != before.st_mode
+    {
+        return Err(format!(
+            "retained file identity or mode changed: {}",
+            entry.destination.display()
+        ));
+    }
+    Ok(file)
+}
+
 pub(super) fn named_directory_still_matches(root: &File, name: &Path, held: &File) -> Result<()> {
     let opened = owned_directory(held)?;
     let named = fstatat(root, name, AtFlags::AT_SYMLINK_NOFOLLOW)
         .map_err(|cause| error("inspect retained wrapper name", cause))?;
     if named.st_dev != opened.dev() || named.st_ino != opened.ino() {
         return Err("retained wrapper name changed during inspection".into());
+    }
+    Ok(())
+}
+
+pub(super) fn directory_still_matches_path(held: &File, path: &Path) -> Result<()> {
+    let opened = owned_directory(held)?;
+    let named = directory(path)?;
+    let current = owned_directory(&named)?;
+    if opened.dev() != current.dev() || opened.ino() != current.ino() {
+        return Err(format!(
+            "retained root {} changed during pinning",
+            path.display()
+        ));
     }
     Ok(())
 }

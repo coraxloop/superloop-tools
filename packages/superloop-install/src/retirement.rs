@@ -10,7 +10,9 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
-use loop_home::program_selection::{InvocationIdentity, ProgramSetRef};
+use loop_home::program_selection::{
+    InvocationIdentity, PinnedInvocation, PinnedProgramSet, ProgramSetRef,
+};
 use serde::{Deserialize, Serialize};
 
 type Result<T> = std::result::Result<T, String>;
@@ -372,7 +374,15 @@ fn inspect_retained(
     identity: &str,
     full: bool,
 ) -> Result<RetainedSetReport> {
-    inspect_retained_with_descriptor(root, root_path, identity, full).map(|(report, _)| report)
+    inspect_retained_with_descriptor(root, root_path, identity, full)
+        .map(|inspected| inspected.report)
+}
+
+struct InspectedRetainedSet {
+    report: RetainedSetReport,
+    descriptor: RetainedSetDescriptor,
+    inventory: Inventory,
+    wrapper: File,
 }
 
 fn inspect_retained_with_descriptor(
@@ -380,7 +390,7 @@ fn inspect_retained_with_descriptor(
     root_path: &Path,
     identity: &str,
     full: bool,
-) -> Result<(RetainedSetReport, RetainedSetDescriptor)> {
+) -> Result<InspectedRetainedSet> {
     if !full_lower_hex(identity) {
         return Err("published wrapper name must be a full lowercase set identity".into());
     }
@@ -427,7 +437,12 @@ fn inspect_retained_with_descriptor(
         return Err("retained payload differs from carried inventory bytes or modes".into());
     }
     filesystem::named_directory_still_matches(root, Path::new(identity), &wrapper)?;
-    Ok((report, descriptor))
+    Ok(InspectedRetainedSet {
+        report,
+        descriptor,
+        inventory,
+        wrapper,
+    })
 }
 
 /// A canonical descriptor binds the reviewed inventory and fixed invocation contract.
@@ -655,6 +670,140 @@ impl HeldPreparedSet<'_> {
     }
 }
 
+/// File capabilities for one selected retained set, with exact invocation keys.
+#[derive(Debug)]
+pub struct AdmissionPinnedSet {
+    reference: ProgramSetRef,
+    programs: Vec<PinnedInvocation>,
+}
+
+impl AdmissionPinnedSet {
+    /// Resolve one complete program path and ordered fixed argument vector.
+    ///
+    /// # Errors
+    /// Refuses a vector absent from the pinned descriptor.
+    pub fn resolve(&self, requested: &InvocationIdentity) -> Result<&PinnedInvocation> {
+        self.programs
+            .iter()
+            .find(|pin| pin.identity() == requested)
+            .ok_or_else(|| "complete invocation vector is absent from the pinned set".into())
+    }
+
+    /// Resolve a path only when all its retained vectors agree on arguments.
+    ///
+    /// # Errors
+    /// Refuses an absent path or distinct vectors sharing it.
+    pub fn resolve_path(&self, path: &str) -> Result<&PinnedInvocation> {
+        let mut matches = self
+            .programs
+            .iter()
+            .filter(|pin| pin.identity().program == path);
+        let first = matches
+            .next()
+            .ok_or("invocation path is absent from the pinned set")?;
+        if matches.any(|pin| pin.identity().arguments != first.identity().arguments) {
+            return Err("invocation path is ambiguous; use its complete fixed vector".into());
+        }
+        Ok(first)
+    }
+
+    /// Hand the already checked handles to the selection's admission type.
+    #[must_use]
+    pub fn into_selection_pins(self) -> PinnedProgramSet {
+        PinnedProgramSet::new(self.reference, self.programs)
+    }
+}
+
+/// Pin the selected retained inventory and every declared executable without
+/// taking installation maintenance or hashing payload bytes on admission.
+///
+/// # Errors
+/// Refuses a damaged wrapper, wrong reference, unsafe or changed custody,
+/// or a required file whose identity, type or mode is unsuitable.
+pub fn pin_retained_set(
+    retained_root: &Path,
+    reference: &ProgramSetRef,
+) -> Result<AdmissionPinnedSet> {
+    pin_retained_set_with(retained_root, reference, |_| {})
+}
+
+fn pin_retained_set_with(
+    retained_root: &Path,
+    reference: &ProgramSetRef,
+    mut after_open: impl FnMut(&Path),
+) -> Result<AdmissionPinnedSet> {
+    if !full_lower_hex(&reference.identity) || !full_lower_hex(&reference.inventory_sha256) {
+        return Err(
+            "set identity and inventory digest must be full lowercase SHA-256 values".into(),
+        );
+    }
+    let root = filesystem::directory(retained_root)?;
+    let InspectedRetainedSet {
+        report,
+        descriptor,
+        inventory,
+        wrapper,
+    } = inspect_retained_with_descriptor(&root, retained_root, &reference.identity, false)?;
+    if report.inventory_sha256 != reference.inventory_sha256 {
+        return Err("carried inventory digest differs from the selected reference".into());
+    }
+    if !matches!(
+        descriptor.store_format.as_str(),
+        "legacy_journal" | "serial_v1"
+    ) {
+        return Err("retained descriptor has an unknown store format".into());
+    }
+    let payload = filesystem::retained_payload_root(&wrapper)?;
+    let needed: BTreeSet<PathBuf> = descriptor
+        .invocations
+        .iter()
+        .map(|invocation| invocation.program.clone())
+        .collect();
+    let mut executables = BTreeMap::new();
+    for entry in &inventory.files {
+        let file = filesystem::pin_retained_file_with(&payload, entry, || {
+            after_open(&entry.destination);
+        })?;
+        if needed.contains(&entry.destination) {
+            if entry.mode & 0o111 == 0 {
+                return Err(format!(
+                    "retained invocation is not executable: {}",
+                    entry.destination.display()
+                ));
+            }
+            executables.insert(entry.destination.clone(), file);
+        }
+    }
+    let programs = descriptor
+        .invocations
+        .into_iter()
+        .map(|invocation| {
+            let file = executables
+                .get(&invocation.program)
+                .ok_or("retained invocation has no checked executable")?
+                .try_clone()
+                .map_err(|error| format!("clone pinned executable: {error}"))?;
+            Ok(PinnedInvocation::new(
+                InvocationIdentity {
+                    program: invocation
+                        .program
+                        .to_str()
+                        .ok_or("retained invocation path is not UTF-8")?
+                        .into(),
+                    arguments: invocation.arguments,
+                },
+                file,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    filesystem::named_directory_still_matches(&root, Path::new(&reference.identity), &wrapper)?;
+    filesystem::directory_still_matches_path(&root, retained_root)?;
+    Ok(AdmissionPinnedSet {
+        reference: reference.clone(),
+        programs,
+    })
+}
+
 /// Prepare one retained set under an existing installation guard.
 ///
 /// Each call checks full retained bytes and every declared runtime prerequisite.
@@ -676,7 +825,11 @@ pub fn prepare_retained_set(
         );
     }
     guard.check_held()?;
-    let (observed, descriptor) = inspect_retained_with_descriptor(
+    let InspectedRetainedSet {
+        report: observed,
+        descriptor,
+        ..
+    } = inspect_retained_with_descriptor(
         guard.root(),
         guard.root_path(),
         &reference.identity,
@@ -933,7 +1086,11 @@ fn verify_under_guard(
     report.completed_phase = Some("guard-held");
     let root = guard.root();
     report.failed_phase = Some("retained-closure");
-    let (observed, descriptor) = inspect_retained_with_descriptor(
+    let InspectedRetainedSet {
+        report: observed,
+        descriptor,
+        ..
+    } = inspect_retained_with_descriptor(
         root,
         &args.retained_root,
         &args.set,
@@ -2146,6 +2303,141 @@ mod retained_tests {
         assert!(prepare_retained_set(&third_guard, &reference, &checker, &context).is_err());
         assert_eq!(checker.0.get(), 2);
         third_guard.release().expect("release third guard");
+    }
+
+    /// # Panics
+    /// Panics only if complete vectors do not distinguish repeated program paths.
+    /// ´test:unit:admission-pin-keeps-distinct-vectors-on-one-program-path´
+    #[test]
+    fn admission_pin_keeps_distinct_vectors_on_one_program_path() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let mut invocations = Fixture::invocations();
+        invocations.push(RetainedInvocation {
+            program: PathBuf::from("bin/hook"),
+            arguments: vec!["--different".into(), "second".into()],
+        });
+        let staged = fixture
+            .stage_with(Duration::from_secs(1), &invocations)
+            .expect("stage repeated path");
+        let reference = ProgramSetRef {
+            identity: staged.set_identity,
+            inventory_sha256: staged.inventory_sha256,
+        };
+        let pinned = pin_retained_set(&fixture.path("sets"), &reference).expect("pin set");
+        for vector in [
+            InvocationIdentity {
+                program: "bin/hook".into(),
+                arguments: vec!["--fixture".into()],
+            },
+            InvocationIdentity {
+                program: "bin/hook".into(),
+                arguments: vec!["--different".into(), "second".into()],
+            },
+        ] {
+            assert_eq!(
+                pinned.resolve(&vector).expect("exact vector").identity(),
+                &vector
+            );
+        }
+        assert!(
+            pinned
+                .resolve_path("bin/hook")
+                .expect_err("ambiguous path")
+                .contains("ambiguous")
+        );
+        assert_eq!(
+            pinned
+                .resolve_path("bin/door")
+                .expect("unambiguous path")
+                .identity()
+                .program,
+            "bin/door"
+        );
+        let selected = pinned.into_selection_pins();
+        assert_eq!(selected.reference(), &reference);
+
+        fs::write(
+            fixture
+                .path("sets")
+                .join(&reference.identity)
+                .join("payload/data"),
+            b"changed data bytes under the same owned inode",
+        )
+        .expect("change payload bytes without changing identity or mode");
+        assert!(pin_retained_set(&fixture.path("sets"), &reference).is_ok());
+    }
+
+    /// # Panics
+    /// Panics only if a changed payload mode or name identity is accepted by pinning.
+    /// ´test:unit:admission-pin-refuses-changed-file-identity-or-mode´
+    #[test]
+    fn admission_pin_refuses_changed_file_identity_or_mode() {
+        for replace_identity in [false, true] {
+            let fixture = Fixture::new();
+            fixture.inventory();
+            let staged = fixture.stage(Duration::from_secs(1)).expect("stage");
+            let reference = ProgramSetRef {
+                identity: staged.set_identity,
+                inventory_sha256: staged.inventory_sha256,
+            };
+            let executable = fixture
+                .path("sets")
+                .join(&reference.identity)
+                .join("payload/bin/hook");
+            let error = if replace_identity {
+                pin_retained_set_with(&fixture.path("sets"), &reference, |path| {
+                    if path == Path::new("bin/hook") {
+                        let moved = executable.with_file_name("hook-old");
+                        fs::rename(&executable, moved).expect("replace pin name");
+                        fs::write(&executable, b"other executable").expect("replacement bytes");
+                        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))
+                            .expect("replacement mode");
+                    }
+                })
+                .expect_err("changed identity refusal")
+            } else {
+                fs::set_permissions(&executable, fs::Permissions::from_mode(0o600))
+                    .expect("change executable mode");
+                pin_retained_set(&fixture.path("sets"), &reference)
+                    .expect_err("changed mode refusal")
+            };
+            assert!(
+                error.contains("retained file identity or mode changed"),
+                "{error}"
+            );
+            assert!(error.contains("bin/hook"), "{error}");
+        }
+    }
+
+    /// # Panics
+    /// Panics only if a wrong expected digest or unsafe retained root is admitted.
+    /// ´test:unit:admission-pin-refuses-wrong-reference-and-unsafe-custody´
+    #[test]
+    fn admission_pin_refuses_wrong_reference_and_unsafe_custody() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let staged = fixture.stage(Duration::from_secs(1)).expect("stage");
+        let reference = ProgramSetRef {
+            identity: staged.set_identity,
+            inventory_sha256: staged.inventory_sha256,
+        };
+        let root = fixture.path("sets");
+        let wrong = ProgramSetRef {
+            inventory_sha256: "0".repeat(64),
+            ..reference.clone()
+        };
+        assert!(
+            pin_retained_set(&root, &wrong)
+                .expect_err("wrong digest")
+                .contains("selected reference")
+        );
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).expect("unsafe root mode");
+        assert!(
+            pin_retained_set(&root, &reference)
+                .expect_err("unsafe custody")
+                .contains("not writable by another account")
+        );
     }
 
     /// ´test:unit:installation-verification-refuses-wrong-expected-digest-and-damaged-closure´
