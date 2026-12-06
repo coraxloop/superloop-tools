@@ -97,13 +97,24 @@ impl SelectionLockRole {
 #[derive(Debug)]
 pub struct InstallationReleaseFailure {
     cause: io::Error,
+    close_cause: Option<io::Error>,
 }
 
 impl InstallationReleaseFailure {
     /// Retain the operating-system cause without flattening it into prose.
     #[must_use]
     pub const fn new(cause: io::Error) -> Self {
-        Self { cause }
+        Self {
+            cause,
+            close_cause: None,
+        }
+    }
+
+    /// Retain a failed local-descriptor close after the failed unlock.
+    #[must_use]
+    pub fn with_close_cause(mut self, cause: io::Error) -> Self {
+        self.close_cause = Some(cause);
+        self
     }
 
     /// The release role is distinct from selection publication and lifetime locks.
@@ -117,6 +128,12 @@ impl InstallationReleaseFailure {
     pub const fn cause(&self) -> &io::Error {
         &self.cause
     }
+
+    /// Local-descriptor cleanup failure, if closing also failed.
+    #[must_use]
+    pub const fn close_cause(&self) -> Option<&io::Error> {
+        self.close_cause.as_ref()
+    }
 }
 
 impl From<InstallationReleaseFailure> for SelectionReleaseFailure {
@@ -124,6 +141,7 @@ impl From<InstallationReleaseFailure> for SelectionReleaseFailure {
         Self {
             role: SelectionLockRole::InstallationMaintenance,
             cause: value.cause,
+            close_cause: value.close_cause,
         }
     }
 }
@@ -133,6 +151,7 @@ impl From<InstallationReleaseFailure> for SelectionReleaseFailure {
 pub struct SelectionReleaseFailure {
     role: SelectionLockRole,
     cause: io::Error,
+    close_cause: Option<io::Error>,
 }
 
 impl SelectionReleaseFailure {
@@ -146,6 +165,23 @@ impl SelectionReleaseFailure {
     #[must_use]
     pub const fn cause(&self) -> &io::Error {
         &self.cause
+    }
+
+    /// Local-descriptor cleanup failure, if closing also failed.
+    /// This does not change the release-failure class or establish a held lock.
+    #[must_use]
+    pub const fn close_cause(&self) -> Option<&io::Error> {
+        self.close_cause.as_ref()
+    }
+}
+
+impl fmt::Display for SelectionReleaseFailure {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{} release failed: {}", self.role.as_str(), self.cause)?;
+        if let Some(close) = &self.close_cause {
+            write!(out, "; local descriptor close failed: {close}")?;
+        }
+        Ok(())
     }
 }
 
@@ -181,9 +217,7 @@ impl SelectionFailure {
         completed: Option<SelectionEnvelope>,
     ) -> Self {
         let detail = format!(
-            "{} release failed: {}; inspect the actual lock and selection state before another maintenance operation",
-            release.role.as_str(),
-            release.cause
+            "{release}; inspect the actual lock and selection state before another maintenance operation"
         );
         let mut failure = Self::new(SelectionFailureKind::ReleaseFailed, store, detail);
         failure.primary_failure = primary.map(Box::new);
@@ -194,12 +228,7 @@ impl SelectionFailure {
 
     fn with_additional_release(mut self, release: SelectionReleaseFailure) -> Self {
         debug_assert_eq!(self.kind, SelectionFailureKind::ReleaseFailed);
-        let _written = write!(
-            self.detail,
-            "; {} release also failed: {}",
-            release.role.as_str(),
-            release.cause
-        );
+        let _written = write!(self.detail, "; additionally, {release}");
         self.release_failures.push(release);
         self
     }
@@ -240,7 +269,8 @@ impl SelectionFailure {
         self.primary_failure.as_deref()
     }
 
-    /// Failed explicit releases, with their lock roles and operating-system causes.
+    /// Failed explicit releases, with their lock roles, unlock errors and any
+    /// local-descriptor close errors.
     #[must_use]
     pub fn release_failures(&self) -> &[SelectionReleaseFailure] {
         &self.release_failures
@@ -1810,6 +1840,7 @@ impl SelectionLockGuard {
         let result = unlock(&file).map_err(|cause| SelectionReleaseFailure {
             role: self.role,
             cause,
+            close_cause: None,
         });
         drop(file);
         result
@@ -1899,6 +1930,7 @@ impl SharedSelectionLease {
             unlock(&file).map_err(|cause| SelectionReleaseFailure {
                 role: SelectionLockRole::LifetimeShared,
                 cause,
+                close_cause: None,
             })
         } else {
             Ok(())
@@ -3743,9 +3775,10 @@ mod tests {
 
         fn release(self) -> Result<(), super::InstallationReleaseFailure> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(super::InstallationReleaseFailure::new(
-                std::io::Error::from_raw_os_error(5),
-            ))
+            Err(
+                super::InstallationReleaseFailure::new(std::io::Error::from_raw_os_error(5))
+                    .with_close_cause(std::io::Error::from_raw_os_error(9)),
+            )
         }
     }
 
@@ -5518,6 +5551,13 @@ mod tests {
         );
         assert_eq!(error.release_failures()[0].cause().raw_os_error(), Some(5));
         assert_eq!(
+            error.release_failures()[0]
+                .close_cause()
+                .and_then(std::io::Error::raw_os_error),
+            Some(9)
+        );
+        assert!(error.detail().contains("local descriptor close failed"));
+        assert_eq!(
             error.completed_publication(),
             Some(
                 &root
@@ -5562,10 +5602,18 @@ mod tests {
             error.release_failures()[0].role(),
             SelectionLockRole::PublicationExclusive
         );
+        assert!(error.release_failures()[0].close_cause().is_none());
         assert_eq!(
             error.release_failures()[1].role(),
             SelectionLockRole::InstallationMaintenance
         );
+        assert_eq!(
+            error.release_failures()[1]
+                .close_cause()
+                .and_then(std::io::Error::raw_os_error),
+            Some(9)
+        );
+        assert!(error.detail().contains("local descriptor close failed"));
         assert_eq!(
             error.completed_publication(),
             Some(
@@ -5605,6 +5653,13 @@ mod tests {
             error.release_failures()[0].role(),
             SelectionLockRole::InstallationMaintenance
         );
+        assert_eq!(
+            error.release_failures()[0]
+                .close_cause()
+                .and_then(std::io::Error::raw_os_error),
+            Some(9)
+        );
+        assert!(error.detail().contains("local descriptor close failed"));
         assert_eq!(
             error
                 .primary_failure()
@@ -5649,6 +5704,13 @@ mod tests {
             error.release_failures()[0].role(),
             SelectionLockRole::InstallationMaintenance
         );
+        assert_eq!(
+            error.release_failures()[0]
+                .close_cause()
+                .and_then(std::io::Error::raw_os_error),
+            Some(9)
+        );
+        assert!(error.detail().contains("local descriptor close failed"));
         assert!(!fixture.selection.join(selection_filename("alpha")).exists());
     }
 
