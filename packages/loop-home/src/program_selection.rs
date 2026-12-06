@@ -474,6 +474,112 @@ pub struct ProgramSetRef {
     pub inventory_sha256: String,
 }
 
+// Prepared comparison data only. The installer adapter and publication API are
+// agreed separately; no production caller constructs this descriptor yet.
+#[allow(dead_code)]
+mod prepared_invocations {
+    use super::{ProgramSetRef, StoreFormat};
+
+    // Keep descriptor vocabulary in one replaceable table until S1 and S2
+    // agree its installed spelling. Unknown strings never acquire a meaning.
+    const DESCRIPTOR_FORMATS: &[(&str, StoreFormat)] = &[
+        ("legacy-journal", StoreFormat::LegacyJournal),
+        ("serial-v1", StoreFormat::SerialV1),
+    ];
+
+    /// One complete fixed invocation, including the argument order.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(super) struct InvocationIdentity {
+        pub program: String,
+        pub arguments: Vec<String>,
+    }
+
+    /// Checked descriptor information retained only while its guard is held.
+    /// The future installer adapter must validate these parts before construction.
+    pub(super) struct GuardBoundDescriptor<'g, G: ?Sized> {
+        _guard: &'g G,
+        reference: &'g ProgramSetRef,
+        format: &'g str,
+        protocol: &'g str,
+        invocations: &'g [InvocationIdentity],
+    }
+
+    /// Comparisons that must refuse before publication or invocation.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum ComparisonFailure {
+        Reference,
+        UnknownFormat,
+        Format,
+        Protocol,
+        MissingInvocation,
+        AmbiguousPath,
+    }
+
+    impl<'g, G: ?Sized> GuardBoundDescriptor<'g, G> {
+        pub(super) const fn from_checked_parts(
+            guard: &'g G,
+            reference: &'g ProgramSetRef,
+            format: &'g str,
+            protocol: &'g str,
+            invocations: &'g [InvocationIdentity],
+        ) -> Self {
+            Self {
+                _guard: guard,
+                reference,
+                format,
+                protocol,
+                invocations,
+            }
+        }
+
+        pub(super) fn compare(
+            &self,
+            reference: &ProgramSetRef,
+            format: StoreFormat,
+            protocol: &str,
+            required: &[InvocationIdentity],
+        ) -> Result<Vec<usize>, ComparisonFailure> {
+            if self.reference != reference {
+                return Err(ComparisonFailure::Reference);
+            }
+            let actual_format = DESCRIPTOR_FORMATS
+                .iter()
+                .find_map(|(name, value)| (*name == self.format).then_some(*value))
+                .ok_or(ComparisonFailure::UnknownFormat)?;
+            if actual_format != format {
+                return Err(ComparisonFailure::Format);
+            }
+            if self.protocol != protocol {
+                return Err(ComparisonFailure::Protocol);
+            }
+            required
+                .iter()
+                .map(|vector| {
+                    self.invocations
+                        .iter()
+                        .position(|candidate| candidate == vector)
+                        .ok_or(ComparisonFailure::MissingInvocation)
+                })
+                .collect()
+        }
+
+        pub(super) fn resolve_path(&self, path: &str) -> Result<usize, ComparisonFailure> {
+            let mut matching = self
+                .invocations
+                .iter()
+                .enumerate()
+                .filter(|(_, vector)| vector.program == path);
+            let (first_index, first) = matching
+                .next()
+                .ok_or(ComparisonFailure::MissingInvocation)?;
+            if matching.any(|(_, vector)| vector.arguments != first.arguments) {
+                return Err(ComparisonFailure::AmbiguousPath);
+            }
+            Ok(first_index)
+        }
+    }
+}
+
 /// A route from the saved original serving configuration.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2996,6 +3102,113 @@ mod tests {
     };
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn prepared_invocation(
+        program: &str,
+        arguments: &[&str],
+    ) -> super::prepared_invocations::InvocationIdentity {
+        super::prepared_invocations::InvocationIdentity {
+            program: program.into(),
+            arguments: arguments
+                .iter()
+                .map(|argument| (*argument).into())
+                .collect(),
+        }
+    }
+
+    /// # Panics
+    /// Panics if distinct complete vectors fail to resolve or path-only selection admits ambiguity.
+    /// ´claim:loophome:prepared-descriptor-complete-vector´
+    /// ´test:unit:selection-prepared-descriptor-matches-complete-vectors´
+    #[test]
+    fn selection_prepared_descriptor_matches_complete_vectors() {
+        use super::prepared_invocations::{ComparisonFailure, GuardBoundDescriptor};
+
+        let guard = ();
+        let reference = ProgramSetRef {
+            identity: "set-a".into(),
+            inventory_sha256: "a".repeat(64),
+        };
+        let vectors = [
+            prepared_invocation("bin/hook", &["--audit"]),
+            prepared_invocation("bin/hook", &["--enforce"]),
+        ];
+        let checked = GuardBoundDescriptor::from_checked_parts(
+            &guard,
+            &reference,
+            "serial-v1",
+            "route-v1",
+            &vectors,
+        );
+
+        assert_eq!(
+            checked.compare(&reference, StoreFormat::SerialV1, "route-v1", &vectors),
+            Ok(vec![0, 1])
+        );
+        assert_eq!(
+            checked.resolve_path("bin/hook"),
+            Err(ComparisonFailure::AmbiguousPath)
+        );
+        assert_eq!(
+            checked.compare(
+                &reference,
+                StoreFormat::SerialV1,
+                "route-v1",
+                &[prepared_invocation("bin/hook", &["--enforce", "--audit"])],
+            ),
+            Err(ComparisonFailure::MissingInvocation)
+        );
+    }
+
+    /// # Panics
+    /// Panics if set, format, protocol or an unknown descriptor format is accepted incorrectly.
+    /// ´claim:loophome:prepared-descriptor-target-comparison´
+    /// ´test:unit:selection-prepared-descriptor-refuses-incompatible-target´
+    #[test]
+    fn selection_prepared_descriptor_refuses_incompatible_target() {
+        use super::prepared_invocations::{ComparisonFailure, GuardBoundDescriptor};
+
+        let guard = ();
+        let reference = ProgramSetRef {
+            identity: "set-a".into(),
+            inventory_sha256: "a".repeat(64),
+        };
+        let other = ProgramSetRef {
+            identity: "set-b".into(),
+            inventory_sha256: "b".repeat(64),
+        };
+        let vectors = [prepared_invocation("bin/hook", &["--audit"])];
+        let checked = GuardBoundDescriptor::from_checked_parts(
+            &guard,
+            &reference,
+            "serial-v1",
+            "route-v1",
+            &vectors,
+        );
+        assert_eq!(
+            checked.compare(&other, StoreFormat::SerialV1, "route-v1", &vectors),
+            Err(ComparisonFailure::Reference)
+        );
+        assert_eq!(
+            checked.compare(&reference, StoreFormat::LegacyJournal, "route-v1", &vectors),
+            Err(ComparisonFailure::Format)
+        );
+        assert_eq!(
+            checked.compare(&reference, StoreFormat::SerialV1, "route-v2", &vectors),
+            Err(ComparisonFailure::Protocol)
+        );
+        let unknown = GuardBoundDescriptor::from_checked_parts(
+            &guard,
+            &reference,
+            "another-format",
+            "route-v1",
+            &vectors,
+        );
+        assert_eq!(
+            unknown.compare(&reference, StoreFormat::SerialV1, "route-v1", &vectors),
+            Err(ComparisonFailure::UnknownFormat)
+        );
+    }
 
     #[derive(Clone, Copy)]
     enum PreconditionOperation {
