@@ -1374,6 +1374,119 @@ mod addressed_tests {
         )
     }
 
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(tag = "query", rename_all = "kebab-case", deny_unknown_fields)]
+    enum DecodedAnswer {
+        Rows {
+            schema: u8,
+            rows: Vec<DecodedRow>,
+        },
+        Pending {
+            schema: u8,
+            rows: Vec<Value>,
+            complete: bool,
+            #[serde(deserialize_with = "required_nullable")]
+            cursor: Option<String>,
+        },
+        RunRows {
+            schema: u8,
+            rows: Vec<Value>,
+            complete: bool,
+            #[serde(deserialize_with = "required_nullable")]
+            cursor: Option<String>,
+        },
+        History {
+            schema: u8,
+            id: String,
+            events: Vec<Value>,
+            complete: bool,
+            #[serde(deserialize_with = "required_nullable")]
+            cursor: Option<String>,
+        },
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    struct DecodedRow {
+        id: String,
+        #[serde(deserialize_with = "required_nullable")]
+        record: Option<Value>,
+    }
+
+    /// ´test:unit:addressed-answers-decode-as-closed-client-shapes´
+    #[test]
+    fn addressed_answers_decode_as_closed_client_shapes() {
+        let (_directory, review) = empty_owner();
+        let id = "a".repeat(64);
+        let cases = [
+            (
+                json!({"schema":1,"query":"rows","ids":[id]}),
+                DecodedAnswer::Rows {
+                    schema: 1,
+                    rows: vec![DecodedRow {
+                        id: id.clone(),
+                        record: None,
+                    }],
+                },
+            ),
+            (
+                json!({"schema":1,"query":"pending","cursor":null}),
+                DecodedAnswer::Pending {
+                    schema: 1,
+                    rows: Vec::new(),
+                    complete: true,
+                    cursor: None,
+                },
+            ),
+            (
+                json!({"schema":1,"query":"run-rows","run":"run","cursor":null}),
+                DecodedAnswer::RunRows {
+                    schema: 1,
+                    rows: Vec::new(),
+                    complete: true,
+                    cursor: None,
+                },
+            ),
+            (
+                json!({"schema":1,"query":"history","id":id,"cursor":null}),
+                DecodedAnswer::History {
+                    schema: 1,
+                    id,
+                    events: Vec::new(),
+                    complete: true,
+                    cursor: None,
+                },
+            ),
+        ];
+        for (question, expected) in cases {
+            let is_rows = question.get("query").and_then(Value::as_str) == Some("rows");
+            let answer = ask(&review, &question).expect("checked owner answer");
+            let decoded = serde_json::from_value::<DecodedAnswer>(answer.clone())
+                .expect("closed client answer shape");
+            assert_eq!(decoded, expected);
+            let mut omitted = answer;
+            if is_rows {
+                let rows = omitted
+                    .get_mut("rows")
+                    .and_then(Value::as_array_mut)
+                    .expect("rows array");
+                rows.first_mut()
+                    .and_then(Value::as_object_mut)
+                    .expect("row object")
+                    .remove("record");
+            } else {
+                omitted
+                    .as_object_mut()
+                    .expect("answer object")
+                    .remove("cursor");
+            }
+            assert!(
+                serde_json::from_value::<DecodedAnswer>(omitted).is_err(),
+                "present nullable field required"
+            );
+        }
+    }
+
     /// ´test:unit:addressed-continuation-is-opaque-and-bound-to-its-table´
     #[test]
     fn addressed_continuation_is_opaque_and_bound_to_its_table() {
@@ -1478,9 +1591,24 @@ mod addressed_tests {
         );
     }
 
+    /// ´test:unit:addressed-unsafe-root-refuses-before-answering´
+    #[test]
+    fn addressed_unsafe_root_refuses_before_answering() {
+        let (directory, review) = empty_owner();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o770))
+            .expect("unsafe fixture root");
+        let result = ask(
+            &review,
+            &json!({"schema":1,"query":"run-rows","run":"plausible","cursor":null}),
+        )
+        .expect_err("unsafe root refused");
+        assert_eq!(result.class, "request-store-unavailable");
+        assert_eq!(result.detail, "registered root custody");
+    }
+
     /// ´test:unit:addressed-custody-refuses-a-foreign-effective-identity´
     #[test]
-    #[ignore = "requires mapped UIDs 41001 and 41002 with dac_override"]
+    #[ignore = "requires podman unshare mapped UIDs 41001 and 41002 with dac_override"]
     fn addressed_custody_refuses_a_foreign_effective_identity() {
         use nix::fcntl::{FcntlArg, FdFlag, fcntl};
         use nix::unistd::{Uid, chown};
@@ -1488,15 +1616,8 @@ mod addressed_tests {
         use std::process::Command;
 
         assert!(Uid::effective().is_root(), "mapped root required");
-        let sequence = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
-        let root = PathBuf::from(format!(
-            "/tmp/permission-addressed-custody-{}-{sequence}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&root).expect("fixture root");
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
-            .expect("private fixture root");
-        chown(&root, Some(Uid::from_raw(41001)), None).expect("fixture owner");
+        let root = FixtureRoot::new();
+        chown(root.path(), Some(Uid::from_raw(41001)), None).expect("fixture owner");
         let binary = std::fs::File::open(std::env::current_exe().expect("test binary"))
             .expect("opened test binary");
         fcntl(&binary, FcntlArg::F_SETFD(FdFlag::empty())).expect("inherit test binary descriptor");
@@ -1517,17 +1638,17 @@ mod addressed_tests {
                     "--nocapture",
                 ])
                 .env_clear()
-                .env("PERMISSION_ADDRESSED_ROOT", &root)
+                .env("PERMISSION_ADDRESSED_ROOT", root.path())
                 .env("PERMISSION_ADDRESSED_EXPECTED", expected)
                 .output()
                 .expect("fixture child");
             assert!(
                 output.status.success(),
-                "{uid}: {}",
-                String::from_utf8_lossy(&output.stdout)
+                "{uid}: stdout: {} stderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
             );
         }
-        std::fs::remove_dir_all(&root).expect("remove fixture root");
     }
 
     /// ´test:unit:addressed-custody-child´
@@ -1553,10 +1674,9 @@ mod addressed_tests {
                 Some(&json!([]))
             );
         } else {
-            assert_eq!(
-                result.expect_err("foreign owner refused").class,
-                "requests-permission"
-            );
+            let refusal = result.expect_err("foreign owner refused");
+            assert_eq!(refusal.class, "requests-permission");
+            assert_eq!(refusal.detail, "request root owner differs");
         }
     }
 }
