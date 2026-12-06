@@ -38,6 +38,7 @@ static NEXT_PUBLICATION: AtomicU64 = AtomicU64::new(0);
 
 /// Stable classes for a selection read or binding refusal.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum SelectionFailureKind {
     Missing,
     Invalid,
@@ -278,12 +279,20 @@ pub enum MaintenancePrecondition {
 }
 
 /// A public, typed reason supplied by the installation or conversion owner.
-/// Details must not contain selection documents or request contents.
+///
+/// Details must not contain selection documents or request contents. In a
+/// conflict, `maintenance_record` names the request and
+/// `published_maintenance_record` names a different durable exclusion. The
+/// latter is present for `PublishedExclusion` and `MaintenanceRecord` when the
+/// published record is known; other preconditions leave it absent.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MaintenanceCause {
     /// Valid evidence does not satisfy a maintenance phase prerequisite.
     Conflict {
+        /// Record requested by this operation, when one was supplied.
         maintenance_record: Option<String>,
+        /// Record in the durable exclusion when it differs from the request.
+        published_maintenance_record: Option<String>,
         precondition_kind: MaintenancePrecondition,
         precondition: String,
         next_action: String,
@@ -305,11 +314,13 @@ fn maintenance_failure(
     let cause = match cause {
         MaintenanceCause::Conflict {
             maintenance_record,
+            published_maintenance_record,
             precondition_kind,
             precondition,
             next_action,
         } => MaintenanceCause::Conflict {
             maintenance_record: known_record.map(str::to_owned).or(maintenance_record),
+            published_maintenance_record,
             precondition_kind,
             precondition,
             next_action,
@@ -359,6 +370,7 @@ fn maintenance_conflict(
         maintenance_record,
         MaintenanceCause::Conflict {
             maintenance_record: None,
+            published_maintenance_record: None,
             precondition_kind,
             precondition: precondition.to_owned(),
             next_action: next_action.to_owned(),
@@ -377,15 +389,65 @@ fn revision_conflict(store: &str, maintenance_record: &str, phase: &str) -> Sele
     )
 }
 
-fn record_conflict(store: &str, maintenance_record: &str, phase: &str) -> SelectionFailure {
-    maintenance_conflict(
+fn published_record_conflict(
+    store: &str,
+    maintenance_record: &str,
+    published_record: &str,
+    phase: &str,
+    kind: MaintenancePrecondition,
+) -> SelectionFailure {
+    let (precondition, next_action) = if kind == MaintenancePrecondition::PublishedExclusion {
+        (
+            "a prior exclusion is still durable",
+            "resume_excluded for that record or recover from the conversion record",
+        )
+    } else {
+        (
+            "target names the published exclusion's maintenance record",
+            "reconcile the target with the conversion record before retrying",
+        )
+    };
+    maintenance_failure(
         store,
         &format!("{phase} does not match the recorded maintenance"),
         Some(maintenance_record),
-        MaintenancePrecondition::MaintenanceRecord,
-        "target names the published exclusion's maintenance record",
-        "reconcile the target with the conversion record before retrying",
+        MaintenanceCause::Conflict {
+            maintenance_record: None,
+            published_maintenance_record: Some(published_record.to_owned()),
+            precondition_kind: kind,
+            precondition: precondition.into(),
+            next_action: next_action.into(),
+        },
     )
+}
+
+fn require_excluded_record(
+    store: &str,
+    admission: &AdmissionState,
+    requested: &str,
+    phase: &str,
+) -> Result<(), SelectionFailure> {
+    match admission {
+        AdmissionState::Active => Err(maintenance_conflict(
+            store,
+            &format!("{phase} requires excluded admission"),
+            Some(requested),
+            MaintenancePrecondition::ExcludedAdmission,
+            "selection admission is excluded",
+            "inspect the completed activation or return before another maintenance operation",
+        )),
+        AdmissionState::Excluded {
+            maintenance_record: recorded,
+            ..
+        } if recorded != requested => Err(published_record_conflict(
+            store,
+            requested,
+            recorded,
+            phase,
+            MaintenancePrecondition::MaintenanceRecord,
+        )),
+        AdmissionState::Excluded { .. } => Ok(()),
+    }
 }
 
 /// The selected request-store representation.
@@ -1304,39 +1366,52 @@ impl PublishedExclusion {
         requested: Duration,
     ) -> Result<ExclusiveSelectionLease, SelectionFailure> {
         let store = &self.selection.body.registry_identity;
-        let bound = requested.min(MAX_EXCLUSIVE_LEASE_WAIT);
-        let started = Instant::now();
-        loop {
-            match lock_exclusive(&self.lease, true) {
-                Ok(()) => {
-                    return Ok(ExclusiveSelectionLease {
-                        store: store.clone(),
-                        lease: SelectionLockGuard::new(
-                            self.lease,
-                            SelectionLockRole::LifetimeExclusive,
-                        ),
-                    });
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    let remaining = bound.saturating_sub(started.elapsed());
-                    if remaining.is_zero() {
-                        return Err(SelectionFailure::new(
-                            SelectionFailureKind::LeaseTimeout,
-                            store,
-                            format!(
-                                "excluded selection remains published; admitted users did not drain within {} ms; resume recorded maintenance",
-                                bound.as_millis()
-                            ),
-                        ));
-                    }
-                    std::thread::sleep(remaining.min(Duration::from_millis(25)));
-                }
-                Err(_) => {
-                    return Err(invalid(
+        wait_for_exclusive_lease(
+            store,
+            self.lease,
+            requested,
+            "excluded selection remains published; admitted users did not drain",
+            "resume recorded maintenance",
+        )
+    }
+}
+
+fn wait_for_exclusive_lease(
+    store: &str,
+    lease: File,
+    requested: Duration,
+    timeout_context: &str,
+    timeout_action: &str,
+) -> Result<ExclusiveSelectionLease, SelectionFailure> {
+    let bound = requested.min(MAX_EXCLUSIVE_LEASE_WAIT);
+    let started = Instant::now();
+    loop {
+        match lock_exclusive(&lease, true) {
+            Ok(()) => {
+                return Ok(ExclusiveSelectionLease {
+                    store: store.to_owned(),
+                    lease: SelectionLockGuard::new(lease, SelectionLockRole::LifetimeExclusive),
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let remaining = bound.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(SelectionFailure::new(
+                        SelectionFailureKind::LeaseTimeout,
                         store,
-                        "exclusive lifetime lease cannot be acquired",
+                        format!(
+                            "{timeout_context} within {} ms; {timeout_action}",
+                            bound.as_millis(),
+                        ),
                     ));
                 }
+                std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            }
+            Err(_) => {
+                return Err(invalid(
+                    store,
+                    "exclusive lifetime lease cannot be acquired",
+                ));
             }
         }
     }
@@ -1621,6 +1696,30 @@ fn open_selected_root(
 }
 
 impl SelectionRoot {
+    /// Wait for the checked stable lifetime lease without reading or publishing
+    /// a selection. The caller releases installation maintenance, selection
+    /// publication and request-store locks before this wait, then reacquires
+    /// and revalidates the required guards before a recovery publication.
+    ///
+    /// # Errors
+    /// Refuses an absent or unsafe stable lease and reports a bounded timeout
+    /// without changing the selection document.
+    pub fn wait_exclusive_lease(
+        &self,
+        registration: &StoreRegistration,
+        requested: Duration,
+    ) -> Result<ExclusiveSelectionLease, SelectionFailure> {
+        let store = &registration.row.name;
+        let lease = self.open_lock(store, "lease")?;
+        wait_for_exclusive_lease(
+            store,
+            lease,
+            requested,
+            "admitted users did not drain; this wait made no selection publication",
+            "inspect the conversion record before retrying",
+        )
+    }
+
     fn open_lock(&self, store: &str, role: &str) -> Result<File, SelectionFailure> {
         let name = format!("{store}.selection.{role}.lock");
         let file = openat2(
@@ -2066,20 +2165,20 @@ impl SelectionRoot {
                             SelectionBody {
                                 admission:
                                     AdmissionState::Excluded {
-                                        maintenance_record, ..
+                                        maintenance_record: recorded,
+                                        ..
                                     },
                                 ..
                             },
                         ..
                     }) = &current
                     {
-                        return Err(maintenance_conflict(
+                        return Err(published_record_conflict(
                             store,
+                            &maintenance_record,
+                            recorded,
                             "exclusion is already published",
-                            Some(maintenance_record),
                             MaintenancePrecondition::PublishedExclusion,
-                            "a prior exclusion is still durable",
-                            "resume_excluded for that record or recover from the conversion record",
                         ));
                     }
                     return Err(maintenance_conflict(
@@ -2175,19 +2274,12 @@ impl SelectionRoot {
             publication,
             || {
                 let selection = self.read_unlocked(registration)?;
-                if !matches!(
+                require_excluded_record(
+                    store,
                     &selection.body.admission,
-                    AdmissionState::Excluded { maintenance_record: recorded, .. } if recorded == maintenance_record
-                ) {
-                    return Err(maintenance_conflict(
-                        store,
-                        "excluded selection names a different maintenance record",
-                        Some(maintenance_record),
-                        MaintenancePrecondition::MaintenanceRecord,
-                        "excluded selection names the requested maintenance record",
-                        "resume the recorded maintenance or recover from the conversion record",
-                    ));
-                }
+                    maintenance_record,
+                    "resume",
+                )?;
                 authority
                     .confirms(PublicationEvent::Exclude(&selection.body))
                     .map_err(|reason| {
@@ -2272,13 +2364,12 @@ impl SelectionRoot {
                     ));
                 };
                 if recorded != maintenance_record {
-                    return Err(maintenance_conflict(
+                    return Err(published_record_conflict(
                         store,
-                        "candidate does not match the recorded maintenance",
-                        Some(maintenance_record),
+                        maintenance_record,
+                        recorded,
+                        "candidate",
                         MaintenancePrecondition::MaintenanceRecord,
-                        "candidate names the published exclusion's maintenance record",
-                        "reconcile the candidate with the conversion record before retrying",
                     ));
                 }
                 if target.revision <= current.body.revision {
@@ -2370,19 +2461,12 @@ impl SelectionRoot {
             publication,
             || {
                 let current = self.read_unlocked(registration)?;
-                if !matches!(
+                require_excluded_record(
+                    store,
                     &current.body.admission,
-                    AdmissionState::Excluded { maintenance_record: recorded, .. } if recorded == maintenance_record
-                ) {
-                    return Err(maintenance_conflict(
-                        store,
-                        "activation does not match the recorded exclusion",
-                        Some(maintenance_record),
-                        MaintenancePrecondition::MaintenanceRecord,
-                        "selection is excluded for the requested maintenance record",
-                        "reconcile the completed conversion record with the published exclusion",
-                    ));
-                }
+                    maintenance_record,
+                    "activation",
+                )?;
                 if target.revision <= current.body.revision {
                     return Err(maintenance_conflict(
                         store,
@@ -2483,7 +2567,13 @@ impl SelectionRoot {
                     ));
                 };
                 if recorded != maintenance_record {
-                    return Err(record_conflict(store, maintenance_record, "return"));
+                    return Err(published_record_conflict(
+                        store,
+                        maintenance_record,
+                        recorded,
+                        "return",
+                        MaintenancePrecondition::MaintenanceRecord,
+                    ));
                 }
                 if next_revision <= current.body.revision {
                     return Err(revision_conflict(store, maintenance_record, "return"));
@@ -2727,6 +2817,15 @@ mod tests {
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
+    #[derive(Clone, Copy)]
+    enum PreconditionOperation {
+        ExcludeAgain,
+        Resume,
+        Candidate,
+        Activate,
+        Return,
+    }
+
     /// # Panics
     /// Panics if a maintenance conflict lacks the expected typed precondition.
     fn assert_conflict_precondition(error: &SelectionFailure, expected: MaintenancePrecondition) {
@@ -2895,6 +2994,7 @@ mod tests {
         fn check_held(&self) -> Result<(), MaintenanceCause> {
             Err(MaintenanceCause::Conflict {
                 maintenance_record: None,
+                published_maintenance_record: None,
                 precondition_kind: MaintenancePrecondition::OwnerDefined,
                 precondition: "fixture installation lock was released".into(),
                 next_action: "reacquire installation maintenance and reverify".into(),
@@ -2917,6 +3017,7 @@ mod tests {
             } else {
                 Err(MaintenanceCause::Conflict {
                     maintenance_record: None,
+                    published_maintenance_record: None,
                     precondition_kind: MaintenancePrecondition::OwnerDefined,
                     precondition: "fixture phase refuses".into(),
                     next_action: "resume recorded maintenance after completing the phase".into(),
@@ -3708,6 +3809,7 @@ mod tests {
             error.maintenance_cause(),
             Some(&MaintenanceCause::Conflict {
                 maintenance_record: Some("maintenance-1".into()),
+                published_maintenance_record: None,
                 precondition_kind: MaintenancePrecondition::OwnerDefined,
                 precondition: "fixture installation lock was released".into(),
                 next_action: "reacquire installation maintenance and reverify".into(),
@@ -3807,6 +3909,231 @@ mod tests {
         );
     }
 
+    use PreconditionOperation::{Activate, Candidate, ExcludeAgain, Resume, Return};
+    type PreconditionCase = (
+        &'static str,
+        PreconditionOperation,
+        bool,
+        bool,
+        MaintenancePrecondition,
+        bool,
+    );
+    const PRECONDITION_CASES: &[PreconditionCase] = &[
+        (
+            "published exclusion",
+            ExcludeAgain,
+            false,
+            false,
+            MaintenancePrecondition::PublishedExclusion,
+            true,
+        ),
+        (
+            "resume active",
+            Resume,
+            true,
+            false,
+            MaintenancePrecondition::ExcludedAdmission,
+            false,
+        ),
+        (
+            "resume other record",
+            Resume,
+            false,
+            true,
+            MaintenancePrecondition::MaintenanceRecord,
+            true,
+        ),
+        (
+            "candidate active",
+            Candidate,
+            true,
+            false,
+            MaintenancePrecondition::ExcludedAdmission,
+            false,
+        ),
+        (
+            "candidate other record",
+            Candidate,
+            false,
+            true,
+            MaintenancePrecondition::MaintenanceRecord,
+            true,
+        ),
+        (
+            "candidate revision",
+            Candidate,
+            false,
+            false,
+            MaintenancePrecondition::RevisionAdvance,
+            false,
+        ),
+        (
+            "activate active",
+            Activate,
+            true,
+            false,
+            MaintenancePrecondition::ExcludedAdmission,
+            false,
+        ),
+        (
+            "activate other record",
+            Activate,
+            false,
+            true,
+            MaintenancePrecondition::MaintenanceRecord,
+            true,
+        ),
+        (
+            "activate revision",
+            Activate,
+            false,
+            false,
+            MaintenancePrecondition::RevisionAdvance,
+            false,
+        ),
+        (
+            "return active",
+            Return,
+            true,
+            false,
+            MaintenancePrecondition::ExcludedAdmission,
+            false,
+        ),
+        (
+            "return other record",
+            Return,
+            false,
+            true,
+            MaintenancePrecondition::MaintenanceRecord,
+            true,
+        ),
+        (
+            "return revision",
+            Return,
+            false,
+            false,
+            MaintenancePrecondition::RevisionAdvance,
+            false,
+        ),
+    ];
+
+    /// # Panics
+    /// Panics if a maintenance transition reports another precondition or loses
+    /// the requested or published maintenance identity.
+    /// ´claim:loophome:selection-maintenance-preconditions-typed´
+    /// ´test:unit:selection-maintenance-preconditions-are-typed-at-each-transition´
+    #[test]
+    fn selection_maintenance_preconditions_are_typed_at_each_transition() {
+        for (name, operation, active, other_record, expected, published_record) in
+            PRECONDITION_CASES.iter().copied()
+        {
+            assert_precondition_case(
+                name,
+                operation,
+                active,
+                other_record,
+                expected,
+                published_record,
+            );
+        }
+    }
+
+    /// # Panics
+    /// Panics if the named transition's typed refusal differs from the table.
+    fn assert_precondition_case(
+        name: &str,
+        operation: PreconditionOperation,
+        active: bool,
+        other_record: bool,
+        expected: MaintenancePrecondition,
+        published_record: bool,
+    ) {
+        let (fixture, root, registration, exclusive, candidate) = drained_candidate_fixture();
+        if active {
+            fixture.publish(fixture.body());
+        }
+        let requested = if other_record {
+            "maintenance-other"
+        } else {
+            "maintenance-2"
+        };
+        let stale = matches!(expected, MaintenancePrecondition::RevisionAdvance);
+        let error = match operation {
+            ExcludeAgain => root
+                .publish_excluded(
+                    &registration,
+                    &FixtureInstallation,
+                    &FixtureConversion { permit: true },
+                    ExclusionRequest {
+                        expected: ExpectedSelection::Absent,
+                        target: target(&fixture.body(), 3),
+                        maintenance_record: requested.into(),
+                        saved: original_routes(),
+                    },
+                )
+                .expect_err(name),
+            Resume => root
+                .resume_excluded(
+                    &registration,
+                    &FixtureInstallation,
+                    &FixtureConversion { permit: true },
+                    requested,
+                )
+                .expect_err(name),
+            Candidate => root
+                .publish_candidate_excluded(
+                    &registration,
+                    &FixtureInstallation,
+                    &FixtureConversion { permit: true },
+                    &exclusive,
+                    requested,
+                    SelectionTarget {
+                        revision: if stale { 2 } else { 3 },
+                        ..candidate
+                    },
+                )
+                .expect_err(name),
+            Activate => root
+                .publish_active(
+                    &registration,
+                    &FixtureInstallation,
+                    &FixtureConversion { permit: true },
+                    &exclusive,
+                    requested,
+                    SelectionTarget {
+                        revision: if stale { 2 } else { 3 },
+                        ..candidate
+                    },
+                )
+                .expect_err(name),
+            Return => root
+                .publish_return(
+                    &registration,
+                    &FixtureInstallation,
+                    &FixtureConversion { permit: true },
+                    &exclusive,
+                    requested,
+                    if stale { 2 } else { 3 },
+                )
+                .expect_err(name),
+        };
+        assert_conflict_precondition(&error, expected);
+        let Some(MaintenanceCause::Conflict {
+            maintenance_record,
+            published_maintenance_record,
+            ..
+        }) = error.maintenance_cause()
+        else {
+            panic!("{name}: expected typed maintenance conflict");
+        };
+        assert_eq!(maintenance_record.as_deref(), Some(requested), "{name}");
+        assert_eq!(
+            published_maintenance_record.as_deref(),
+            published_record.then_some("maintenance-2"),
+            "{name}"
+        );
+    }
+
     /// # Panics
     /// Panics if the bounded lease wait blocks forever or erases exclusion on timeout.
     /// ´claim:loophome:selection-excluded-wait-is-bounded´
@@ -3870,6 +4197,62 @@ mod tests {
             .wait_exclusive(std::time::Duration::from_millis(20))
             .expect("drained reader");
         assert_eq!(exclusive.store(), "alpha");
+    }
+
+    /// # Panics
+    /// Panics if a wait over a damaged document replaces it before admitted
+    /// users drain, or cannot acquire the lease after they finish.
+    /// ´claim:loophome:selection-stable-wait-leaves-damaged-copy-untouched´
+    /// ´test:unit:selection-stable-wait-leaves-damaged-copy-untouched´
+    #[test]
+    fn selection_stable_wait_leaves_damaged_copy_untouched() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let admission = root
+            .admit(&registration, &FixtureResolver, &FixturePhase)
+            .expect("existing admitted user");
+        let document = fixture.selection.join(selection_filename("alpha"));
+        let damaged = b"{damaged selection";
+        fs::write(&document, damaged).expect("damaged fixture copy");
+        let error = root
+            .wait_exclusive_lease(&registration, std::time::Duration::ZERO)
+            .expect_err("existing user prevents recovery lease");
+        assert_eq!(error.kind(), SelectionFailureKind::LeaseTimeout);
+        assert!(error.detail().contains("made no selection publication"));
+        assert_eq!(fs::read(&document).expect("damaged copy remains"), damaged);
+        admission.release().expect("admitted user finishes");
+        let exclusive = root
+            .wait_exclusive_lease(&registration, std::time::Duration::from_millis(20))
+            .expect("stable lease drains without reading damaged copy");
+        assert_eq!(exclusive.store(), "alpha");
+        assert_eq!(fs::read(&document).expect("still damaged"), damaged);
+        exclusive.release().expect("maintenance releases lease");
+    }
+
+    /// # Panics
+    /// Panics if an independent wait creates a missing stable lock file.
+    /// ´claim:loophome:selection-stable-wait-refuses-absent-lease´
+    /// ´test:unit:selection-stable-wait-refuses-absent-lease´
+    #[test]
+    fn selection_stable_wait_refuses_absent_lease() {
+        let fixture = Fixture::new();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let error = root
+            .wait_exclusive_lease(&fixture.registration(), std::time::Duration::ZERO)
+            .expect_err("maintenance establishes the stable lease first");
+        assert_eq!(error.kind(), SelectionFailureKind::Missing);
+        assert!(
+            !fixture
+                .selection
+                .join("alpha.selection.lease.lock")
+                .exists()
+        );
     }
 
     /// # Panics
