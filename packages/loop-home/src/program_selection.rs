@@ -67,6 +67,7 @@ pub struct SelectionFailure {
     kind: SelectionFailureKind,
     store: String,
     detail: String,
+    maintenance_cause: Option<Box<MaintenanceCause>>,
 }
 
 impl SelectionFailure {
@@ -75,7 +76,13 @@ impl SelectionFailure {
             kind,
             store: store.to_owned(),
             detail: detail.into(),
+            maintenance_cause: None,
         }
+    }
+
+    fn with_maintenance_cause(mut self, cause: MaintenanceCause) -> Self {
+        self.maintenance_cause = Some(Box::new(cause));
+        self
     }
 
     /// Stable refusal class.
@@ -84,10 +91,23 @@ impl SelectionFailure {
         self.kind
     }
 
+    /// Registered store named by this refusal.
+    #[must_use]
+    pub fn store(&self) -> &str {
+        &self.store
+    }
+
     /// Actionable detail for the registered store.
     #[must_use]
     pub fn detail(&self) -> &str {
         &self.detail
+    }
+
+    /// Structured public maintenance cause, when the refusal came from a
+    /// maintenance precondition or an installation/conversion owner.
+    #[must_use]
+    pub fn maintenance_cause(&self) -> Option<&MaintenanceCause> {
+        self.maintenance_cause.as_deref()
     }
 }
 
@@ -113,8 +133,87 @@ fn invalid(store: &str, reason: &str) -> SelectionFailure {
     )
 }
 
-fn maintenance_invalid(store: &str, context: &str, reason: &str) -> SelectionFailure {
-    invalid(store, &format!("{context}: {reason}"))
+/// A public, typed reason supplied by the installation or conversion owner.
+/// Details must not contain selection documents or request contents.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MaintenanceCause {
+    /// Valid evidence does not satisfy a maintenance phase prerequisite.
+    Conflict {
+        maintenance_record: Option<String>,
+        precondition: String,
+        next_action: String,
+    },
+    /// The capability or its protected binding is damaged.
+    Invalid(String),
+    /// The retained closure or its verification is unavailable.
+    SetUnavailable(String),
+    /// The bounded lifetime-lease wait expired.
+    LeaseTimeout(String),
+}
+
+fn maintenance_failure(
+    store: &str,
+    context: &str,
+    known_record: Option<&str>,
+    cause: MaintenanceCause,
+) -> SelectionFailure {
+    let cause = match cause {
+        MaintenanceCause::Conflict {
+            maintenance_record,
+            precondition,
+            next_action,
+        } => MaintenanceCause::Conflict {
+            maintenance_record: known_record.map(str::to_owned).or(maintenance_record),
+            precondition,
+            next_action,
+        },
+        other => other,
+    };
+    let failure = match &cause {
+        MaintenanceCause::Conflict {
+            maintenance_record,
+            precondition,
+            next_action,
+        } => SelectionFailure::new(
+            SelectionFailureKind::Conflict,
+            store,
+            format!(
+                "{context}; maintenance={}; precondition={precondition}; next={next_action}",
+                maintenance_record.as_deref().unwrap_or("unknown")
+            ),
+        ),
+        MaintenanceCause::Invalid(reason) => invalid(store, &format!("{context}: {reason}")),
+        MaintenanceCause::SetUnavailable(reason) => SelectionFailure::new(
+            SelectionFailureKind::SetUnavailable,
+            store,
+            format!("{context}: {reason}"),
+        ),
+        MaintenanceCause::LeaseTimeout(reason) => SelectionFailure::new(
+            SelectionFailureKind::LeaseTimeout,
+            store,
+            format!("{context}: {reason}"),
+        ),
+    };
+    failure.with_maintenance_cause(cause)
+}
+
+fn maintenance_conflict(
+    store: &str,
+    context: &str,
+    maintenance_record: Option<&str>,
+    precondition: &str,
+    next_action: &str,
+) -> SelectionFailure {
+    maintenance_failure(
+        store,
+        context,
+        maintenance_record,
+        MaintenanceCause::Conflict {
+            maintenance_record: None,
+            precondition: precondition.to_owned(),
+            next_action: next_action.to_owned(),
+        },
+    )
 }
 
 /// The selected request-store representation.
@@ -880,14 +979,14 @@ impl DescendantHandoff {
 pub trait InstallationMaintenanceGuard {
     /// # Errors
     /// Refuses a missing or lost installation maintenance guard.
-    fn check_held(&self) -> Result<(), String>;
+    fn check_held(&self) -> Result<(), MaintenanceCause>;
 
     /// Confirm a complete retained set's already finished byte and runtime checks.
     /// The caller performs that full verification before this API; this callback
     /// reads prepared evidence and acquires no lock or filesystem scan.
     /// # Errors
     /// Refuses a set that cannot serve its selected format and invocation vectors.
-    fn verify_set(&self, reference: &ProgramSetRef) -> Result<(), String>;
+    fn verify_set(&self, reference: &ProgramSetRef) -> Result<(), MaintenanceCause>;
 }
 
 /// The conversion owner's already-validated record and phase evidence.
@@ -897,7 +996,7 @@ pub trait InstallationMaintenanceGuard {
 pub trait SelectionConversionAuthority {
     /// # Errors
     /// Refuses a publication not justified by the governing conversion record.
-    fn confirms(&self, event: PublicationEvent<'_>) -> Result<(), String>;
+    fn confirms(&self, event: PublicationEvent<'_>) -> Result<(), MaintenanceCause>;
 }
 
 /// The phase and exact selection bodies presented to the conversion authority.
@@ -1209,10 +1308,16 @@ impl SelectionRoot {
     fn ensure_locks<G: InstallationMaintenanceGuard>(
         &self,
         store: &str,
+        maintenance_record: &str,
         guard: &G,
     ) -> Result<(), SelectionFailure> {
         guard.check_held().map_err(|reason| {
-            maintenance_invalid(store, "installation maintenance guard is absent", &reason)
+            maintenance_failure(
+                store,
+                "installation maintenance guard is absent",
+                Some(maintenance_record),
+                reason,
+            )
         })?;
         self.ensure_lock(store, "lease")?;
         self.ensure_lock(store, "publication")
@@ -1459,7 +1564,7 @@ impl SelectionRoot {
             maintenance_record,
             saved,
         } = request;
-        self.ensure_locks(store, guard)?;
+        self.ensure_locks(store, &maintenance_record, guard)?;
         let _publication = self.publication_exclusive(store)?;
         let current = self.read_optional(registration)?;
         let predecessor_matches = match (&expected, &current, &saved) {
@@ -1506,22 +1611,42 @@ impl SelectionRoot {
             .as_ref()
             .is_some_and(|prior| target.revision <= prior.body.revision)
         {
-            return Err(invalid(store, "selection revision did not increase"));
+            return Err(maintenance_conflict(
+                store,
+                "selection revision did not increase",
+                Some(&maintenance_record),
+                "target revision exceeds the current selection revision",
+                "reconcile the conversion record with the current selection before retrying",
+            ));
+        }
+        if current.as_ref().is_some_and(|prior| {
+            target.selected_format != prior.body.selected_format
+                || target.selected_root != prior.body.selected_root
+                || target.program_set != prior.body.program_set
+        }) {
+            return Err(maintenance_conflict(
+                store,
+                "initial exclusion cannot replace the serving selection",
+                Some(&maintenance_record),
+                "target keeps the current format, root and program set until admitted users drain",
+                "publish the unchanged tuple as excluded, then publish a candidate under the exclusive lifetime lease",
+            ));
         }
         let body = target.body(
             registration,
             AdmissionState::Excluded {
-                maintenance_record,
+                maintenance_record: maintenance_record.clone(),
                 saved,
             },
         );
         authority
             .confirms(PublicationEvent::Exclude(&body))
             .map_err(|reason| {
-                maintenance_invalid(
+                maintenance_failure(
                     store,
                     "conversion record does not confirm exclusion",
-                    &reason,
+                    Some(&maintenance_record),
+                    reason,
                 )
             })?;
         let lease = self.open_lock(store, "lease")?;
@@ -1548,7 +1673,12 @@ impl SelectionRoot {
     ) -> Result<PublishedExclusion, SelectionFailure> {
         let store = &registration.row.name;
         guard.check_held().map_err(|reason| {
-            maintenance_invalid(store, "installation maintenance guard is absent", &reason)
+            maintenance_failure(
+                store,
+                "installation maintenance guard is absent",
+                Some(maintenance_record),
+                reason,
+            )
         })?;
         let _publication = self.publication_exclusive(store)?;
         let selection = self.read_unlocked(registration)?;
@@ -1565,10 +1695,11 @@ impl SelectionRoot {
         authority
             .confirms(PublicationEvent::Exclude(&selection.body))
             .map_err(|reason| {
-                maintenance_invalid(
+                maintenance_failure(
                     store,
                     "conversion record does not confirm exclusion",
-                    &reason,
+                    Some(maintenance_record),
+                    reason,
                 )
             })?;
         let lease = self.open_lock(store, "lease")?;
@@ -1602,17 +1733,23 @@ impl SelectionRoot {
     ) -> Result<SelectionEnvelope, SelectionFailure> {
         let store = &registration.row.name;
         guard.check_held().map_err(|reason| {
-            maintenance_invalid(store, "installation maintenance guard is absent", &reason)
+            maintenance_failure(
+                store,
+                "installation maintenance guard is absent",
+                Some(maintenance_record),
+                reason,
+            )
         })?;
         self.verify_exclusive_lease(registration, exclusive)?;
         guard.verify_set(&target.program_set).map_err(|reason| {
-            SelectionFailure::new(
-                SelectionFailureKind::SetUnavailable,
+            maintenance_failure(
                 store,
-                format!(
-                    "set={}: restore the recorded installed set before candidate publication; {reason}",
-                    target.program_set.identity,
+                &format!(
+                    "set={}: restore the recorded installed set before candidate publication",
+                    target.program_set.identity
                 ),
+                Some(maintenance_record),
+                reason,
             )
         })?;
         let _publication = self.publication_exclusive(store)?;
@@ -1643,9 +1780,12 @@ impl SelectionRoot {
             },
         );
         if candidate.selected_format != StoreFormat::SerialV1 {
-            return Err(invalid(
+            return Err(maintenance_conflict(
                 store,
                 "candidate requires the converted store format",
+                Some(maintenance_record),
+                "candidate target format is serial_v1",
+                "reconcile the candidate target with the conversion record before retrying",
             ));
         }
         authority
@@ -1654,10 +1794,11 @@ impl SelectionRoot {
                 candidate: &candidate,
             })
             .map_err(|reason| {
-                maintenance_invalid(
+                maintenance_failure(
                     store,
                     "conversion record does not confirm candidate",
-                    &reason,
+                    Some(maintenance_record),
+                    reason,
                 )
             })?;
         let _selected = open_selected_root(registration, &candidate.selected_root)?;
@@ -1681,17 +1822,23 @@ impl SelectionRoot {
     ) -> Result<SelectionEnvelope, SelectionFailure> {
         let store = &registration.row.name;
         guard.check_held().map_err(|reason| {
-            maintenance_invalid(store, "installation maintenance guard is absent", &reason)
+            maintenance_failure(
+                store,
+                "installation maintenance guard is absent",
+                Some(maintenance_record),
+                reason,
+            )
         })?;
         self.verify_exclusive_lease(registration, exclusive)?;
         guard.verify_set(&target.program_set).map_err(|reason| {
-            SelectionFailure::new(
-                SelectionFailureKind::SetUnavailable,
+            maintenance_failure(
                 store,
-                format!(
-                    "set={}: restore the recorded installed set before activation; {reason}",
-                    target.program_set.identity,
+                &format!(
+                    "set={}: restore the recorded installed set before activation",
+                    target.program_set.identity
                 ),
+                Some(maintenance_record),
+                reason,
             )
         })?;
         let _publication = self.publication_exclusive(store)?;
@@ -1719,9 +1866,12 @@ impl SelectionRoot {
         }
         let active = target.body(registration, AdmissionState::Active);
         if active.selected_format != StoreFormat::SerialV1 {
-            return Err(invalid(
+            return Err(maintenance_conflict(
                 store,
                 "activation requires the converted store format",
+                Some(maintenance_record),
+                "activation target format is serial_v1",
+                "reconcile the published candidate and completed conversion record before retrying",
             ));
         }
         authority
@@ -1730,10 +1880,11 @@ impl SelectionRoot {
                 active: &active,
             })
             .map_err(|reason| {
-                maintenance_invalid(
+                maintenance_failure(
                     store,
                     "completed conversion record does not confirm activation",
-                    &reason,
+                    Some(maintenance_record),
+                    reason,
                 )
             })?;
         let _selected = open_selected_root(registration, &active.selected_root)?;
@@ -1757,7 +1908,12 @@ impl SelectionRoot {
     ) -> Result<Option<SelectionEnvelope>, SelectionFailure> {
         let store = &registration.row.name;
         guard.check_held().map_err(|reason| {
-            maintenance_invalid(store, "installation maintenance guard is absent", &reason)
+            maintenance_failure(
+                store,
+                "installation maintenance guard is absent",
+                Some(maintenance_record),
+                reason,
+            )
         })?;
         self.verify_exclusive_lease(registration, exclusive)?;
         let _publication = self.publication_exclusive(store)?;
@@ -1786,20 +1942,22 @@ impl SelectionRoot {
                 authority
                     .confirms(PublicationEvent::ReturnOriginal(&current.body))
                     .map_err(|reason| {
-                        maintenance_invalid(
+                        maintenance_failure(
                             store,
                             "conversion record does not confirm original-route return",
-                            &reason,
+                            Some(maintenance_record),
+                            reason,
                         )
                     })?;
                 guard.verify_set(inventory).map_err(|reason| {
-                    SelectionFailure::new(
-                        SelectionFailureKind::SetUnavailable,
+                    maintenance_failure(
                         store,
-                        format!(
-                            "set={}: restore the recorded installed set before return; {reason}",
-                            inventory.identity,
+                        &format!(
+                            "set={}: restore the recorded installed set before return",
+                            inventory.identity
                         ),
+                        Some(maintenance_record),
+                        reason,
                     )
                 })?;
                 return Ok(None);
@@ -1813,20 +1971,22 @@ impl SelectionRoot {
                 restored: &restored,
             })
             .map_err(|reason| {
-                maintenance_invalid(
+                maintenance_failure(
                     store,
                     "conversion record does not confirm prior-selection return",
-                    &reason,
+                    Some(maintenance_record),
+                    reason,
                 )
             })?;
         guard.verify_set(&restored.program_set).map_err(|reason| {
-            SelectionFailure::new(
-                SelectionFailureKind::SetUnavailable,
+            maintenance_failure(
                 store,
-                format!(
-                    "set={}: restore the recorded installed set before return; {reason}",
-                    restored.program_set.identity,
+                &format!(
+                    "set={}: restore the recorded installed set before return",
+                    restored.program_set.identity
                 ),
+                Some(maintenance_record),
+                reason,
             )
         })?;
         let _selected = open_selected_root(registration, &restored.selected_root)?;
@@ -1851,7 +2011,7 @@ impl SelectionRoot {
         saved: SavedServing,
     ) -> Result<PublishedExclusion, SelectionFailure> {
         let store = &registration.row.name;
-        self.ensure_locks(store, guard)?;
+        self.ensure_locks(store, maintenance_record, guard)?;
         let _publication = self.publication_exclusive(store)?;
         let bytes = self.read_document_bytes(store)?;
         let (observed, prior_refusal) = bytes.as_ref().map_or((None, None), |bytes| {
@@ -1876,9 +2036,12 @@ impl SelectionRoot {
             .as_ref()
             .is_some_and(|prior| target.revision <= prior.body.revision)
         {
-            return Err(invalid(
+            return Err(maintenance_conflict(
                 store,
                 "recovery selection revision did not increase",
+                Some(maintenance_record),
+                "recovery target revision exceeds the observed selection revision",
+                "reconcile the governing conversion record with the observed selection before retrying",
             ));
         }
         let body = target.body(
@@ -1895,10 +2058,11 @@ impl SelectionRoot {
                 excluded: &body,
             })
             .map_err(|reason| {
-                maintenance_invalid(
+                maintenance_failure(
                     store,
                     "conversion record and published store do not confirm recovery",
-                    &reason,
+                    Some(maintenance_record),
+                    reason,
                 )
             })?;
         let lease = self.open_lock(store, "lease")?;
@@ -1924,7 +2088,12 @@ impl SelectionRoot {
     ) -> Result<SelectionReferences, SelectionFailure> {
         let store = &registration.row.name;
         guard.check_held().map_err(|reason| {
-            maintenance_invalid(store, "installation maintenance guard is absent", &reason)
+            maintenance_failure(
+                store,
+                "installation maintenance guard is absent",
+                None,
+                reason,
+            )
         })?;
         let publication = match self.open_lock(store, "publication") {
             Ok(file) => file,
@@ -1973,11 +2142,12 @@ mod tests {
 
     use super::{
         AdmissionState, AdmittedSelection, ExclusionRequest, ExclusiveSelectionLease,
-        ExpectedSelection, InstallationMaintenanceGuard, PinnedProgramSet, ProgramSetRef,
-        ProgramSetResolver, PublicationEvent, SavedRoute, SavedServing, SelectionBody,
-        SelectionConversionAuthority, SelectionFailureKind, SelectionPhase, SelectionRoot,
-        SelectionTarget, StoreFormat, StoreRegistration, bind_registered_store, body_bytes,
-        decode_selection, encode_selection, selection_filename, selection_root_path,
+        ExpectedSelection, InstallationMaintenanceGuard, MaintenanceCause, PinnedProgramSet,
+        ProgramSetRef, ProgramSetResolver, PublicationEvent, SavedRoute, SavedServing,
+        SelectionBody, SelectionConversionAuthority, SelectionFailureKind, SelectionPhase,
+        SelectionRoot, SelectionTarget, StoreFormat, StoreRegistration, bind_registered_store,
+        body_bytes, decode_selection, encode_selection, maintenance_failure, selection_filename,
+        selection_root_path,
     };
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -2111,11 +2281,11 @@ mod tests {
     struct FixtureInstallation;
 
     impl InstallationMaintenanceGuard for FixtureInstallation {
-        fn check_held(&self) -> Result<(), String> {
+        fn check_held(&self) -> Result<(), MaintenanceCause> {
             Ok(())
         }
 
-        fn verify_set(&self, _reference: &ProgramSetRef) -> Result<(), String> {
+        fn verify_set(&self, _reference: &ProgramSetRef) -> Result<(), MaintenanceCause> {
             Ok(())
         }
     }
@@ -2123,23 +2293,29 @@ mod tests {
     struct FixtureUnavailableSet;
 
     impl InstallationMaintenanceGuard for FixtureUnavailableSet {
-        fn check_held(&self) -> Result<(), String> {
+        fn check_held(&self) -> Result<(), MaintenanceCause> {
             Ok(())
         }
 
-        fn verify_set(&self, _reference: &ProgramSetRef) -> Result<(), String> {
-            Err("fixture set is unavailable".into())
+        fn verify_set(&self, _reference: &ProgramSetRef) -> Result<(), MaintenanceCause> {
+            Err(MaintenanceCause::SetUnavailable(
+                "fixture set is unavailable".into(),
+            ))
         }
     }
 
     struct FixtureLostGuard;
 
     impl InstallationMaintenanceGuard for FixtureLostGuard {
-        fn check_held(&self) -> Result<(), String> {
-            Err("fixture installation lock was released".into())
+        fn check_held(&self) -> Result<(), MaintenanceCause> {
+            Err(MaintenanceCause::Conflict {
+                maintenance_record: None,
+                precondition: "fixture installation lock was released".into(),
+                next_action: "reacquire installation maintenance and reverify".into(),
+            })
         }
 
-        fn verify_set(&self, _reference: &ProgramSetRef) -> Result<(), String> {
+        fn verify_set(&self, _reference: &ProgramSetRef) -> Result<(), MaintenanceCause> {
             Ok(())
         }
     }
@@ -2149,11 +2325,15 @@ mod tests {
     }
 
     impl SelectionConversionAuthority for FixtureConversion {
-        fn confirms(&self, _event: PublicationEvent<'_>) -> Result<(), String> {
+        fn confirms(&self, _event: PublicationEvent<'_>) -> Result<(), MaintenanceCause> {
             if self.permit {
                 Ok(())
             } else {
-                Err("fixture phase refuses".into())
+                Err(MaintenanceCause::Conflict {
+                    maintenance_record: None,
+                    precondition: "fixture phase refuses".into(),
+                    next_action: "resume recorded maintenance after completing the phase".into(),
+                })
             }
         }
     }
@@ -2756,6 +2936,105 @@ mod tests {
     }
 
     /// # Panics
+    /// Panics if initial exclusion changes a live selection's serving tuple,
+    /// treats a stale revision as damaged deployment, or rejects an unchanged tuple.
+    /// ´claim:loophome:selection-initial-exclusion-preserves-serving-tuple´
+    /// ´test:unit:selection-initial-exclusion-preserves-serving-tuple´
+    #[test]
+    fn selection_initial_exclusion_preserves_serving_tuple() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let prior = root.read_unlocked(&registration).expect("active selection");
+        let unchanged = target(&prior.body, 2);
+        let changed_set = SelectionTarget {
+            program_set: ProgramSetRef {
+                identity: "set-b".into(),
+                ..unchanged.program_set.clone()
+            },
+            ..unchanged.clone()
+        };
+        let changed_root = SelectionTarget {
+            selected_root: fixture.state.join("different"),
+            ..unchanged.clone()
+        };
+        let changed_format = SelectionTarget {
+            selected_format: StoreFormat::LegacyJournal,
+            ..unchanged.clone()
+        };
+        for (name, candidate) in [
+            ("set", changed_set),
+            ("root", changed_root),
+            ("format", changed_format),
+            (
+                "revision",
+                SelectionTarget {
+                    revision: prior.body.revision,
+                    ..unchanged.clone()
+                },
+            ),
+        ] {
+            let error = root
+                .publish_excluded(
+                    &registration,
+                    &FixtureInstallation,
+                    &FixtureConversion { permit: true },
+                    ExclusionRequest {
+                        expected: ExpectedSelection::Exact(Box::new(prior.clone())),
+                        target: candidate,
+                        maintenance_record: "maintenance-2".into(),
+                        saved: SavedServing::PriorSelection {
+                            selection: Box::new(prior.clone()),
+                        },
+                    },
+                )
+                .expect_err("initial exclusion cannot change serving selection");
+            assert_eq!(error.kind(), SelectionFailureKind::Conflict, "{name}");
+            assert_eq!(error.store(), "alpha");
+            assert!(matches!(
+                error.maintenance_cause(),
+                Some(MaintenanceCause::Conflict { maintenance_record: Some(record), .. })
+                    if record == "maintenance-2"
+            ));
+            assert_eq!(
+                root.read_unlocked(&registration)
+                    .expect("unchanged selection"),
+                prior
+            );
+        }
+        let published = root
+            .publish_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                ExclusionRequest {
+                    expected: ExpectedSelection::Exact(Box::new(prior.clone())),
+                    target: unchanged,
+                    maintenance_record: "maintenance-2".into(),
+                    saved: SavedServing::PriorSelection {
+                        selection: Box::new(prior.clone()),
+                    },
+                },
+            )
+            .expect("unchanged tuple may close admission");
+        assert_eq!(
+            published.selection().body.selected_format,
+            prior.body.selected_format
+        );
+        assert_eq!(
+            published.selection().body.selected_root,
+            prior.body.selected_root
+        );
+        assert_eq!(
+            published.selection().body.program_set,
+            prior.body.program_set
+        );
+    }
+
+    /// # Panics
     /// Panics if a confirmed absent selection and publication lock imply a retained set.
     /// ´claim:loophome:selection-references-confirm-absent-pair´
     /// ´test:unit:selection-references-confirm-absent-pair´
@@ -2815,12 +3094,59 @@ mod tests {
                 },
             )
             .expect_err("guard lost");
-        assert_eq!(error.kind(), SelectionFailureKind::Invalid);
+        assert_eq!(error.kind(), SelectionFailureKind::Conflict);
         assert!(
             error
                 .detail()
                 .contains("fixture installation lock was released")
         );
+        assert!(
+            error
+                .detail()
+                .contains("next=reacquire installation maintenance and reverify")
+        );
+        assert!(error.detail().contains("maintenance=maintenance-1"));
+        assert_eq!(error.store(), "alpha");
+        assert_eq!(
+            error.maintenance_cause(),
+            Some(&MaintenanceCause::Conflict {
+                maintenance_record: Some("maintenance-1".into()),
+                precondition: "fixture installation lock was released".into(),
+                next_action: "reacquire installation maintenance and reverify".into(),
+            })
+        );
+        assert!(
+            root.read_optional(&fixture.registration())
+                .expect("no publication")
+                .is_none()
+        );
+    }
+
+    /// # Panics
+    /// Panics if a typed maintenance cause loses its distinct refusal class or safe detail.
+    /// ´claim:loophome:selection-maintenance-causes-keep-classes´
+    /// ´test:unit:selection-maintenance-causes-keep-classes´
+    #[test]
+    fn selection_maintenance_causes_keep_classes() {
+        for (cause, expected) in [
+            (
+                MaintenanceCause::Invalid("unsafe retained root".into()),
+                SelectionFailureKind::Invalid,
+            ),
+            (
+                MaintenanceCause::SetUnavailable("byte check failed".into()),
+                SelectionFailureKind::SetUnavailable,
+            ),
+            (
+                MaintenanceCause::LeaseTimeout("reader did not drain".into()),
+                SelectionFailureKind::LeaseTimeout,
+            ),
+        ] {
+            let refusal = maintenance_failure("alpha", "maintenance check", None, cause.clone());
+            assert_eq!(refusal.kind(), expected);
+            assert!(refusal.detail().contains("maintenance check"));
+            assert_eq!(refusal.maintenance_cause(), Some(&cause));
+        }
     }
 
     /// # Panics
@@ -2849,7 +3175,8 @@ mod tests {
             )
         };
         let error = call(false).expect_err("phase refused before publication");
-        assert_eq!(error.kind(), SelectionFailureKind::Invalid);
+        assert_eq!(error.kind(), SelectionFailureKind::Conflict);
+        assert!(error.detail().contains("maintenance=maintenance-1"));
         assert!(!fixture.selection.join(selection_filename("alpha")).exists());
         let (temporary, _) = root
             .prepare_selection_temporary(&fixture.body())
@@ -2965,8 +3292,9 @@ mod tests {
                 candidate.clone(),
             )
             .expect_err("unconfirmed candidate is not published");
-        assert_eq!(denied.kind(), SelectionFailureKind::Invalid);
+        assert_eq!(denied.kind(), SelectionFailureKind::Conflict);
         assert!(denied.detail().contains("fixture phase refuses"));
+        assert!(denied.detail().contains("maintenance=maintenance-2"));
         assert_eq!(
             root.read_unlocked(&registration)
                 .expect("initial exclusion remains")
@@ -3100,7 +3428,7 @@ mod tests {
                 target(&prior.body, 3),
             )
             .expect_err("unconfirmed activation");
-        assert_eq!(error.kind(), SelectionFailureKind::Invalid);
+        assert_eq!(error.kind(), SelectionFailureKind::Conflict);
         assert!(error.detail().contains("fixture phase refuses"));
         let error = root
             .publish_active(
