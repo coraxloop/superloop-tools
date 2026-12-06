@@ -516,6 +516,27 @@ pub(crate) const fn addressed_approval_request_fixture<'a>(
     }
 }
 
+#[cfg(test)]
+pub(crate) const fn addressed_approval_request_with_command_fixture<'a>(
+    role: &'a CallerRole,
+    verdict: &'a EscalationRecord,
+    command: &'a str,
+) -> ApprovalRequest<'a> {
+    let mut request = addressed_approval_request_fixture(role, verdict);
+    request.command = command;
+    request
+}
+
+#[cfg(test)]
+pub(crate) const fn addressed_approval_request_with_digest_fixture<'a>(
+    role: &'a CallerRole,
+    verdict: &'a EscalationRecord,
+) -> ApprovalRequest<'a> {
+    let mut request = addressed_approval_request_fixture(role, verdict);
+    request.request_digest = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    request
+}
+
 impl HookOutcome {
     /// Structured hook response.
     #[must_use]

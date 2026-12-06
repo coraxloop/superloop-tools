@@ -2082,6 +2082,7 @@ mod index_tests;
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)] // Fixture JSON has fixed fields and an absent one must fail visibly.
 mod addressed_tests {
+    use super::super::{approval_consumed_value, requests::disposition};
     use super::*;
     use std::fs::File;
     use std::os::unix::fs::PermissionsExt;
@@ -2264,6 +2265,73 @@ mod addressed_tests {
         );
     }
 
+    fn approved_owner() -> (FixtureRoot, super::super::ReviewJournal, CallerRole, String) {
+        let (directory, review) = empty_owner();
+        let caller = addressed_caller(directory.path());
+        let source = permission_source();
+        let id = request_core::request_id(b"event-one");
+        let filed = Request::filed(
+            id.clone(),
+            "permission-case".to_owned(),
+            source.clone(),
+            "orchestrator".to_owned(),
+            "event-one".to_owned(),
+            request_core::parse_utc_time("2026-09-03T00:00:00.000000000Z").expect("source time"),
+        );
+        let due = || Instant::now() + Duration::from_secs(30);
+        review
+            .addressed_change(
+                &caller,
+                &ChangeDomains,
+                AddressedChange::File(&filed),
+                &BTreeMap::new(),
+                &"d".repeat(32),
+                due(),
+                |_| Ok(()),
+            )
+            .expect("canonical source filing");
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let current = request_core::serial::open_read_only(&root)
+            .expect("checked reader")
+            .request(&id, &kinds(), &ChangeDomains, due())
+            .expect("checked source")
+            .expect("source row")
+            .current;
+        let triage = json!({"schema":1,"items":[{"id":id,"decision":{
+            "answer":{"outcome":"adjudicated-approved",
+                "request_digest":source["request_digest"]},"reason":"approved"}}]});
+        review
+            .addressed_change(
+                &caller,
+                &ChangeDomains,
+                AddressedChange::Triage(&triage),
+                &BTreeMap::from([(id.clone(), current)]),
+                &"e".repeat(32),
+                due(),
+                |_| Ok(()),
+            )
+            .expect("decision and approval member");
+        (directory, review, caller, id)
+    }
+
+    fn approval_prefix() -> KeyPrefix {
+        KeyPrefix::new(
+            Table::Approvals,
+            vec![
+                Field::String("loop".to_owned()),
+                Field::String("loop-one".to_owned()),
+                Field::String("orchestrator".to_owned()),
+                Field::String("Bash".to_owned()),
+                Field::String("/workspace/project".to_owned()),
+                Field::String("a".repeat(64)),
+                Field::String("b".repeat(64)),
+                Field::OptionalString(None),
+                Field::OptionalString(None),
+            ],
+        )
+        .expect("complete approval prefix")
+    }
+
     /// ´test:unit:addressed-permission-decision-binds-the-approval-member´
     #[test]
     #[allow(clippy::too_many_lines)] // The fixture files, decides and consumes one canonical source.
@@ -2323,21 +2391,7 @@ mod addressed_tests {
         let mut write = store
             .begin_mutation_until(&domains, due(), Duration::from_millis(10))
             .expect("checked approval selection");
-        let prefix = KeyPrefix::new(
-            Table::Approvals,
-            vec![
-                Field::String("loop".to_owned()),
-                Field::String("loop-one".to_owned()),
-                Field::String("orchestrator".to_owned()),
-                Field::String("Bash".to_owned()),
-                Field::String("/workspace/project".to_owned()),
-                Field::String("a".repeat(64)),
-                Field::String("b".repeat(64)),
-                Field::OptionalString(None),
-                Field::OptionalString(None),
-            ],
-        )
-        .expect("complete approval prefix");
+        let prefix = approval_prefix();
         let selected = write
             .select_approval(&prefix, |_| Ok(request_core::serial::ApprovalStep::Select))
             .expect("checked selection")
@@ -2376,6 +2430,21 @@ mod addressed_tests {
             Ok(Some("event-one".to_owned())),
             "a lost reply reads the saved result"
         );
+        let changed_input = crate::hook::addressed_approval_request_with_command_fixture(
+            &caller,
+            &verdict,
+            "printf changed",
+        );
+        let stale = review
+            .addressed_consume_approval(
+                &changed_input,
+                &ChangeDomains,
+                &operation_id,
+                due(),
+                |_| Ok(()),
+            )
+            .expect_err("the saved operation identity cannot accept a changed request");
+        assert_eq!(stale.class, "request-store-conflict");
         assert_eq!(
             review.addressed_consume_approval(
                 &approval,
@@ -2402,6 +2471,383 @@ mod addressed_tests {
                 .expect("post-consumption lookup")
                 .map(|visit| visit.key().clone()),
             None
+        );
+    }
+
+    /// ´test:unit:addressed-approval-skips-mismatched-source-fields´
+    #[test]
+    fn addressed_approval_skips_mismatched_source_fields() {
+        let (_directory, review, caller, _id) = approved_owner();
+        let verdict = crate::hook::addressed_approval_verdict_fixture();
+        let changed =
+            crate::hook::addressed_approval_request_with_digest_fixture(&caller, &verdict);
+        let due = || Instant::now() + Duration::from_secs(30);
+        assert_eq!(
+            review.addressed_consume_approval(
+                &changed,
+                &ChangeDomains,
+                &"1".repeat(32),
+                due(),
+                |_| Ok(()),
+            ),
+            Ok(None),
+            "a changed digest selects no member and grants no approval"
+        );
+        let unchanged = crate::hook::addressed_approval_request_fixture(&caller, &verdict);
+        assert_eq!(
+            review.addressed_consume_approval(
+                &unchanged,
+                &ChangeDomains,
+                &"2".repeat(32),
+                due(),
+                |_| Ok(()),
+            ),
+            Ok(Some("event-one".to_owned())),
+            "the unmatched request did not consume the approval"
+        );
+    }
+
+    /// ´test:unit:addressed-approval-has-one-consumer-under-contention´
+    #[test]
+    fn addressed_approval_has_one_consumer_under_contention() {
+        let (_directory, review, caller, _id) = approved_owner();
+        let barrier = std::sync::Barrier::new(3);
+        let results = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                let verdict = crate::hook::addressed_approval_verdict_fixture();
+                let approval = crate::hook::addressed_approval_request_fixture(&caller, &verdict);
+                barrier.wait();
+                review.addressed_consume_approval(
+                    &approval,
+                    &ChangeDomains,
+                    &"3".repeat(32),
+                    Instant::now() + Duration::from_secs(30),
+                    |_| Ok(()),
+                )
+            });
+            let second = scope.spawn(|| {
+                let verdict = crate::hook::addressed_approval_verdict_fixture();
+                let approval = crate::hook::addressed_approval_request_fixture(&caller, &verdict);
+                barrier.wait();
+                review.addressed_consume_approval(
+                    &approval,
+                    &ChangeDomains,
+                    &"4".repeat(32),
+                    Instant::now() + Duration::from_secs(30),
+                    |_| Ok(()),
+                )
+            });
+            barrier.wait();
+            [
+                first.join().expect("first caller"),
+                second.join().expect("second caller"),
+            ]
+        });
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Ok(Some(_))))
+                .count(),
+            1
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Ok(None)))
+                .count(),
+            1
+        );
+    }
+
+    struct RejectSelectedAnswer;
+
+    impl NestedSchemas for RejectSelectedAnswer {
+        fn kind(&self, name: &str) -> Option<bool> {
+            ChangeDomains.kind(name)
+        }
+
+        fn valid(&self, domain: DomainValue<'_>, value: &Value) -> bool {
+            if matches!(domain, DomainValue::DecisionAnswer { .. }) {
+                false
+            } else {
+                ChangeDomains.valid(domain, value)
+            }
+        }
+
+        fn body(&self, kind: &str, body: &Value) -> bool {
+            ChangeDomains.body(kind, body)
+        }
+
+        fn answer(&self, kind: &str, body: &Value, answer: &Value) -> bool {
+            ChangeDomains.answer(kind, body, answer)
+        }
+
+        fn door_class(&self, kind: &str, body: &Value) -> Option<String> {
+            ChangeDomains.door_class(kind, body)
+        }
+    }
+
+    /// ´test:unit:addressed-approval-refuses-a-reached-invalid-answer´
+    #[test]
+    fn addressed_approval_refuses_a_reached_invalid_answer() {
+        let (_directory, review, caller, _id) = approved_owner();
+        let verdict = crate::hook::addressed_approval_verdict_fixture();
+        let approval = crate::hook::addressed_approval_request_fixture(&caller, &verdict);
+        let due = || Instant::now() + Duration::from_secs(30);
+        let error = review
+            .addressed_consume_approval(
+                &approval,
+                &RejectSelectedAnswer,
+                &"5".repeat(32),
+                due(),
+                |_| Ok(()),
+            )
+            .expect_err("reached candidate answer fails owner validation");
+        assert_eq!(error.class, "request-store-integrity");
+        assert_eq!(
+            review.addressed_consume_approval(
+                &approval,
+                &ChangeDomains,
+                &"6".repeat(32),
+                due(),
+                |_| Ok(()),
+            ),
+            Ok(Some("event-one".to_owned())),
+            "a refused read has not consumed the member"
+        );
+    }
+
+    /// ´test:unit:addressed-approval-refuses-decision-disposition-divergence´
+    #[test]
+    fn addressed_approval_refuses_decision_disposition_divergence() {
+        let (directory, review, caller, id) = approved_owner();
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let store = request_core::serial::open(&root).expect("checked store");
+        let registry = kinds();
+        let evidence = PermissionEvidence {
+            nested: &ChangeDomains,
+        };
+        let domains = KindSchemas::new(&registry, &evidence);
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("fixture mutation");
+        let before = write
+            .request(&id)
+            .expect("checked row")
+            .expect("current row");
+        let mut changed = checked_request(&before).expect("complete request");
+        changed.decision.as_mut().expect("decision").answer =
+            json!({"outcome":"adjudicated-rejected"});
+        stage_current_change(&mut write, Some(&before), &changed, &"7".repeat(32), None)
+            .expect("later current decision");
+        write.commit().expect("fixture divergence");
+        let verdict = crate::hook::addressed_approval_verdict_fixture();
+        let approval = crate::hook::addressed_approval_request_fixture(&caller, &verdict);
+        let refusal = review
+            .addressed_consume_approval(
+                &approval,
+                &ChangeDomains,
+                &"8".repeat(32),
+                Instant::now() + Duration::from_secs(30),
+                |_| Ok(()),
+            )
+            .expect_err("selected disposition and current decision differ");
+        assert_eq!(refusal.class, "request-store-integrity");
+    }
+
+    /// ´test:unit:addressed-approval-refuses-duplicate-disposition´
+    #[test]
+    fn addressed_approval_refuses_duplicate_disposition() {
+        let (directory, review, caller, id) = approved_owner();
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let store = request_core::serial::open(&root).expect("checked store");
+        let registry = kinds();
+        let evidence = PermissionEvidence {
+            nested: &ChangeDomains,
+        };
+        let domains = KindSchemas::new(&registry, &evidence);
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("fixture mutation");
+        let before = write
+            .request(&id)
+            .expect("checked row")
+            .expect("current row");
+        let current = checked_request(&before).expect("complete request");
+        let duplicate = disposition(&current, &caller).expect("disposition");
+        stage_current_change(
+            &mut write,
+            Some(&before),
+            &current,
+            &"a".repeat(32),
+            Some(&duplicate),
+        )
+        .expect("stage duplicate disposition");
+        let refusal = write.commit().expect_err("one disposition per source");
+        assert_eq!(refusal.class, "request-store-conflict");
+        let verdict = crate::hook::addressed_approval_verdict_fixture();
+        let approval = crate::hook::addressed_approval_request_fixture(&caller, &verdict);
+        assert_eq!(
+            review.addressed_consume_approval(
+                &approval,
+                &ChangeDomains,
+                &"b".repeat(32),
+                Instant::now() + Duration::from_secs(30),
+                |_| Ok(()),
+            ),
+            Ok(Some("event-one".to_owned())),
+            "the refused batch left the existing approval live"
+        );
+    }
+
+    /// ´test:unit:addressed-approval-refuses-wrong-request-event´
+    #[test]
+    fn addressed_approval_refuses_wrong_request_event() {
+        let (directory, _review) = empty_owner();
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let store = request_core::serial::open(&root).expect("checked store");
+        let registry = kinds();
+        let evidence = PermissionEvidence {
+            nested: &ChangeDomains,
+        };
+        let domains = KindSchemas::new(&registry, &evidence);
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("fixture mutation");
+        let filed = Request::filed(
+            request_core::request_id(b"another-event"),
+            "permission-case".to_owned(),
+            permission_source(),
+            "orchestrator".to_owned(),
+            "event-one".to_owned(),
+            request_core::parse_utc_time("2026-09-03T00:00:00.000000000Z").expect("source time"),
+        );
+        stage_current_change(
+            &mut write,
+            None,
+            &filed,
+            &"c".repeat(32),
+            Some(&permission_source()),
+        )
+        .expect("stage mismatched filing");
+        let refusal = write
+            .commit()
+            .expect_err("event belongs to its canonical request");
+        assert_eq!(refusal.class, "request-store-conflict");
+        assert_eq!(store.generation(), Ok(0));
+    }
+
+    /// ´test:unit:addressed-approval-refuses-duplicate-consumption´
+    #[test]
+    fn addressed_approval_refuses_duplicate_consumption() {
+        let (directory, review, caller, id) = approved_owner();
+        let verdict = crate::hook::addressed_approval_verdict_fixture();
+        let approval = crate::hook::addressed_approval_request_fixture(&caller, &verdict);
+        let due = || Instant::now() + Duration::from_secs(30);
+        assert_eq!(
+            review.addressed_consume_approval(
+                &approval,
+                &ChangeDomains,
+                &"1".repeat(32),
+                due(),
+                |_| Ok(())
+            ),
+            Ok(Some("event-one".to_owned()))
+        );
+        let source = permission_source();
+        let duplicate = approval_consumed_value(source.as_object().expect("source"), &approval)
+            .expect("consumption event");
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let store = request_core::serial::open(&root).expect("checked store");
+        let registry = kinds();
+        let evidence = PermissionEvidence {
+            nested: &ChangeDomains,
+        };
+        let domains = KindSchemas::new(&registry, &evidence);
+        let mut write = store
+            .begin_mutation_until(&domains, due(), Duration::from_millis(10))
+            .expect("fixture mutation");
+        let before = write
+            .request(&id)
+            .expect("checked row")
+            .expect("current row");
+        let current = checked_request(&before).expect("complete request");
+        stage_current_change(
+            &mut write,
+            Some(&before),
+            &current,
+            &"2".repeat(32),
+            Some(&duplicate),
+        )
+        .expect("stage duplicate consumption");
+        let refusal = write.commit().expect_err("one consumption per approval");
+        assert_eq!(refusal.class, "request-store-conflict");
+    }
+
+    /// ´test:unit:addressed-approval-does-not-recreate-consumed-membership´
+    #[test]
+    fn addressed_approval_does_not_recreate_consumed_membership() {
+        let (directory, review, caller, _id) = approved_owner();
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let store = request_core::serial::open(&root).expect("checked store");
+        let registry = kinds();
+        let evidence = PermissionEvidence {
+            nested: &ChangeDomains,
+        };
+        let domains = KindSchemas::new(&registry, &evidence);
+        let due = || Instant::now() + Duration::from_secs(30);
+        let mut read = store
+            .begin_mutation_until(&domains, due(), Duration::from_millis(10))
+            .expect("checked selection");
+        let selected = read
+            .select_approval(&approval_prefix(), |_| Ok(ApprovalStep::Select))
+            .expect("checked approval")
+            .expect("approval member");
+        let key = selected.key().clone();
+        let value = selected.value().clone();
+        drop(read);
+        let verdict = crate::hook::addressed_approval_verdict_fixture();
+        let approval = crate::hook::addressed_approval_request_fixture(&caller, &verdict);
+        assert_eq!(
+            review.addressed_consume_approval(
+                &approval,
+                &ChangeDomains,
+                &"f".repeat(32),
+                due(),
+                |_| Ok(())
+            ),
+            Ok(Some("event-one".to_owned()))
+        );
+        let mut write = store
+            .begin_mutation_until(&domains, due(), Duration::from_millis(10))
+            .expect("fixture mutation");
+        write
+            .change_approval(&key, None, Some(&value))
+            .expect("stage reinsert");
+        let refusal = write
+            .commit()
+            .expect_err("consumed membership cannot be recreated");
+        assert_eq!(refusal.class, "request-store-conflict");
+        let mut check = store
+            .begin_mutation_until(&domains, due(), Duration::from_millis(10))
+            .expect("checked lookup");
+        assert!(
+            check
+                .select_approval(&approval_prefix(), |_| Ok(ApprovalStep::Select))
+                .expect("post-refusal lookup")
+                .is_none()
         );
     }
 
@@ -2837,8 +3283,8 @@ mod addressed_tests {
         let mut rows = vec![
             (1, "door-after-effect", "shared-run", "", ""),
             (2, "gateway-proposal", "shared-run", "alpha", "a"),
-            (3, "gateway-proposal", "other-run", "alpha", "b"),
-            (4, "gateway-proposal", "other-run", "beta", "a"),
+            (3, "gateway-proposal", "zz-run", "alpha", "b"),
+            (4, "gateway-proposal", "zz-run", "beta", "a"),
         ];
         rows.extend(
             (0..extra_doors).map(|offset| (offset + 5, "door-after-effect", "shared-run", "", "")),
@@ -2883,9 +3329,9 @@ mod addressed_tests {
             .expect("shared run");
         write
             .set_run(
-                "other-run",
+                "zz-run",
                 None,
-                &json!({"state":"live","custody":".launch-other-run",
+                &json!({"state":"live","custody":".launch-zz-run",
                 "live":2,"pending":2,"corrections":0,"unpublished":0,"logical_bytes":0}),
             )
             .expect("other run");
@@ -2979,6 +3425,8 @@ mod addressed_tests {
             .map(|row| at(row, "/current/id").as_str().expect("selected id"))
             .collect::<Vec<_>>();
         assert_eq!(selected.len(), 258);
+        let distinct: std::collections::BTreeSet<_> = selected.iter().copied().collect();
+        assert_eq!(distinct.len(), selected.len());
         assert!(selected.contains(&door.as_str()));
         assert!(selected.contains(&gateway.as_str()));
         assert!(!selected.contains(&other_gateway.as_str()));
