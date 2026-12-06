@@ -2,6 +2,8 @@
 //!
 //! Publication locks, admission leases and retained program bindings.
 
+#[cfg(test)]
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::fs::File;
@@ -43,6 +45,7 @@ pub enum SelectionFailureKind {
     SetUnavailable,
     MissingContext,
     LeaseTimeout,
+    ReleaseFailed,
 }
 
 impl SelectionFailureKind {
@@ -57,7 +60,47 @@ impl SelectionFailureKind {
             Self::SetUnavailable => "program-set-unavailable",
             Self::MissingContext => "program-admission-missing",
             Self::LeaseTimeout => "program-selection-lease-timeout",
+            Self::ReleaseFailed => "program-selection-release-failed",
         }
+    }
+}
+
+/// Selection lock whose release failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelectionLockRole {
+    PublicationShared,
+    PublicationExclusive,
+    LifetimeExclusive,
+}
+
+impl SelectionLockRole {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::PublicationShared => "publication shared",
+            Self::PublicationExclusive => "publication exclusive",
+            Self::LifetimeExclusive => "lifetime exclusive",
+        }
+    }
+}
+
+/// Typed result of a failed explicit unlock.
+#[derive(Debug)]
+pub struct SelectionReleaseFailure {
+    role: SelectionLockRole,
+    cause: io::Error,
+}
+
+impl SelectionReleaseFailure {
+    /// Lock whose release could not be confirmed.
+    #[must_use]
+    pub const fn role(&self) -> SelectionLockRole {
+        self.role
+    }
+
+    /// Operating-system failure from the explicit unlock attempt.
+    #[must_use]
+    pub const fn cause(&self) -> &io::Error {
+        &self.cause
     }
 }
 
@@ -68,6 +111,9 @@ pub struct SelectionFailure {
     store: String,
     detail: String,
     maintenance_cause: Option<Box<MaintenanceCause>>,
+    primary_failure: Option<Box<Self>>,
+    release_failures: Vec<SelectionReleaseFailure>,
+    completed_publication: Option<Box<SelectionEnvelope>>,
 }
 
 impl SelectionFailure {
@@ -77,7 +123,28 @@ impl SelectionFailure {
             store: store.to_owned(),
             detail: detail.into(),
             maintenance_cause: None,
+            primary_failure: None,
+            release_failures: Vec::new(),
+            completed_publication: None,
         }
+    }
+
+    fn release_failed(
+        store: &str,
+        primary: Option<Self>,
+        release: SelectionReleaseFailure,
+        completed: Option<SelectionEnvelope>,
+    ) -> Self {
+        let detail = format!(
+            "{} release failed: {}; inspect the actual lock and selection state before another maintenance operation",
+            release.role.as_str(),
+            release.cause
+        );
+        let mut failure = Self::new(SelectionFailureKind::ReleaseFailed, store, detail);
+        failure.primary_failure = primary.map(Box::new);
+        failure.release_failures.push(release);
+        failure.completed_publication = completed.map(Box::new);
+        failure
     }
 
     fn with_maintenance_cause(mut self, cause: MaintenanceCause) -> Self {
@@ -108,6 +175,24 @@ impl SelectionFailure {
     #[must_use]
     pub fn maintenance_cause(&self) -> Option<&MaintenanceCause> {
         self.maintenance_cause.as_deref()
+    }
+
+    /// Earlier refusal preserved when its lock release also failed.
+    #[must_use]
+    pub fn primary_failure(&self) -> Option<&Self> {
+        self.primary_failure.as_deref()
+    }
+
+    /// Failed explicit releases, with their lock roles and operating-system causes.
+    #[must_use]
+    pub fn release_failures(&self) -> &[SelectionReleaseFailure] {
+        &self.release_failures
+    }
+
+    /// Durable publication completed before a later release failed, if known.
+    #[must_use]
+    pub fn completed_publication(&self) -> Option<&SelectionEnvelope> {
+        self.completed_publication.as_deref()
     }
 }
 
@@ -1038,6 +1123,26 @@ pub struct ExclusionRequest {
     pub saved: SavedServing,
 }
 
+fn matches_expected_predecessor(
+    expected: &ExpectedSelection,
+    current: Option<&SelectionEnvelope>,
+    saved: &SavedServing,
+) -> bool {
+    match (expected, current, saved) {
+        (ExpectedSelection::Absent, None, SavedServing::OriginalRoutes { .. }) => true,
+        (
+            ExpectedSelection::Exact(expected),
+            Some(current),
+            SavedServing::PriorSelection { selection },
+        ) => {
+            expected.as_ref() == current
+                && selection.as_ref() == expected.as_ref()
+                && matches!(expected.body.admission, AdmissionState::Active)
+        }
+        _ => false,
+    }
+}
+
 /// The selection target supplied by conversion, without deriving its saved routes.
 #[derive(Clone, Debug)]
 pub struct SelectionTarget {
@@ -1107,7 +1212,10 @@ impl PublishedExclusion {
                 Ok(()) => {
                     return Ok(ExclusiveSelectionLease {
                         store: store.clone(),
-                        lease: self.lease,
+                        lease: SelectionLockGuard::new(
+                            self.lease,
+                            SelectionLockRole::LifetimeExclusive,
+                        ),
                     });
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -1139,7 +1247,7 @@ impl PublishedExclusion {
 #[derive(Debug)]
 pub struct ExclusiveSelectionLease {
     store: String,
-    lease: File,
+    lease: SelectionLockGuard,
 }
 
 impl ExclusiveSelectionLease {
@@ -1147,6 +1255,17 @@ impl ExclusiveSelectionLease {
     #[must_use]
     pub fn store(&self) -> &str {
         &self.store
+    }
+
+    /// End the exclusive phase after its durable publications have completed.
+    ///
+    /// # Errors
+    /// Reports an unlock failure without claiming that the lease was released.
+    pub fn release(self) -> Result<(), SelectionFailure> {
+        let Self { store, lease } = self;
+        lease
+            .release()
+            .map_err(|error| SelectionFailure::release_failed(&store, None, error, None))
     }
 }
 
@@ -1159,11 +1278,66 @@ pub struct SelectionReferences {
 
 #[allow(unsafe_code)]
 fn flock_lock(file: &File, operation: i32) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        LOCK_CALLS.with(|calls| calls.borrow_mut().push(operation));
+        if operation == libc::LOCK_UN && FAIL_NEXT_UNLOCK.with(Cell::take) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+    }
     // SAFETY: flock receives the live file descriptor and only changes its advisory lock.
     if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOCK_CALLS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+    static FAIL_NEXT_UNLOCK: Cell<bool> = const { Cell::new(false) };
+}
+
+fn unlock(file: &File) -> io::Result<()> {
+    flock_lock(file, libc::LOCK_UN)
+}
+
+#[derive(Debug)]
+struct SelectionLockGuard {
+    file: Option<File>,
+    role: SelectionLockRole,
+}
+
+impl SelectionLockGuard {
+    const fn new(file: File, role: SelectionLockRole) -> Self {
+        Self {
+            file: Some(file),
+            role,
+        }
+    }
+
+    const fn file(&self) -> &File {
+        self.file.as_ref().expect("lock guard owns its descriptor")
+    }
+
+    fn release(mut self) -> Result<(), SelectionReleaseFailure> {
+        let file = self.file.take().expect("lock guard owns its descriptor");
+        let result = unlock(&file).map_err(|cause| SelectionReleaseFailure {
+            role: self.role,
+            cause,
+        });
+        drop(file);
+        result
+    }
+}
+
+impl Drop for SelectionLockGuard {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _result = unlock(&file);
+            drop(file);
+        }
     }
 }
 
@@ -1508,11 +1682,40 @@ impl SelectionRoot {
         })
     }
 
-    fn publication_exclusive(&self, store: &str) -> Result<File, SelectionFailure> {
+    fn publication_exclusive(&self, store: &str) -> Result<SelectionLockGuard, SelectionFailure> {
         let publication = self.open_lock(store, "publication")?;
         lock_exclusive(&publication, false)
             .map_err(|_| invalid(store, "selection publication lock cannot be acquired"))?;
-        Ok(publication)
+        Ok(SelectionLockGuard::new(
+            publication,
+            SelectionLockRole::PublicationExclusive,
+        ))
+    }
+
+    fn with_publication<T>(
+        store: &str,
+        guard: SelectionLockGuard,
+        operation: impl FnOnce() -> Result<T, SelectionFailure>,
+        completed: impl FnOnce(&T) -> Option<SelectionEnvelope>,
+    ) -> Result<T, SelectionFailure> {
+        let result = operation();
+        let released = guard.release();
+        match (result, released) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(primary), Ok(())) => Err(primary),
+            (Ok(value), Err(release)) => Err(SelectionFailure::release_failed(
+                store,
+                None,
+                release,
+                completed(&value),
+            )),
+            (Err(primary), Err(release)) => Err(SelectionFailure::release_failed(
+                store,
+                Some(primary),
+                release,
+                None,
+            )),
+        }
     }
 
     fn verify_exclusive_lease(
@@ -1527,6 +1730,7 @@ impl SelectionRoot {
             .map_err(|_| invalid(store, "selection lease metadata"))?;
         let held_meta = exclusive
             .lease
+            .file()
             .metadata()
             .map_err(|_| invalid(store, "held selection lease metadata"))?;
         if exclusive.store != *store
@@ -1565,98 +1769,92 @@ impl SelectionRoot {
             saved,
         } = request;
         self.ensure_locks(store, &maintenance_record, guard)?;
-        let _publication = self.publication_exclusive(store)?;
-        let current = self.read_optional(registration)?;
-        let predecessor_matches = match (&expected, &current, &saved) {
-            (ExpectedSelection::Absent, None, SavedServing::OriginalRoutes { .. }) => true,
-            (
-                ExpectedSelection::Exact(expected),
-                Some(current),
-                SavedServing::PriorSelection { selection },
-            ) => {
-                expected.as_ref() == current
-                    && selection.as_ref() == expected.as_ref()
-                    && matches!(expected.body.admission, AdmissionState::Active)
-            }
-            _ => false,
-        };
-        if !predecessor_matches {
-            if let Some(SelectionEnvelope {
-                body:
-                    SelectionBody {
-                        admission:
-                            AdmissionState::Excluded {
-                                maintenance_record, ..
+        let publication = self.publication_exclusive(store)?;
+        Self::with_publication(
+            store,
+            publication,
+            || {
+                let current = self.read_optional(registration)?;
+                if !matches_expected_predecessor(&expected, current.as_ref(), &saved) {
+                    if let Some(SelectionEnvelope {
+                        body:
+                            SelectionBody {
+                                admission:
+                                    AdmissionState::Excluded {
+                                        maintenance_record, ..
+                                    },
+                                ..
                             },
                         ..
+                    }) = &current
+                    {
+                        return Err(SelectionFailure::new(
+                            SelectionFailureKind::Conflict,
+                            store,
+                            format!(
+                                "exclusion is already published for maintenance={maintenance_record}; resume_excluded for that record or recover from the conversion record"
+                            ),
+                        ));
+                    }
+                    return Err(SelectionFailure::new(
+                        SelectionFailureKind::Conflict,
+                        store,
+                        "saved serving configuration or prior absence differs from the conversion record",
+                    ));
+                }
+                if current
+                    .as_ref()
+                    .is_some_and(|prior| target.revision <= prior.body.revision)
+                {
+                    return Err(maintenance_conflict(
+                        store,
+                        "selection revision did not increase",
+                        Some(&maintenance_record),
+                        "target revision exceeds the current selection revision",
+                        "reconcile the conversion record with the current selection before retrying",
+                    ));
+                }
+                if current.as_ref().is_some_and(|prior| {
+                    target.selected_format != prior.body.selected_format
+                        || target.selected_root != prior.body.selected_root
+                        || target.program_set != prior.body.program_set
+                }) {
+                    return Err(maintenance_conflict(
+                        store,
+                        "initial exclusion cannot replace the serving selection",
+                        Some(&maintenance_record),
+                        "target keeps the current format, root and program set until admitted users drain",
+                        "publish the unchanged tuple as excluded, then publish a candidate under the exclusive lifetime lease",
+                    ));
+                }
+                let body = target.body(
+                    registration,
+                    AdmissionState::Excluded {
+                        maintenance_record: maintenance_record.clone(),
+                        saved,
                     },
-                ..
-            }) = &current
-            {
-                return Err(SelectionFailure::new(
-                    SelectionFailureKind::Conflict,
-                    store,
-                    format!(
-                        "exclusion is already published for maintenance={maintenance_record}; resume_excluded for that record or recover from the conversion record"
-                    ),
-                ));
-            }
-            return Err(SelectionFailure::new(
-                SelectionFailureKind::Conflict,
-                store,
-                "saved serving configuration or prior absence differs from the conversion record",
-            ));
-        }
-        if current
-            .as_ref()
-            .is_some_and(|prior| target.revision <= prior.body.revision)
-        {
-            return Err(maintenance_conflict(
-                store,
-                "selection revision did not increase",
-                Some(&maintenance_record),
-                "target revision exceeds the current selection revision",
-                "reconcile the conversion record with the current selection before retrying",
-            ));
-        }
-        if current.as_ref().is_some_and(|prior| {
-            target.selected_format != prior.body.selected_format
-                || target.selected_root != prior.body.selected_root
-                || target.program_set != prior.body.program_set
-        }) {
-            return Err(maintenance_conflict(
-                store,
-                "initial exclusion cannot replace the serving selection",
-                Some(&maintenance_record),
-                "target keeps the current format, root and program set until admitted users drain",
-                "publish the unchanged tuple as excluded, then publish a candidate under the exclusive lifetime lease",
-            ));
-        }
-        let body = target.body(
-            registration,
-            AdmissionState::Excluded {
-                maintenance_record: maintenance_record.clone(),
-                saved,
+                );
+                authority
+                    .confirms(PublicationEvent::Exclude(&body))
+                    .map_err(|reason| {
+                        maintenance_failure(
+                            store,
+                            "conversion record does not confirm exclusion",
+                            Some(&maintenance_record),
+                            reason,
+                        )
+                    })?;
+                let lease = self.open_lock(store, "lease")?;
+                let selection = self.write_selection(&body, current.is_none())?;
+                Ok(PublishedExclusion {
+                    selection,
+                    lease,
+                    observed_before: current,
+                    prior_refusal: None,
+                })
             },
-        );
-        authority
-            .confirms(PublicationEvent::Exclude(&body))
-            .map_err(|reason| {
-                maintenance_failure(
-                    store,
-                    "conversion record does not confirm exclusion",
-                    Some(&maintenance_record),
-                    reason,
-                )
-            })?;
-        let lease = self.open_lock(store, "lease")?;
-        let selection = self.write_selection(&body, current.is_none())?;
-        Ok(PublishedExclusion {
-            selection,
-            lease,
-            observed_before: current,
-            prior_refusal: None,
-        })
+            |published| Some(published.selection.clone()),
+        )
     }
 
     /// Resume a durable exclusion after a maintenance process stopped or timed out.
@@ -1680,35 +1878,42 @@ impl SelectionRoot {
                 reason,
             )
         })?;
-        let _publication = self.publication_exclusive(store)?;
-        let selection = self.read_unlocked(registration)?;
-        if !matches!(
-            &selection.body.admission,
-            AdmissionState::Excluded { maintenance_record: recorded, .. } if recorded == maintenance_record
-        ) {
-            return Err(SelectionFailure::new(
-                SelectionFailureKind::Conflict,
-                store,
-                "excluded selection names a different maintenance record",
-            ));
-        }
-        authority
-            .confirms(PublicationEvent::Exclude(&selection.body))
-            .map_err(|reason| {
-                maintenance_failure(
-                    store,
-                    "conversion record does not confirm exclusion",
-                    Some(maintenance_record),
-                    reason,
-                )
-            })?;
-        let lease = self.open_lock(store, "lease")?;
-        Ok(PublishedExclusion {
-            observed_before: Some(selection.clone()),
-            selection,
-            lease,
-            prior_refusal: None,
-        })
+        let publication = self.publication_exclusive(store)?;
+        Self::with_publication(
+            store,
+            publication,
+            || {
+                let selection = self.read_unlocked(registration)?;
+                if !matches!(
+                    &selection.body.admission,
+                    AdmissionState::Excluded { maintenance_record: recorded, .. } if recorded == maintenance_record
+                ) {
+                    return Err(SelectionFailure::new(
+                        SelectionFailureKind::Conflict,
+                        store,
+                        "excluded selection names a different maintenance record",
+                    ));
+                }
+                authority
+                    .confirms(PublicationEvent::Exclude(&selection.body))
+                    .map_err(|reason| {
+                        maintenance_failure(
+                            store,
+                            "conversion record does not confirm exclusion",
+                            Some(maintenance_record),
+                            reason,
+                        )
+                    })?;
+                let lease = self.open_lock(store, "lease")?;
+                Ok(PublishedExclusion {
+                    observed_before: Some(selection.clone()),
+                    selection,
+                    lease,
+                    prior_refusal: None,
+                })
+            },
+            |_| None,
+        )
     }
 
     /// Replace the excluded selection with the conversion record's candidate,
@@ -1752,57 +1957,64 @@ impl SelectionRoot {
                 reason,
             )
         })?;
-        let _publication = self.publication_exclusive(store)?;
-        let current = self.read_unlocked(registration)?;
-        let AdmissionState::Excluded {
-            maintenance_record: recorded,
-            saved,
-        } = &current.body.admission
-        else {
-            return Err(SelectionFailure::new(
-                SelectionFailureKind::Conflict,
-                store,
-                "candidate publication requires excluded admission",
-            ));
-        };
-        if recorded != maintenance_record || target.revision <= current.body.revision {
-            return Err(SelectionFailure::new(
-                SelectionFailureKind::Conflict,
-                store,
-                "candidate does not match the recorded maintenance or revision",
-            ));
-        }
-        let candidate = target.body(
-            registration,
-            AdmissionState::Excluded {
-                maintenance_record: recorded.clone(),
-                saved: saved.clone(),
+        let publication = self.publication_exclusive(store)?;
+        Self::with_publication(
+            store,
+            publication,
+            || {
+                let current = self.read_unlocked(registration)?;
+                let AdmissionState::Excluded {
+                    maintenance_record: recorded,
+                    saved,
+                } = &current.body.admission
+                else {
+                    return Err(SelectionFailure::new(
+                        SelectionFailureKind::Conflict,
+                        store,
+                        "candidate publication requires excluded admission",
+                    ));
+                };
+                if recorded != maintenance_record || target.revision <= current.body.revision {
+                    return Err(SelectionFailure::new(
+                        SelectionFailureKind::Conflict,
+                        store,
+                        "candidate does not match the recorded maintenance or revision",
+                    ));
+                }
+                let candidate = target.body(
+                    registration,
+                    AdmissionState::Excluded {
+                        maintenance_record: recorded.clone(),
+                        saved: saved.clone(),
+                    },
+                );
+                if candidate.selected_format != StoreFormat::SerialV1 {
+                    return Err(maintenance_conflict(
+                        store,
+                        "candidate requires the converted store format",
+                        Some(maintenance_record),
+                        "candidate target format is serial_v1",
+                        "reconcile the candidate target with the conversion record before retrying",
+                    ));
+                }
+                authority
+                    .confirms(PublicationEvent::Candidate {
+                        excluded: &current.body,
+                        candidate: &candidate,
+                    })
+                    .map_err(|reason| {
+                        maintenance_failure(
+                            store,
+                            "conversion record does not confirm candidate",
+                            Some(maintenance_record),
+                            reason,
+                        )
+                    })?;
+                let _selected = open_selected_root(registration, &candidate.selected_root)?;
+                self.write_selection(&candidate, false)
             },
-        );
-        if candidate.selected_format != StoreFormat::SerialV1 {
-            return Err(maintenance_conflict(
-                store,
-                "candidate requires the converted store format",
-                Some(maintenance_record),
-                "candidate target format is serial_v1",
-                "reconcile the candidate target with the conversion record before retrying",
-            ));
-        }
-        authority
-            .confirms(PublicationEvent::Candidate {
-                excluded: &current.body,
-                candidate: &candidate,
-            })
-            .map_err(|reason| {
-                maintenance_failure(
-                    store,
-                    "conversion record does not confirm candidate",
-                    Some(maintenance_record),
-                    reason,
-                )
-            })?;
-        let _selected = open_selected_root(registration, &candidate.selected_root)?;
-        self.write_selection(&candidate, false)
+            |selection| Some(selection.clone()),
+        )
     }
 
     /// Activate a completed conversion as the last durable selection change.
@@ -1841,54 +2053,61 @@ impl SelectionRoot {
                 reason,
             )
         })?;
-        let _publication = self.publication_exclusive(store)?;
-        let current = self.read_unlocked(registration)?;
-        if !matches!(
-            &current.body.admission,
-            AdmissionState::Excluded { maintenance_record: recorded, .. } if recorded == maintenance_record
-        ) || target.revision <= current.body.revision
-        {
-            return Err(SelectionFailure::new(
-                SelectionFailureKind::Conflict,
-                store,
-                "activation does not match the recorded exclusion and revision",
-            ));
-        }
-        if target.selected_format != current.body.selected_format
-            || target.selected_root != current.body.selected_root
-            || target.program_set != current.body.program_set
-        {
-            return Err(SelectionFailure::new(
-                SelectionFailureKind::Conflict,
-                store,
-                "activation target differs from the published excluded candidate's format, root or set",
-            ));
-        }
-        let active = target.body(registration, AdmissionState::Active);
-        if active.selected_format != StoreFormat::SerialV1 {
-            return Err(maintenance_conflict(
-                store,
-                "activation requires the converted store format",
-                Some(maintenance_record),
-                "activation target format is serial_v1",
-                "reconcile the published candidate and completed conversion record before retrying",
-            ));
-        }
-        authority
-            .confirms(PublicationEvent::Activate {
-                excluded: &current.body,
-                active: &active,
-            })
-            .map_err(|reason| {
-                maintenance_failure(
-                    store,
-                    "completed conversion record does not confirm activation",
-                    Some(maintenance_record),
-                    reason,
-                )
-            })?;
-        let _selected = open_selected_root(registration, &active.selected_root)?;
-        self.write_selection(&active, false)
+        let publication = self.publication_exclusive(store)?;
+        Self::with_publication(
+            store,
+            publication,
+            || {
+                let current = self.read_unlocked(registration)?;
+                if !matches!(
+                    &current.body.admission,
+                    AdmissionState::Excluded { maintenance_record: recorded, .. } if recorded == maintenance_record
+                ) || target.revision <= current.body.revision
+                {
+                    return Err(SelectionFailure::new(
+                        SelectionFailureKind::Conflict,
+                        store,
+                        "activation does not match the recorded exclusion and revision",
+                    ));
+                }
+                if target.selected_format != current.body.selected_format
+                    || target.selected_root != current.body.selected_root
+                    || target.program_set != current.body.program_set
+                {
+                    return Err(SelectionFailure::new(
+                        SelectionFailureKind::Conflict,
+                        store,
+                        "activation target differs from the published excluded candidate's format, root or set",
+                    ));
+                }
+                let active = target.body(registration, AdmissionState::Active);
+                if active.selected_format != StoreFormat::SerialV1 {
+                    return Err(maintenance_conflict(
+                        store,
+                        "activation requires the converted store format",
+                        Some(maintenance_record),
+                        "activation target format is serial_v1",
+                        "reconcile the published candidate and completed conversion record before retrying",
+                    ));
+                }
+                authority
+                    .confirms(PublicationEvent::Activate {
+                        excluded: &current.body,
+                        active: &active,
+                    })
+                    .map_err(|reason| {
+                        maintenance_failure(
+                            store,
+                            "completed conversion record does not confirm activation",
+                            Some(maintenance_record),
+                            reason,
+                        )
+                    })?;
+                let _selected = open_selected_root(registration, &active.selected_root)?;
+                self.write_selection(&active, false)
+            },
+            |selection| Some(selection.clone()),
+        )
     }
 
     /// Return the recorded prior stable selection with a new revision, or leave
@@ -1916,81 +2135,88 @@ impl SelectionRoot {
             )
         })?;
         self.verify_exclusive_lease(registration, exclusive)?;
-        let _publication = self.publication_exclusive(store)?;
-        let current = self.read_unlocked(registration)?;
-        let AdmissionState::Excluded {
-            maintenance_record: recorded,
-            saved,
-        } = &current.body.admission
-        else {
-            return Err(SelectionFailure::new(
-                SelectionFailureKind::Conflict,
-                store,
-                "return requires excluded admission",
-            ));
-        };
-        if recorded != maintenance_record || next_revision <= current.body.revision {
-            return Err(SelectionFailure::new(
-                SelectionFailureKind::Conflict,
-                store,
-                "return does not match the recorded maintenance or revision",
-            ));
-        }
-        let prior = match saved {
-            SavedServing::PriorSelection { selection } => selection,
-            SavedServing::OriginalRoutes { inventory, .. } => {
+        let publication = self.publication_exclusive(store)?;
+        Self::with_publication(
+            store,
+            publication,
+            || {
+                let current = self.read_unlocked(registration)?;
+                let AdmissionState::Excluded {
+                    maintenance_record: recorded,
+                    saved,
+                } = &current.body.admission
+                else {
+                    return Err(SelectionFailure::new(
+                        SelectionFailureKind::Conflict,
+                        store,
+                        "return requires excluded admission",
+                    ));
+                };
+                if recorded != maintenance_record || next_revision <= current.body.revision {
+                    return Err(SelectionFailure::new(
+                        SelectionFailureKind::Conflict,
+                        store,
+                        "return does not match the recorded maintenance or revision",
+                    ));
+                }
+                let prior = match saved {
+                    SavedServing::PriorSelection { selection } => selection,
+                    SavedServing::OriginalRoutes { inventory, .. } => {
+                        authority
+                            .confirms(PublicationEvent::ReturnOriginal(&current.body))
+                            .map_err(|reason| {
+                                maintenance_failure(
+                                    store,
+                                    "conversion record does not confirm original-route return",
+                                    Some(maintenance_record),
+                                    reason,
+                                )
+                            })?;
+                        guard.verify_set(inventory).map_err(|reason| {
+                            maintenance_failure(
+                                store,
+                                &format!(
+                                    "set={}: restore the recorded installed set before return",
+                                    inventory.identity
+                                ),
+                                Some(maintenance_record),
+                                reason,
+                            )
+                        })?;
+                        return Ok(None);
+                    }
+                };
+                let mut restored = prior.body.clone();
+                restored.revision = next_revision;
                 authority
-                    .confirms(PublicationEvent::ReturnOriginal(&current.body))
+                    .confirms(PublicationEvent::Return {
+                        excluded: &current.body,
+                        restored: &restored,
+                    })
                     .map_err(|reason| {
                         maintenance_failure(
                             store,
-                            "conversion record does not confirm original-route return",
+                            "conversion record does not confirm prior-selection return",
                             Some(maintenance_record),
                             reason,
                         )
                     })?;
-                guard.verify_set(inventory).map_err(|reason| {
+                guard.verify_set(&restored.program_set).map_err(|reason| {
                     maintenance_failure(
                         store,
                         &format!(
                             "set={}: restore the recorded installed set before return",
-                            inventory.identity
+                            restored.program_set.identity
                         ),
                         Some(maintenance_record),
                         reason,
                     )
                 })?;
-                return Ok(None);
-            }
-        };
-        let mut restored = prior.body.clone();
-        restored.revision = next_revision;
-        authority
-            .confirms(PublicationEvent::Return {
-                excluded: &current.body,
-                restored: &restored,
-            })
-            .map_err(|reason| {
-                maintenance_failure(
-                    store,
-                    "conversion record does not confirm prior-selection return",
-                    Some(maintenance_record),
-                    reason,
-                )
-            })?;
-        guard.verify_set(&restored.program_set).map_err(|reason| {
-            maintenance_failure(
-                store,
-                &format!(
-                    "set={}: restore the recorded installed set before return",
-                    restored.program_set.identity
-                ),
-                Some(maintenance_record),
-                reason,
-            )
-        })?;
-        let _selected = open_selected_root(registration, &restored.selected_root)?;
-        self.write_selection(&restored, false).map(Some)
+                let _selected = open_selected_root(registration, &restored.selected_root)?;
+                self.write_selection(&restored, false).map(Some)
+            },
+            Clone::clone,
+        )
     }
 
     /// Republish exclusion from the governing conversion record after an interrupted
@@ -2012,67 +2238,74 @@ impl SelectionRoot {
     ) -> Result<PublishedExclusion, SelectionFailure> {
         let store = &registration.row.name;
         self.ensure_locks(store, maintenance_record, guard)?;
-        let _publication = self.publication_exclusive(store)?;
-        let bytes = self.read_document_bytes(store)?;
-        let (observed, prior_refusal) = bytes.as_ref().map_or((None, None), |bytes| {
-            match decode_selection(bytes, store).and_then(|selection| {
-                if selection.body.registry_identity != *store
-                    || selection.body.registered_root != registration.canonical_root
+        let publication = self.publication_exclusive(store)?;
+        Self::with_publication(
+            store,
+            publication,
+            || {
+                let bytes = self.read_document_bytes(store)?;
+                let (observed, prior_refusal) = bytes.as_ref().map_or((None, None), |bytes| {
+                    match decode_selection(bytes, store).and_then(|selection| {
+                        if selection.body.registry_identity != *store
+                            || selection.body.registered_root != registration.canonical_root
+                        {
+                            Err(SelectionFailure::new(
+                                SelectionFailureKind::Conflict,
+                                store,
+                                "requested store does not match its registration",
+                            ))
+                        } else {
+                            Ok(selection)
+                        }
+                    }) {
+                        Ok(selection) => (Some(selection), None),
+                        Err(error) => (None, Some(error.to_string())),
+                    }
+                });
+                if observed
+                    .as_ref()
+                    .is_some_and(|prior| target.revision <= prior.body.revision)
                 {
-                    Err(SelectionFailure::new(
-                        SelectionFailureKind::Conflict,
+                    return Err(maintenance_conflict(
                         store,
-                        "requested store does not match its registration",
-                    ))
-                } else {
-                    Ok(selection)
+                        "recovery selection revision did not increase",
+                        Some(maintenance_record),
+                        "recovery target revision exceeds the observed selection revision",
+                        "reconcile the governing conversion record with the observed selection before retrying",
+                    ));
                 }
-            }) {
-                Ok(selection) => (Some(selection), None),
-                Err(error) => (None, Some(error.to_string())),
-            }
-        });
-        if observed
-            .as_ref()
-            .is_some_and(|prior| target.revision <= prior.body.revision)
-        {
-            return Err(maintenance_conflict(
-                store,
-                "recovery selection revision did not increase",
-                Some(maintenance_record),
-                "recovery target revision exceeds the observed selection revision",
-                "reconcile the governing conversion record with the observed selection before retrying",
-            ));
-        }
-        let body = target.body(
-            registration,
-            AdmissionState::Excluded {
-                maintenance_record: maintenance_record.to_owned(),
-                saved,
+                let body = target.body(
+                    registration,
+                    AdmissionState::Excluded {
+                        maintenance_record: maintenance_record.to_owned(),
+                        saved,
+                    },
+                );
+                authority
+                    .confirms(PublicationEvent::Recover {
+                        observed: observed.as_ref(),
+                        observed_error: prior_refusal.as_deref(),
+                        excluded: &body,
+                    })
+                    .map_err(|reason| {
+                        maintenance_failure(
+                            store,
+                            "conversion record and published store do not confirm recovery",
+                            Some(maintenance_record),
+                            reason,
+                        )
+                    })?;
+                let lease = self.open_lock(store, "lease")?;
+                let selection = self.write_selection(&body, bytes.is_none())?;
+                Ok(PublishedExclusion {
+                    selection,
+                    lease,
+                    observed_before: observed,
+                    prior_refusal,
+                })
             },
-        );
-        authority
-            .confirms(PublicationEvent::Recover {
-                observed: observed.as_ref(),
-                observed_error: prior_refusal.as_deref(),
-                excluded: &body,
-            })
-            .map_err(|reason| {
-                maintenance_failure(
-                    store,
-                    "conversion record and published store do not confirm recovery",
-                    Some(maintenance_record),
-                    reason,
-                )
-            })?;
-        let lease = self.open_lock(store, "lease")?;
-        let selection = self.write_selection(&body, bytes.is_none())?;
-        Ok(PublishedExclusion {
-            selection,
-            lease,
-            observed_before: observed,
-            prior_refusal,
-        })
+            |published| Some(published.selection.clone()),
+        )
     }
 
     /// Read every active and saved-return set named by this store's selection.
@@ -2109,24 +2342,35 @@ impl SelectionRoot {
         };
         lock_shared(&publication, false)
             .map_err(|_| invalid(store, "selection publication lock cannot be acquired"))?;
-        let current = self.read_optional(registration)?;
-        let mut retained_sets = Vec::new();
-        if let Some(selection) = &current {
-            retained_sets.push(selection.body.program_set.clone());
-            if let AdmissionState::Excluded { saved, .. } = &selection.body.admission {
-                let saved_set = match saved {
-                    SavedServing::PriorSelection { selection } => &selection.body.program_set,
-                    SavedServing::OriginalRoutes { inventory, .. } => inventory,
-                };
-                if !retained_sets.contains(saved_set) {
-                    retained_sets.push(saved_set.clone());
+        let publication =
+            SelectionLockGuard::new(publication, SelectionLockRole::PublicationShared);
+        Self::with_publication(
+            store,
+            publication,
+            || {
+                let current = self.read_optional(registration)?;
+                let mut retained_sets = Vec::new();
+                if let Some(selection) = &current {
+                    retained_sets.push(selection.body.program_set.clone());
+                    if let AdmissionState::Excluded { saved, .. } = &selection.body.admission {
+                        let saved_set = match saved {
+                            SavedServing::PriorSelection { selection } => {
+                                &selection.body.program_set
+                            }
+                            SavedServing::OriginalRoutes { inventory, .. } => inventory,
+                        };
+                        if !retained_sets.contains(saved_set) {
+                            retained_sets.push(saved_set.clone());
+                        }
+                    }
                 }
-            }
-        }
-        Ok(SelectionReferences {
-            current,
-            retained_sets,
-        })
+                Ok(SelectionReferences {
+                    current,
+                    retained_sets,
+                })
+            },
+            |_| None,
+        )
     }
 }
 
@@ -2142,12 +2386,12 @@ mod tests {
 
     use super::{
         AdmissionState, AdmittedSelection, ExclusionRequest, ExclusiveSelectionLease,
-        ExpectedSelection, InstallationMaintenanceGuard, MaintenanceCause, PinnedProgramSet,
-        ProgramSetRef, ProgramSetResolver, PublicationEvent, SavedRoute, SavedServing,
-        SelectionBody, SelectionConversionAuthority, SelectionFailureKind, SelectionPhase,
-        SelectionRoot, SelectionTarget, StoreFormat, StoreRegistration, bind_registered_store,
-        body_bytes, decode_selection, encode_selection, maintenance_failure, selection_filename,
-        selection_root_path,
+        ExpectedSelection, FAIL_NEXT_UNLOCK, InstallationMaintenanceGuard, LOCK_CALLS,
+        MaintenanceCause, PinnedProgramSet, ProgramSetRef, ProgramSetResolver, PublicationEvent,
+        SavedRoute, SavedServing, SelectionBody, SelectionConversionAuthority,
+        SelectionFailureKind, SelectionLockRole, SelectionPhase, SelectionRoot, SelectionTarget,
+        StoreFormat, StoreRegistration, bind_registered_store, body_bytes, decode_selection,
+        encode_selection, maintenance_failure, selection_filename, selection_root_path,
     };
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -3272,6 +3516,148 @@ mod tests {
             .wait_exclusive(std::time::Duration::from_millis(20))
             .expect("drained reader");
         assert_eq!(exclusive.store(), "alpha");
+    }
+
+    /// # Panics
+    /// Panics if a copied descriptor keeps a completed exclusive lease held.
+    /// ´claim:loophome:selection-exclusive-lease-explicit-release´
+    /// ´test:unit:selection-exclusive-lease-explicit-release´
+    #[test]
+    fn selection_exclusive_lease_explicit_release() {
+        let fixture = Fixture::new();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let published = root
+            .publish_excluded(
+                &fixture.registration(),
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                ExclusionRequest {
+                    expected: ExpectedSelection::Absent,
+                    target: target(&fixture.body(), 1),
+                    maintenance_record: "maintenance-1".into(),
+                    saved: original_routes(),
+                },
+            )
+            .expect("durable exclusion");
+        let exclusive = published
+            .wait_exclusive(std::time::Duration::from_millis(20))
+            .expect("exclusive lifetime lease");
+        let path = fixture.selection.join("alpha.selection.lease.lock");
+        let incidental = exclusive.lease.file().try_clone().expect("incidental copy");
+        exclusive.release().expect("explicit lifetime release");
+        let independent = File::open(&path).expect("independent lease descriptor");
+        super::lock_exclusive(&independent, true).expect("release ended the lease");
+        drop(incidental);
+    }
+
+    /// # Panics
+    /// Panics if a copied descriptor keeps a completed publication lock held.
+    /// ´claim:loophome:selection-publication-explicit-release´
+    /// ´test:unit:selection-publication-explicit-release´
+    #[test]
+    fn selection_publication_explicit_release() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let guard = root
+            .publication_exclusive("alpha")
+            .expect("publication guard");
+        let incidental = guard.file().try_clone().expect("incidental copy");
+        LOCK_CALLS.with(|calls| calls.borrow_mut().clear());
+        guard.release().expect("explicit publication release");
+        let independent = File::open(fixture.selection.join("alpha.selection.publication.lock"))
+            .expect("independent publication descriptor");
+        super::lock_exclusive(&independent, true).expect("release ended the lock");
+        assert!(LOCK_CALLS.with(|calls| calls.borrow().contains(&libc::LOCK_UN)));
+        drop(incidental);
+    }
+
+    /// # Panics
+    /// Panics if a failed unlock claims success or loses a durable publication.
+    /// ´claim:loophome:selection-release-failure-keeps-phase´
+    /// ´test:unit:selection-release-failure-keeps-phase´
+    #[test]
+    fn selection_release_failure_keeps_phase() {
+        let fixture = Fixture::new();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        FAIL_NEXT_UNLOCK.with(|fault| fault.set(true));
+        let error = root
+            .publish_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                ExclusionRequest {
+                    expected: ExpectedSelection::Absent,
+                    target: target(&fixture.body(), 1),
+                    maintenance_record: "maintenance-1".into(),
+                    saved: original_routes(),
+                },
+            )
+            .expect_err("failed release cannot claim success");
+        assert_eq!(error.kind(), SelectionFailureKind::ReleaseFailed);
+        assert_eq!(error.release_failures().len(), 1);
+        assert_eq!(
+            error.release_failures()[0].role(),
+            SelectionLockRole::PublicationExclusive
+        );
+        assert_eq!(
+            error.release_failures()[0].cause().raw_os_error(),
+            Some(libc::EIO)
+        );
+        assert!(error.primary_failure().is_none());
+        let completed = error
+            .completed_publication()
+            .expect("durable publication retained");
+        assert_eq!(
+            completed,
+            &root
+                .read_unlocked(&registration)
+                .expect("published exclusion")
+        );
+        assert!(matches!(
+            completed.body.admission,
+            AdmissionState::Excluded { .. }
+        ));
+    }
+
+    /// # Panics
+    /// Panics if an earlier refusal disappears when its guard also fails to release.
+    /// ´claim:loophome:selection-release-failure-keeps-primary´
+    /// ´test:unit:selection-release-failure-keeps-primary´
+    #[test]
+    fn selection_release_failure_keeps_primary() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        FAIL_NEXT_UNLOCK.with(|fault| fault.set(true));
+        let error = root
+            .publish_excluded(
+                &fixture.registration(),
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                ExclusionRequest {
+                    expected: ExpectedSelection::Absent,
+                    target: target(&fixture.body(), 2),
+                    maintenance_record: "maintenance-2".into(),
+                    saved: original_routes(),
+                },
+            )
+            .expect_err("present selection and failed release");
+        assert_eq!(error.kind(), SelectionFailureKind::ReleaseFailed);
+        assert_eq!(
+            error.primary_failure().expect("primary refusal").kind(),
+            SelectionFailureKind::Conflict
+        );
+        assert!(error.completed_publication().is_none());
     }
 
     /// # Panics
