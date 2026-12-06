@@ -81,7 +81,7 @@ pub fn initial_rows(
     rows.push(row(
         Table::Policy,
         vec![field("learned"), field(""), field("")],
-        json!({"available":true,"reason":null}),
+        json!({"available":true,"reason":null,"group_count":0,"index_bytes":24}),
     )?);
     rows.push(row(
         Table::Policy,
@@ -148,7 +148,7 @@ mod tests {
                     && key.fields == [field("capacity"), field(""), field("")]
             })
             .expect("capacity row");
-        assert_eq!(capacity.1["logical_bytes"], 2673);
+        assert_eq!(capacity.1["logical_bytes"], 2706);
         assert_eq!(capacity.1["live"], 0);
         assert_eq!(
             rows.iter()
@@ -173,7 +173,7 @@ mod tests {
             (
                 Table::Policy,
                 vec![field("learned"), field(""), field("")],
-                json!({"available":true,"reason":null}),
+                json!({"available":true,"reason":null,"group_count":0,"index_bytes":24}),
             ),
             (
                 Table::Policy,

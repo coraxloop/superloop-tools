@@ -2637,7 +2637,7 @@ mod tests {
         assert_eq!(write.commit(), Ok(1));
         let capacity = Key::new(Table::Policy, vec![name("capacity"), name(""), name("")])
             .expect("capacity key");
-        let store_charge = 2673
+        let store_charge = 2706
             + request_charge
             + fixture_charge(&pending_key, &Value::Null)
             + fixture_charge(&run_member_key, &Value::Null)
@@ -3590,8 +3590,14 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy)]
+    enum RejectedInterpretation {
+        Escalation,
+        Followup,
+    }
+
     struct DifferingInterpretation {
-        reject: &'static str,
+        reject: RejectedInterpretation,
     }
 
     impl NestedSchemas for DifferingInterpretation {
@@ -3619,7 +3625,7 @@ mod tests {
             &self,
             journal: &Value,
         ) -> Result<Option<PermissionEscalation>, crate::Error> {
-            if self.reject == "escalation" {
+            if matches!(self.reject, RejectedInterpretation::Escalation) {
                 Err(crate::Error::new(
                     "request-store-conflict",
                     "owner escalation differs",
@@ -3633,9 +3639,9 @@ mod tests {
             &self,
             journal: &Value,
         ) -> Result<Option<PermissionFollowup>, crate::Error> {
-            if self.reject == "followup" {
+            if matches!(self.reject, RejectedInterpretation::Followup) {
                 Err(crate::Error::new(
-                    "request-store-conflict",
+                    "requests-permission",
                     "owner followup differs",
                 ))
             } else {
@@ -3649,7 +3655,7 @@ mod tests {
     fn committed_escalation_interpretation_difference_is_integrity() {
         let (_temp, opened, prefix, _keys, _values) = approval_fixture(1);
         let owner = DifferingInterpretation {
-            reject: "escalation",
+            reject: RejectedInterpretation::Escalation,
         };
         let mut write = opened.begin_mutation(&owner).expect("write lock");
         let error = write
@@ -3671,7 +3677,9 @@ mod tests {
     #[test]
     fn proposed_followup_interpretation_difference_is_conflict() {
         let (_temp, opened, _prefix, keys, values) = approval_fixture(1);
-        let owner = DifferingInterpretation { reject: "followup" };
+        let owner = DifferingInterpretation {
+            reject: RejectedInterpretation::Followup,
+        };
         let mut write = opened.begin_mutation(&owner).expect("write lock");
         write
             .change_approval(&keys[0], Some(&values[0]), None)

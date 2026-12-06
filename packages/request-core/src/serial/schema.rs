@@ -374,6 +374,9 @@ fn counters(value: &Value) -> bool {
 }
 
 fn learned(value: &Value, domains: &dyn NestedSchemas) -> bool {
+    if value.is_null() {
+        return true;
+    }
     exact(value, &["allow", "refuse", "history", "citations"])
         && unsigned(&value["allow"])
         && unsigned(&value["refuse"])
@@ -440,9 +443,35 @@ fn policy(key: &Key, value: &Value, domains: &dyn NestedSchemas) -> bool {
         "learned" => {
             name.is_empty()
                 && detail.is_empty()
-                && exact(value, &["available", "reason"])
+                && exact(
+                    value,
+                    &["available", "reason", "group_count", "index_bytes"],
+                )
                 && boolean(&value["available"])
                 && optional(&value["reason"], string)
+                && match value["available"].as_bool() {
+                    Some(true) => {
+                        value["reason"].is_null()
+                            && value["group_count"]
+                                .as_u64()
+                                .is_some_and(|count| count <= 512)
+                            && value["index_bytes"]
+                                .as_u64()
+                                .is_some_and(|bytes| (24..=4_194_304).contains(&bytes))
+                    }
+                    Some(false) => {
+                        matches!(
+                            value["reason"].as_str(),
+                            Some(
+                                "shape index capacity"
+                                    | "index byte capacity"
+                                    | "group history byte capacity"
+                            )
+                        ) && value["group_count"].is_null()
+                            && value["index_bytes"].is_null()
+                    }
+                    None => false,
+                }
         }
         "publication" => {
             name.is_empty()
@@ -828,6 +857,57 @@ mod tests {
         let absent_membership =
             json!({"claim":false,"effect":false,"reply":false,"publication":false});
         assert!(validate_value(&unresolved_key, &absent_membership, &FixtureDomains).is_err());
+    }
+
+    /// ´test:unit:learned-policy-totals-and-nullable-shape-group-match-stored-forms´
+    #[test]
+    fn learned_policy_totals_and_nullable_shape_group_match_stored_forms() {
+        let s = |value: &str| Field::String(value.to_owned());
+        let policy_key =
+            Key::new(Table::Policy, vec![s("learned"), s(""), s("")]).expect("learned policy key");
+        let available = json!({
+            "available":true,"reason":null,"group_count":0,"index_bytes":24
+        });
+        assert!(validate_value(&policy_key, &available, &FixtureDomains).is_ok());
+        let mut missing_total = available.clone();
+        missing_total
+            .as_object_mut()
+            .expect("policy object")
+            .remove("index_bytes");
+        assert!(validate_value(&policy_key, &missing_total, &FixtureDomains).is_err());
+        let mut too_many_groups = available.clone();
+        too_many_groups["group_count"] = json!(513);
+        assert!(validate_value(&policy_key, &too_many_groups, &FixtureDomains).is_err());
+        let mut too_many_bytes = available;
+        too_many_bytes["index_bytes"] = json!(4_194_305);
+        assert!(validate_value(&policy_key, &too_many_bytes, &FixtureDomains).is_err());
+        let unavailable = json!({
+            "available":false,"reason":"group history byte capacity",
+            "group_count":null,"index_bytes":null
+        });
+        assert!(validate_value(&policy_key, &unavailable, &FixtureDomains).is_ok());
+        let mut false_total = unavailable;
+        false_total["group_count"] = json!(1);
+        assert!(validate_value(&policy_key, &false_total, &FixtureDomains).is_err());
+
+        let shape_key = Key::new(Table::Shapes, vec![s("class"), s("operation"), s("shape")])
+            .expect("shape key");
+        let counts = json!({
+            "requests":0,"would_allow":0,"would_refuse":0,"would_undecided":0,
+            "would_refer":0,"labels_allow":0,"labels_refuse":0,"agreements":0,
+            "corrections":0,"labels_after_undecided":0,"labels_after_refer":0,
+            "effect_completed":0,"effect_refused":0,"effect_interrupted":0,
+            "effect_not_started":0,"effect_incomplete":0,"effect_unknown":0,
+            "effect_pending":0
+        });
+        assert!(
+            validate_value(
+                &shape_key,
+                &json!({"counts":counts,"learned":null}),
+                &FixtureDomains
+            )
+            .is_ok()
+        );
     }
 
     /// ´test:unit:nested-domain-refusal-governs-addressed-value´
