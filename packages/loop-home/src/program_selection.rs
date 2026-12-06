@@ -72,6 +72,7 @@ impl SelectionFailureKind {
 /// Selection lock whose release failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SelectionLockRole {
+    InstallationMaintenance,
     PublicationShared,
     PublicationExclusive,
     LifetimeShared,
@@ -81,10 +82,48 @@ pub enum SelectionLockRole {
 impl SelectionLockRole {
     const fn as_str(self) -> &'static str {
         match self {
+            Self::InstallationMaintenance => "installation maintenance",
             Self::PublicationShared => "publication shared",
             Self::PublicationExclusive => "publication exclusive",
             Self::LifetimeShared => "lifetime shared",
             Self::LifetimeExclusive => "lifetime exclusive",
+        }
+    }
+}
+
+/// Installer-owned unlock failure for its held maintenance lock.
+/// The adapter closes its local descriptor after the failed unlock; closure
+/// does not claim that the lock was released.
+#[derive(Debug)]
+pub struct InstallationReleaseFailure {
+    cause: io::Error,
+}
+
+impl InstallationReleaseFailure {
+    /// Retain the operating-system cause without flattening it into prose.
+    #[must_use]
+    pub const fn new(cause: io::Error) -> Self {
+        Self { cause }
+    }
+
+    /// The release role is distinct from selection publication and lifetime locks.
+    #[must_use]
+    pub const fn role(&self) -> SelectionLockRole {
+        SelectionLockRole::InstallationMaintenance
+    }
+
+    /// Operating-system cause of the unconfirmed unlock.
+    #[must_use]
+    pub const fn cause(&self) -> &io::Error {
+        &self.cause
+    }
+}
+
+impl From<InstallationReleaseFailure> for SelectionReleaseFailure {
+    fn from(value: InstallationReleaseFailure) -> Self {
+        Self {
+            role: SelectionLockRole::InstallationMaintenance,
+            cause: value.cause,
         }
     }
 }
@@ -478,58 +517,93 @@ pub struct ProgramSetRef {
 // agreed separately; no production caller constructs this descriptor yet.
 #[allow(dead_code)]
 mod prepared_invocations {
-    use super::{ProgramSetRef, StoreFormat};
+    use super::{InstallationMaintenanceGuard, MaintenanceCause, ProgramSetRef, StoreFormat};
 
     // Keep descriptor vocabulary in one replaceable table until S1 and S2
     // agree its installed spelling. Unknown strings never acquire a meaning.
     const DESCRIPTOR_FORMATS: &[(&str, StoreFormat)] = &[
-        ("legacy-journal", StoreFormat::LegacyJournal),
-        ("serial-v1", StoreFormat::SerialV1),
+        ("legacy_journal", StoreFormat::LegacyJournal),
+        ("serial_v1", StoreFormat::SerialV1),
     ];
 
     /// One complete fixed invocation, including the argument order.
     #[derive(Clone, Debug, Eq, PartialEq)]
-    pub(super) struct InvocationIdentity {
+    pub struct InvocationIdentity {
         pub program: String,
         pub arguments: Vec<String>,
     }
 
     /// Checked descriptor information retained only while its guard is held.
-    /// The future installer adapter must validate these parts before construction.
-    pub(super) struct GuardBoundDescriptor<'g, G: ?Sized> {
-        _guard: &'g G,
-        reference: &'g ProgramSetRef,
-        format: &'g str,
-        protocol: &'g str,
-        invocations: &'g [InvocationIdentity],
+    ///
+    /// The installer adapter validates the parts before construction. Consuming
+    /// release of that guard cannot occur while its view is still used:
+    ///
+    /// ```compile_fail
+    /// use loop_home::program_selection::{
+    ///     InstallationMaintenanceGuard, InstallationReleaseFailure, MaintenanceCause,
+    ///     ProgramSetRef, VerifiedSetDescriptor,
+    /// };
+    /// struct Held;
+    /// impl InstallationMaintenanceGuard for Held {
+    ///     fn check_held(&self) -> Result<(), MaintenanceCause> { Ok(()) }
+    ///     fn verify_set<'g>(
+    ///         &'g self, _: &ProgramSetRef,
+    ///     ) -> Result<VerifiedSetDescriptor<'g, Self>, MaintenanceCause> {
+    ///         unreachable!()
+    ///     }
+    ///     fn release(self) -> Result<(), InstallationReleaseFailure> { Ok(()) }
+    /// }
+    /// let guard = Held;
+    /// let reference = ProgramSetRef { identity: "set".into(), inventory_sha256: "a".repeat(64) };
+    /// let view = VerifiedSetDescriptor::from_prepared(
+    ///     &guard, reference, "serial_v1".into(), "route-v1".into(), Vec::new(),
+    /// ).unwrap();
+    /// guard.release().unwrap();
+    /// let _ = view;
+    /// ```
+    pub struct GuardBoundDescriptor<'g, G: InstallationMaintenanceGuard + ?Sized> {
+        guard: &'g G,
+        reference: ProgramSetRef,
+        format: String,
+        protocol: String,
+        invocations: Vec<InvocationIdentity>,
     }
 
     /// Comparisons that must refuse before publication or invocation.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Debug, Eq, PartialEq)]
     pub(super) enum ComparisonFailure {
+        Guard(MaintenanceCause),
         Reference,
         UnknownFormat,
         Format,
+        EmptyProtocol,
         Protocol,
+        EmptyRequirements,
         MissingInvocation,
         AmbiguousPath,
     }
 
-    impl<'g, G: ?Sized> GuardBoundDescriptor<'g, G> {
-        pub(super) const fn from_checked_parts(
+    impl<'g, G: InstallationMaintenanceGuard + ?Sized> GuardBoundDescriptor<'g, G> {
+        /// Retain the installer's prepared evidence under its held guard.
+        /// The installer verifies bytes and runtime prerequisites before this call.
+        ///
+        /// # Errors
+        /// Refuses a guard that is no longer held.
+        pub fn from_prepared(
             guard: &'g G,
-            reference: &'g ProgramSetRef,
-            format: &'g str,
-            protocol: &'g str,
-            invocations: &'g [InvocationIdentity],
-        ) -> Self {
-            Self {
-                _guard: guard,
+            reference: ProgramSetRef,
+            format: String,
+            protocol: String,
+            invocations: Vec<InvocationIdentity>,
+        ) -> Result<Self, MaintenanceCause> {
+            guard.check_held()?;
+            Ok(Self {
+                guard,
                 reference,
                 format,
                 protocol,
                 invocations,
-            }
+            })
         }
 
         pub(super) fn compare(
@@ -539,7 +613,8 @@ mod prepared_invocations {
             protocol: &str,
             required: &[InvocationIdentity],
         ) -> Result<Vec<usize>, ComparisonFailure> {
-            if self.reference != reference {
+            self.guard.check_held().map_err(ComparisonFailure::Guard)?;
+            if &self.reference != reference {
                 return Err(ComparisonFailure::Reference);
             }
             let actual_format = DESCRIPTOR_FORMATS
@@ -549,8 +624,14 @@ mod prepared_invocations {
             if actual_format != format {
                 return Err(ComparisonFailure::Format);
             }
+            if self.protocol.is_empty() || protocol.is_empty() {
+                return Err(ComparisonFailure::EmptyProtocol);
+            }
             if self.protocol != protocol {
                 return Err(ComparisonFailure::Protocol);
+            }
+            if required.is_empty() {
+                return Err(ComparisonFailure::EmptyRequirements);
             }
             required
                 .iter()
@@ -564,6 +645,7 @@ mod prepared_invocations {
         }
 
         pub(super) fn resolve_path(&self, path: &str) -> Result<usize, ComparisonFailure> {
+            self.guard.check_held().map_err(ComparisonFailure::Guard)?;
             let mut matching = self
                 .invocations
                 .iter()
@@ -579,6 +661,8 @@ mod prepared_invocations {
         }
     }
 }
+
+pub use prepared_invocations::{GuardBoundDescriptor as VerifiedSetDescriptor, InvocationIdentity};
 
 /// A route from the saved original serving configuration.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1110,13 +1194,37 @@ pub fn selection_root_path(caller_home: &Path) -> PathBuf {
 #[derive(Debug)]
 pub struct PinnedProgramSet {
     reference: ProgramSetRef,
-    programs: Vec<(String, File)>,
+    programs: Vec<PinnedInvocation>,
+}
+
+/// One executable capability bound to its complete fixed invocation vector.
+#[derive(Debug)]
+pub struct PinnedInvocation {
+    identity: InvocationIdentity,
+    executable: File,
+}
+
+impl PinnedInvocation {
+    /// Retain the checked path, ordered arguments and executable together.
+    #[must_use]
+    pub const fn new(identity: InvocationIdentity, executable: File) -> Self {
+        Self {
+            identity,
+            executable,
+        }
+    }
+
+    /// Complete vector authorized by this pin.
+    #[must_use]
+    pub const fn identity(&self) -> &InvocationIdentity {
+        &self.identity
+    }
 }
 
 impl PinnedProgramSet {
     /// Retain the installation owner's verified inventory reference and program handles.
     #[must_use]
-    pub const fn new(reference: ProgramSetRef, programs: Vec<(String, File)>) -> Self {
+    pub const fn new(reference: ProgramSetRef, programs: Vec<PinnedInvocation>) -> Self {
         Self {
             reference,
             programs,
@@ -1239,13 +1347,16 @@ impl AdmittedSelection {
     ///
     /// # Errors
     /// Refuses a program outside the pinned set or a failed descriptor handoff.
-    pub fn admit_descendant(&self, program: &str) -> Result<DescendantHandoff, SelectionFailure> {
+    pub fn admit_descendant(
+        &self,
+        invocation: &InvocationIdentity,
+    ) -> Result<DescendantHandoff, SelectionFailure> {
         let store = &self.selection.body.registry_identity;
-        let (_, executable) = self
+        let pinned = self
             .programs
             .programs
             .iter()
-            .find(|(name, _)| name == program)
+            .find(|candidate| candidate.identity == *invocation)
             .ok_or_else(|| {
                 SelectionFailure::new(
                     SelectionFailureKind::Conflict,
@@ -1255,7 +1366,7 @@ impl AdmittedSelection {
             })?;
         let lease = self.lease.prepare_handoff(store)?;
         let selected_root = clone_cloexec(&self.selected_root, store)?;
-        let executable = clone_cloexec(executable, store)?;
+        let executable = clone_cloexec(&pinned.executable, store)?;
         let numbers = [
             lease.as_raw_fd(),
             selected_root.as_raw_fd(),
@@ -1272,6 +1383,7 @@ impl AdmittedSelection {
             numbers,
             store: store.clone(),
             set: self.programs.reference.clone(),
+            invocation: pinned.identity.clone(),
         })
     }
 }
@@ -1295,6 +1407,7 @@ pub struct DescendantHandoff {
     numbers: [i32; 3],
     store: String,
     set: ProgramSetRef,
+    invocation: InvocationIdentity,
 }
 
 impl DescendantHandoff {
@@ -1314,6 +1427,12 @@ impl DescendantHandoff {
     #[must_use]
     pub const fn set(&self) -> &ProgramSetRef {
         &self.set
+    }
+
+    /// Complete checked invocation carried into the child handoff.
+    #[must_use]
+    pub const fn invocation(&self) -> &InvocationIdentity {
+        &self.invocation
     }
 
     /// Admit only these capabilities into the next store-using exec.
@@ -1341,12 +1460,25 @@ pub trait InstallationMaintenanceGuard {
     /// Refuses a missing or lost installation maintenance guard.
     fn check_held(&self) -> Result<(), MaintenanceCause>;
 
-    /// Confirm a complete retained set's already finished byte and runtime checks.
-    /// The caller performs that full verification before this API; this callback
-    /// reads prepared evidence and acquires no lock or filesystem scan.
+    /// Match the exact set reference to full byte and runtime checks already
+    /// prepared under this guard, and return its descriptor information borrowed
+    /// from this same held acquisition. No scan or lock is taken here.
     /// # Errors
-    /// Refuses a set that cannot serve its selected format and invocation vectors.
-    fn verify_set(&self, reference: &ProgramSetRef) -> Result<(), MaintenanceCause>;
+    /// Refuses expired evidence or a set that cannot serve the requested reference.
+    fn verify_set<'g>(
+        &'g self,
+        reference: &ProgramSetRef,
+    ) -> Result<VerifiedSetDescriptor<'g, Self>, MaintenanceCause>
+    where
+        Self: Sized;
+
+    /// Release installation maintenance before a lifetime-lease wait or return.
+    /// A failed unlock still consumes and closes the local descriptor; the
+    /// adapter reports its operating-system cause without claiming release.
+    ///
+    /// # Errors
+    /// Reports an unconfirmed installation-maintenance unlock.
+    fn release(self) -> Result<(), InstallationReleaseFailure>;
 }
 
 /// The conversion owner's already-validated record and phase evidence.
@@ -2218,7 +2350,10 @@ impl SelectionRoot {
             })?;
         if programs.reference != selection.body.program_set
             || programs.programs.is_empty()
-            || programs.programs.iter().any(|(name, _)| name.is_empty())
+            || programs
+                .programs
+                .iter()
+                .any(|program| program.identity.program.is_empty())
         {
             return Err(SelectionFailure::new(
                 SelectionFailureKind::SetUnavailable,
@@ -2272,6 +2407,35 @@ impl SelectionRoot {
         }
     }
 
+    fn with_installation<T, G: InstallationMaintenanceGuard>(
+        store: &str,
+        guard: G,
+        operation: impl FnOnce(&G) -> Result<T, SelectionFailure>,
+        completed: impl FnOnce(&T) -> Option<SelectionEnvelope>,
+    ) -> Result<T, SelectionFailure> {
+        let result = operation(&guard);
+        let released = guard.release().map_err(SelectionReleaseFailure::from);
+        match (result, released) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(primary), Ok(())) => Err(primary),
+            (Ok(value), Err(release)) => Err(SelectionFailure::release_failed(
+                store,
+                None,
+                release,
+                completed(&value),
+            )),
+            (Err(primary), Err(release)) if primary.kind == SelectionFailureKind::ReleaseFailed => {
+                Err(primary.with_additional_release(release))
+            }
+            (Err(primary), Err(release)) => Err(SelectionFailure::release_failed(
+                store,
+                Some(primary),
+                release,
+                None,
+            )),
+        }
+    }
+
     fn verify_exclusive_lease(
         &self,
         registration: &StoreRegistration,
@@ -2311,7 +2475,31 @@ impl SelectionRoot {
     pub fn publish_excluded<G: InstallationMaintenanceGuard, C: SelectionConversionAuthority>(
         &self,
         registration: &StoreRegistration,
-        guard: &G,
+        guard: G,
+        authority: &C,
+        request: ExclusionRequest,
+    ) -> Result<PublishedExclusion, SelectionFailure> {
+        let store = &registration.row.name;
+        Self::with_installation(
+            store,
+            guard,
+            |guard| {
+                self.ensure_locks(store, &request.maintenance_record, guard)?;
+                let publication = self.publication_exclusive(store)?;
+                Self::with_publication(
+                    store,
+                    publication,
+                    || self.publish_exclusion_locked(registration, authority, request),
+                    |published| Some(published.selection.clone()),
+                )
+            },
+            |published| Some(published.selection.clone()),
+        )
+    }
+
+    fn publish_exclusion_locked<C: SelectionConversionAuthority>(
+        &self,
+        registration: &StoreRegistration,
         authority: &C,
         request: ExclusionRequest,
     ) -> Result<PublishedExclusion, SelectionFailure> {
@@ -2322,99 +2510,90 @@ impl SelectionRoot {
             maintenance_record,
             saved,
         } = request;
-        self.ensure_locks(store, &maintenance_record, guard)?;
-        let publication = self.publication_exclusive(store)?;
-        Self::with_publication(
-            store,
-            publication,
-            || {
-                let current = self.read_optional(registration)?;
-                if !matches_expected_predecessor(&expected, current.as_ref(), &saved) {
-                    if let Some(SelectionEnvelope {
-                        body:
-                            SelectionBody {
-                                admission:
-                                    AdmissionState::Excluded {
-                                        maintenance_record: recorded,
-                                        ..
-                                    },
+        let current = self.read_optional(registration)?;
+        if !matches_expected_predecessor(&expected, current.as_ref(), &saved) {
+            if let Some(SelectionEnvelope {
+                body:
+                    SelectionBody {
+                        admission:
+                            AdmissionState::Excluded {
+                                maintenance_record: recorded,
                                 ..
                             },
                         ..
-                    }) = &current
-                    {
-                        return Err(published_record_conflict(
-                            store,
-                            &maintenance_record,
-                            recorded,
-                            "exclusion is already published",
-                            MaintenancePrecondition::PublishedExclusion,
-                        ));
-                    }
-                    return Err(maintenance_conflict(
-                        store,
-                        "saved serving configuration or prior absence differs from the conversion record",
-                        Some(&maintenance_record),
-                        MaintenancePrecondition::SavedPredecessor,
-                        "saved serving configuration matches the current selection or prior absence",
-                        "reconcile the conversion record with the current selection before retrying",
-                    ));
-                }
-                if current
-                    .as_ref()
-                    .is_some_and(|prior| target.revision <= prior.body.revision)
-                {
-                    return Err(maintenance_conflict(
-                        store,
-                        "selection revision did not increase",
-                        Some(&maintenance_record),
-                        MaintenancePrecondition::RevisionAdvance,
-                        "target revision exceeds the current selection revision",
-                        "reconcile the conversion record with the current selection before retrying",
-                    ));
-                }
-                if current.as_ref().is_some_and(|prior| {
-                    target.selected_format != prior.body.selected_format
-                        || target.selected_root != prior.body.selected_root
-                        || target.program_set != prior.body.program_set
-                }) {
-                    return Err(maintenance_conflict(
-                        store,
-                        "initial exclusion cannot replace the serving selection",
-                        Some(&maintenance_record),
-                        MaintenancePrecondition::InitialExclusionTuple,
-                        "target keeps the current format, root and program set until admitted users drain",
-                        "publish the unchanged tuple as excluded, then publish a candidate under the exclusive lifetime lease",
-                    ));
-                }
-                let body = target.body(
-                    registration,
-                    AdmissionState::Excluded {
-                        maintenance_record: maintenance_record.clone(),
-                        saved,
                     },
-                );
-                authority
-                    .confirms(PublicationEvent::Exclude(&body))
-                    .map_err(|reason| {
-                        maintenance_failure(
-                            store,
-                            "conversion record does not confirm exclusion",
-                            Some(&maintenance_record),
-                            reason,
-                        )
-                    })?;
-                let lease = self.open_lock(store, "lease")?;
-                let selection = self.write_selection(&body, current.is_none())?;
-                Ok(PublishedExclusion {
-                    selection,
-                    lease,
-                    observed_before: current,
-                    prior_refusal: None,
-                })
+                ..
+            }) = &current
+            {
+                return Err(published_record_conflict(
+                    store,
+                    &maintenance_record,
+                    recorded,
+                    "exclusion is already published",
+                    MaintenancePrecondition::PublishedExclusion,
+                ));
+            }
+            return Err(maintenance_conflict(
+                store,
+                "saved serving configuration or prior absence differs from the conversion record",
+                Some(&maintenance_record),
+                MaintenancePrecondition::SavedPredecessor,
+                "saved serving configuration matches the current selection or prior absence",
+                "reconcile the conversion record with the current selection before retrying",
+            ));
+        }
+        if current
+            .as_ref()
+            .is_some_and(|prior| target.revision <= prior.body.revision)
+        {
+            return Err(maintenance_conflict(
+                store,
+                "selection revision did not increase",
+                Some(&maintenance_record),
+                MaintenancePrecondition::RevisionAdvance,
+                "target revision exceeds the current selection revision",
+                "reconcile the conversion record with the current selection before retrying",
+            ));
+        }
+        if current.as_ref().is_some_and(|prior| {
+            target.selected_format != prior.body.selected_format
+                || target.selected_root != prior.body.selected_root
+                || target.program_set != prior.body.program_set
+        }) {
+            return Err(maintenance_conflict(
+                store,
+                "initial exclusion cannot replace the serving selection",
+                Some(&maintenance_record),
+                MaintenancePrecondition::InitialExclusionTuple,
+                "target keeps the current format, root and program set until admitted users drain",
+                "publish the unchanged tuple as excluded, then publish a candidate under the exclusive lifetime lease",
+            ));
+        }
+        let body = target.body(
+            registration,
+            AdmissionState::Excluded {
+                maintenance_record: maintenance_record.clone(),
+                saved,
             },
-            |published| Some(published.selection.clone()),
-        )
+        );
+        authority
+            .confirms(PublicationEvent::Exclude(&body))
+            .map_err(|reason| {
+                maintenance_failure(
+                    store,
+                    "conversion record does not confirm exclusion",
+                    Some(&maintenance_record),
+                    reason,
+                )
+            })?;
+        let lease = self.open_lock(store, "lease")?;
+        let selection = self.write_selection(&body, current.is_none())?;
+        Ok(PublishedExclusion {
+            selection,
+            lease,
+            observed_before: current,
+            prior_refusal: None,
+        })
     }
 
     /// Resume a durable exclusion after a maintenance process stopped or timed out.
@@ -2425,48 +2604,55 @@ impl SelectionRoot {
     pub fn resume_excluded<G: InstallationMaintenanceGuard, C: SelectionConversionAuthority>(
         &self,
         registration: &StoreRegistration,
-        guard: &G,
+        guard: G,
         authority: &C,
         maintenance_record: &str,
     ) -> Result<PublishedExclusion, SelectionFailure> {
         let store = &registration.row.name;
-        guard.check_held().map_err(|reason| {
-            maintenance_failure(
-                store,
-                "installation maintenance guard is absent",
-                Some(maintenance_record),
-                reason,
-            )
-        })?;
-        let publication = self.publication_exclusive(store)?;
-        Self::with_publication(
+        Self::with_installation(
             store,
-            publication,
-            || {
-                let selection = self.read_unlocked(registration)?;
-                require_excluded_record(
+            guard,
+            |guard| {
+                guard.check_held().map_err(|reason| {
+                    maintenance_failure(
+                        store,
+                        "installation maintenance guard is absent",
+                        Some(maintenance_record),
+                        reason,
+                    )
+                })?;
+                let publication = self.publication_exclusive(store)?;
+                Self::with_publication(
                     store,
-                    &selection.body.admission,
-                    maintenance_record,
-                    "resume",
-                )?;
-                authority
-                    .confirms(PublicationEvent::Exclude(&selection.body))
-                    .map_err(|reason| {
-                        maintenance_failure(
+                    publication,
+                    || {
+                        let selection = self.read_unlocked(registration)?;
+                        require_excluded_record(
                             store,
-                            "conversion record does not confirm exclusion",
-                            Some(maintenance_record),
-                            reason,
-                        )
-                    })?;
-                let lease = self.open_lock(store, "lease")?;
-                Ok(PublishedExclusion {
-                    observed_before: Some(selection.clone()),
-                    selection,
-                    lease,
-                    prior_refusal: None,
-                })
+                            &selection.body.admission,
+                            maintenance_record,
+                            "resume",
+                        )?;
+                        authority
+                            .confirms(PublicationEvent::Exclude(&selection.body))
+                            .map_err(|reason| {
+                                maintenance_failure(
+                                    store,
+                                    "conversion record does not confirm exclusion",
+                                    Some(maintenance_record),
+                                    reason,
+                                )
+                            })?;
+                        let lease = self.open_lock(store, "lease")?;
+                        Ok(PublishedExclusion {
+                            observed_before: Some(selection.clone()),
+                            selection,
+                            lease,
+                            prior_refusal: None,
+                        })
+                    },
+                    |_| None,
+                )
             },
             |_| None,
         )
@@ -2820,48 +3006,61 @@ impl SelectionRoot {
     pub fn observe_recovery<G: InstallationMaintenanceGuard, C: SelectionConversionAuthority>(
         &self,
         registration: &StoreRegistration,
-        guard: &G,
+        guard: G,
         authority: &C,
         target: SelectionTarget,
         maintenance_record: &str,
         saved: SavedServing,
     ) -> Result<RecoveryObservation, SelectionFailure> {
         let store = &registration.row.name;
-        guard.check_held().map_err(|reason| {
-            maintenance_failure(
-                store,
-                "installation maintenance guard is absent",
-                Some(maintenance_record),
-                reason,
-            )
-        })?;
-        let directory = self
-            .directory
-            .metadata()
-            .map_err(|_| invalid(store, "held selection directory metadata"))?;
-        self.open_lock(store, "lease")?;
-        let publication = self.publication_exclusive(store)?;
-        Self::with_publication(
+        Self::with_installation(
             store,
-            publication,
-            || {
-                let bytes = self.read_document_bytes(store)?;
-                let excluded = target.body(
-                    registration,
-                    AdmissionState::Excluded {
-                        maintenance_record: maintenance_record.to_owned(),
-                        saved,
+            guard,
+            |guard| {
+                guard.check_held().map_err(|reason| {
+                    maintenance_failure(
+                        store,
+                        "installation maintenance guard is absent",
+                        Some(maintenance_record),
+                        reason,
+                    )
+                })?;
+                let directory = self
+                    .directory
+                    .metadata()
+                    .map_err(|_| invalid(store, "held selection directory metadata"))?;
+                self.open_lock(store, "lease")?;
+                let publication = self.publication_exclusive(store)?;
+                Self::with_publication(
+                    store,
+                    publication,
+                    || {
+                        let bytes = self.read_document_bytes(store)?;
+                        let excluded = target.body(
+                            registration,
+                            AdmissionState::Excluded {
+                                maintenance_record: maintenance_record.to_owned(),
+                                saved,
+                            },
+                        );
+                        Self::check_recovery(
+                            registration,
+                            guard,
+                            authority,
+                            bytes.as_deref(),
+                            &excluded,
+                        )?;
+                        Ok(RecoveryObservation {
+                            store: store.as_str().to_owned(),
+                            registered_root: registration.canonical_root.clone(),
+                            selection_directory_device: directory.dev(),
+                            selection_directory_inode: directory.ino(),
+                            bytes,
+                            excluded,
+                        })
                     },
-                );
-                Self::check_recovery(registration, guard, authority, bytes.as_deref(), &excluded)?;
-                Ok(RecoveryObservation {
-                    store: store.as_str().to_owned(),
-                    registered_root: registration.canonical_root.clone(),
-                    selection_directory_device: directory.dev(),
-                    selection_directory_inode: directory.ino(),
-                    bytes,
-                    excluded,
-                })
+                    |_| None,
+                )
             },
             |_| None,
         )
@@ -3087,7 +3286,8 @@ mod tests {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use super::{
         AdmissionState, AdmittedSelection, ExclusionRequest, ExclusiveSelectionLease,
@@ -3124,7 +3324,7 @@ mod tests {
     fn selection_prepared_descriptor_matches_complete_vectors() {
         use super::prepared_invocations::{ComparisonFailure, GuardBoundDescriptor};
 
-        let guard = ();
+        let guard = FixtureInstallation;
         let reference = ProgramSetRef {
             identity: "set-a".into(),
             inventory_sha256: "a".repeat(64),
@@ -3133,13 +3333,14 @@ mod tests {
             prepared_invocation("bin/hook", &["--audit"]),
             prepared_invocation("bin/hook", &["--enforce"]),
         ];
-        let checked = GuardBoundDescriptor::from_checked_parts(
+        let checked = GuardBoundDescriptor::from_prepared(
             &guard,
-            &reference,
-            "serial-v1",
-            "route-v1",
-            &vectors,
-        );
+            reference.clone(),
+            "serial_v1".into(),
+            "route-v1".into(),
+            vectors.to_vec(),
+        )
+        .expect("held prepared descriptor");
 
         assert_eq!(
             checked.compare(&reference, StoreFormat::SerialV1, "route-v1", &vectors),
@@ -3158,6 +3359,19 @@ mod tests {
             ),
             Err(ComparisonFailure::MissingInvocation)
         );
+        let repeated = GuardBoundDescriptor::from_prepared(
+            &guard,
+            reference.clone(),
+            "serial_v1".into(),
+            "route-v1".into(),
+            vec![vectors[0].clone(), vectors[0].clone()],
+        )
+        .expect("held repeated-vector descriptor");
+        assert_eq!(repeated.resolve_path("bin/hook"), Ok(0));
+        assert_eq!(
+            repeated.compare(&reference, StoreFormat::SerialV1, "route-v1", &vectors[..1]),
+            Ok(vec![0])
+        );
     }
 
     /// # Panics
@@ -3168,7 +3382,7 @@ mod tests {
     fn selection_prepared_descriptor_refuses_incompatible_target() {
         use super::prepared_invocations::{ComparisonFailure, GuardBoundDescriptor};
 
-        let guard = ();
+        let guard = FixtureInstallation;
         let reference = ProgramSetRef {
             identity: "set-a".into(),
             inventory_sha256: "a".repeat(64),
@@ -3178,13 +3392,14 @@ mod tests {
             inventory_sha256: "b".repeat(64),
         };
         let vectors = [prepared_invocation("bin/hook", &["--audit"])];
-        let checked = GuardBoundDescriptor::from_checked_parts(
+        let checked = GuardBoundDescriptor::from_prepared(
             &guard,
-            &reference,
-            "serial-v1",
-            "route-v1",
-            &vectors,
-        );
+            reference.clone(),
+            "serial_v1".into(),
+            "route-v1".into(),
+            vectors.to_vec(),
+        )
+        .expect("held prepared descriptor");
         assert_eq!(
             checked.compare(&other, StoreFormat::SerialV1, "route-v1", &vectors),
             Err(ComparisonFailure::Reference)
@@ -3197,16 +3412,90 @@ mod tests {
             checked.compare(&reference, StoreFormat::SerialV1, "route-v2", &vectors),
             Err(ComparisonFailure::Protocol)
         );
-        let unknown = GuardBoundDescriptor::from_checked_parts(
+        let unknown = GuardBoundDescriptor::from_prepared(
             &guard,
-            &reference,
-            "another-format",
-            "route-v1",
-            &vectors,
-        );
+            reference.clone(),
+            "another-format".into(),
+            "route-v1".into(),
+            vectors.to_vec(),
+        )
+        .expect("held unknown-format descriptor");
         assert_eq!(
             unknown.compare(&reference, StoreFormat::SerialV1, "route-v1", &vectors),
             Err(ComparisonFailure::UnknownFormat)
+        );
+        let old_fixture = GuardBoundDescriptor::from_prepared(
+            &guard,
+            reference.clone(),
+            "serial-v1".into(),
+            "route-v1".into(),
+            vectors.to_vec(),
+        )
+        .expect("held old fixture descriptor");
+        assert_eq!(
+            old_fixture.compare(&reference, StoreFormat::SerialV1, "route-v1", &vectors),
+            Err(ComparisonFailure::UnknownFormat)
+        );
+        assert_eq!(
+            checked.compare(&reference, StoreFormat::SerialV1, "", &vectors),
+            Err(ComparisonFailure::EmptyProtocol)
+        );
+        assert_eq!(
+            checked.compare(&reference, StoreFormat::SerialV1, "route-v1", &[]),
+            Err(ComparisonFailure::EmptyRequirements)
+        );
+    }
+
+    /// # Panics
+    /// Panics if a prepared view can be compared after its guard loses its hold.
+    /// ´claim:loophome:prepared-descriptor-rechecks-held-guard´
+    /// ´test:unit:selection-prepared-descriptor-rechecks-held-guard´
+    #[test]
+    fn selection_prepared_descriptor_rechecks_held_guard() {
+        use super::prepared_invocations::{ComparisonFailure, GuardBoundDescriptor};
+
+        struct ToggleGuard(std::cell::Cell<bool>);
+        impl InstallationMaintenanceGuard for ToggleGuard {
+            fn check_held(&self) -> Result<(), MaintenanceCause> {
+                if self.0.get() {
+                    Ok(())
+                } else {
+                    Err(MaintenanceCause::Invalid("guard no longer held".into()))
+                }
+            }
+
+            fn verify_set<'g>(
+                &'g self,
+                reference: &ProgramSetRef,
+            ) -> Result<super::VerifiedSetDescriptor<'g, Self>, MaintenanceCause> {
+                fixture_verified(self, reference)
+            }
+
+            fn release(self) -> Result<(), super::InstallationReleaseFailure> {
+                Ok(())
+            }
+        }
+
+        let guard = ToggleGuard(std::cell::Cell::new(true));
+        let reference = ProgramSetRef {
+            identity: "set-a".into(),
+            inventory_sha256: "a".repeat(64),
+        };
+        let vector = prepared_invocation("bin/hook", &["--audit"]);
+        let view = GuardBoundDescriptor::from_prepared(
+            &guard,
+            reference.clone(),
+            "serial_v1".into(),
+            "route-v1".into(),
+            vec![vector.clone()],
+        )
+        .expect("initial hold");
+        guard.0.set(false);
+        assert_eq!(
+            view.compare(&reference, StoreFormat::SerialV1, "route-v1", &[vector]),
+            Err(ComparisonFailure::Guard(MaintenanceCause::Invalid(
+                "guard no longer held".into()
+            )))
         );
     }
 
@@ -3342,7 +3631,10 @@ mod tests {
             let program = File::open(current).map_err(|error| error.to_string())?;
             Ok(PinnedProgramSet::new(
                 reference.clone(),
-                vec![("helper".into(), program)],
+                vec![super::PinnedInvocation::new(
+                    prepared_invocation("helper", &[]),
+                    program,
+                )],
             ))
         }
     }
@@ -3357,12 +3649,32 @@ mod tests {
 
     struct FixtureInstallation;
 
+    fn fixture_verified<'g, G: InstallationMaintenanceGuard>(
+        guard: &'g G,
+        reference: &ProgramSetRef,
+    ) -> Result<super::VerifiedSetDescriptor<'g, G>, MaintenanceCause> {
+        super::VerifiedSetDescriptor::from_prepared(
+            guard,
+            reference.clone(),
+            "serial_v1".into(),
+            "route-v1".into(),
+            vec![prepared_invocation("helper", &[])],
+        )
+    }
+
     impl InstallationMaintenanceGuard for FixtureInstallation {
         fn check_held(&self) -> Result<(), MaintenanceCause> {
             Ok(())
         }
 
-        fn verify_set(&self, _reference: &ProgramSetRef) -> Result<(), MaintenanceCause> {
+        fn verify_set<'g>(
+            &'g self,
+            reference: &ProgramSetRef,
+        ) -> Result<super::VerifiedSetDescriptor<'g, Self>, MaintenanceCause> {
+            fixture_verified(self, reference)
+        }
+
+        fn release(self) -> Result<(), super::InstallationReleaseFailure> {
             Ok(())
         }
     }
@@ -3374,10 +3686,17 @@ mod tests {
             Ok(())
         }
 
-        fn verify_set(&self, _reference: &ProgramSetRef) -> Result<(), MaintenanceCause> {
+        fn verify_set<'g>(
+            &'g self,
+            _reference: &ProgramSetRef,
+        ) -> Result<super::VerifiedSetDescriptor<'g, Self>, MaintenanceCause> {
             Err(MaintenanceCause::SetUnavailable(
                 "fixture set is unavailable".into(),
             ))
+        }
+
+        fn release(self) -> Result<(), super::InstallationReleaseFailure> {
+            Ok(())
         }
     }
 
@@ -3394,8 +3713,39 @@ mod tests {
             })
         }
 
-        fn verify_set(&self, _reference: &ProgramSetRef) -> Result<(), MaintenanceCause> {
+        fn verify_set<'g>(
+            &'g self,
+            reference: &ProgramSetRef,
+        ) -> Result<super::VerifiedSetDescriptor<'g, Self>, MaintenanceCause> {
+            fixture_verified(self, reference)
+        }
+
+        fn release(self) -> Result<(), super::InstallationReleaseFailure> {
             Ok(())
+        }
+    }
+
+    struct FixtureReleaseFails {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl InstallationMaintenanceGuard for FixtureReleaseFails {
+        fn check_held(&self) -> Result<(), MaintenanceCause> {
+            Ok(())
+        }
+
+        fn verify_set<'g>(
+            &'g self,
+            reference: &ProgramSetRef,
+        ) -> Result<super::VerifiedSetDescriptor<'g, Self>, MaintenanceCause> {
+            fixture_verified(self, reference)
+        }
+
+        fn release(self) -> Result<(), super::InstallationReleaseFailure> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(super::InstallationReleaseFailure::new(
+                std::io::Error::from_raw_os_error(5),
+            ))
         }
     }
 
@@ -3466,7 +3816,7 @@ mod tests {
         let published = root
             .publish_excluded(
                 &registration,
-                &FixtureInstallation,
+                FixtureInstallation,
                 &FixtureConversion { permit: true },
                 ExclusionRequest {
                     expected: ExpectedSelection::Exact(Box::new(prior.clone())),
@@ -3883,6 +4233,47 @@ mod tests {
     }
 
     /// # Panics
+    /// Panics if a repeated executable path selects a different fixed argument vector.
+    /// ´claim:loophome:pinned-child-keeps-complete-invocation´
+    /// ´test:unit:selection-pinned-child-keeps-complete-invocation´
+    #[test]
+    fn selection_pinned_child_keeps_complete_invocation() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let mut admission = root
+            .admit(&fixture.registration(), &FixtureResolver, &FixturePhase)
+            .expect("admitted selection");
+        let executable = std::env::current_exe().expect("fixture executable");
+        admission.programs = PinnedProgramSet::new(
+            admission.selection.body.program_set.clone(),
+            vec![
+                super::PinnedInvocation::new(
+                    prepared_invocation("bin/hook", &["--audit"]),
+                    File::open(&executable).expect("audit executable"),
+                ),
+                super::PinnedInvocation::new(
+                    prepared_invocation("bin/hook", &["--enforce"]),
+                    File::open(&executable).expect("enforce executable"),
+                ),
+            ],
+        );
+        let missing = admission
+            .admit_descendant(&prepared_invocation("bin/hook", &["--other"]))
+            .expect_err("unlisted vector");
+        assert_eq!(missing.kind(), SelectionFailureKind::Conflict);
+        let handoff = admission
+            .admit_descendant(&prepared_invocation("bin/hook", &["--enforce"]))
+            .expect("complete selected vector");
+        assert_eq!(
+            handoff.invocation(),
+            &prepared_invocation("bin/hook", &["--enforce"])
+        );
+    }
+
+    /// # Panics
     /// Panics if an unrelated exec inherits a lease or the explicit handoff loses it.
     /// ´claim:loophome:selection-descendant-lease-requires-explicit-handoff´
     /// ´test:unit:selection-descendant-lease-requires-explicit-handoff´
@@ -3901,8 +4292,9 @@ mod tests {
             .expect("parent lease flags");
         assert_ne!(flags & libc::FD_CLOEXEC, 0);
         let handoff = admission
-            .admit_descendant("helper")
+            .admit_descendant(&prepared_invocation("helper", &[]))
             .expect("selected child");
+        assert_eq!(handoff.invocation(), &prepared_invocation("helper", &[]));
         let lease = handoff.descriptor_numbers()[0];
         let fd_path = format!("/proc/self/fd/{lease}");
         let unrelated = Command::new("/usr/bin/readlink")
@@ -3955,7 +4347,7 @@ mod tests {
         let published = root
             .publish_excluded(
                 &registration,
-                &FixtureInstallation,
+                FixtureInstallation,
                 &FixtureConversion { permit: true },
                 ExclusionRequest {
                     expected: ExpectedSelection::Absent,
@@ -4061,7 +4453,7 @@ mod tests {
             let error = root
                 .publish_excluded(
                     &registration,
-                    &FixtureInstallation,
+                    FixtureInstallation,
                     &FixtureConversion { permit: true },
                     ExclusionRequest {
                         expected: ExpectedSelection::Exact(Box::new(prior.clone())),
@@ -4099,7 +4491,7 @@ mod tests {
         let published = root
             .publish_excluded(
                 &registration,
-                &FixtureInstallation,
+                FixtureInstallation,
                 &FixtureConversion { permit: true },
                 ExclusionRequest {
                     expected: ExpectedSelection::Exact(Box::new(prior.clone())),
@@ -4175,7 +4567,7 @@ mod tests {
         let error = root
             .publish_excluded(
                 &fixture.registration(),
-                &FixtureLostGuard,
+                FixtureLostGuard,
                 &FixtureConversion { permit: true },
                 ExclusionRequest {
                     expected: ExpectedSelection::Absent,
@@ -4257,7 +4649,7 @@ mod tests {
         let call = |permit| {
             root.publish_excluded(
                 &registration,
-                &FixtureInstallation,
+                FixtureInstallation,
                 &FixtureConversion { permit },
                 ExclusionRequest {
                     expected: ExpectedSelection::Absent,
@@ -4285,7 +4677,7 @@ mod tests {
         let recovered = root
             .resume_excluded(
                 &registration,
-                &FixtureInstallation,
+                FixtureInstallation,
                 &FixtureConversion { permit: true },
                 "maintenance-1",
             )
@@ -4455,7 +4847,7 @@ mod tests {
             ExcludeAgain => root
                 .publish_excluded(
                     &registration,
-                    &FixtureInstallation,
+                    FixtureInstallation,
                     &FixtureConversion { permit: true },
                     ExclusionRequest {
                         expected: ExpectedSelection::Absent,
@@ -4468,7 +4860,7 @@ mod tests {
             Resume => root
                 .resume_excluded(
                     &registration,
-                    &FixtureInstallation,
+                    FixtureInstallation,
                     &FixtureConversion { permit: true },
                     requested,
                 )
@@ -4557,7 +4949,7 @@ mod tests {
         let published = root
             .publish_excluded(
                 &registration,
-                &FixtureInstallation,
+                FixtureInstallation,
                 &FixtureConversion { permit: true },
                 ExclusionRequest {
                     expected: ExpectedSelection::Exact(Box::new(prior.clone())),
@@ -4587,7 +4979,7 @@ mod tests {
         let resumed = root
             .resume_excluded(
                 &registration,
-                &FixtureInstallation,
+                FixtureInstallation,
                 &FixtureConversion { permit: true },
                 "maintenance-2",
             )
@@ -4668,7 +5060,7 @@ mod tests {
         let published = root
             .publish_excluded(
                 &fixture.registration(),
-                &FixtureInstallation,
+                FixtureInstallation,
                 &FixtureConversion { permit: true },
                 ExclusionRequest {
                     expected: ExpectedSelection::Absent,
@@ -5021,7 +5413,7 @@ mod tests {
         let error = root
             .publish_excluded(
                 &registration,
-                &FixtureInstallation,
+                FixtureInstallation,
                 &FixtureConversion { permit: true },
                 ExclusionRequest {
                     expected: ExpectedSelection::Absent,
@@ -5072,7 +5464,7 @@ mod tests {
         let error = root
             .publish_excluded(
                 &fixture.registration(),
-                &FixtureInstallation,
+                FixtureInstallation,
                 &FixtureConversion { permit: true },
                 ExclusionRequest {
                     expected: ExpectedSelection::Absent,
@@ -5088,6 +5480,176 @@ mod tests {
             MaintenancePrecondition::SavedPredecessor,
         );
         assert!(error.completed_publication().is_none());
+    }
+
+    /// # Panics
+    /// Panics if initial exclusion loses its completed phase when installation release fails.
+    /// ´claim:loophome:exclusion-releases-installation-guard´
+    /// ´test:unit:selection-exclusion-releases-installation-guard´
+    #[test]
+    fn selection_exclusion_releases_installation_guard() {
+        let fixture = Fixture::new();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let error = root
+            .publish_excluded(
+                &registration,
+                FixtureReleaseFails {
+                    calls: Arc::clone(&calls),
+                },
+                &FixtureConversion { permit: true },
+                ExclusionRequest {
+                    expected: ExpectedSelection::Absent,
+                    target: target(&fixture.body(), 1),
+                    maintenance_record: "maintenance-1".into(),
+                    saved: original_routes(),
+                },
+            )
+            .expect_err("failed installation release refuses success");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(error.kind(), SelectionFailureKind::ReleaseFailed);
+        assert_eq!(error.release_failures().len(), 1);
+        assert_eq!(
+            error.release_failures()[0].role(),
+            SelectionLockRole::InstallationMaintenance
+        );
+        assert_eq!(error.release_failures()[0].cause().raw_os_error(), Some(5));
+        assert_eq!(
+            error.completed_publication(),
+            Some(
+                &root
+                    .read_unlocked(&registration)
+                    .expect("durable exclusion")
+            )
+        );
+    }
+
+    /// # Panics
+    /// Panics if two failed releases lose either cause or the completed phase.
+    /// ´claim:loophome:exclusion-retains-both-release-failures´
+    /// ´test:unit:selection-exclusion-retains-publication-and-installation-release-failures´
+    #[test]
+    fn selection_exclusion_retains_publication_and_installation_release_failures() {
+        let fixture = Fixture::new();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let calls = Arc::new(AtomicUsize::new(0));
+        FAIL_NEXT_UNLOCK.with(|fault| fault.set(true));
+        let error = root
+            .publish_excluded(
+                &registration,
+                FixtureReleaseFails {
+                    calls: Arc::clone(&calls),
+                },
+                &FixtureConversion { permit: true },
+                ExclusionRequest {
+                    expected: ExpectedSelection::Absent,
+                    target: target(&fixture.body(), 1),
+                    maintenance_record: "maintenance-1".into(),
+                    saved: original_routes(),
+                },
+            )
+            .expect_err("both releases failed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(error.kind(), SelectionFailureKind::ReleaseFailed);
+        assert_eq!(error.release_failures().len(), 2);
+        assert_eq!(
+            error.release_failures()[0].role(),
+            SelectionLockRole::PublicationExclusive
+        );
+        assert_eq!(
+            error.release_failures()[1].role(),
+            SelectionLockRole::InstallationMaintenance
+        );
+        assert_eq!(
+            error.completed_publication(),
+            Some(
+                &root
+                    .read_unlocked(&registration)
+                    .expect("durable exclusion")
+            )
+        );
+    }
+
+    /// # Panics
+    /// Panics if a refused resume does not consume and report its installation guard.
+    /// ´claim:loophome:resume-releases-installation-guard´
+    /// ´test:unit:selection-resume-releases-installation-guard´
+    #[test]
+    fn selection_resume_releases_installation_guard() {
+        let fixture = Fixture::new();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let error = root
+            .resume_excluded(
+                &registration,
+                FixtureReleaseFails {
+                    calls: Arc::clone(&calls),
+                },
+                &FixtureConversion { permit: true },
+                "maintenance-1",
+            )
+            .expect_err("missing selection and failed installation release");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(error.kind(), SelectionFailureKind::ReleaseFailed);
+        assert_eq!(error.release_failures().len(), 1);
+        assert_eq!(
+            error.release_failures()[0].role(),
+            SelectionLockRole::InstallationMaintenance
+        );
+        assert_eq!(
+            error
+                .primary_failure()
+                .expect("missing selection retained")
+                .kind(),
+            SelectionFailureKind::Missing
+        );
+    }
+
+    /// # Panics
+    /// Panics if a checked recovery observation escapes a failed installation release.
+    /// ´claim:loophome:recovery-observation-releases-installation-guard´
+    /// ´test:unit:selection-recovery-observation-releases-installation-guard´
+    #[test]
+    fn selection_recovery_observation_releases_installation_guard() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        fs::remove_file(fixture.selection.join(selection_filename("alpha")))
+            .expect("confirmed absent selection");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let error = root
+            .observe_recovery(
+                &registration,
+                FixtureReleaseFails {
+                    calls: Arc::clone(&calls),
+                },
+                &FixtureConversion { permit: true },
+                target(&fixture.body(), 2),
+                "maintenance-1",
+                original_routes(),
+            )
+            .expect_err("failed release cannot return observation");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(error.kind(), SelectionFailureKind::ReleaseFailed);
+        assert!(error.primary_failure().is_none());
+        assert_eq!(error.release_failures().len(), 1);
+        assert_eq!(
+            error.release_failures()[0].role(),
+            SelectionLockRole::InstallationMaintenance
+        );
+        assert!(!fixture.selection.join(selection_filename("alpha")).exists());
     }
 
     /// # Panics
@@ -5219,7 +5781,7 @@ mod tests {
         let published = root
             .publish_excluded(
                 &registration,
-                &FixtureInstallation,
+                FixtureInstallation,
                 &FixtureConversion { permit: true },
                 ExclusionRequest {
                     expected: ExpectedSelection::Exact(Box::new(prior.clone())),
@@ -5290,7 +5852,7 @@ mod tests {
         let first = root
             .publish_excluded(
                 &registration,
-                &FixtureInstallation,
+                FixtureInstallation,
                 &FixtureConversion { permit: true },
                 ExclusionRequest {
                     expected: ExpectedSelection::Absent,
@@ -5332,7 +5894,7 @@ mod tests {
         let observation = root
             .observe_recovery(
                 &registration,
-                &FixtureInstallation,
+                FixtureInstallation,
                 &FixtureConversion { permit: true },
                 target(&fixture.body(), 2),
                 "maintenance-1",
@@ -5403,7 +5965,7 @@ mod tests {
         let observation = root
             .observe_recovery(
                 &registration,
-                &FixtureInstallation,
+                FixtureInstallation,
                 &FixtureConversion { permit: true },
                 target(&fixture.body(), 2),
                 "maintenance-1",
@@ -5488,7 +6050,7 @@ mod tests {
             let error = root
                 .observe_recovery(
                     &registration,
-                    &FixtureInstallation,
+                    FixtureInstallation,
                     &FixtureConversion { permit: true },
                     target(&fixture.body(), 2),
                     "maintenance-1",
@@ -5532,7 +6094,7 @@ mod tests {
         let mut observation = root
             .observe_recovery(
                 &registration,
-                &FixtureInstallation,
+                FixtureInstallation,
                 &FixtureConversion { permit: true },
                 target(&fixture.body(), 2),
                 "maintenance-1",
@@ -5576,7 +6138,7 @@ mod tests {
         let observation = root
             .observe_recovery(
                 &registration,
-                &FixtureInstallation,
+                FixtureInstallation,
                 &FixtureConversion { permit: true },
                 target(&fixture.body(), 2),
                 "maintenance-1",
@@ -5622,7 +6184,7 @@ mod tests {
         let error = root
             .observe_recovery(
                 &registration,
-                &FixtureInstallation,
+                FixtureInstallation,
                 &FixtureConversion { permit: true },
                 target(&fixture.body(), 1),
                 "maintenance-1",
