@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
 use std::io::{Read as _, Seek as _, Write as _};
 use std::os::fd::AsRawFd as _;
@@ -138,16 +139,27 @@ fn ensure_parent(root: &File, path: &Path) -> Result<File> {
     {
         if let Component::Normal(name) = part {
             let name = Path::new(name);
-            match mkdirat(&current, name, Mode::S_IRWXU) {
-                Ok(()) | Err(Errno::EEXIST) => {}
+            let created = match mkdirat(&current, name, Mode::S_IRWXU) {
+                Ok(()) => true,
+                Err(Errno::EEXIST) => false,
                 Err(cause) => return Err(error("create retained parent", cause)),
-            }
+            };
             current
                 .sync_all()
                 .map_err(|cause| error("sync retained directory entry", cause))?;
             current = directory_child(&current, name)
                 .map_err(|cause| error("open retained parent", cause))?;
-            owned_directory(&current)?;
+            if created {
+                current
+                    .set_permissions(fs::Permissions::from_mode(0o755))
+                    .map_err(|cause| error("set retained parent mode", cause))?;
+                current
+                    .sync_all()
+                    .map_err(|cause| error("sync retained parent mode", cause))?;
+            }
+            if owned_directory(&current)?.mode() & 0o777 != 0o755 {
+                return Err("retained payload directory must have mode 0755".into());
+            }
         }
     }
     Ok(current)
@@ -199,6 +211,9 @@ pub(super) fn publish_retained_copy(
     source: &File,
     entries: &[Entry],
     identity: &str,
+    inventory_bytes: &[u8],
+    descriptor_bytes: &[u8],
+    report_bytes: &[u8],
 ) -> Result<()> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -211,12 +226,35 @@ pub(super) fn publish_retained_copy(
     let result = (|| {
         let staged = directory_child(root, Path::new(&temporary))
             .map_err(|cause| error("open retained staging directory", cause))?;
+        mkdirat(&staged, "payload", Mode::S_IRWXU)
+            .map_err(|cause| error("create retained payload directory", cause))?;
+        let payload = directory_child(&staged, Path::new("payload"))
+            .map_err(|cause| error("open retained payload directory", cause))?;
+        payload
+            .set_permissions(fs::Permissions::from_mode(0o755))
+            .map_err(|cause| error("set retained payload mode", cause))?;
         for entry in entries {
-            copy_entry(source, &staged, entry)?;
+            copy_entry(source, &payload, entry)?;
         }
-        if inventory(&staged, Path::new(""))? != entries {
+        if retained_inventory(&payload)? != entries {
             return Err("copied retained inventory differs from reviewed source".into());
         }
+        write_metadata(&staged, "inventory.json", inventory_bytes)?;
+        write_metadata(&staged, "set.json", descriptor_bytes)?;
+        write_metadata(&staged, "staging-report.json", report_bytes)?;
+        payload
+            .sync_all()
+            .map_err(|cause| error("sync retained payload", cause))?;
+        staged
+            .set_permissions(fs::Permissions::from_mode(0o755))
+            .map_err(|cause| error("set retained wrapper mode", cause))?;
+        verify_retained_wrapper(
+            &staged,
+            entries,
+            inventory_bytes,
+            descriptor_bytes,
+            report_bytes,
+        )?;
         staged
             .sync_all()
             .map_err(|cause| error("sync retained staging", cause))?;
@@ -245,6 +283,24 @@ pub(super) fn publish_retained_copy(
             .map_err(|cleanup| error("sync removed retained sibling", cleanup))?;
         return Err(cause);
     }
+    Ok(())
+}
+
+fn write_metadata(parent: &File, name: &str, bytes: &[u8]) -> Result<()> {
+    let descriptor = openat(
+        parent,
+        name,
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )
+    .map_err(|cause| error("create retained metadata", cause))?;
+    let mut file = File::from(descriptor);
+    file.write_all(bytes)
+        .map_err(|cause| error("write retained metadata", cause))?;
+    file.set_permissions(fs::Permissions::from_mode(0o644))
+        .map_err(|cause| error("set retained metadata mode", cause))?;
+    file.sync_all()
+        .map_err(|cause| error("sync retained metadata", cause))?;
     Ok(())
 }
 
@@ -382,11 +438,32 @@ pub(super) fn read_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-pub(super) fn inventory(root: &File, relative_root: &Path) -> Result<Vec<Entry>> {
-    let before = owned_directory(root)?;
-    let descriptor = dup(root).map_err(|cause| error("duplicate inventory directory", cause))?;
-    let mut directory = nix::dir::Dir::from_fd(descriptor)
-        .map_err(|cause| error("enumerate staged directory", cause))?;
+fn read_owned_bytes(file: &File) -> Result<Vec<u8>> {
+    let before = owned_file(file)?;
+    let mut reader = file
+        .try_clone()
+        .map_err(|cause| error("clone reviewed file", cause))?;
+    reader
+        .rewind()
+        .map_err(|cause| error("rewind reviewed file", cause))?;
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|cause| error("read reviewed file", cause))?;
+    if !stable(&before, &owned_file(file)?) {
+        return Err("reviewed file changed while its bytes were read".into());
+    }
+    Ok(bytes)
+}
+
+pub(super) fn read_file_bytes(path: &Path) -> Result<Vec<u8>> {
+    read_owned_bytes(&read_file(path)?)
+}
+
+fn directory_entries(root: &File) -> Result<Vec<OsString>> {
+    let descriptor = dup(root).map_err(|cause| error("duplicate directory", cause))?;
+    let mut directory =
+        nix::dir::Dir::from_fd(descriptor).map_err(|cause| error("enumerate directory", cause))?;
     let mut entries = directory
         .iter()
         .map(|entry| {
@@ -395,9 +472,30 @@ pub(super) fn inventory(root: &File, relative_root: &Path) -> Result<Vec<Entry>>
             })
         })
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|cause| error("read staged directory entry", cause))?;
+        .map_err(|cause| error("read directory entry", cause))?;
     entries.retain(|name| name != "." && name != "..");
     entries.sort();
+    Ok(entries)
+}
+
+pub(super) fn inventory(root: &File, relative_root: &Path) -> Result<Vec<Entry>> {
+    inventory_checked(root, relative_root, None)
+}
+
+fn retained_inventory(root: &File) -> Result<Vec<Entry>> {
+    inventory_checked(root, Path::new(""), Some(0o755))
+}
+
+fn inventory_checked(
+    root: &File,
+    relative_root: &Path,
+    directory_mode: Option<u32>,
+) -> Result<Vec<Entry>> {
+    let before = owned_directory(root)?;
+    if directory_mode.is_some_and(|mode| before.mode() & 0o777 != mode) {
+        return Err("retained payload directory must have mode 0755".into());
+    }
+    let entries = directory_entries(root)?;
     let mut result = Vec::new();
     for name in entries {
         let info = fstatat(root, Path::new(&name), AtFlags::AT_SYMLINK_NOFOLLOW)
@@ -407,7 +505,7 @@ pub(super) fn inventory(root: &File, relative_root: &Path) -> Result<Vec<Entry>>
         if kind == nix::sys::stat::SFlag::S_IFDIR {
             let child = directory_child(root, Path::new(&name))
                 .map_err(|cause| error("open staged subdirectory", cause))?;
-            result.extend(inventory(&child, &destination)?);
+            result.extend(inventory_checked(&child, &destination, directory_mode)?);
         } else if kind == nix::sys::stat::SFlag::S_IFREG {
             let file = optional_file(root, Path::new(&name))?.ok_or("staged file disappeared")?;
             let sha256 = file_digest(&file)?;
@@ -427,6 +525,59 @@ pub(super) fn inventory(root: &File, relative_root: &Path) -> Result<Vec<Entry>>
         return Err("staged directory changed during inventory".into());
     }
     Ok(result)
+}
+
+pub(super) fn verify_retained_wrapper(
+    wrapper: &File,
+    entries: &[Entry],
+    inventory_bytes: &[u8],
+    descriptor_bytes: &[u8],
+    report_bytes: &[u8],
+) -> Result<()> {
+    let before = owned_directory(wrapper)?;
+    if before.mode() & 0o777 != 0o755 {
+        return Err("retained wrapper must have mode 0755".into());
+    }
+    let names = directory_entries(wrapper)?;
+    let expected = [
+        "inventory.json",
+        "payload",
+        "set.json",
+        "staging-report.json",
+    ];
+    if names.len() != expected.len()
+        || names
+            .iter()
+            .zip(expected)
+            .any(|(name, expected)| name != expected)
+    {
+        return Err("retained wrapper must contain exactly four members".into());
+    }
+    for (name, expected) in [
+        ("inventory.json", inventory_bytes),
+        ("set.json", descriptor_bytes),
+        ("staging-report.json", report_bytes),
+    ] {
+        let file = optional_file(wrapper, Path::new(name))?
+            .ok_or_else(|| format!("retained metadata missing: {name}"))?;
+        if owned_file(&file)?.mode() & 0o777 != 0o644 {
+            return Err(format!("retained metadata {name} must have mode 0644"));
+        }
+        if read_owned_bytes(&file)? != expected {
+            return Err(format!(
+                "retained metadata {name} differs from reviewed bytes"
+            ));
+        }
+    }
+    let payload = directory_child(wrapper, Path::new("payload"))
+        .map_err(|cause| error("open retained payload", cause))?;
+    if retained_inventory(&payload)? != entries {
+        return Err("retained payload differs from reviewed inventory".into());
+    }
+    if !stable(&before, &owned_directory(wrapper)?) {
+        return Err("retained wrapper changed during verification".into());
+    }
+    Ok(())
 }
 
 pub(super) fn recovery(path: &Path) -> Result<File> {

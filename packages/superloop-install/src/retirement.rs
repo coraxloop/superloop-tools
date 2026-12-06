@@ -71,10 +71,11 @@ struct Inventory {
 }
 
 /// A fixed invocation whose executable belongs to the reviewed closure.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct RetainedInvocation {
-    pub program: PathBuf,
     pub arguments: Vec<String>,
+    pub program: PathBuf,
 }
 
 /// Inputs for staging a complete reviewed program closure beside earlier sets.
@@ -83,6 +84,7 @@ pub struct RetainedSetArgs<'a> {
     pub stage: &'a Path,
     pub retained_root: &'a Path,
     pub report: &'a Path,
+    pub build_identity: &'a str,
     pub invocations: &'a [RetainedInvocation],
     pub store_format: &'a str,
     pub protocol: &'a str,
@@ -90,25 +92,98 @@ pub struct RetainedSetArgs<'a> {
     pub lock_timeout: Duration,
 }
 
-/// Evidence for staged bytes; this report does not authorize serving the set.
-#[derive(Debug, Serialize)]
+/// A canonical descriptor binds the reviewed inventory and fixed invocation contract.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct RetainedSetDescriptor {
+    build_identity: String,
+    /// Full SHA-256 of the exact reviewed inventory file bytes. The protected
+    /// selection or conversion record supplies the independent expected reference.
+    inventory_sha256: String,
+    invocations: Vec<RetainedInvocation>,
+    protocol: String,
+    runtime_prerequisites: Vec<String>,
+    schema: u32,
+    store_format: String,
+}
+
+/// Immutable evidence of a published candidate, not present serving eligibility.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct RetainedSetReport {
-    pub schema: u32,
-    pub repository: String,
-    pub source_commit: String,
-    /// Full SHA-256 of the parsed inventory re-encoded as compact JSON in
-    /// declaration field order, with no domain prefix or length framing.
-    /// This is a directory handle, not an independently trusted binding.
-    pub inventory_sha256: String,
-    pub retained_directory: PathBuf,
+    pub build_identity: String,
+    pub byte_verification: String,
     pub file_count: usize,
+    /// Full SHA-256 of the exact reviewed inventory file bytes, compared with
+    /// an independently protected selection or conversion reference.
+    pub inventory_sha256: String,
     pub invocations: Vec<RetainedInvocation>,
-    pub store_format: String,
+    pub outcome: String,
+    pub prerequisite_verification: String,
     pub protocol: String,
+    pub repository: String,
+    pub retained_directory: PathBuf,
     pub runtime_prerequisites: Vec<String>,
-    pub runtime_prerequisites_verified: bool,
-    pub serving_status: &'static str,
-    pub outcome: &'static str,
+    pub schema: u32,
+    /// Full SHA-256 of the domain, zero byte and canonical descriptor bytes.
+    /// The protected selection or conversion record supplies the independent
+    /// expected reference; self-consistency alone grants no authority.
+    pub set_identity: String,
+    pub source_commit: String,
+    pub store_format: String,
+}
+
+fn full_lower_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn validate_descriptor(descriptor: &RetainedSetDescriptor, inventory: &Inventory) -> Result<()> {
+    if descriptor.schema != 1
+        || !full_lower_hex(&descriptor.inventory_sha256)
+        || descriptor.build_identity.trim().is_empty()
+        || descriptor.store_format.trim().is_empty()
+        || descriptor.protocol.trim().is_empty()
+        || descriptor.invocations.is_empty()
+        || descriptor
+            .runtime_prerequisites
+            .iter()
+            .any(|item| item.trim().is_empty())
+    {
+        return Err("retained set descriptor has invalid fields".into());
+    }
+    for invocation in &descriptor.invocations {
+        filesystem::relative(&invocation.program)?;
+        if !inventory
+            .files
+            .iter()
+            .any(|entry| entry.destination == invocation.program && entry.mode & 0o111 != 0)
+        {
+            return Err(format!(
+                "invocation executable absent from reviewed inventory: {}",
+                invocation.program.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn canonical_descriptor(bytes: &[u8], inventory: &Inventory) -> Result<RetainedSetDescriptor> {
+    let descriptor: RetainedSetDescriptor = serde_json::from_slice(bytes)
+        .map_err(|error| format!("read retained set descriptor: {error}"))?;
+    validate_descriptor(&descriptor, inventory)?;
+    if serde_json::to_vec(&descriptor).map_err(|error| error.to_string())? != bytes {
+        return Err("retained set descriptor is not canonical JSON".into());
+    }
+    Ok(descriptor)
+}
+
+fn set_identity(descriptor_bytes: &[u8]) -> String {
+    let mut framed = b"superloop-retained-program-set-v1\0".to_vec();
+    framed.extend_from_slice(descriptor_bytes);
+    filesystem::digest(&framed)
 }
 
 /// Stage a reviewed closure under the installation owner's maintenance lock.
@@ -122,85 +197,80 @@ pub struct RetainedSetReport {
 /// Refuses unsafe custody, incomplete or changed inventory, invalid invocation
 /// targets, lock timeout, conflicting published sets or report publication failure.
 pub fn stage_retained_set(args: &RetainedSetArgs<'_>) -> Result<RetainedSetReport> {
-    let expected = read_inventory(args.inventory)?;
+    let inventory_bytes = filesystem::read_file_bytes(args.inventory)?;
+    let expected: Inventory = serde_json::from_slice(&inventory_bytes)
+        .map_err(|error| format!("read inventory {}: {error}", args.inventory.display()))?;
+    inventory_validate(&expected)?;
     let staged_path = staged_root(args.stage, &expected.prefix)?;
     filesystem::absolute(args.retained_root)?;
     if staged_path.starts_with(args.retained_root) || args.retained_root.starts_with(&staged_path) {
         return Err("staging and retained roots must be separate".into());
     }
     outside(args.report, &[&staged_path, args.retained_root])?;
-    if args.invocations.is_empty()
-        || args.store_format.trim().is_empty()
-        || args.protocol.trim().is_empty()
-        || args
-            .runtime_prerequisites
-            .iter()
-            .any(|item| item.trim().is_empty())
-    {
-        return Err(
-            "retained set requires invocations, format, protocol and named prerequisites".into(),
-        );
-    }
-    for invocation in args.invocations {
-        filesystem::relative(&invocation.program)?;
-        if !expected
-            .files
-            .iter()
-            .any(|entry| entry.destination == invocation.program && entry.mode & 0o111 != 0)
-        {
-            return Err(format!(
-                "invocation executable absent from reviewed inventory: {}",
-                invocation.program.display()
-            ));
-        }
-    }
+    let descriptor = RetainedSetDescriptor {
+        build_identity: args.build_identity.into(),
+        inventory_sha256: filesystem::digest(&inventory_bytes),
+        invocations: args.invocations.to_vec(),
+        protocol: args.protocol.into(),
+        runtime_prerequisites: args.runtime_prerequisites.to_vec(),
+        schema: 1,
+        store_format: args.store_format.into(),
+    };
+    validate_descriptor(&descriptor, &expected)?;
+    let descriptor_bytes = serde_json::to_vec(&descriptor).map_err(|error| error.to_string())?;
+    canonical_descriptor(&descriptor_bytes, &expected)?;
+    let identity = set_identity(&descriptor_bytes);
     let staged = filesystem::directory(&staged_path)?;
     let actual = filesystem::inventory(&staged, Path::new(""))?;
     if actual != expected.files {
         return Err("staged closure differs from reviewed inventory".into());
     }
-    // The directory handle hashes this exact compact serde encoding, not the
-    // pretty-printed reviewed file. No domain separator or length is added.
-    let encoded = serde_json::to_vec(&expected).map_err(|error| error.to_string())?;
-    let identity = filesystem::digest(&encoded);
     let retained = filesystem::directory(args.retained_root)?;
     let _guard = filesystem::maintenance_guard(&retained, args.lock_timeout)?;
     let destination = args.retained_root.join(&identity);
-    let outcome = if let Some(existing) =
-        filesystem::optional_directory(&retained, Path::new(&identity))?
-    {
-        let observed = filesystem::inventory(&existing, Path::new("")).map_err(|error| {
-                format!(
-                    "retained set {} cannot be verified: {error}; ask the deployment owner to restore it from reviewed evidence under maintenance",
-                    destination.display()
-                )
-            })?;
-        if observed != expected.files {
-            return Err(format!(
-                "retained set {} differs from its reviewed inventory; ask the deployment owner to restore it from reviewed evidence under maintenance",
-                destination.display()
-            ));
-        }
-        "verified-existing"
-    } else {
-        filesystem::publish_retained_copy(&retained, &staged, &expected.files, &identity)?;
-        "staged"
-    };
     let report = RetainedSetReport {
-        schema: 1,
-        repository: expected.repository,
-        source_commit: expected.source_commit,
-        inventory_sha256: identity,
-        retained_directory: destination,
+        build_identity: descriptor.build_identity.clone(),
+        byte_verification: "verified".into(),
         file_count: expected.files.len(),
-        invocations: args.invocations.to_vec(),
-        store_format: args.store_format.into(),
-        protocol: args.protocol.into(),
-        runtime_prerequisites: args.runtime_prerequisites.to_vec(),
-        runtime_prerequisites_verified: false,
-        serving_status: "preparation-only",
-        outcome,
+        inventory_sha256: descriptor.inventory_sha256.clone(),
+        invocations: descriptor.invocations.clone(),
+        outcome: "staged".into(),
+        prerequisite_verification: "unverified".into(),
+        protocol: descriptor.protocol.clone(),
+        repository: expected.repository.clone(),
+        retained_directory: destination.clone(),
+        runtime_prerequisites: descriptor.runtime_prerequisites.clone(),
+        schema: 1,
+        set_identity: identity.clone(),
+        source_commit: expected.source_commit.clone(),
+        store_format: descriptor.store_format,
     };
+    let report_bytes = serde_json::to_vec(&report).map_err(|error| error.to_string())?;
+    if let Some(existing) = filesystem::optional_directory(&retained, Path::new(&identity))? {
+        filesystem::verify_retained_wrapper(
+            &existing,
+            &expected.files,
+            &inventory_bytes,
+            &descriptor_bytes,
+            &report_bytes,
+        )
+        .map_err(|error| {
+            format!(
+                "retained set {} cannot be verified: {error}; ask the deployment owner to restore it from reviewed evidence under maintenance",
+                destination.display()
+            )
+        })?;
+    } else {
+        filesystem::publish_retained_copy(
+            &retained,
+            &staged,
+            &expected.files,
+            &identity,
+            &inventory_bytes,
+            &descriptor_bytes,
+            &report_bytes,
+        )?;
+    }
     filesystem::publish(args.report, &report)?;
     Ok(report)
 }
@@ -599,8 +669,8 @@ mod retained_tests {
             .expect("reviewed inventory");
         }
 
-        fn stage(&self, timeout: Duration) -> Result<RetainedSetReport> {
-            let invocations = [
+        fn invocations() -> Vec<RetainedInvocation> {
+            [
                 "hook",
                 "helper",
                 "entry",
@@ -615,19 +685,89 @@ mod retained_tests {
                 program: PathBuf::from(format!("bin/{name}")),
                 arguments: vec!["--fixture".into()],
             })
-            .collect::<Vec<_>>();
+            .collect()
+        }
+
+        fn stage_with(
+            &self,
+            timeout: Duration,
+            invocations: &[RetainedInvocation],
+        ) -> Result<RetainedSetReport> {
             stage_retained_set(&RetainedSetArgs {
                 inventory: &self.path("reviewed.json"),
                 stage: &self.path("source"),
                 retained_root: &self.path("sets"),
                 report: &self.path("report.json"),
-                invocations: &invocations,
+                build_identity: "fixture-build-v1",
+                invocations,
                 store_format: "serial-v1",
                 protocol: "fixture-v1",
                 runtime_prerequisites: &["system libc".into()],
                 lock_timeout: timeout,
             })
         }
+
+        fn stage(&self, timeout: Duration) -> Result<RetainedSetReport> {
+            self.stage_with(timeout, &Self::invocations())
+        }
+    }
+
+    /// # Panics
+    /// Panics only if the isolated wrapper differs from its reviewed fixture.
+    fn assert_wrapper_contract(fixture: &Fixture, report: &RetainedSetReport) {
+        let members = fs::read_dir(&report.retained_directory)
+            .expect("wrapper members")
+            .map(|entry| entry.expect("member").file_name())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            members,
+            [
+                "inventory.json",
+                "payload",
+                "set.json",
+                "staging-report.json"
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect()
+        );
+        for name in ["inventory.json", "set.json", "staging-report.json"] {
+            assert_eq!(
+                fs::metadata(report.retained_directory.join(name))
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o644
+            );
+        }
+        for name in ["", "payload", "payload/bin"] {
+            assert_eq!(
+                fs::metadata(report.retained_directory.join(name))
+                    .expect("directory")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+        }
+        let reviewed = fs::read(fixture.path("reviewed.json")).expect("reviewed bytes");
+        assert_eq!(
+            fs::read(report.retained_directory.join("inventory.json")).expect("carried inventory"),
+            reviewed
+        );
+        assert_eq!(report.inventory_sha256, filesystem::digest(&reviewed));
+        let descriptor = fs::read(report.retained_directory.join("set.json")).expect("descriptor");
+        assert_eq!(report.set_identity, set_identity(&descriptor));
+        assert_eq!(
+            report.retained_directory.file_name().expect("wrapper name"),
+            std::ffi::OsStr::new(&report.set_identity)
+        );
+        assert_eq!(
+            fs::read(report.retained_directory.join("staging-report.json"))
+                .expect("carried report"),
+            serde_json::to_vec(report).expect("canonical report")
+        );
     }
 
     /// # Panics
@@ -652,19 +792,20 @@ mod retained_tests {
             .stage(Duration::from_secs(1))
             .expect("stage second set");
         assert_eq!(first.outcome, "staged");
-        assert!(!first.runtime_prerequisites_verified);
-        assert_eq!(first.serving_status, "preparation-only");
+        assert_eq!(first.prerequisite_verification, "unverified");
+        assert_eq!(first.byte_verification, "verified");
         assert_eq!(first.file_count, 9);
+        assert_wrapper_contract(&fixture, &first);
         assert_eq!(
-            fs::read(first.retained_directory.join("bin/hook")).expect("hook"),
+            fs::read(first.retained_directory.join("payload/bin/hook")).expect("hook"),
             b"second hook"
         );
         assert_eq!(
-            fs::read(first.retained_directory.join("bin/helper")).expect("helper"),
+            fs::read(first.retained_directory.join("payload/bin/helper")).expect("helper"),
             b"second helper"
         );
         assert_eq!(
-            fs::read(first.retained_directory.join("data")).expect("data"),
+            fs::read(first.retained_directory.join("payload/data")).expect("data"),
             b"second policy data"
         );
         assert_eq!(
@@ -686,7 +827,125 @@ mod retained_tests {
         let second = fixture
             .stage(Duration::from_secs(1))
             .expect("verify existing set");
-        assert_eq!(second.outcome, "verified-existing");
+        assert_eq!(second, first);
+    }
+
+    /// # Panics
+    /// Panics only if the isolated fixture or identity contract fails.
+    /// ´test:unit:exact-reviewed-bytes-and-invocation-order-change-set-identity´
+    #[test]
+    fn exact_reviewed_bytes_and_invocation_order_change_set_identity() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let first = fixture.stage(Duration::from_secs(1)).expect("first set");
+        let mut reviewed = fs::read(fixture.path("reviewed.json")).expect("reviewed inventory");
+        reviewed.push(b' ');
+        fs::write(fixture.path("reviewed.json"), &reviewed).expect("whitespace variant");
+        let second = fixture.stage(Duration::from_secs(1)).expect("second set");
+        assert_ne!(first.inventory_sha256, second.inventory_sha256);
+        assert_ne!(first.set_identity, second.set_identity);
+        assert_eq!(
+            fs::read(first.retained_directory.join("inventory.json")).expect("first inventory"),
+            &reviewed[..reviewed.len() - 1]
+        );
+        assert_eq!(
+            fs::read(second.retained_directory.join("inventory.json")).expect("second inventory"),
+            reviewed
+        );
+
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let mut invocations = Fixture::invocations();
+        invocations[0].arguments = vec!["--first".into(), "--second".into()];
+        let first = fixture
+            .stage_with(Duration::from_secs(1), &invocations)
+            .expect("first argument order");
+        invocations[0].arguments.swap(0, 1);
+        let second = fixture
+            .stage_with(Duration::from_secs(1), &invocations)
+            .expect("second argument order");
+        assert_eq!(first.inventory_sha256, second.inventory_sha256);
+        assert_ne!(first.set_identity, second.set_identity);
+    }
+
+    /// # Panics
+    /// Panics only if descriptor framing or canonical validation differs from the contract.
+    /// ´test:unit:descriptor-refuses-unknown-fields-and-noncanonical-bytes´
+    #[test]
+    fn descriptor_refuses_unknown_fields_and_noncanonical_bytes() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let report = fixture.stage(Duration::from_secs(1)).expect("staged set");
+        let inventory = read_inventory(&fixture.path("reviewed.json")).expect("inventory");
+        let bytes = fs::read(report.retained_directory.join("set.json")).expect("descriptor");
+        let mut unknown = bytes[..bytes.len() - 1].to_vec();
+        unknown.extend_from_slice(b",\"unknown\":true}");
+        assert!(
+            canonical_descriptor(&unknown, &inventory)
+                .expect_err("unknown descriptor member")
+                .contains("unknown field")
+        );
+        let mut noncanonical = bytes;
+        noncanonical.push(b' ');
+        assert!(
+            canonical_descriptor(&noncanonical, &inventory)
+                .expect_err("noncanonical descriptor")
+                .contains("not canonical JSON")
+        );
+        assert_eq!(
+            set_identity(b"{}"),
+            "1c93a9ae83a1d161a1a3c821ca392e38c743a8593494542bc9136eb352e8fd3d"
+        );
+        assert_ne!(set_identity(b"{}"), filesystem::digest(b"{}"));
+    }
+
+    /// # Panics
+    /// Panics only if a damaged published wrapper is accepted.
+    /// ´test:unit:repeated-stage-refuses-tampered-or-missing-wrapper-members´
+    #[test]
+    fn repeated_stage_refuses_tampered_or_missing_wrapper_members() {
+        for damaged_member in [
+            "set.json",
+            "staging-report.json",
+            "inventory.json",
+            "payload/data",
+        ] {
+            let fixture = Fixture::new();
+            fixture.inventory();
+            let report = fixture.stage(Duration::from_secs(1)).expect("staged set");
+            fs::write(report.retained_directory.join(damaged_member), b"damaged")
+                .expect("damage member");
+            let error = fixture
+                .stage(Duration::from_secs(1))
+                .expect_err("damaged wrapper");
+            assert!(error.contains(&report.retained_directory.display().to_string()));
+            assert!(error.contains("cannot be verified"));
+        }
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let report = fixture.stage(Duration::from_secs(1)).expect("staged set");
+        fs::remove_file(report.retained_directory.join("set.json")).expect("remove descriptor");
+        assert!(
+            fixture
+                .stage(Duration::from_secs(1))
+                .expect_err("missing member")
+                .contains("exactly four members")
+        );
+
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let report = fixture.stage(Duration::from_secs(1)).expect("staged set");
+        fs::set_permissions(
+            report.retained_directory.join("set.json"),
+            fs::Permissions::from_mode(0o666),
+        )
+        .expect("unsafe metadata mode");
+        assert!(
+            fixture
+                .stage(Duration::from_secs(1))
+                .expect_err("unsafe custody")
+                .contains("file must be regular, caller-owned")
+        );
     }
 
     /// # Panics
@@ -750,7 +1009,7 @@ mod retained_tests {
         let fixture = Fixture::new();
         fixture.inventory();
         let set = fixture.stage(Duration::from_secs(1)).expect("stage set");
-        fs::write(set.retained_directory.join("data"), b"damaged").expect("damage fixture");
+        fs::write(set.retained_directory.join("payload/data"), b"damaged").expect("damage fixture");
         let error = fixture
             .stage(Duration::from_secs(1))
             .expect_err("damaged set");
@@ -768,8 +1027,16 @@ mod retained_tests {
         let retained = filesystem::directory(&fixture.path("sets")).expect("retained");
         let mut entries = filesystem::inventory(&source, Path::new("")).expect("source inventory");
         entries[1].sha256 = "0".repeat(64);
-        let error = filesystem::publish_retained_copy(&retained, &source, &entries, "candidate")
-            .expect_err("second copy refused");
+        let error = filesystem::publish_retained_copy(
+            &retained,
+            &source,
+            &entries,
+            "candidate",
+            b"inventory",
+            b"descriptor",
+            b"report",
+        )
+        .expect_err("second copy refused");
         assert!(error.contains("reviewed digest or mode differs"));
         assert!(
             fs::read_dir(fixture.path("sets"))
