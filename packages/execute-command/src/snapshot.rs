@@ -176,18 +176,15 @@ pub struct SmallPolicySnapshot {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotRefusal {
     Shape,
-    Binding(&'static str),
+    Binding(BindingMember),
 }
 
-impl SnapshotRefusal {
-    /// Stable diagnostic category for the adapter; this does not select a wire reason.
-    #[must_use]
-    pub const fn code(self) -> &'static str {
-        match self {
-            Self::Shape => "execute-command-record-shape",
-            Self::Binding(_) => "execute-command-snapshot-binding",
-        }
-    }
+/// Admitted binding member that differs from the retained snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BindingMember {
+    Loop,
+    LoopUid,
+    Root,
 }
 
 impl SmallPolicySnapshot {
@@ -231,13 +228,13 @@ impl SmallPolicySnapshot {
             return Err(SnapshotRefusal::Shape);
         }
         if snapshot.loop_name != binding.loop_name {
-            return Err(SnapshotRefusal::Binding("loop"));
+            return Err(SnapshotRefusal::Binding(BindingMember::Loop));
         }
         if snapshot.loop_uid != binding.loop_uid {
-            return Err(SnapshotRefusal::Binding("loop_uid"));
+            return Err(SnapshotRefusal::Binding(BindingMember::LoopUid));
         }
         if snapshot.registry.value["root"].as_str() != Some(binding.root) {
-            return Err(SnapshotRefusal::Binding("root"));
+            return Err(SnapshotRefusal::Binding(BindingMember::Root));
         }
         Ok(snapshot)
     }
@@ -363,15 +360,17 @@ fn checked_manifest(bytes: &[u8], digest: &str) -> Result<LearnedManifest, Objec
             .ok_or(ObjectFault::ByteBound)?;
         previous = Some(key);
     }
-    if key_bytes > MAX_LEARNED_BYTES
-        || bytes.len()
-            != if manifest.groups.is_empty() {
-                24
-            } else {
-                key_bytes
-                    .checked_add(70 * manifest.groups.len() + 23)
-                    .ok_or(ObjectFault::ByteBound)?
-            }
+    if key_bytes > MAX_LEARNED_BYTES {
+        return Err(ObjectFault::ByteBound);
+    }
+    if bytes.len()
+        != if manifest.groups.is_empty() {
+            24
+        } else {
+            key_bytes
+                .checked_add(70 * manifest.groups.len() + 23)
+                .ok_or(ObjectFault::ByteBound)?
+        }
     {
         return Err(ObjectFault::ShapeOrOrder);
     }
@@ -387,7 +386,7 @@ fn checked_group(bytes: &[u8], digest: &str, key: &MatchKey) -> Result<LearnedGr
         || group
             .citations
             .iter()
-            .any(|id| id.is_empty() || id.len() > 160)
+            .any(|id| id.len() > 160 || id.trim().is_empty())
     {
         return Err(ObjectFault::Citation);
     }
@@ -609,21 +608,21 @@ mod tests {
                     loop_name: "other",
                     ..admitted()
                 },
-                "loop",
+                BindingMember::Loop,
             ),
             (
                 AdmittedPolicyBinding {
                     loop_uid: 41002,
                     ..admitted()
                 },
-                "loop_uid",
+                BindingMember::LoopUid,
             ),
             (
                 AdmittedPolicyBinding {
                     root: "/other/root",
                     ..admitted()
                 },
-                "root",
+                BindingMember::Root,
             ),
         ] {
             let mut called = false;
@@ -845,6 +844,20 @@ mod tests {
             })
         ));
         assert_eq!(calls.len(), 1);
+        let large_key = "x".repeat(MAX_LEARNED_BYTES);
+        let over_key = manifest_bytes(json!([[["compute", "run", large_key], "a".repeat(64)]]));
+        assert!(over_key.len() <= MAX_MANIFEST_BYTES);
+        let snapshot = small(Some(crate::rubric::sha256_digest(&over_key)), true);
+        let (result, calls) = selected(&snapshot, &over_key, &[]);
+        assert!(matches!(
+            result.learned,
+            SelectedLearned::Unavailable(LearnedUnavailable::Invalid {
+                kind: PolicyObjectKind::Manifest,
+                fault: ObjectFault::ByteBound,
+                ..
+            })
+        ));
+        assert_eq!(calls.len(), 1);
     }
 
     /// ´claim:snapshot:selected-policy-does-not-use-substituted-groups´
@@ -877,7 +890,10 @@ mod tests {
         for value in [
             json!({"allow":1,"refuse":0,"citations":[]}),
             json!({"allow":1,"refuse":0,"citations":[""]}),
+            json!({"allow":1,"refuse":0,"citations":[" \t\n"]}),
+            json!({"allow":1,"refuse":0,"citations":["\u{2003}"]}),
             json!({"allow":1,"refuse":0,"citations":["x".repeat(161)]}),
+            json!({"allow":1,"refuse":0,"citations":[format!("{}x", "é".repeat(80))]}),
             json!({"allow":1,"refuse":0,"citations":["a","b","c","d","e","f","g","h","i"]}),
             json!({"allow":1,"refuse":0,"citations":["label-1"],"history":[]}),
         ] {
@@ -895,6 +911,20 @@ mod tests {
                     ..
                 })
             ));
+        }
+        for citation in ["é".repeat(80), " \u{2003}label \t".to_owned()] {
+            let group = canonical_bytes(&json!({"allow":1,"refuse":0,"citations":[citation]}))
+                .expect("group");
+            let manifest = manifest_bytes(json!([[
+                ["compute", "run", "fixture"],
+                crate::rubric::sha256_digest(&group)
+            ]]));
+            let snapshot = small(Some(crate::rubric::sha256_digest(&manifest)), true);
+            let (result, _) = selected(&snapshot, &manifest, &group);
+            let SelectedLearned::Checked(checked) = result.learned else {
+                panic!("valid citation must be checked");
+            };
+            assert_eq!(checked.citations.as_slice()[0].as_str(), citation);
         }
     }
 
