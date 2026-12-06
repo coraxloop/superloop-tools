@@ -56,6 +56,8 @@ The recorded candidate is published by ``publish_candidate_excluded`` while admi
 
 ``SelectionRoot::observe_recovery`` checks the existing stable locks and records the exact selection bytes, including confirmed absence or a damaged copy, under installation maintenance and publication exclusive, and releases publication before it returns. The caller releases installation maintenance and its request-store locks before ``SelectionRoot::wait_exclusive_lease`` waits within the maintenance ceiling without reading or replacing the selection document. With the exclusive lifetime lease retained, the caller reacquires installation maintenance and calls ``recover_excluded``; it rechecks the conversion authority, guard, observed document and published store under publication exclusive before replacement. A missing stable lock refuses as missing and an unsafe one as invalid, without creating or replacing either, and a timeout or changed document leaves the copy untouched (`[TOOLS-inv:requeststore:program-selection-lock-order]`), (`[TOOLS-inv:requeststore:selection-lifetime-exclusion]`).
 
+``recover_excluded`` returns ``RecoveredExclusion`` with the recovered document, the decoded predecessor if available, and any damaged-copy refusal. It has no wait operation: the caller already holds lifetime exclusive. A mismatched observation binding is an untyped ``program-selection-conflict`` directing a new observation; intervening document bytes are ``program-selection-conflict`` with the typed ``InterveningSelection`` precondition and require reconciliation with the conversion record (`[TOOLS-alg:requeststore:program-selection]`).
+
 **Source-route census: inspection and method.**
 
 - Inspected landing parent: `fc3f7c55d8ad474ae594ab91c8963fccb48f137c`.

@@ -268,6 +268,8 @@ pub enum MaintenancePrecondition {
     PublishedExclusion,
     /// The saved serving configuration differs from the observed predecessor.
     SavedPredecessor,
+    /// The selection document changed after recovery observed its exact bytes.
+    InterveningSelection,
     /// The selection belongs to another maintenance record.
     MaintenanceRecord,
     /// This transition requires a published exclusion.
@@ -1343,6 +1345,17 @@ pub struct PublishedExclusion {
     prior_refusal: Option<String>,
 }
 
+/// A recovered exclusion published while its caller retains lifetime exclusive.
+///
+/// Unlike an initial publication, this result has no lease-wait operation: the
+/// caller already holds the exclusive lease until its maintenance phase ends.
+#[derive(Debug)]
+pub struct RecoveredExclusion {
+    selection: SelectionEnvelope,
+    observed_before: Option<SelectionEnvelope>,
+    prior_refusal: Option<String>,
+}
+
 /// A checked recovery observation before the lifetime-lease wait.
 ///
 /// It retains exact bounded document bytes, including a damaged copy, so
@@ -1351,8 +1364,8 @@ pub struct PublishedExclusion {
 pub struct RecoveryObservation {
     store: String,
     registered_root: PathBuf,
-    selection_device: u64,
-    selection_inode: u64,
+    selection_directory_device: u64,
+    selection_directory_inode: u64,
     bytes: Option<Vec<u8>>,
     excluded: SelectionBody,
 }
@@ -1404,6 +1417,26 @@ impl PublishedExclusion {
             "excluded selection remains published; admitted users did not drain",
             "resume recorded maintenance",
         )
+    }
+}
+
+impl RecoveredExclusion {
+    /// The recovered excluded document, including saved return references.
+    #[must_use]
+    pub const fn selection(&self) -> &SelectionEnvelope {
+        &self.selection
+    }
+
+    /// What the checked reader could establish before recovery publication.
+    #[must_use]
+    pub const fn observed_before(&self) -> Option<&SelectionEnvelope> {
+        self.observed_before.as_ref()
+    }
+
+    /// A damaged prior selection's refusal for the conversion report.
+    #[must_use]
+    pub fn prior_refusal(&self) -> Option<&str> {
+        self.prior_refusal.as_deref()
     }
 }
 
@@ -2670,8 +2703,9 @@ impl SelectionRoot {
     }
 
     /// Observe recovery under installation maintenance and the publication lock.
-    /// The caller then releases both guards and every request-store lock before
-    /// waiting for the existing lifetime lease. An absent document is an explicit
+    /// Publication is released before return; the caller releases installation
+    /// maintenance and every request-store lock before waiting for the lease.
+    /// An absent document is an explicit
     /// observation; it is not evidence of first establishment or drainage.
     ///
     /// # Errors
@@ -2717,8 +2751,8 @@ impl SelectionRoot {
                 Ok(RecoveryObservation {
                     store: store.as_str().to_owned(),
                     registered_root: registration.canonical_root.clone(),
-                    selection_device: directory.dev(),
-                    selection_inode: directory.ino(),
+                    selection_directory_device: directory.dev(),
+                    selection_directory_inode: directory.ino(),
                     bytes,
                     excluded,
                 })
@@ -2742,7 +2776,7 @@ impl SelectionRoot {
         authority: &C,
         exclusive: &ExclusiveSelectionLease,
         observation: &RecoveryObservation,
-    ) -> Result<PublishedExclusion, SelectionFailure> {
+    ) -> Result<RecoveredExclusion, SelectionFailure> {
         let store = &registration.row.name;
         self.verify_exclusive_lease(registration, exclusive)?;
         let directory = self
@@ -2751,16 +2785,13 @@ impl SelectionRoot {
             .map_err(|_| invalid(store, "held selection directory metadata"))?;
         if observation.store != *store
             || observation.registered_root != registration.canonical_root
-            || observation.selection_device != directory.dev()
-            || observation.selection_inode != directory.ino()
+            || observation.selection_directory_device != directory.dev()
+            || observation.selection_directory_inode != directory.ino()
         {
-            return Err(maintenance_conflict(
+            return Err(SelectionFailure::new(
+                SelectionFailureKind::Conflict,
                 store,
-                "recovery observation does not match registration",
-                observation.excluded_record(),
-                MaintenancePrecondition::SavedPredecessor,
-                "the observed store and registered root remain the same",
-                "observe recovery again under the registered store",
+                "recovery observation does not match registered store, root or selection directory; observe recovery again under the registered store",
             ));
         }
         guard.check_held().map_err(|reason| {
@@ -2782,7 +2813,7 @@ impl SelectionRoot {
                         store,
                         "selection changed while recovery waited for admitted users",
                         observation.excluded_record(),
-                        MaintenancePrecondition::SavedPredecessor,
+                        MaintenancePrecondition::InterveningSelection,
                         "the observed selection remains unchanged through recovery publication",
                         "reconcile the new selection and conversion record before retrying",
                     ));
@@ -2794,11 +2825,9 @@ impl SelectionRoot {
                     bytes.as_deref(),
                     &observation.excluded,
                 )?;
-                let lease = self.open_lock(store, "lease")?;
                 let selection = self.write_selection(&observation.excluded, bytes.is_none())?;
-                Ok(PublishedExclusion {
+                Ok(RecoveredExclusion {
                     selection,
-                    lease,
                     observed_before,
                     prior_refusal,
                 })
@@ -2958,12 +2987,12 @@ mod tests {
         AdmissionState, AdmittedSelection, ExclusionRequest, ExclusiveSelectionLease,
         ExpectedSelection, FAIL_NEXT_UNLOCK, FAIL_UNLOCK_COUNT, InstallationMaintenanceGuard,
         LOCK_CALLS, MaintenanceCause, MaintenancePrecondition, PinnedProgramSet, ProgramSetRef,
-        ProgramSetResolver, PublicationEvent, SavedRoute, SavedServing, SelectionBody,
-        SelectionConversionAuthority, SelectionFailure, SelectionFailureKind, SelectionLockRole,
-        SelectionPhase, SelectionRoot, SelectionTarget, SharedSelectionLease, StoreFormat,
-        StoreRegistration, bind_registered_store, body_bytes, decode_selection, encode_selection,
-        lock_exclusive, lock_shared, maintenance_failure, selection_filename, selection_root_path,
-        unlock,
+        ProgramSetResolver, PublicationEvent, RecoveredExclusion, SavedRoute, SavedServing,
+        SelectionBody, SelectionConversionAuthority, SelectionFailure, SelectionFailureKind,
+        SelectionLockRole, SelectionPhase, SelectionRoot, SelectionTarget, SharedSelectionLease,
+        StoreFormat, StoreRegistration, bind_registered_store, body_bytes, decode_selection,
+        encode_selection, lock_exclusive, lock_shared, maintenance_failure, selection_filename,
+        selection_root_path, unlock,
     };
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -5112,7 +5141,7 @@ mod tests {
         let exclusive = root
             .wait_exclusive_lease(&registration, std::time::Duration::from_millis(20))
             .expect("existing lease drained");
-        let recovered = root
+        let recovered: RecoveredExclusion = root
             .recover_excluded(
                 &registration,
                 &FixtureInstallation,
@@ -5262,12 +5291,59 @@ mod tests {
                 }
             );
             assert_eq!(lock.is_symlink(), unsafe_lock);
+            if !unsafe_lock {
+                assert!(!lock.exists(), "missing stable lock must stay absent");
+            }
             assert_eq!(
                 fs::read(fixture.selection.join(selection_filename("alpha")))
                     .expect("unchanged document"),
                 before
             );
         }
+    }
+
+    /// # Panics
+    /// Panics if a recovery observation for another directory becomes a saved-route fault.
+    /// ´claim:loophome:selection-recovery-observation-binding-refuses´
+    /// ´test:unit:selection-recovery-observation-binding-refuses´
+    #[test]
+    fn selection_recovery_observation_binding_refuses() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let document = fixture.selection.join(selection_filename("alpha"));
+        let before = fs::read(&document).expect("existing selection");
+        let mut observation = root
+            .observe_recovery(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                target(&fixture.body(), 2),
+                "maintenance-1",
+                original_routes(),
+            )
+            .expect("recovery observation");
+        let exclusive = root
+            .wait_exclusive_lease(&registration, std::time::Duration::from_millis(20))
+            .expect("exclusive lease");
+        observation.selection_directory_device ^= 1;
+        let error = root
+            .recover_excluded(
+                &registration,
+                &FixtureInstallation,
+                &FixtureConversion { permit: true },
+                &exclusive,
+                &observation,
+            )
+            .expect_err("a different observed directory refuses recovery");
+        assert_eq!(error.kind(), SelectionFailureKind::Conflict);
+        assert!(error.maintenance_cause().is_none());
+        assert!(error.detail().contains("observe recovery again"));
+        assert_eq!(fs::read(&document).expect("unchanged selection"), before);
+        exclusive.release().expect("release recovery lease");
     }
 
     /// # Panics
@@ -5308,7 +5384,7 @@ mod tests {
                 &observation,
             )
             .expect_err("intervening publication refuses recovery");
-        assert_conflict_precondition(&error, MaintenancePrecondition::SavedPredecessor);
+        assert_conflict_precondition(&error, MaintenancePrecondition::InterveningSelection);
         assert_eq!(
             fs::read(&document).expect("unchanged document"),
             intervening
