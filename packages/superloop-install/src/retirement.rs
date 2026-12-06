@@ -2295,9 +2295,15 @@ mod retained_tests {
     /// ´test:unit:staging-release-failure-closes-lock-and-reports-last-completed-step´
     #[test]
     fn staging_release_failure_closes_lock_and_reports_last_completed_step() {
-        for fail_report in [false, true] {
+        for (existing, fail_report) in [(false, false), (false, true), (true, true)] {
             let fixture = Fixture::new();
             fixture.inventory();
+            if existing {
+                fixture
+                    .stage(Duration::from_secs(1))
+                    .expect("existing wrapper");
+                fs::remove_file(fixture.path("report.json")).expect("remove first report");
+            }
             if fail_report {
                 fs::create_dir(fixture.path("report.json")).expect("blocked report path");
             }
@@ -2333,7 +2339,13 @@ mod retained_tests {
                 "{error}"
             );
             assert!(
-                error.contains("completed phase: retained wrapper publication") == fail_report,
+                error.contains("completed phase: retained wrapper publication")
+                    == (fail_report && !existing),
+                "{error}"
+            );
+            assert!(
+                error.contains("completed phase: existing wrapper verification")
+                    == (fail_report && existing),
                 "{error}"
             );
             assert!(
@@ -2457,6 +2469,19 @@ mod retained_tests {
                 .file_type()
                 .is_symlink()
         );
+    }
+
+    /// # Panics
+    /// Panics only if a non-directory HOME is classified as selection custody.
+    /// ´test:unit:selection-directory-establishment-classifies-unopenable-home´
+    #[test]
+    fn selection_directory_establishment_classifies_unopenable_home() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let home = fixture.path().join("blocked-home");
+        fs::write(&home, b"not a directory").expect("regular file at HOME");
+        let error = establish_owner_selection_directory(&home).expect_err("unopenable HOME");
+        assert_eq!(error.kind(), SelectionDirectoryErrorKind::InvalidHome);
+        assert!(error.to_string().contains(&home.display().to_string()));
     }
 
     /// # Panics

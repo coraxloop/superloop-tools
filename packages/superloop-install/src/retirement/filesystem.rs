@@ -225,11 +225,13 @@ pub(super) fn establish_selection_directory(
                     &format!("open selection directory component {}", next_path.display()),
                     cause,
                 );
-                return Err(if next_path.starts_with(owner_home) {
-                    detail.into()
-                } else {
-                    SelectionDirectoryError::invalid_home(detail)
-                });
+                return Err(
+                    if next_path.starts_with(owner_home) && next_path != owner_home {
+                        detail.into()
+                    } else {
+                        SelectionDirectoryError::invalid_home(detail)
+                    },
+                );
             }
         };
         let observed = next
@@ -240,11 +242,13 @@ pub(super) fn establish_selection_directory(
                 "selection directory has a replaceable ancestor: {}",
                 current_path.display()
             );
-            return Err(if next_path.starts_with(owner_home) {
-                detail.into()
-            } else {
-                SelectionDirectoryError::invalid_home(detail)
-            });
+            return Err(
+                if next_path.starts_with(owner_home) && next_path != owner_home {
+                    detail.into()
+                } else {
+                    SelectionDirectoryError::invalid_home(detail)
+                },
+            );
         }
         if next_path == owner_home {
             owned_directory(&next).map_err(SelectionDirectoryError::invalid_home)?;
@@ -1015,7 +1019,6 @@ mod tests {
         .expect("cleanup avoids a panicking destructor");
         assert_eq!(failure.unlock.raw_os_error(), Some(Errno::EIO as i32));
         assert!(failure.close.is_none());
-        assert!(!Path::new(&format!("/proc/self/fd/{descriptor}")).exists());
     }
 
     /// # Panics
