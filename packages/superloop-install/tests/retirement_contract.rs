@@ -190,17 +190,30 @@ fn retained_read_only_commands_report_staged_verified_and_damaged_evidence() {
     assert!(text.contains("runtime_prerequisites=unverified"));
     assert!(text.contains("RUN-REPORT exit=0"));
 
-    fs::write(staged.retained_directory.join("set.json"), b"broken").expect("damage descriptor");
+    check_damaged_retained_candidate(
+        &runner,
+        &sets,
+        &staged.set_identity,
+        &staged.retained_directory,
+    );
+}
+
+/// # Panics
+/// Panics only if the disposable wrapper cannot be damaged or its refusal is incomplete.
+fn check_damaged_retained_candidate(runner: &Fixture, sets: &Path, identity: &str, wrapper: &Path) {
+    fs::write(wrapper.join("set.json"), b"broken").expect("damage descriptor");
     let damaged_list = runner
         .command()
         .arg("retained-list")
         .arg("--retained-root")
-        .arg(&sets)
+        .arg(sets)
         .output()
         .expect("list damaged candidate");
     success(&damaged_list);
     let text = String::from_utf8_lossy(&damaged_list.stdout);
     assert!(text.contains("status=damaged failed_check="));
+    assert!(text.contains(&format!("candidate name=\"{identity}\" status=damaged")));
+    assert!(text.contains("read retained set descriptor"));
     assert!(text.contains("retained-list published=0 incomplete=0 damaged=1"));
     assert!(text.contains("RUN-REPORT exit=0"));
 
@@ -208,16 +221,63 @@ fn retained_read_only_commands_report_staged_verified_and_damaged_evidence() {
         .command()
         .arg("retained-verify")
         .arg("--retained-root")
-        .arg(&sets)
+        .arg(sets)
         .arg("--set")
-        .arg(&staged.set_identity)
+        .arg(identity)
         .output()
         .expect("verify damaged candidate");
     assert!(!damaged_verify.status.success());
     let text = String::from_utf8_lossy(&damaged_verify.stdout);
     assert!(text.contains("retained_verify_refused"));
+    assert!(text.contains(&wrapper.display().to_string()));
     assert!(text.contains("failed check: read retained set descriptor"));
+    assert!(text.contains("ask the deployment owner to inspect it under maintenance"));
     assert!(text.contains("RUN-REPORT exit=1"));
+}
+
+/// # Panics
+/// Panics only if the disposable fixture cannot be prepared or the refusal is incomplete.
+/// ´test:integration:retained-verify-names-present-unusable-wrapper´
+#[test]
+fn retained_verify_names_present_unusable_wrapper() {
+    let fixture = Fixture::new();
+    let sets = fixture.path("sets");
+    fs::create_dir(&sets).expect("retained root");
+    fs::set_permissions(&sets, fs::Permissions::from_mode(0o700)).expect("private retained root");
+    let set = "a".repeat(64);
+    let wrapper = sets.join(&set);
+    for kind in ["regular file", "symlink"] {
+        if kind == "regular file" {
+            fs::write(&wrapper, b"not a wrapper").expect("regular candidate");
+        } else {
+            symlink(fixture.path("old"), &wrapper).expect("linked candidate");
+        }
+        let output = fixture
+            .command()
+            .arg("retained-verify")
+            .arg("--retained-root")
+            .arg(&sets)
+            .arg("--set")
+            .arg(&set)
+            .output()
+            .expect("verify unusable candidate");
+        assert!(!output.status.success(), "{kind}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains(&wrapper.display().to_string()),
+            "{kind}: {text}"
+        );
+        assert!(
+            text.contains("failed check: open retained directory"),
+            "{kind}: {text}"
+        );
+        assert!(
+            text.contains("ask the deployment owner to inspect it under maintenance"),
+            "{kind}: {text}"
+        );
+        assert!(text.contains("RUN-REPORT exit=1"), "{kind}: {text}");
+        fs::remove_file(&wrapper).expect("remove unusable candidate");
+    }
 }
 
 /// ´test:integration:retained-verify-names-invalid-and-absent-set-references´

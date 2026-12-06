@@ -212,11 +212,15 @@ pub fn retained_verify(args: &RetainedVerifyArgs) -> Result<String> {
     if !full_lower_hex(&args.set) {
         return Err("set ID is not a full lowercase identity; run retained-list to inspect published candidates".into());
     }
-    if filesystem::optional_directory(&root, Path::new(&args.set))?.is_none() {
+    let wrapper = args.retained_root.join(&args.set);
+    let candidate = filesystem::optional_directory(&root, Path::new(&args.set)).map_err(|error| {
+        format!("retained set {} failed check: {error}; ask the deployment owner to inspect it under maintenance", wrapper.display())
+    })?;
+    if candidate.is_none() {
         return Err("set ID is absent from the retained root; run retained-list to inspect published candidates".into());
     }
     let report = inspect_retained(&root, &args.retained_root, &args.set, true).map_err(|error| {
-        format!("retained set {} failed check: {error}; ask the deployment owner to restore it from reviewed evidence under maintenance", args.retained_root.join(&args.set).display())
+        format!("retained set {} failed check: {error}; ask the deployment owner to inspect it under maintenance", wrapper.display())
     })?;
     let invocations =
         serde_json::to_string(&report.invocations).map_err(|error| error.to_string())?;
