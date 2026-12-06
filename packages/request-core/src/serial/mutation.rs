@@ -49,6 +49,20 @@ fn escalation_agreement_fault(check: &str, key: &Key, id: &str, proposed: bool) 
     }
 }
 
+fn correlation_agreement_fault(
+    error: Error,
+    check: &str,
+    key: &Key,
+    id: &str,
+    proposed: bool,
+) -> Error {
+    if error.class == "request-store-schema" {
+        error
+    } else {
+        escalation_agreement_fault(check, key, id, proposed)
+    }
+}
+
 const fn definition(table: Table) -> TableDefinition<'static, &'static [u8], &'static [u8]> {
     TableDefinition::new(table.name())
 }
@@ -1215,7 +1229,15 @@ impl Mutation<'_> {
                     }
                     self.domains
                         .permission_correlates(&source["journal"], &event["journal"], None)
-                        .map_err(|_| conflict(format!("permission disposition differs: {id}")))?;
+                        .map_err(|error| {
+                            correlation_agreement_fault(
+                                error,
+                                "permission disposition differs",
+                                &key,
+                                id,
+                                true,
+                            )
+                        })?;
                     if dispositions
                         .insert(
                             meaning.event_id.clone(),
@@ -1356,15 +1378,15 @@ impl Mutation<'_> {
                         "approval consumption binding differs: {id}"
                     )));
                 }
-                let reference_proposed = before_proposed
-                    || self.touched_history.contains(&(id.clone(), 0))
+                let reference_proposed = self.touched_history.contains(&(id.clone(), 0))
                     || self
                         .touched_history
                         .contains(&(id.clone(), disposition_ordinal));
                 self.domains
                     .permission_correlates(&source["journal"], &disposition["journal"], None)
-                    .map_err(|_| {
-                        escalation_agreement_fault(
+                    .map_err(|error| {
+                        correlation_agreement_fault(
+                            error,
                             "approval disposition correlation differs",
                             &disposition_key,
                             &id,
@@ -1377,7 +1399,15 @@ impl Mutation<'_> {
                         &disposition["journal"],
                         Some(&consumption.event["journal"]),
                     )
-                    .map_err(|_| conflict(format!("approval consumption differs: {id}")))?;
+                    .map_err(|error| {
+                        correlation_agreement_fault(
+                            error,
+                            "approval consumption differs",
+                            &consumption.key,
+                            &id,
+                            true,
+                        )
+                    })?;
             }
             if let Some(after) = &change.after {
                 if removed.contains_key(event_id) {

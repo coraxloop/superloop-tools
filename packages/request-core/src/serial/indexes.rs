@@ -604,7 +604,8 @@ mod tests {
         tests::{FixtureDomains, fixture},
     };
     use crate::serial::{
-        DomainValue, KeyPrefix, NestedSchemas, PermissionEscalation, checked, envelope,
+        DomainValue, KeyPrefix, NestedSchemas, PermissionEscalation, PermissionFollowup, checked,
+        envelope,
     };
 
     fn current(id: &str, state: &str, tip: u64) -> Value {
@@ -3587,6 +3588,259 @@ mod tests {
             opened.row(&keys[0], &FixtureDomains),
             Ok(Some(values[0].clone()))
         );
+    }
+
+    struct NoPermissionCorrelation;
+
+    impl NestedSchemas for NoPermissionCorrelation {
+        fn kind(&self, name: &str) -> Option<bool> {
+            FixtureDomains.kind(name)
+        }
+
+        fn valid(&self, domain: DomainValue<'_>, value: &Value) -> bool {
+            FixtureDomains.valid(domain, value)
+        }
+
+        fn body(&self, kind: &str, body: &Value) -> bool {
+            FixtureDomains.body(kind, body)
+        }
+
+        fn answer(&self, kind: &str, body: &Value, answer: &Value) -> bool {
+            FixtureDomains.answer(kind, body, answer)
+        }
+
+        fn door_class(&self, kind: &str, body: &Value) -> Option<String> {
+            FixtureDomains.door_class(kind, body)
+        }
+
+        fn permission_escalation(
+            &self,
+            journal: &Value,
+        ) -> Result<Option<PermissionEscalation>, crate::Error> {
+            FixtureDomains.permission_escalation(journal)
+        }
+
+        fn permission_followup(
+            &self,
+            journal: &Value,
+        ) -> Result<Option<PermissionFollowup>, crate::Error> {
+            FixtureDomains.permission_followup(journal)
+        }
+    }
+
+    struct DifferingCommittedCorrelation {
+        consumption_only: bool,
+    }
+
+    impl NestedSchemas for DifferingCommittedCorrelation {
+        fn kind(&self, name: &str) -> Option<bool> {
+            NoPermissionCorrelation.kind(name)
+        }
+
+        fn valid(&self, domain: DomainValue<'_>, value: &Value) -> bool {
+            NoPermissionCorrelation.valid(domain, value)
+        }
+
+        fn body(&self, kind: &str, body: &Value) -> bool {
+            NoPermissionCorrelation.body(kind, body)
+        }
+
+        fn answer(&self, kind: &str, body: &Value, answer: &Value) -> bool {
+            NoPermissionCorrelation.answer(kind, body, answer)
+        }
+
+        fn door_class(&self, kind: &str, body: &Value) -> Option<String> {
+            NoPermissionCorrelation.door_class(kind, body)
+        }
+
+        fn permission_escalation(
+            &self,
+            journal: &Value,
+        ) -> Result<Option<PermissionEscalation>, crate::Error> {
+            NoPermissionCorrelation.permission_escalation(journal)
+        }
+
+        fn permission_followup(
+            &self,
+            journal: &Value,
+        ) -> Result<Option<PermissionFollowup>, crate::Error> {
+            NoPermissionCorrelation.permission_followup(journal)
+        }
+
+        fn permission_correlates(
+            &self,
+            _: &Value,
+            _: &Value,
+            consumption: Option<&Value>,
+        ) -> Result<(), crate::Error> {
+            if self.consumption_only && consumption.is_none() {
+                Ok(())
+            } else {
+                Err(crate::Error::new(
+                    "request-store-conflict",
+                    "fixture correlation differs",
+                ))
+            }
+        }
+    }
+
+    /// ´test:unit:owner-correlation-schema-refusal-is-preserved´
+    #[test]
+    fn owner_correlation_schema_refusal_is_preserved() {
+        let (_temp, opened, _prefix, keys, values) = approval_fixture(1);
+        let owner = NoPermissionCorrelation;
+        let mut write = opened.begin_mutation(&owner).expect("write lock");
+        write
+            .change_approval(&keys[0], Some(&values[0]), None)
+            .expect("remove approval");
+        append_consumption(&mut write, "first");
+        let error = write.commit().expect_err("missing correlation refuses");
+        assert_eq!(error.class, "request-store-schema");
+        assert!(
+            error
+                .detail
+                .contains("permission journal correlation unavailable")
+        );
+        assert_eq!(opened.generation(), Ok(2));
+        assert_eq!(
+            opened.row(&keys[0], &FixtureDomains),
+            Ok(Some(values[0].clone()))
+        );
+    }
+
+    /// ´test:unit:committed-correlation-difference-is-integrity´
+    #[test]
+    fn committed_correlation_difference_is_integrity() {
+        let (_temp, opened, _prefix, keys, values) = approval_fixture(1);
+        let id = crate::request_id(b"first");
+        let disposition =
+            Key::new(Table::History, vec![name(&id), Field::Unsigned(1)]).expect("disposition");
+        let owner = DifferingCommittedCorrelation {
+            consumption_only: false,
+        };
+        let mut write = opened.begin_mutation(&owner).expect("write lock");
+        write
+            .change_approval(&keys[0], Some(&values[0]), None)
+            .expect("remove approval");
+        append_consumption(&mut write, "first");
+        let error = write.commit().expect_err("committed correlation refuses");
+        assert_eq!(error.class, "request-store-integrity");
+        assert!(
+            error
+                .detail
+                .contains(&super::super::key_handle(&disposition.encode()))
+        );
+        assert_eq!(opened.generation(), Ok(2));
+        assert_eq!(
+            opened.row(&keys[0], &FixtureDomains),
+            Ok(Some(values[0].clone()))
+        );
+    }
+
+    /// ´test:unit:appended-consumption-correlation-difference-is-conflict´
+    #[test]
+    fn appended_consumption_correlation_difference_is_conflict() {
+        let (_temp, opened, _prefix, keys, values) = approval_fixture(1);
+        let owner = DifferingCommittedCorrelation {
+            consumption_only: true,
+        };
+        let mut write = opened.begin_mutation(&owner).expect("write lock");
+        write
+            .change_approval(&keys[0], Some(&values[0]), None)
+            .expect("remove approval");
+        append_consumption(&mut write, "first");
+        let error = write.commit().expect_err("appended consumption refuses");
+        assert_eq!(error.class, "request-store-conflict");
+        assert!(error.detail.contains("approval consumption differs"));
+        assert_eq!(opened.generation(), Ok(2));
+        assert_eq!(
+            opened.row(&keys[0], &FixtureDomains),
+            Ok(Some(values[0].clone()))
+        );
+    }
+
+    /// ´test:unit:appended-disposition-correlation-difference-is-conflict´
+    #[test]
+    #[allow(clippy::too_many_lines)] // Stage a valid first decision so correlation is the only refusal.
+    fn appended_disposition_correlation_difference_is_conflict() {
+        let (_temp, opened, _prefix, _keys, _values) = approval_fixture(1);
+        let event_id = "new-source";
+        let id = crate::request_id(event_id.as_bytes());
+        let mut filed = current(&id, "filed", 0);
+        filed["run"] = json!(event_id);
+        let mut source = history(&"1".repeat(32), None, &filed);
+        source["journal"] = json!({"event":"escalated","event_id":event_id});
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("filing lock");
+        write.add_payload(&id, "body/0", &json!({})).expect("body");
+        write.set_current(&id, None, &filed).expect("current");
+        write.append_history(&id, 0, &source).expect("source");
+        write
+            .set_pending("permission-case", "filed", 1, &id, true)
+            .expect("pending");
+        write.add_run_member(event_id, &id).expect("run member");
+        write
+            .set_run(event_id, None, &json!({"state":"live","custody":".launch-new-source","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":0}))
+            .expect("run");
+        write
+            .adjust_kind_count("permission-case", "filed", 1)
+            .expect("filed count");
+        assert_eq!(write.commit(), Ok(3));
+
+        let current_key = Key::new(Table::Requests, vec![name(&id)]).expect("current key");
+        let run_key = Key::new(Table::Runs, vec![name(event_id)]).expect("run key");
+        let approval_key = approval_key("scope", 2, event_id);
+        let owner = DifferingCommittedCorrelation {
+            consumption_only: false,
+        };
+        let mut write = opened.begin_mutation(&owner).expect("decision lock");
+        let prior = write
+            .checked_row(&current_key)
+            .expect("current read")
+            .expect("current row");
+        let mut next = prior.clone();
+        next["history_tip"] = json!(1);
+        next["state"] = json!("triage-decided");
+        next["decision_state"] = json!("triage-decided");
+        next["decision"] = json!({"answer":{},"reason":"review"});
+        let mut disposition = history(&"2".repeat(32), Some(0), &next);
+        disposition["journal"] = json!({"event":"disposition","event_id":event_id,"eligible":true});
+        write
+            .set_current(&id, Some(&prior), &next)
+            .expect("next current");
+        write
+            .append_history(&id, 1, &disposition)
+            .expect("disposition");
+        write
+            .set_pending("permission-case", "filed", 1, &id, false)
+            .expect("resolved pending");
+        write
+            .adjust_kind_count("permission-case", "filed", -1)
+            .expect("filed count");
+        write
+            .adjust_kind_count("permission-case", "triage-decided", 1)
+            .expect("decided count");
+        let run = write
+            .checked_row(&run_key)
+            .expect("run read")
+            .expect("run row");
+        let mut settled = run.clone();
+        settled["pending"] = json!(0);
+        write
+            .set_run(event_id, Some(&run), &settled)
+            .expect("run settled");
+        assert_eq!(write.allocate_approval_order(), Ok(2));
+        write
+            .change_approval(
+                &approval_key,
+                None,
+                Some(&json!({"source":{"request_id":id,"ordinal":0},"disposition":{"request_id":id,"ordinal":1}})),
+            )
+            .expect("approval member");
+        let error = write.commit().expect_err("appended disposition refuses");
+        assert_eq!(error.class, "request-store-conflict");
+        assert!(error.detail.contains("permission disposition differs"));
+        assert_eq!(opened.generation(), Ok(3));
+        assert_eq!(opened.row(&current_key, &FixtureDomains), Ok(Some(prior)));
     }
 
     /// ´test:unit:escalation-agreement-reads-only-affected-keys´
