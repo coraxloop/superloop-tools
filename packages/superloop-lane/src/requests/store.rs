@@ -750,6 +750,72 @@ fn encode_run(run: &str, revision: u64, requests: &[RequestRecord]) -> Result<Ve
 }
 
 /// An owner-held per-loop door store. The run's custody owns its requests.
+/// One checked request's contribution to its shape group.
+#[derive(Clone, Debug)]
+struct ShapeContribution {
+    key: (String, String),
+    counts: Vec<&'static str>,
+    request_id: Value,
+    settings: Value,
+}
+
+impl ShapeContribution {
+    fn from_request(request: &RequestRecord) -> Self {
+        let value = request.value();
+        let mut counts = vec!["requests"];
+        counts.push(
+            match value["would_do"]["decision"].as_str().unwrap_or_default() {
+                "allow" => "would_allow",
+                "refuse" => "would_refuse",
+                "refer" => "would_refer",
+                _ => "would_undecided",
+            },
+        );
+        if let Some(treatment) = value["label"]["treatment"].as_str() {
+            counts.push(if treatment == "allow" {
+                "labels_allow"
+            } else {
+                "labels_refuse"
+            });
+            if let Some(name) = super::command::feedback(value).comparison_group() {
+                counts.push(name);
+            }
+        }
+        counts.push(match value["effect"]["state"].as_str() {
+            Some("completed") => "effect_completed",
+            Some("refused") => "effect_refused",
+            Some("interrupted") => "effect_interrupted",
+            Some("not-started") => "effect_not_started",
+            Some("incomplete") => "effect_incomplete",
+            Some("unknown") => "effect_unknown",
+            _ => "effect_pending",
+        });
+        Self {
+            key: (
+                value["class"].as_str().unwrap_or_default().to_owned(),
+                value["shape_key"].as_str().unwrap_or_default().to_owned(),
+            ),
+            counts,
+            request_id: value["id"].clone(),
+            settings: json!({"class":value["class_setting"],"loop":value["loop_setting"],"floor":value["floor"]}),
+        }
+    }
+
+    fn add_to(&self, group: &mut Value) {
+        for name in &self.counts {
+            group[*name] = json!(group[*name].as_u64().unwrap_or(0) + 1);
+        }
+        if let Some(ids) = group["request_ids"].as_array_mut() {
+            ids.push(self.request_id.clone());
+        }
+        if let Some(saved) = group["settings"].as_array_mut()
+            && !saved.contains(&self.settings)
+        {
+            saved.push(self.settings.clone());
+        }
+    }
+}
+
 pub struct Store {
     runs: OwnedFd,
     state: OwnedFd,
@@ -2143,60 +2209,16 @@ impl Store {
                         format!("loop request list exceeds limit; {LOOP_CAP_REMEDY}"),
                     ));
                 }
-                let value = request.value();
-                let key = (
-                    value["class"].as_str().unwrap_or_default().to_owned(),
-                    value["shape_key"].as_str().unwrap_or_default().to_owned(),
-                );
-                let group = groups.entry(key.clone()).or_insert_with(|| {
+                let contribution = ShapeContribution::from_request(request);
+                let group = groups.entry(contribution.key.clone()).or_insert_with(|| {
                     json!({
-                        "class":key.0,"shape_key":key.1,"requests":0,"would_allow":0,
+                        "class":&contribution.key.0,"shape_key":&contribution.key.1,"requests":0,"would_allow":0,
                         "would_refuse":0,"would_undecided":0,"would_refer":0,"labels_allow":0,"labels_refuse":0,
                         "agreements":0,"corrections":0,"labels_after_undecided":0,"labels_after_refer":0,"effect_completed":0,"effect_refused":0,"effect_interrupted":0,"effect_not_started":0,"effect_incomplete":0,"effect_unknown":0,"effect_pending":0,
                         "request_ids":[],"settings":[]
                     })
                 });
-                for name in [
-                    "requests",
-                    match value["would_do"]["decision"].as_str().unwrap_or_default() {
-                        "allow" => "would_allow",
-                        "refuse" => "would_refuse",
-                        "refer" => "would_refer",
-                        _ => "would_undecided",
-                    },
-                ] {
-                    group[name] = json!(group[name].as_u64().unwrap_or(0) + 1);
-                }
-                if let Some(treatment) = value["label"]["treatment"].as_str() {
-                    let name = if treatment == "allow" {
-                        "labels_allow"
-                    } else {
-                        "labels_refuse"
-                    };
-                    group[name] = json!(group[name].as_u64().unwrap_or(0) + 1);
-                    if let Some(name) = super::command::feedback(value).comparison_group() {
-                        group[name] = json!(group[name].as_u64().unwrap_or(0) + 1);
-                    }
-                }
-                let effect_group = match value["effect"]["state"].as_str() {
-                    Some("completed") => "effect_completed",
-                    Some("refused") => "effect_refused",
-                    Some("interrupted") => "effect_interrupted",
-                    Some("not-started") => "effect_not_started",
-                    Some("incomplete") => "effect_incomplete",
-                    Some("unknown") => "effect_unknown",
-                    _ => "effect_pending",
-                };
-                group[effect_group] = json!(group[effect_group].as_u64().unwrap_or(0) + 1);
-                if let Some(ids) = group["request_ids"].as_array_mut() {
-                    ids.push(value["id"].clone());
-                }
-                let settings = json!({"class":value["class_setting"],"loop":value["loop_setting"],"floor":value["floor"]});
-                if let Some(saved) = group["settings"].as_array_mut()
-                    && !saved.contains(&settings)
-                {
-                    saved.push(settings);
-                }
+                contribution.add_to(group);
             }
         }
         let groups = groups.into_values().collect::<Vec<_>>();
@@ -6805,6 +6827,113 @@ pub(crate) mod tests {
         assert_eq!(group["corrections"], 0);
         assert_eq!(group["effect_completed"], 1);
         assert_eq!(group["effect_refused"], 1);
+    }
+
+    /// ´test:unit:shape-contribution-deltas-match-independent-recount´
+    #[test]
+    fn shape_contribution_deltas_match_independent_recount() {
+        fn expected_count(request: Option<&RequestRecord>, name: &str) -> i64 {
+            let Some(request) = request else {
+                return 0;
+            };
+            let value = request.value();
+            let counted = match name {
+                "requests" => true,
+                "would_undecided" => value["would_do"]["decision"] == "undecided",
+                "would_allow" => value["would_do"]["decision"] == "allow",
+                "labels_refuse" => value["label"]["treatment"] == "refuse",
+                "corrections" => {
+                    value["would_do"]["decision"] == "allow"
+                        && value["label"]["treatment"] == "refuse"
+                }
+                "effect_pending" => value["effect"]["state"] == "pending",
+                "effect_completed" => value["effect"]["state"] == "completed",
+                _ => panic!("unknown fixture counter: {name}"),
+            };
+            i64::from(counted)
+        }
+
+        fn recount(request: Option<&RequestRecord>) -> serde_json::Value {
+            let rows = request.cloned().into_iter().collect();
+            Store::shapes(&[("R".into(), 1, rows)]).expect("fixture recount")["groups"]
+                .as_array()
+                .and_then(|groups| groups.first().cloned())
+                .unwrap_or(serde_json::Value::Null)
+        }
+
+        fn check_delta(
+            before: Option<&RequestRecord>,
+            after: Option<&RequestRecord>,
+            expected: &[(&str, i64)],
+        ) {
+            let prior = before.map(super::ShapeContribution::from_request);
+            let next = after.map(super::ShapeContribution::from_request);
+            let prior_recount = recount(before);
+            let next_recount = recount(after);
+            for &(name, difference) in expected {
+                let part = i64::from(next.as_ref().is_some_and(|c| c.counts.contains(&name)))
+                    - i64::from(prior.as_ref().is_some_and(|c| c.counts.contains(&name)));
+                let counted = next_recount[name].as_i64().unwrap_or(0)
+                    - prior_recount[name].as_i64().unwrap_or(0);
+                let independent = expected_count(after, name) - expected_count(before, name);
+                assert_eq!(part, difference, "contribution delta for {name}");
+                assert_eq!(
+                    independent, difference,
+                    "independent fixture recount for {name}"
+                );
+                assert_eq!(counted, independent, "legacy shape record for {name}");
+            }
+        }
+
+        let filed = fixture_request("R", "1a", 3000, Mode::Audit, "undecided");
+        check_delta(
+            None,
+            Some(&filed),
+            &[
+                ("requests", 1),
+                ("would_undecided", 1),
+                ("effect_pending", 1),
+            ],
+        );
+
+        let decided = fixture_request("R", "1a", 3000, Mode::Audit, "allow");
+        check_delta(
+            Some(&filed),
+            Some(&decided),
+            &[("would_undecided", -1), ("would_allow", 1)],
+        );
+
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        store.file(decided.clone()).expect("file before correction");
+        store
+            .triage(
+                "R",
+                &[json!({"id":"R:1a","action":"adjudicate","treatment":"refuse","reason":"fixture correction"})],
+                "owner",
+                "2",
+            )
+            .expect("correction");
+        let corrected = store.request("R:1a").expect("corrected row");
+        check_delta(
+            Some(&decided),
+            Some(&corrected),
+            &[("labels_refuse", 1), ("corrections", 1)],
+        );
+
+        let mut completed = fixture_request("R", "1a", 3000, Mode::Audit, "allow").into_value();
+        completed["effect"]["state"] = json!("completed");
+        completed["effect"]["ref_check"] = json!("not-applicable");
+        completed["effect"]["exit_status"] = json!(0);
+        let completed = RequestRecord::decode(completed).expect("completed effect fixture");
+        let mut effected = corrected.value().clone();
+        effected["effect"] = completed.value()["effect"].clone();
+        let effected = RequestRecord::decode(effected).expect("effected correction");
+        check_delta(
+            Some(&corrected),
+            Some(&effected),
+            &[("effect_pending", -1), ("effect_completed", 1)],
+        );
     }
 
     fn assert_published_correction(store: &Store, pending: bool) {
