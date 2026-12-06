@@ -227,6 +227,13 @@ impl PolicyObjects {
     /// Capture the same authenticated root and policy directory as the direct reader.
     /// The current production route continues to use its schema-one reader.
     pub(in crate::command) fn capture_registered(loop_name: &str) -> Result<Self, Error> {
+        Self::capture_registered_with(loop_name, admitted_policy)
+    }
+
+    fn capture_registered_with(
+        loop_name: &str,
+        admit: impl FnOnce(&str) -> Result<PolicyAdmission, Error>,
+    ) -> Result<Self, Error> {
         let PolicyAdmission {
             root,
             policy,
@@ -234,7 +241,7 @@ impl PolicyObjects {
             uid,
             gid,
             ..
-        } = admitted_policy(loop_name)?;
+        } = admit(loop_name)?;
         let snapshot_bytes = read_snapshot_bytes(&policy, owner, gid)?;
         let root = root
             .to_str()
@@ -331,7 +338,7 @@ impl PolicyObjects {
 }
 
 /// Existing direct-command classes for failures before learned-object selection.
-pub(super) fn public_snapshot_refusal(refusal: SnapshotRefusal) -> Error {
+fn public_snapshot_refusal(refusal: SnapshotRefusal) -> Error {
     match refusal {
         SnapshotRefusal::Shape => Error::named(
             "execute-command-record-shape",

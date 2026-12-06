@@ -6,6 +6,7 @@ use execute_command::snapshot::{
     SmallPolicySnapshot, Source,
 };
 use std::fs;
+use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::PermissionsExt;
 
 const ROOT: &str = "/fixture/root";
@@ -40,7 +41,7 @@ fn snapshot(manifest: Option<String>) -> Vec<u8> {
 }
 
 struct Fixture {
-    _temp: tempfile::TempDir,
+    temp: tempfile::TempDir,
     reader: PolicyObjects,
     objects: PathBuf,
     manifest_path: PathBuf,
@@ -84,7 +85,7 @@ impl Fixture {
             inspect_first: None,
         };
         Self {
-            _temp: temp,
+            temp,
             reader,
             objects,
             manifest_path,
@@ -165,6 +166,35 @@ fn read_fault(result: &SelectedPolicy<ObjectReadFault>) -> Option<ObjectReadFaul
         SelectedLearned::Unavailable(LearnedUnavailable::Read { cause, .. }) => Some(*cause),
         _ => None,
     }
+}
+
+/// ´claim:command:policy-objects-refuse-non-utf8-registered-root´
+/// ´test:unit:policy-objects-refuse-non-utf8-registered-root´
+#[test]
+fn policy_objects_refuse_non_utf8_registered_root() {
+    let fixture = Fixture::new();
+    let policy_path = fixture.objects.parent().expect("policy directory");
+    fs::set_permissions(
+        policy_path.join("snapshot.json"),
+        fs::Permissions::from_mode(0o640),
+    )
+    .expect("snapshot mode");
+    let admission = PolicyAdmission {
+        root: fixture
+            .temp
+            .path()
+            .join(std::ffi::OsString::from_vec(b"non-utf8-\xff".to_vec())),
+        root_fd: File::open(fixture.temp.path()).expect("held root").into(),
+        policy: File::open(policy_path).expect("held policy").into(),
+        owner: nix::unistd::geteuid().as_raw(),
+        uid: nix::unistd::geteuid().as_raw(),
+        gid: nix::unistd::getegid().as_raw(),
+    };
+    let refusal = PolicyObjects::capture_registered_with("fixture", |_| Ok(admission))
+        .err()
+        .expect("non-UTF-8 registered root must refuse");
+    assert_eq!(refusal.rule, "execute-command-snapshot-custody");
+    assert_eq!(refusal.detail, "registered root is not UTF-8");
 }
 
 /// ´claim:command:policy-objects-retain-admitted-snapshot-across-replacement´
