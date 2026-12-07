@@ -589,6 +589,7 @@ pub struct ValidatedServiceCommand {
     claim: Option<String>,
     result: Option<Value>,
     document: Value,
+    door: Option<service::door::Document>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -713,32 +714,6 @@ fn service_staging_available(action: ServiceAction) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_door_document(action: ServiceAction, document: &Value) -> Result<(), Error> {
-    if matches!(
-        action,
-        ServiceAction::DoorEffect | ServiceAction::DoorWithdraw | ServiceAction::DoorReply
-    ) && ![
-        "record",
-        "shape_contribution",
-        "learning_contribution",
-        "status_contribution",
-    ]
-    .iter()
-    .all(|field| document[*field].is_object())
-    {
-        return Err(failure("door contribution document"));
-    }
-    if action == ServiceAction::DoorReply
-        && !matches!(
-            document["final_write"].as_str(),
-            Some("unknown" | "not-attempted" | "failed" | "succeeded-locally")
-        )
-    {
-        return Err(failure("door final-write observation"));
-    }
-    Ok(())
-}
-
 #[allow(dead_code)] // Called when the service command is wired into the owner.
 impl ValidatedServiceCommand {
     /// Decode the existing service forms and the closed door fields. Door
@@ -819,13 +794,14 @@ impl ValidatedServiceCommand {
         } else {
             None
         };
-        validate_door_document(action, document)?;
+        let door = service::door::Document::parse(action, document)?;
         Ok(Self {
             action,
             id: id.to_owned(),
             claim,
             result,
             document: document.clone(),
+            door,
         })
     }
 
@@ -849,6 +825,10 @@ impl ValidatedServiceCommand {
     /// interpretation belongs to the shared record domain.
     pub(crate) const fn document(&self) -> &Value {
         &self.document
+    }
+
+    pub(crate) const fn door(&self) -> Option<&service::door::Document> {
+        self.door.as_ref()
     }
 }
 
@@ -2708,15 +2688,25 @@ mod addressed_tests {
         assert!(
             ValidatedServiceCommand::parse(ServiceAction::GatewayWithdraw, &withdrawal).is_ok()
         );
-        let door_withdrawal = json!({"schema":1,"id":id,"record":{},
-            "shape_contribution":{},"learning_contribution":{},"status_contribution":{}});
+        let mut door_withdrawal = service::door::tests::effect();
+        door_withdrawal
+            .as_object_mut()
+            .expect("door document")
+            .remove("claim");
+        door_withdrawal
+            .as_object_mut()
+            .expect("door document")
+            .remove("result");
         let door_command =
             ValidatedServiceCommand::parse(ServiceAction::DoorWithdraw, &door_withdrawal)
                 .expect("closed door withdrawal");
         assert_eq!(door_command.document(), &door_withdrawal);
         assert!(ValidatedServiceCommand::parse(ServiceAction::DoorWithdraw, &withdrawal).is_err());
-        let reply = json!({"schema":1,"id":id,"final_write":"succeeded-locally",
-            "record":{},"shape_contribution":{},"learning_contribution":{},"status_contribution":{}});
+        let mut reply = door_withdrawal.clone();
+        reply
+            .as_object_mut()
+            .expect("door reply")
+            .insert("final_write".to_owned(), json!("succeeded-locally"));
         assert!(ValidatedServiceCommand::parse(ServiceAction::DoorReply, &reply).is_ok());
         let mut bad_reply = reply;
         bad_reply["final_write"] = json!("peer-received");

@@ -2,6 +2,7 @@
 
 use super::*;
 
+pub(super) mod door;
 mod gateway;
 
 #[cfg(test)]

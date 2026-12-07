@@ -581,6 +581,9 @@ pattern = "packages/permission-triage/src/journal/owner/stage.rs"
 pattern = "packages/permission-triage/src/journal/owner/service.rs"
 
 [[include.rows]]
+pattern = "packages/permission-triage/src/journal/owner/service/door.rs"
+
+[[include.rows]]
 pattern = "packages/permission-triage/src/journal/owner/service/gateway.rs"
 
 [[include.rows]]
