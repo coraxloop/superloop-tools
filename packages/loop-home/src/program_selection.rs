@@ -5810,6 +5810,26 @@ mod tests {
     /// ´test:unit:selection-inherited-lease-closes-only´
     #[test]
     fn selection_inherited_lease_closes_only() {
+        if std::env::var_os("SUPERLOOP_SELECTION_INHERITED_LEASE_CHILD").is_none() {
+            let output = Command::new(std::env::current_exe().expect("test image"))
+                .args([
+                    "--exact",
+                    "program_selection::tests::selection_inherited_lease_closes_only",
+                    "--nocapture",
+                ])
+                .env("SUPERLOOP_SELECTION_INHERITED_LEASE_CHILD", "1")
+                .output()
+                .expect("isolated inherited lease witness");
+            assert!(
+                output.status.success(),
+                "isolated inherited lease witness: {output:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+                "isolated inherited lease witness selected no test: {output:?}"
+            );
+            return;
+        }
         let fixture = Fixture::new();
         fixture.prepare_admission();
         let path = fixture.selection.join("alpha.selection.lease.lock");
