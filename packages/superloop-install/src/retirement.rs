@@ -2608,10 +2608,10 @@ mod retained_tests {
     }
 
     /// # Panics
-    /// Panics only if admission opens unrelated data or maintenance skips it.
+    /// Panics if admission opens unrelated data, maintenance skips it, or a direct read open fails unexpectedly.
     /// ´test:unit:admission-pin-opens-only-needed-executables´
     #[test]
-    #[allow(clippy::print_stderr)] // State which observation the caller's identity can support.
+    #[allow(clippy::print_stderr)] // State which observation the direct open supports.
     fn admission_pin_opens_only_needed_executables() {
         let fixture = Fixture::new();
         fixture.inventory();
@@ -2629,7 +2629,7 @@ mod retained_tests {
         assert!(!opened.contains(&PathBuf::from("data")));
         let unrelated_data = root.join(&reference.identity).join("payload/data");
         fs::set_permissions(&unrelated_data, fs::Permissions::from_mode(0o000))
-            .expect("make unrelated data unopenable");
+            .expect("remove unrelated data permissions");
         assert_eq!(
             fs::metadata(&unrelated_data)
                 .expect("unrelated data metadata")
@@ -2639,14 +2639,16 @@ mod retained_tests {
             0
         );
         assert!(pin_retained_set(&root, &reference).is_ok());
-        if nix::unistd::Uid::effective().as_raw() == 0 {
-            eprintln!(
-                "admission pin hook observed no data-file pin; permission-bit evidence is unavailable under root"
-            );
-        } else {
-            eprintln!(
-                "admission pin hook observed no data-file pin; non-root success independently proves no read open of the zero-permission data file"
-            );
+        match fs::File::open(&unrelated_data) {
+            Ok(_) => eprintln!(
+                "admission pin hook observed no data-file pin; permission-bit evidence is unavailable because a direct read open succeeded"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => eprintln!(
+                "admission pin hook observed no data-file pin; pin success independently proves no read open of the zero-permission data file because a direct read open was refused"
+            ),
+            Err(error) => {
+                panic!("direct read open of zero-permission data failed unexpectedly: {error}")
+            }
         }
         let guard = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
             .expect("maintenance guard");
