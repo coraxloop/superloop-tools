@@ -11,7 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 use loop_home::program_selection::{
-    InvocationIdentity, PinnedInvocation, PinnedProgramSet, ProgramSetRef,
+    InstallationMaintenanceGuard, InstallationReleaseFailure as SelectionReleaseFailure,
+    InvocationIdentity, MaintenanceCause, PinnedInvocation, PinnedProgramSet, ProgramSetRef,
+    ProgramSetResolver, VerifiedSetDescriptor,
 };
 use serde::{Deserialize, Serialize};
 
@@ -731,6 +733,27 @@ pub fn pin_retained_set(
     pin_retained_set_with(retained_root, reference, |_| {})
 }
 
+/// Resolve the protected set reference into checked executable capabilities.
+/// The retained-root path comes from the caller's protected configuration.
+#[derive(Debug)]
+pub struct RetainedSetResolver {
+    retained_root: PathBuf,
+}
+
+impl RetainedSetResolver {
+    #[must_use]
+    pub const fn new(retained_root: PathBuf) -> Self {
+        Self { retained_root }
+    }
+}
+
+impl ProgramSetResolver for RetainedSetResolver {
+    fn pin(&self, reference: &ProgramSetRef) -> Result<PinnedProgramSet> {
+        pin_retained_set(&self.retained_root, reference)
+            .map(AdmissionPinnedSet::into_selection_pins)
+    }
+}
+
 fn pin_retained_set_with(
     retained_root: &Path,
     reference: &ProgramSetRef,
@@ -907,6 +930,76 @@ pub fn prepare_retained_set(
         context: context.clone(),
         prerequisite_results,
     })
+}
+
+/// Owned preparation for several sets under one uninterrupted installation guard.
+/// Publication borrows this adapter only after every full-byte and runtime check.
+pub struct RetainedSelectionAdapter {
+    guard: RetainedInstallationGuard,
+    prepared: Vec<PreparedRetainedSet>,
+}
+
+impl RetainedSelectionAdapter {
+    #[must_use]
+    pub const fn new(guard: RetainedInstallationGuard) -> Self {
+        Self {
+            guard,
+            prepared: Vec::new(),
+        }
+    }
+
+    /// Refresh one set's evidence in this acquisition.
+    ///
+    /// # Errors
+    /// Refuses a damaged closure or failed or unsupported runtime check.
+    pub fn prepare(
+        &mut self,
+        reference: &ProgramSetRef,
+        checker: &impl RuntimePrerequisiteChecker,
+        context: &PrerequisiteContext,
+    ) -> Result<()> {
+        self.prepared.retain(|entry| &entry.reference != reference);
+        let prepared = prepare_retained_set(&self.guard, reference, checker, context)?;
+        self.prepared.push(prepared);
+        Ok(())
+    }
+}
+
+impl InstallationMaintenanceGuard for RetainedSelectionAdapter {
+    fn check_held(&self) -> std::result::Result<(), MaintenanceCause> {
+        self.guard.check_held().map_err(MaintenanceCause::Invalid)
+    }
+
+    fn verify_set<'g>(
+        &'g self,
+        reference: &ProgramSetRef,
+    ) -> std::result::Result<VerifiedSetDescriptor<'g, Self>, MaintenanceCause> {
+        self.check_held()?;
+        let prepared = self
+            .prepared
+            .iter()
+            .find(|entry| &entry.reference == reference)
+            .ok_or_else(|| {
+                MaintenanceCause::SetUnavailable(
+                    "set has no prepared evidence in this installation acquisition".into(),
+                )
+            })?;
+        let parts = prepared
+            .view(&self.guard, reference)
+            .and_then(|view| view.descriptor_parts())
+            .map_err(MaintenanceCause::SetUnavailable)?;
+        VerifiedSetDescriptor::from_prepared(self, parts.0, parts.1, parts.2, parts.3)
+    }
+
+    fn release(self) -> std::result::Result<(), SelectionReleaseFailure> {
+        RetainedInstallationGuard::release(self.guard).map_err(|failure| {
+            let mut mapped = SelectionReleaseFailure::new(failure.unlock);
+            if let Some(close) = failure.close {
+                mapped = mapped.with_close_cause(close);
+            }
+            mapped
+        })
+    }
 }
 
 fn checked_prerequisite_observation(
@@ -2522,6 +2615,66 @@ mod retained_tests {
             });
             assert!(result.is_err(), "changed stable name must refuse");
         }
+    }
+
+    /// # Panics
+    /// Panics only if the adapter accepts unprepared evidence or loses exact pins.
+    /// ´test:unit:retained-selection-adapter-binds-evidence-and-resolver´
+    #[test]
+    fn retained_selection_adapter_binds_evidence_and_resolver() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let staged = fixture.stage(Duration::from_secs(1)).expect("stage");
+        let mut other_invocations = Fixture::invocations();
+        other_invocations[0].arguments.push("--other".into());
+        let other = fixture
+            .stage_with(Duration::from_secs(1), &other_invocations)
+            .expect("stage other set");
+        let reference = ProgramSetRef {
+            identity: staged.set_identity,
+            inventory_sha256: staged.inventory_sha256,
+        };
+        let other_reference = ProgramSetRef {
+            identity: other.set_identity,
+            inventory_sha256: other.inventory_sha256,
+        };
+        let root = fixture.path("sets");
+        let guard = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
+            .expect("maintenance guard");
+        let mut adapter = RetainedSelectionAdapter::new(guard);
+        assert!(matches!(
+            adapter.verify_set(&reference),
+            Err(MaintenanceCause::SetUnavailable(_))
+        ));
+        adapter
+            .prepare(
+                &reference,
+                &FixtureChecker(PrerequisiteStatus::Passed),
+                &PrerequisiteContext::current(),
+            )
+            .expect("prepare under guard");
+        adapter
+            .prepare(
+                &other_reference,
+                &FixtureChecker(PrerequisiteStatus::Passed),
+                &PrerequisiteContext::current(),
+            )
+            .expect("prepare other under same guard");
+        assert!(adapter.verify_set(&reference).is_ok());
+        assert!(adapter.verify_set(&other_reference).is_ok());
+        let wrong = ProgramSetRef {
+            inventory_sha256: "0".repeat(64),
+            ..reference.clone()
+        };
+        assert!(matches!(
+            adapter.verify_set(&wrong),
+            Err(MaintenanceCause::SetUnavailable(_))
+        ));
+        adapter.release().expect("release adapter");
+        let selected = RetainedSetResolver::new(root)
+            .pin(&reference)
+            .expect("resolve pinned set");
+        assert_eq!(selected.reference(), &reference);
     }
 
     /// ´test:unit:installation-verification-refuses-wrong-expected-digest-and-damaged-closure´
