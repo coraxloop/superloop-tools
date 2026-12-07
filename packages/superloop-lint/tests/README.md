@@ -22,6 +22,8 @@
 |(`test:integration:duplicate-python-claims-are-named`)|carrier|A second Python test minting the same claim is refused with the claim's name and both sites instead of disappearing from the label census.|
 |(`test:integration:python-source-boundaries-are-explicit`)|carrier|Python syntax errors refuse by name, while ordinary strings and files outside the owned test-path convention never mint a claim.|
 |(`test:integration:an-export-round-trips-through-the-import-loader`)|cli|Export writes every fixture mint with its kind and head, and the import loader reads it back with the same relation.|
+|(`test:integration:an-exported-code-font-title-round-trips`)|cli|A code-formatted title exports its words and the published row is accepted by the same registry reader used by an importing corpus.|
+|(`test:integration:export-refuses-a-head-with-no-words`)|cli|Export refuses a mint whose heading has no words and leaves its requested output absent, naming the label, file, and invalid field.|
 |(`test:integration:two-exports-over-one-tree-are-byte-identical`)|cli|Two exports of one immutable tree have identical bytes, including the source header.|
 |(`test:integration:an-export-refuses-an-unknown-owner`)|cli|An export whose owner is absent refuses as a command failure and writes no document.|
 |(`test:integration:export-refuses-bad-configuration-and-output-path`)|cli|Export refuses a bad configuration before writing and reports an output failure by its path.|

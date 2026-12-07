@@ -246,6 +246,50 @@ pub struct LabelRow {
     pub file: String,
 }
 
+#[derive(Clone, Copy)]
+enum LabelRowProblem {
+    Label,
+    Duplicate,
+    Kind,
+    Head,
+    File,
+}
+
+impl LabelRowProblem {
+    const fn description(self) -> &'static str {
+        match self {
+            Self::Label => "invalid label",
+            Self::Duplicate => "duplicate label",
+            Self::Kind => "kind does not match label",
+            Self::Head => "empty head",
+            Self::File => "invalid relative file path",
+        }
+    }
+}
+
+/// One row judgement shared by the registry reader and export writer.
+fn label_row_problem<'a>(
+    row: &'a LabelRow,
+    seen: &mut BTreeSet<&'a str>,
+) -> Option<LabelRowProblem> {
+    let Some(label) = Label::parse(&row.label) else {
+        return Some(LabelRowProblem::Label);
+    };
+    if !seen.insert(&row.label) {
+        return Some(LabelRowProblem::Duplicate);
+    }
+    if row.kind != label.kind() {
+        return Some(LabelRowProblem::Kind);
+    }
+    if row.head.trim().is_empty() {
+        return Some(LabelRowProblem::Head);
+    }
+    if !relative_file(&row.file) {
+        return Some(LabelRowProblem::File);
+    }
+    None
+}
+
 /// One owner's portable registry document.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -292,14 +336,17 @@ impl RegistryDocument {
         }
         let mut seen = BTreeSet::new();
         for row in &document.labels {
-            let Some(label) = Label::parse(&row.label) else {
-                return Err(format!("malformed registry label: {}", row.label));
-            };
-            if !seen.insert(row.label.as_str()) {
-                return Err(format!("duplicate registry label: {}", row.label));
-            }
-            if row.kind != label.kind() || row.head.trim().is_empty() || !relative_file(&row.file) {
-                return Err(format!("malformed registry label row: {}", row.label));
+            match label_row_problem(row, &mut seen) {
+                Some(LabelRowProblem::Label) => {
+                    return Err(format!("malformed registry label: {}", row.label));
+                }
+                Some(LabelRowProblem::Duplicate) => {
+                    return Err(format!("duplicate registry label: {}", row.label));
+                }
+                Some(_) => {
+                    return Err(format!("malformed registry label row: {}", row.label));
+                }
+                None => {}
             }
         }
         document.kinds.normalize();
@@ -450,6 +497,20 @@ pub fn export_with_plan(plan: &ExecutionPlan, owner: &str) -> Result<RegistryDoc
         })
         .collect();
     labels.sort_by(|left, right| left.label.cmp(&right.label));
+    let mut seen = BTreeSet::new();
+    let malformed: Vec<_> = labels
+        .iter()
+        .filter_map(|row| {
+            label_row_problem(row, &mut seen)
+                .map(|problem| format!("{} in {}: {}", row.label, row.file, problem.description()))
+        })
+        .collect();
+    if !malformed.is_empty() {
+        return Err(format!(
+            "cannot export malformed registry label rows: {}",
+            malformed.join("; ")
+        ));
+    }
     let kinds = KindRelation::from_rows(
         snapshot.environments(),
         snapshot.environment_extensions(),

@@ -53,11 +53,23 @@
 //! | Test | Area | Claim |
 //! |------|------|-------|
 //! | [`pairs_a_bold_head_with_its_mint`] | head | A paragraph opening with a bold run that names an environment and the instance of it, followed by a label, is a head paired with that mint. This is the shape the corpus writes where the document format offers no environment of its own. |
+//! | [`names_a_bold_head_with_code_font_words`] | head | A code-font word inside an opening bold run belongs to the name that the run gives its environment. |
+//! | [`does_not_open_a_bold_head_after_code_font_text`] | head | Code-font text before a bold run is authored paragraph text, so the later run cannot open that paragraph as an environment head. |
+//! | [`does_not_open_a_bold_head_whose_environment_word_is_code_font`] | head | A bold run beginning with a code-formatted environment word is emphasis on that identifier, not an environment head, with or without a mint. |
+//! | [`does_not_open_a_bold_head_after_a_leading_code_identifier`] | head | A leading code identifier does not become transparent merely because a plain catalogued environment word and attached name follow it. |
+//! | [`does_not_report_a_mintless_head_after_code_font_text`] | head | Code-font text before a bold run also prevents a mintless head finding, because the run no longer opens the paragraph as an environment. |
+//! | [`reports_an_uncatalogued_bold_head_with_an_internal_code_word`] | head | A code word between the environment word and its attached name stays in the written name and can make that name uncatalogued. |
 //! | [`pairs_a_heading_with_its_mint_as_a_division`] | head | A heading carrying a label is a head too, and the environment it heads is a division — the one shape the document format supplies itself. The heading's level is kept, so how deeply it sits is part of what it is. |
 //! | [`lets_a_bold_run_name_the_heading_above_it`] | head | A heading may leave its naming to the bold run beneath it: the heading carries the mint, the run says which environment that mint names, and the two are one head. The naming run is not a head of its own and is therefore never asked for a mint it does not have. |
+//! | [`judges_a_heading_under_its_title_after_a_leading_code_bold_run`] | head | A bold run beginning with a code identifier cannot name the heading above it, so that heading answers for its own uncatalogued title. |
 //! | [`reads_no_head_in_a_paragraph_that_merely_opens_in_bold`] | head | Bold with no name attached to it heads nothing: a paragraph beginning with an emphasised word is how running prose stresses its opening, and reading every such paragraph as an environment would find heads throughout text that heads nothing. |
 //! | [`leaves_the_document_title_out_of_the_heads`] | head | A title that mints nothing is passed over rather than reported: this stage makes a title mint possible and valid, and the stage after it is what makes one required, so a titled source carrying no document label is still in good standing. |
 //! | [`pairs_a_lone_title_with_its_document_mint`] | head | The first structural level-one heading of a source is its Title head, and the mint it carries names the document: the head is paired with that mint like any other, and the environment it heads is the whole source rather than one of its divisions. |
+//! | [`names_a_title_written_wholly_in_code_font`] | head | Code font keeps all the words of a document title, including when it supplies the whole title before the mint separator. |
+//! | [`names_a_division_with_plain_and_code_font_words`] | head | Plain and code-font words retain their authored order and spacing in a division title, while the mint after the separator stays out. |
+//! | [`reports_an_uncatalogued_non_sec_division_with_code_font`] | head | A division minting a kind other than `sec` is judged under every word of its written name, so adding a code word can leave its catalogue name behind. |
+//! | [`validates_a_non_sec_division_wholly_in_code_font`] | head | A division minting a kind other than `sec` and written wholly as one catalogued code word is judged under that word, rather than an empty name. |
+//! | [`reports_an_empty_non_sec_division_name`] | head | A mint of a kind other than `sec` on a division with no title words remains an uncatalogued head whose reported base is empty. |
 //! | [`titles_a_front_mattered_source_at_its_first_heading`] | head | Front matter standing before the title changes nothing: the rule is the first structural level-one heading and not the first line, so a source opening with a preamble still titles itself at the heading beneath it. |
 //! | [`reads_a_later_level_one_heading_as_a_division`] | head | Only the first structural level-one heading is a title. A later one is an ordinary division head and mints its own division label, so a long specification keeps its parts and appendices without minting several document concepts. |
 //! | [`judges_a_document_mint_away_from_the_title_by_the_name_its_head_writes`] | head | Where a mint of the Document environment's kind stands is no judgment of its own. A bold run writing that environment's name carries the pair the relation catalogues and validates wherever it opens a paragraph, while a heading minting the same kind is asked about under the word the heading writes and fails there, exactly as any head fails whose name the catalogue does not give its label's kind. |
@@ -480,6 +492,106 @@ mod tests {
         assert_eq!(heads[0].label().to_string(), "inv:labels:unique-mint");
     }
 
+    /// A code-font word inside an opening bold run belongs to the name that
+    /// the run gives its environment.
+    ///
+    /// ´claim:head:code-font-inside-an-opening-bold-run-names-the-environment´
+    /// ´test:unit:names-a-bold-head-with-code-font-words´
+    #[test]
+    fn names_a_bold_head_with_code_font_words() {
+        let (heads, findings) = heads_of("**Definition (`Sample`)** · `def:demo:sample`\n");
+
+        assert_eq!(findings, []);
+        assert_eq!(heads.len(), 1);
+        assert_eq!(
+            heads[0].name(),
+            &HeadName::Named("Definition (Sample)".to_owned())
+        );
+    }
+
+    /// Code-font text before a bold run is authored paragraph text, so the
+    /// later run cannot open that paragraph as an environment head.
+    ///
+    /// ´claim:head:code-font-before-a-bold-run-prevents-it-opening-a-head´
+    /// ´test:unit:does-not-open-a-bold-head-after-code-font-text´
+    #[test]
+    fn does_not_open_a_bold_head_after_code_font_text() {
+        let (heads, findings) = heads_of("`Preface` **Definition (Sample)** · `def:demo:sample`\n");
+
+        assert_eq!(heads, []);
+        assert!(matches!(
+            findings.as_slice(),
+            [Finding::HeadlessMint { .. }]
+        ));
+    }
+
+    /// A bold run beginning with a code-formatted environment word is emphasis
+    /// on that identifier, not an environment head, with or without a mint.
+    ///
+    /// ´claim:head:a-leading-code-word-does-not-open-a-bold-head´
+    /// ´test:unit:does-not-open-a-bold-head-whose-environment-word-is-code-font´
+    #[test]
+    fn does_not_open_a_bold_head_whose_environment_word_is_code_font() {
+        let (heads, findings) = heads_of("**`Definition` (Sample)** · `def:demo:sample`\n");
+        assert_eq!(heads, []);
+        assert!(matches!(
+            findings.as_slice(),
+            [Finding::HeadlessMint { .. }]
+        ));
+
+        let (heads, findings) = heads_of("**`Definition` (Sample)**\n");
+        assert_eq!(heads, []);
+        assert_eq!(findings, []);
+    }
+
+    /// A leading code identifier does not become transparent merely because a
+    /// plain catalogued environment word and attached name follow it.
+    ///
+    /// ´claim:head:a-leading-code-identifier-prevents-later-words-opening-a-head´
+    /// ´test:unit:does-not-open-a-bold-head-after-a-leading-code-identifier´
+    #[test]
+    fn does_not_open_a_bold_head_after_a_leading_code_identifier() {
+        let (heads, findings) = heads_of("**`Preface` Definition (Sample)** · `def:demo:sample`\n");
+        assert_eq!(heads, []);
+        assert!(matches!(
+            findings.as_slice(),
+            [Finding::HeadlessMint { .. }]
+        ));
+
+        let (heads, findings) = heads_of("**`Preface` Definition (Sample)**\n");
+        assert_eq!(heads, []);
+        assert_eq!(findings, []);
+    }
+
+    /// Code-font text before a bold run also prevents a mintless head finding,
+    /// because the run no longer opens the paragraph as an environment.
+    ///
+    /// ´claim:head:code-font-before-a-bold-run-clears-a-mintless-head´
+    /// ´test:unit:does-not-report-a-mintless-head-after-code-font-text´
+    #[test]
+    fn does_not_report_a_mintless_head_after_code_font_text() {
+        let (heads, findings) =
+            heads_of("# Guide · `guide:demo:guide`\n\n`Preface` **Definition (Sample)**\n");
+
+        assert_eq!(heads.len(), 1);
+        assert_eq!(findings, []);
+    }
+
+    /// A code word between the environment word and its attached name stays
+    /// in the written name and can make that name uncatalogued.
+    ///
+    /// ´claim:head:code-words-inside-bold-heads-affect-their-catalogue-judgement´
+    /// ´test:unit:reports-an-uncatalogued-bold-head-with-an-internal-code-word´
+    #[test]
+    fn reports_an_uncatalogued_bold_head_with_an_internal_code_word() {
+        let findings = defects("**Definition `gadget` (Sample)** · `def:demo:sample`\n");
+
+        assert!(
+            matches!(findings.as_slice(), [Finding::UncataloguedHead { base, .. }] if base == "Definition gadget"),
+            "{findings:?}"
+        );
+    }
+
     /// A heading carrying a label is a head too, and the environment it heads
     /// is a division — the one shape the document format supplies itself. The
     /// heading's level is kept, so how deeply it sits is part of what it is.
@@ -521,6 +633,24 @@ mod tests {
                 "## The profile · `conv:profiles:test-profile`\n\n**Convention (Test profile)**\n"
             ),
             []
+        );
+    }
+
+    /// A bold run beginning with a code identifier cannot name the heading
+    /// above it, so that heading answers for its own uncatalogued title.
+    ///
+    /// ´claim:head:a-leading-code-bold-run-cannot-name-the-heading-above-it´
+    /// ´test:unit:judges-a-heading-under-its-title-after-a-leading-code-bold-run´
+    #[test]
+    fn judges_a_heading_under_its_title_after_a_leading_code_bold_run() {
+        let source = "## Sample · `def:demo:sample`\n\n**`Preface` Definition (Sample)**\n";
+        let (heads, findings) = heads_of(source);
+
+        assert_eq!(findings, []);
+        assert_eq!(heads.len(), 1);
+        assert_eq!(heads[0].name(), &HeadName::Division("Sample".to_owned()));
+        assert!(
+            matches!(defects(source).as_slice(), [Finding::UncataloguedHead { base, .. }] if base == "Sample")
         );
     }
 
@@ -589,6 +719,80 @@ mod tests {
             &HeadName::Title("A Calculus of Labels".to_owned())
         );
         assert_eq!(heads[0].label().to_string(), "doc:labels:calculus");
+    }
+
+    /// Code font keeps all the words of a document title, including when it
+    /// supplies the whole title before the mint separator.
+    ///
+    /// ´claim:head:code-font-keeps-the-words-of-a-document-title´
+    /// ´test:unit:names-a-title-written-wholly-in-code-font´
+    #[test]
+    fn names_a_title_written_wholly_in_code_font() {
+        let (heads, findings) = heads_of("# `A Calculus of Labels` · `guide:demo:calculus`\n");
+
+        assert_eq!(findings, []);
+        assert_eq!(heads.len(), 1);
+        assert_eq!(
+            heads[0].name(),
+            &HeadName::Title("A Calculus of Labels".to_owned())
+        );
+    }
+
+    /// Plain and code-font words retain their authored order and spacing in a
+    /// division title, while the mint after the separator stays out.
+    ///
+    /// ´claim:head:mixed-font-division-titles-keep-every-word-in-order´
+    /// ´test:unit:names-a-division-with-plain-and-code-font-words´
+    #[test]
+    fn names_a_division_with_plain_and_code_font_words() {
+        let (heads, findings) = heads_of("## Run `cargo test` today · `sec:demo:run`\n");
+
+        assert_eq!(findings, []);
+        assert_eq!(heads.len(), 1);
+        assert_eq!(
+            heads[0].name(),
+            &HeadName::Division("Run cargo test today".to_owned())
+        );
+    }
+
+    /// A division minting a kind other than `sec` is judged under every word of its written name,
+    /// so adding a code word can leave its catalogue name behind.
+    ///
+    /// ´claim:head:code-words-in-non-sec-divisions-affect-head-judgement´
+    /// ´test:unit:reports-an-uncatalogued-non-sec-division-with-code-font´
+    #[test]
+    fn reports_an_uncatalogued_non_sec_division_with_code_font() {
+        let findings = defects("## Definition `gadget` · `def:demo:gadget`\n");
+
+        assert!(
+            matches!(findings.as_slice(), [Finding::UncataloguedHead { base, .. }] if base == "Definition gadget"),
+            "{findings:?}"
+        );
+    }
+
+    /// A division minting a kind other than `sec` and written wholly as one catalogued code word is
+    /// judged under that word, rather than an empty name.
+    ///
+    /// ´claim:head:a-code-formatted-non-sec-division-validates-under-its-word´
+    /// ´test:unit:validates-a-non-sec-division-wholly-in-code-font´
+    #[test]
+    fn validates_a_non_sec_division_wholly_in_code_font() {
+        assert_eq!(defects("## `Definition` · `def:demo:catalogued`\n"), []);
+    }
+
+    /// A mint of a kind other than `sec` on a division with no title words remains an
+    /// uncatalogued head whose reported base is empty.
+    ///
+    /// ´claim:head:an-empty-non-sec-division-is-uncatalogued´
+    /// ´test:unit:reports-an-empty-non-sec-division-name´
+    #[test]
+    fn reports_an_empty_non_sec_division_name() {
+        let findings = defects("## · `def:demo:empty`\n");
+
+        assert!(
+            matches!(findings.as_slice(), [Finding::UncataloguedHead { base, .. }] if base.is_empty()),
+            "{findings:?}"
+        );
     }
 
     /// Front matter standing before the title changes nothing: the rule is the

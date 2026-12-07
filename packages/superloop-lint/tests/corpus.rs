@@ -36,6 +36,8 @@
 //! | [`duplicate_python_claims_are_named`] | carrier | A second Python test minting the same claim is refused with the claim's name and both sites instead of disappearing from the label census. |
 //! | [`python_source_boundaries_are_explicit`] | carrier | Python syntax errors refuse by name, while ordinary strings and files outside the owned test-path convention never mint a claim. |
 //! | [`an_export_round_trips_through_the_import_loader`] | cli | Export writes every fixture mint with its kind and head, and the import loader reads it back with the same relation. |
+//! | [`an_exported_code_font_title_round_trips`] | cli | A code-formatted title exports its words and the published row is accepted by the same registry reader used by an importing corpus. |
+//! | [`export_refuses_a_head_with_no_words`] | cli | Export refuses a mint whose heading has no words and leaves its requested output absent, naming the label, file, and invalid field. |
 //! | [`two_exports_over_one_tree_are_byte_identical`] | cli | Two exports of one immutable tree have identical bytes, including the source header. |
 //! | [`an_export_refuses_an_unknown_owner`] | cli | An export whose owner is absent refuses as a command failure and writes no document. |
 //! | [`export_refuses_bad_configuration_and_output_path`] | cli | Export refuses a bad configuration before writing and reports an output failure by its path. |
@@ -1073,6 +1075,75 @@ fn an_export_round_trips_through_the_import_loader() {
         loaded.imports().get("PROJECTA").expect("imported owner"),
         &document
     );
+}
+
+/// A code-formatted title exports its words and the published row is accepted
+/// by the same registry reader used by an importing corpus.
+///
+/// # Panics
+/// Panics only if the temporary fixture cannot be created, written, tracked, executed, or parsed.
+///
+/// ´claim:cli:exported-code-font-titles-round-trip-through-the-registry-reader´
+/// ´test:integration:an-exported-code-font-title-round-trips´
+#[test]
+fn an_exported_code_font_title_round_trips() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    write(
+        root.path(),
+        "adr/fixture.md",
+        "# `Sample Guide` · `guide:demo:sample`\n",
+    );
+    ensure_fixture_surface(root.path());
+    track(root.path());
+    let out = root.path().join("registry.toml");
+    let output = Command::new(env!("CARGO_BIN_EXE_superloop-lint"))
+        .args(["export", "--owner", "PROJECTA", "--root"])
+        .arg(root.path())
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .expect("export fixture");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document = RegistryDocument::parse(&fs::read_to_string(out).expect("read registry"))
+        .expect("the reader accepts the exported row");
+    assert_eq!(document.labels[0].head, "Sample Guide");
+}
+
+/// Export refuses a mint whose heading has no words and leaves its requested
+/// output absent, naming the label, file, and invalid field.
+///
+/// # Panics
+/// Panics only if the temporary fixture cannot be created, written, tracked, or executed.
+///
+/// ´claim:cli:export-refuses-a-headless-label-before-writing´
+/// ´test:integration:export-refuses-a-head-with-no-words´
+#[test]
+fn export_refuses_a_head_with_no_words() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    write(root.path(), "adr/fixture.md", "# · `guide:demo:empty`\n");
+    ensure_fixture_surface(root.path());
+    track(root.path());
+    let out = root.path().join("registry.toml");
+    let output = Command::new(env!("CARGO_BIN_EXE_superloop-lint"))
+        .args(["export", "--owner", "PROJECTA", "--root"])
+        .arg(root.path())
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .expect("export fixture");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    assert!(!out.exists());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("guide:demo:empty"), "{stderr}");
+    assert!(stderr.contains("adr/fixture.md"), "{stderr}");
+    assert!(stderr.contains("empty head"), "{stderr}");
 }
 
 /// Two exports of one immutable tree have identical bytes, including the source header.
