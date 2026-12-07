@@ -240,11 +240,23 @@ pub struct DoorLearnedHistoryRow<'a> {
     pub source_ordinal: u64,
 }
 
+/// Whether the owner validated a newly appended label history entry.
+/// Equal label values, including their time, do not erase a recording event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CheckedLabelRecording<'a> {
+    NoNewLabel,
+    NewlyRecordedLabel {
+        request_id: &'a str,
+        history_ordinal: u64,
+    },
+}
+
 /// The checked affected learned row and the domain values of its transition.
 #[derive(Clone, Copy, Debug)]
 pub struct CheckedLearnedRows<'a> {
     pub before: Option<DoorLearnedHistoryRow<'a>>,
     pub after: DoorLearnedHistoryRow<'a>,
+    pub label_recording: CheckedLabelRecording<'a>,
     pub prior_group: Option<&'a Value>,
     pub available: bool,
     pub group_count: Option<u64>,
@@ -590,7 +602,7 @@ pub fn calculate_door_record_contributions(
 
 fn learned_evidence(
     request: DoorRequestView<'_>,
-    history: DoorLearnedHistoryRow<'_>,
+    source_ordinal: u64,
 ) -> Option<LearnedEvidenceContribution> {
     let label_class = match request.feedback.treatment {
         Some(Judgement::Allow) => "allow",
@@ -608,8 +620,48 @@ fn learned_evidence(
             request_id: request.id.to_owned(),
         },
         source_request_id: request.id.to_owned(),
-        source_ordinal: history.source_ordinal,
+        source_ordinal,
     })
+}
+
+fn checked_label_source(
+    request: DoorRequestView<'_>,
+    before: Option<DoorLearnedHistoryRow<'_>>,
+    after: DoorLearnedHistoryRow<'_>,
+    recording: CheckedLabelRecording<'_>,
+) -> Result<u64, DoorContributionError> {
+    match recording {
+        CheckedLabelRecording::NoNewLabel => {
+            let source = if let Some(old) = before {
+                if old.label != after.label {
+                    return Err(DoorContributionError::ProposedValueConflict);
+                }
+                old.source_ordinal
+            } else {
+                if !after.label.is_null() {
+                    return Err(DoorContributionError::ProposedValueConflict);
+                }
+                0
+            };
+            if after.source_ordinal != source {
+                return Err(DoorContributionError::ProposedValueConflict);
+            }
+            Ok(source)
+        }
+        CheckedLabelRecording::NewlyRecordedLabel {
+            request_id,
+            history_ordinal,
+        } => {
+            if request_id != request.id
+                || after.label.is_null()
+                || after.source_ordinal != history_ordinal
+                || before.is_some_and(|old| history_ordinal <= old.source_ordinal)
+            {
+                return Err(DoorContributionError::ProposedValueConflict);
+            }
+            Ok(history_ordinal)
+        }
+    }
 }
 
 fn validate_learned_history_row(
@@ -762,14 +814,20 @@ pub fn calculate_door_contributions(
         return Err(DoorContributionError::ProposedValueConflict);
     }
     validate_learned_history_row(view.after, learned.after, ContributionSide::Proposed)?;
+    let new_source = checked_label_source(
+        view.after,
+        learned.before,
+        learned.after,
+        learned.label_recording,
+    )?;
     let old_evidence = view
         .before
         .zip(learned.before)
-        .and_then(|(request, history)| learned_evidence(request, history));
+        .and_then(|(request, history)| learned_evidence(request, history.source_ordinal));
     let new_evidence = if learned.retirement {
         old_evidence.clone()
     } else {
-        learned_evidence(view.after, learned.after)
+        learned_evidence(view.after, new_source)
     };
     let target = record.new_shape.shape.clone();
     let (group, capacity) = if learned.retirement || !learned.available {

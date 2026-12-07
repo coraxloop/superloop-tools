@@ -1,9 +1,9 @@
 use execute_command::learning::{
-    CheckedContributionRows, CheckedLearnedRows, DoorContributionError, DoorContributionView,
-    DoorEffect, DoorLearnedHistoryRow, DoorRequestView, Feedback, LearnedCapacityOutcome,
-    LearnedCapacityReason, LearnedCapacityView, LearnedEvidenceContribution, LearnedEvidenceTarget,
-    ShapeCounts, ShapeRowTarget, calculate_door_contributions, calculate_door_record_contributions,
-    derive_learned_capacity,
+    CheckedContributionRows, CheckedLabelRecording, CheckedLearnedRows, DoorContributionError,
+    DoorContributionView, DoorEffect, DoorLearnedHistoryRow, DoorRequestView, Feedback,
+    LearnedCapacityOutcome, LearnedCapacityReason, LearnedCapacityView,
+    LearnedEvidenceContribution, LearnedEvidenceTarget, ShapeCounts, ShapeRowTarget,
+    calculate_door_contributions, calculate_door_record_contributions, derive_learned_capacity,
 };
 use execute_command::record::{
     CompletionDisposition, EffectPublication, HookRecordFailure, ReviewState,
@@ -709,9 +709,11 @@ fn door_learned_capacity_prefers_group_count_over_index_bytes() {
 #[test]
 fn door_learned_first_and_later_label_keep_one_credit_and_source() {
     // L1, L1a and L2 in tab:superlooplane:door-contribution-reference-cases.
-    let prediction = serde_json::json!({"decision":"undecided","reason":"look"});
+    let prediction = serde_json::json!({"decision":"undecided","reason":"initial"});
     let none = serde_json::Value::Null;
-    let label = serde_json::json!({"treatment":"allow","reason":"reviewed"});
+    let label = serde_json::json!({"treatment":"allow","reason":"first",
+        "adjudicator":"owner","at":"20","request_id":"run:a","shape_key":"s",
+        "would_do":{"decision":"undecided","reason":"initial"},"review_id":null});
     let unlabelled = DoorRequestView {
         id: "run:a",
         class: "c",
@@ -753,6 +755,10 @@ fn door_learned_first_and_later_label_keep_one_credit_and_source() {
         CheckedLearnedRows {
             before: Some(before),
             after,
+            label_recording: CheckedLabelRecording::NewlyRecordedLabel {
+                request_id: "run:a",
+                history_ordinal: 1,
+            },
             prior_group: Some(&prior),
             available: true,
             group_count: Some(1),
@@ -761,6 +767,15 @@ fn door_learned_first_and_later_label_keep_one_credit_and_source() {
         },
     )
     .expect("first label");
+    assert_eq!(
+        result.record.old_shape.expect("old shape").counts,
+        ShapeCounts {
+            requests: 1,
+            would_undecided: 1,
+            effect_pending: 1,
+            ..ShapeCounts::default()
+        }
+    );
     assert_eq!(
         result.record.new_shape.counts,
         ShapeCounts {
@@ -774,6 +789,19 @@ fn door_learned_first_and_later_label_keep_one_credit_and_source() {
     );
     assert_eq!(result.learned.old_evidence, None);
     let evidence = result.learned.new_evidence.expect("new evidence");
+    assert_first_label_evidence(&evidence);
+    assert_first_label_group(result.learned.group.as_ref().expect("first group"));
+
+    let (completed, group) = check_intervening_completion(
+        labelled,
+        after,
+        result.learned.group.as_ref().expect("first group"),
+    );
+    check_later_label(completed, after, &group);
+}
+
+/// Keep L1's evidence target and label source independent of the group assertion.
+fn assert_first_label_evidence(evidence: &LearnedEvidenceContribution) {
     assert_eq!(evidence.target.label_class, "allow");
     assert_eq!(evidence.target.request_id, "run:a");
     assert_eq!(
@@ -786,29 +814,28 @@ fn door_learned_first_and_later_label_keep_one_credit_and_source() {
     );
     assert_eq!(evidence.source_request_id, "run:a");
     assert_eq!(evidence.source_ordinal, 1);
+}
+
+/// Keep L1's whole learned group and its compact encoding independent of the update.
+/// # Panics
+/// Panics only if the isolated checked result differs from the literal reference row.
+fn assert_first_label_group(group: &serde_json::Value) {
     assert_eq!(
-        result.learned.group,
-        Some(serde_json::json!({
+        group,
+        &serde_json::json!({
             "allow":1,"refuse":0,
             "history":[{"id":"run:a","filed_at":"10",
-                "would_do":{"decision":"undecided","reason":"look"},
-                "label":{"treatment":"allow","reason":"reviewed"}}],
+                "would_do":{"decision":"undecided","reason":"initial"},
+                "label":{"treatment":"allow","reason":"first",
+                    "adjudicator":"owner","at":"20","request_id":"run:a","shape_key":"s",
+                    "would_do":{"decision":"undecided","reason":"initial"},"review_id":null}}],
             "citations":["run:a"]
-        }))
+        })
     );
-
     assert_eq!(
-        serde_json::to_string(result.learned.group.as_ref().expect("first group"))
-            .expect("compact group"),
-        r#"{"allow":1,"citations":["run:a"],"history":[{"filed_at":"10","id":"run:a","label":{"reason":"reviewed","treatment":"allow"},"would_do":{"decision":"undecided","reason":"look"}}],"refuse":0}"#
+        serde_json::to_string(group).expect("compact group"),
+        r#"{"allow":1,"citations":["run:a"],"history":[{"filed_at":"10","id":"run:a","label":{"adjudicator":"owner","at":"20","reason":"first","request_id":"run:a","review_id":null,"shape_key":"s","treatment":"allow","would_do":{"decision":"undecided","reason":"initial"}},"would_do":{"decision":"undecided","reason":"initial"}}],"refuse":0}"#
     );
-
-    let (completed, group) = check_intervening_completion(
-        labelled,
-        after,
-        result.learned.group.as_ref().expect("first group"),
-    );
-    check_later_label(completed, after, &group);
 }
 
 /// Check L1a's effect completion without advancing the owner-label source.
@@ -832,6 +859,7 @@ fn check_intervening_completion<'a>(
         CheckedLearnedRows {
             before: Some(history),
             after: history,
+            label_recording: CheckedLabelRecording::NoNewLabel,
             prior_group: Some(prior),
             available: true,
             group_count: Some(1),
@@ -846,6 +874,29 @@ fn check_intervening_completion<'a>(
         result.learned.new_evidence.expect("source").source_ordinal,
         1
     );
+    assert_eq!(
+        calculate_door_contributions(
+            DoorContributionView {
+                before: Some(labelled),
+                after: completed,
+            },
+            checked_mode(),
+            CheckedLearnedRows {
+                before: Some(history),
+                after: DoorLearnedHistoryRow {
+                    source_ordinal: 2,
+                    ..history
+                },
+                label_recording: CheckedLabelRecording::NoNewLabel,
+                prior_group: Some(prior),
+                available: true,
+                group_count: Some(1),
+                index_bytes: Some(400),
+                retirement: false,
+            },
+        ),
+        Err(DoorContributionError::ProposedValueConflict)
+    );
     (completed, prior.clone())
 }
 
@@ -857,7 +908,9 @@ fn check_later_label(
     before: DoorLearnedHistoryRow<'_>,
     prior: &serde_json::Value,
 ) {
-    let later_label = serde_json::json!({"treatment":"allow","reason":"later review"});
+    let later_label = serde_json::json!({"treatment":"allow","reason":"recheck",
+        "adjudicator":"owner","at":"30","request_id":"run:a","shape_key":"s",
+        "would_do":{"decision":"undecided","reason":"initial"},"review_id":null});
     let later_record = DoorRequestView {
         feedback: Feedback {
             labelled_at: Some(30),
@@ -878,6 +931,10 @@ fn check_later_label(
                 source_ordinal: 3,
                 ..before
             },
+            label_recording: CheckedLabelRecording::NewlyRecordedLabel {
+                request_id: "run:a",
+                history_ordinal: 3,
+            },
             prior_group: Some(prior),
             available: true,
             group_count: Some(1),
@@ -892,12 +949,125 @@ fn check_later_label(
         serde_json::json!({
             "allow":1,"refuse":0,"citations":["run:a"],
             "history":[{"id":"run:a","filed_at":"10",
-                "would_do":{"decision":"undecided","reason":"look"},
-                "label":{"treatment":"allow","reason":"later review"}}]
+                "would_do":{"decision":"undecided","reason":"initial"},
+                "label":{"treatment":"allow","reason":"recheck",
+                    "adjudicator":"owner","at":"30","request_id":"run:a","shape_key":"s",
+                    "would_do":{"decision":"undecided","reason":"initial"},"review_id":null}}]
         })
     );
     assert_eq!(later.learned.old_evidence.expect("old").source_ordinal, 1);
     assert_eq!(later.learned.new_evidence.expect("new").source_ordinal, 3);
+    assert_eq!(
+        calculate_door_contributions(
+            DoorContributionView {
+                before: Some(labelled),
+                after: later_record,
+            },
+            checked_mode(),
+            CheckedLearnedRows {
+                before: Some(before),
+                after: DoorLearnedHistoryRow {
+                    label: &later_label,
+                    source_ordinal: 1,
+                    ..before
+                },
+                label_recording: CheckedLabelRecording::NewlyRecordedLabel {
+                    request_id: "run:a",
+                    history_ordinal: 3,
+                },
+                prior_group: Some(prior),
+                available: true,
+                group_count: Some(1),
+                index_bytes: Some(400),
+                retirement: false,
+            },
+        ),
+        Err(DoorContributionError::ProposedValueConflict)
+    );
+    assert_eq!(
+        calculate_door_contributions(
+            DoorContributionView {
+                before: Some(labelled),
+                after: later_record,
+            },
+            checked_mode(),
+            CheckedLearnedRows {
+                before: Some(before),
+                after: DoorLearnedHistoryRow {
+                    label: &later_label,
+                    source_ordinal: 1,
+                    ..before
+                },
+                label_recording: CheckedLabelRecording::NoNewLabel,
+                prior_group: Some(prior),
+                available: true,
+                group_count: Some(1),
+                index_bytes: Some(400),
+                retirement: false,
+            },
+        ),
+        Err(DoorContributionError::ProposedValueConflict)
+    );
+}
+
+/// Equal label bytes can still be a new owner-recorded event.
+/// # Panics
+/// Panics only if the isolated checked rows lose the later source or add credit.
+/// ´test:integration:door-equal-label-event-moves-source-without-credit´
+#[test]
+fn door_equal_label_event_moves_source_without_credit() {
+    let prediction = serde_json::json!({"decision":"allow","reason":"look"});
+    let label = serde_json::json!({"treatment":"allow","reason":"first",
+        "adjudicator":"owner","at":"20","request_id":"request-1","shape_key":"shape-a",
+        "would_do":{"decision":"allow","reason":"look"},"review_id":null});
+    let request = DoorRequestView {
+        feedback: Feedback {
+            adjudicated: true,
+            treatment: Some(Judgement::Allow),
+            labelled_at: Some(20),
+            ..door_record().feedback
+        },
+        ..door_record()
+    };
+    let prior = serde_json::json!({"allow":1,"refuse":0,"citations":["request-1"],
+        "history":[{"id":"request-1","filed_at":"10","would_do":prediction,"label":label}]});
+    let old = DoorLearnedHistoryRow {
+        filed_at: "10",
+        would_do: &prediction,
+        label: &label,
+        source_ordinal: 1,
+    };
+    let result = calculate_door_contributions(
+        DoorContributionView {
+            before: Some(request),
+            after: request,
+        },
+        checked_mode(),
+        CheckedLearnedRows {
+            before: Some(old),
+            after: DoorLearnedHistoryRow {
+                source_ordinal: 2,
+                ..old
+            },
+            label_recording: CheckedLabelRecording::NewlyRecordedLabel {
+                request_id: "request-1",
+                history_ordinal: 2,
+            },
+            prior_group: Some(&prior),
+            available: true,
+            group_count: Some(1),
+            index_bytes: Some(500),
+            retirement: false,
+        },
+    )
+    .expect("equal label recorded again");
+    assert_eq!(result.learned.old_evidence.expect("old").source_ordinal, 1);
+    assert_eq!(result.learned.new_evidence.expect("new").source_ordinal, 2);
+    let group = result.learned.group.expect("bounded group");
+    assert_eq!(group["allow"], 1);
+    assert_eq!(group["refuse"], 0);
+    assert_eq!(group["citations"], serde_json::json!(["request-1"]));
+    assert_eq!(group["history"], prior["history"]);
 }
 
 /// A later effect observation retains the history entry that recorded the label.
@@ -946,6 +1116,7 @@ fn door_learned_non_label_transition_keeps_source() {
         CheckedLearnedRows {
             before: Some(history),
             after: history,
+            label_recording: CheckedLabelRecording::NoNewLabel,
             prior_group: Some(&prior),
             available: true,
             group_count: Some(1),
@@ -1014,6 +1185,7 @@ fn door_learned_credited_prior_group_requires_citation() {
                     label: &null,
                     source_ordinal: 0,
                 },
+                label_recording: CheckedLabelRecording::NoNewLabel,
                 prior_group: Some(&prior),
                 available: true,
                 group_count: Some(1),
@@ -1063,6 +1235,7 @@ fn door_learned_first_request_materializes_one_checked_group() {
                 label: &null,
                 source_ordinal: 0,
             },
+            label_recording: CheckedLabelRecording::NoNewLabel,
             prior_group: None,
             available: true,
             group_count: Some(0),
@@ -1137,6 +1310,7 @@ fn door_learned_history_orders_truncates_and_retains_retirement() {
         CheckedLearnedRows {
             before: None,
             after: row,
+            label_recording: CheckedLabelRecording::NoNewLabel,
             prior_group: Some(&prior),
             available: true,
             group_count: Some(1),
@@ -1162,6 +1336,7 @@ fn door_learned_history_orders_truncates_and_retains_retirement() {
         CheckedLearnedRows {
             before: Some(row),
             after: row,
+            label_recording: CheckedLabelRecording::NoNewLabel,
             prior_group: Some(&group),
             available: true,
             group_count: Some(1),
@@ -1214,6 +1389,7 @@ fn door_learned_retirement_retains_labelled_evidence() {
         CheckedLearnedRows {
             before: Some(row),
             after: row,
+            label_recording: CheckedLabelRecording::NoNewLabel,
             prior_group: Some(&prior),
             available: true,
             group_count: Some(1),
@@ -1333,6 +1509,10 @@ fn door_learned_unavailable_and_citation_bound_keep_evidence_separate() {
         CheckedLearnedRows {
             before: None,
             after: row,
+            label_recording: CheckedLabelRecording::NewlyRecordedLabel {
+                request_id: after.id,
+                history_ordinal: 3,
+            },
             prior_group: None,
             available: false,
             group_count: None,
@@ -1368,6 +1548,10 @@ fn door_learned_unavailable_and_citation_bound_keep_evidence_separate() {
             CheckedLearnedRows {
                 before: None,
                 after: row,
+                label_recording: CheckedLabelRecording::NewlyRecordedLabel {
+                    request_id: id,
+                    history_ordinal: 3,
+                },
                 prior_group: None,
                 available: true,
                 group_count: Some(0),
@@ -1430,6 +1614,7 @@ fn door_learned_candidate_capacity_does_not_install_oversized_history() {
         CheckedLearnedRows {
             before: None,
             after: row,
+            label_recording: CheckedLabelRecording::NoNewLabel,
             prior_group: Some(&prior),
             available: true,
             group_count: Some(1),
@@ -1495,6 +1680,7 @@ fn door_learned_history_keeps_newest_eight() {
         CheckedLearnedRows {
             before: None,
             after: row,
+            label_recording: CheckedLabelRecording::NoNewLabel,
             prior_group: Some(&prior),
             available: true,
             group_count: Some(1),
@@ -1578,6 +1764,10 @@ fn door_learned_evidence_moves_with_classification_and_label() {
                 label: &refuse,
                 source_ordinal: 2,
             },
+            label_recording: CheckedLabelRecording::NewlyRecordedLabel {
+                request_id: after.id,
+                history_ordinal: 2,
+            },
             prior_group: Some(&prior),
             available: true,
             group_count: Some(1),
@@ -1643,6 +1833,7 @@ fn door_learned_calculation_returns_both_index_capacity_reasons() {
             CheckedLearnedRows {
                 before: None,
                 after: row,
+                label_recording: CheckedLabelRecording::NoNewLabel,
                 prior_group: None,
                 available: true,
                 group_count: Some(count),

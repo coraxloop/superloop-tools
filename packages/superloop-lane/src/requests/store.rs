@@ -6014,9 +6014,9 @@ pub(crate) mod tests {
     #[allow(clippy::too_many_lines)] // The eight validated inputs and independent byte counts stay together.
     fn shared_history_capacity_counts_valid_escaped_door_rows() {
         use execute_command::learning::{
-            CheckedContributionRows, CheckedLearnedRows, DoorContributionView, DoorEffect,
-            DoorLearnedHistoryRow, DoorRequestView, Feedback, LearnedCapacityOutcome,
-            LearnedCapacityReason, calculate_door_contributions,
+            CheckedContributionRows, CheckedLabelRecording, CheckedLearnedRows,
+            DoorContributionView, DoorEffect, DoorLearnedHistoryRow, DoorRequestView, Feedback,
+            LearnedCapacityOutcome, LearnedCapacityReason, calculate_door_contributions,
         };
         use execute_command::request::Judgement;
 
@@ -6099,6 +6099,10 @@ pub(crate) mod tests {
                         would_do: &after["would_do"],
                         label: &after["label"],
                         source_ordinal: 1,
+                    },
+                    label_recording: CheckedLabelRecording::NewlyRecordedLabel {
+                        request_id: view.id,
+                        history_ordinal: 1,
                     },
                     prior_group: Some(&prior),
                     available: true,
