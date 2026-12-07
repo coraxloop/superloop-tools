@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Add a one-attempt store-selection observation for status callers, distinguishing publication contention from checked absence and retaining typed refusals for unsafe or damaged evidence. Compatibility: no installed status route calls it, and installation retirement keeps its existing reference read (``def:requeststore:program-selection``).
 - Retain the checked inventory file and held retained-root and wrapper directories in the installer's admission pin result. Package callers can take these owned capabilities with the executable pins; the current selection type still accepts only the executable pins. Compatibility: no installed participant route or child handoff changes (``def:requeststore:program-selection``).
 - Add a pure, versioned conversion report model for agreed operator outcomes, observation instants, conclusiveness and the guarded preview token, and document the coordinator interface and remaining phase agreement. Compatibility: no installed command calls the model or changes a store or participant route (``sec:superlooplane:store-conversion-coordinator-proposal``).
 - Connect retained installation evidence to the selection maintenance guard and its typed release failure, and expose an admission resolver that pins only executable files required by complete fixed invocation vectors. Compatibility: no installed participant route calls this resolver yet; maintenance still verifies the full retained closure (``def:requeststore:program-selection``).

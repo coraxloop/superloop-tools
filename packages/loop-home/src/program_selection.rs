@@ -1823,6 +1823,21 @@ pub struct SelectionReferences {
     pub retained_sets: Vec<ProgramSetRef>,
 }
 
+/// One checked selection observation for a caller that cannot wait on publication.
+#[derive(Clone, Debug)]
+pub enum SelectionObservation {
+    Present(Box<SelectionEnvelope>),
+    ConfirmedAbsent,
+    Unavailable(SelectionUnavailableReason),
+}
+
+/// Reason a nonblocking observation could not read the selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum SelectionUnavailableReason {
+    PublicationBusy,
+}
+
 #[allow(unsafe_code)]
 fn flock_lock(file: &File, operation: i32) -> io::Result<()> {
     #[cfg(test)]
@@ -2130,6 +2145,20 @@ impl SelectionRoot {
             ));
         }
         Ok(file)
+    }
+
+    fn publication_lock_or_absent(&self, store: &str) -> Result<Option<File>, SelectionFailure> {
+        match self.open_lock(store, "publication") {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == SelectionFailureKind::Missing => {
+                if self.selection_exists(store)? {
+                    Err(error)
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn sync_directory(&self, store: &str) -> Result<(), SelectionFailure> {
@@ -3423,17 +3452,11 @@ impl SelectionRoot {
                 reason,
             )
         })?;
-        let publication = match self.open_lock(store, "publication") {
-            Ok(file) => file,
-            Err(error) => {
-                if error.kind() != SelectionFailureKind::Missing || self.selection_exists(store)? {
-                    return Err(error);
-                }
-                return Ok(SelectionReferences {
-                    current: None,
-                    retained_sets: Vec::new(),
-                });
-            }
+        let Some(publication) = self.publication_lock_or_absent(store)? else {
+            return Ok(SelectionReferences {
+                current: None,
+                retained_sets: Vec::new(),
+            });
         };
         lock_shared(&publication, false)
             .map_err(|_| invalid(store, "selection publication lock cannot be acquired"))?;
@@ -3467,6 +3490,50 @@ impl SelectionRoot {
             |_| None,
         )
     }
+
+    /// Observe one registered store without waiting for its publication lock.
+    /// The caller checks its authority over the held registration before this read.
+    /// A busy publication returns no selection and no admitted capability.
+    ///
+    /// # Errors
+    /// Refuses unsafe custody, a damaged selection, I/O failure or failed lock release.
+    pub fn observe_selection_nonblocking(
+        &self,
+        registration: &StoreRegistration,
+    ) -> Result<SelectionObservation, SelectionFailure> {
+        let store = &registration.row.name;
+        let Some(publication) = self.publication_lock_or_absent(store)? else {
+            return Ok(SelectionObservation::ConfirmedAbsent);
+        };
+        match lock_shared(&publication, true) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Ok(SelectionObservation::Unavailable(
+                    SelectionUnavailableReason::PublicationBusy,
+                ));
+            }
+            Err(_) => {
+                return Err(invalid(
+                    store,
+                    "selection publication lock cannot be acquired",
+                ));
+            }
+        }
+        let publication =
+            SelectionLockGuard::new(publication, SelectionLockRole::PublicationShared);
+        Self::with_publication(
+            store,
+            publication,
+            || {
+                Ok(self
+                    .read_optional(registration)?
+                    .map_or(SelectionObservation::ConfirmedAbsent, |selection| {
+                        SelectionObservation::Present(Box::new(selection))
+                    }))
+            },
+            |_| None,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -3486,10 +3553,11 @@ mod tests {
         LOCK_CALLS, MaintenanceCause, MaintenancePrecondition, NewAttemptRequest, PinnedProgramSet,
         ProgramSetRef, ProgramSetResolver, PublicationEvent, RecoveredExclusion, SavedRoute,
         SavedServing, SelectionBody, SelectionConversionAuthority, SelectionFailure,
-        SelectionFailureKind, SelectionLockRole, SelectionPhase, SelectionRoot, SelectionTarget,
-        SharedSelectionLease, StoreFormat, StoreRegistration, bind_registered_store, body_bytes,
-        decode_selection, encode_selection, lock_exclusive, lock_shared, maintenance_failure,
-        selection_filename, selection_root_path, unlock,
+        SelectionFailureKind, SelectionLockRole, SelectionObservation, SelectionPhase,
+        SelectionRoot, SelectionTarget, SelectionUnavailableReason, SharedSelectionLease,
+        StoreFormat, StoreRegistration, bind_registered_store, body_bytes, decode_selection,
+        encode_selection, lock_exclusive, lock_shared, maintenance_failure, selection_filename,
+        selection_root_path, unlock,
     };
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -5189,6 +5257,139 @@ mod tests {
             .references(&fixture.registration(), &FixtureInstallation)
             .expect_err("unsafe lock cannot mean absent references");
         assert_eq!(error.kind(), SelectionFailureKind::Invalid);
+    }
+
+    /// # Panics
+    /// Panics if one contended publication attempt waits or claims a selection.
+    /// ´claim:loophome:selection-observation-publication-busy´
+    /// ´test:unit:selection-observation-publication-busy´
+    #[test]
+    fn selection_observation_publication_busy() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let holder = File::open(fixture.selection.join("alpha.selection.publication.lock"))
+            .expect("independent publication descriptor");
+        lock_exclusive(&holder, true).expect("hold publication exclusively");
+        LOCK_CALLS.with(|calls| calls.borrow_mut().clear());
+        let observed = root
+            .observe_selection_nonblocking(&fixture.registration())
+            .expect("contention is an observation");
+        assert!(matches!(
+            observed,
+            SelectionObservation::Unavailable(SelectionUnavailableReason::PublicationBusy)
+        ));
+        assert_eq!(
+            LOCK_CALLS.with(|calls| calls.borrow().clone()),
+            vec![libc::LOCK_SH | libc::LOCK_NB]
+        );
+        unlock(&holder).expect("release holder");
+        assert!(matches!(
+            root.observe_selection_nonblocking(&fixture.registration())
+                .expect("observe after publication"),
+            SelectionObservation::Present(_)
+        ));
+    }
+
+    /// # Panics
+    /// Panics if either form of checked absence claims a present selection.
+    /// ´claim:loophome:selection-observation-confirmed-absence´
+    /// ´test:unit:selection-observation-confirmed-absence´
+    #[test]
+    fn selection_observation_confirmed_absence() {
+        let fixture = Fixture::new();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        assert!(matches!(
+            root.observe_selection_nonblocking(&fixture.registration())
+                .expect("absent lock and document"),
+            SelectionObservation::ConfirmedAbsent
+        ));
+        fixture.prepare_admission();
+        fs::remove_file(fixture.selection.join(selection_filename("alpha")))
+            .expect("remove selection document");
+        assert!(matches!(
+            root.observe_selection_nonblocking(&fixture.registration())
+                .expect("absent document under publication lock"),
+            SelectionObservation::ConfirmedAbsent
+        ));
+    }
+
+    /// # Panics
+    /// Panics if a checked active selection is not returned with its binding.
+    /// ´claim:loophome:selection-observation-present´
+    /// ´test:unit:selection-observation-present´
+    #[test]
+    fn selection_observation_present() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let observed = root
+            .observe_selection_nonblocking(&fixture.registration())
+            .expect("checked selection");
+        let SelectionObservation::Present(selection) = observed else {
+            panic!("expected a present selection");
+        };
+        assert_eq!(selection.body, fixture.body());
+    }
+
+    /// # Panics
+    /// Panics if unsafe custody or a damaged document is reported as unavailable or absent.
+    /// ´claim:loophome:selection-observation-refuses-unsafe-or-damaged´
+    /// ´test:unit:selection-observation-refuses-unsafe-or-damaged´
+    #[test]
+    fn selection_observation_refuses_unsafe_or_damaged() {
+        let fixture = Fixture::new();
+        let lock = fixture.selection.join("alpha.selection.publication.lock");
+        fs::write(&lock, "").expect("fixture lock");
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600))
+            .expect("unsafe fixture lock mode");
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let error = root
+            .observe_selection_nonblocking(&fixture.registration())
+            .expect_err("unsafe lock is a refusal");
+        assert_eq!(error.kind(), SelectionFailureKind::Invalid);
+        fixture.prepare_admission();
+        fs::write(
+            fixture.selection.join(selection_filename("alpha")),
+            b"damaged",
+        )
+        .expect("damage selection document");
+        let error = root
+            .observe_selection_nonblocking(&fixture.registration())
+            .expect_err("damaged document is a refusal");
+        assert_eq!(error.kind(), SelectionFailureKind::Invalid);
+    }
+
+    /// # Panics
+    /// Panics if an unconfirmed publication unlock yields a successful observation.
+    /// ´claim:loophome:selection-observation-release-failure´
+    /// ´test:unit:selection-observation-release-failure´
+    #[test]
+    fn selection_observation_release_failure() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        FAIL_NEXT_UNLOCK.with(|fault| fault.set(true));
+        let error = root
+            .observe_selection_nonblocking(&fixture.registration())
+            .expect_err("failed release cannot claim a checked selection");
+        assert_eq!(error.kind(), SelectionFailureKind::ReleaseFailed);
+        assert_eq!(error.release_failures().len(), 1);
+        assert_eq!(
+            error.release_failures()[0].role(),
+            SelectionLockRole::PublicationShared
+        );
+        assert!(error.primary_failure().is_none());
     }
 
     /// # Panics
