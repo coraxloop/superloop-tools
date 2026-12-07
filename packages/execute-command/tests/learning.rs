@@ -1070,6 +1070,168 @@ fn door_equal_label_event_moves_source_without_credit() {
     assert_eq!(group["history"], prior["history"]);
 }
 
+/// Exercise a checked recording against otherwise identical request and history views.
+/// # Errors
+/// Returns the calculation's typed fault for an inconsistent recording.
+fn checked_recording_case<'a>(
+    before: Option<DoorLearnedHistoryRow<'a>>,
+    after: DoorLearnedHistoryRow<'a>,
+    recording: CheckedLabelRecording<'a>,
+    labelled: bool,
+) -> Result<(), DoorContributionError> {
+    let request = DoorRequestView {
+        feedback: Feedback {
+            adjudicated: labelled,
+            treatment: labelled.then_some(Judgement::Allow),
+            labelled_at: labelled.then_some(20),
+            ..door_record().feedback
+        },
+        ..door_record()
+    };
+    calculate_door_contributions(
+        DoorContributionView {
+            before: before.map(|_| request),
+            after: request,
+        },
+        checked_mode(),
+        CheckedLearnedRows {
+            before,
+            after,
+            label_recording: recording,
+            prior_group: None,
+            available: false,
+            group_count: None,
+            index_bytes: None,
+            retirement: false,
+        },
+    )
+    .map(|_| ())
+}
+
+/// ´test:integration:door-label-recording-refuses-nonadvancing-ordinal´
+#[test]
+fn door_label_recording_refuses_nonadvancing_ordinal() {
+    let prediction = serde_json::json!({"decision":"allow","reason":"look"});
+    let label = serde_json::json!({"treatment":"allow"});
+    let row = DoorLearnedHistoryRow {
+        filed_at: "10",
+        would_do: &prediction,
+        label: &label,
+        source_ordinal: 1,
+    };
+    assert_eq!(
+        checked_recording_case(Some(row), row, CheckedLabelRecording::NoNewLabel, true),
+        Ok(())
+    );
+    assert_eq!(
+        checked_recording_case(
+            Some(row),
+            row,
+            CheckedLabelRecording::NewlyRecordedLabel {
+                request_id: "request-1",
+                history_ordinal: 1,
+            },
+            true,
+        ),
+        Err(DoorContributionError::ProposedValueConflict)
+    );
+}
+
+/// ´test:integration:door-label-recording-refuses-another-request´
+#[test]
+fn door_label_recording_refuses_another_request() {
+    let prediction = serde_json::json!({"decision":"allow","reason":"look"});
+    let label = serde_json::json!({"treatment":"allow"});
+    let old = DoorLearnedHistoryRow {
+        filed_at: "10",
+        would_do: &prediction,
+        label: &label,
+        source_ordinal: 1,
+    };
+    let next = DoorLearnedHistoryRow {
+        source_ordinal: 2,
+        ..old
+    };
+    for (request_id, expected) in [
+        ("request-1", Ok(())),
+        (
+            "request-2",
+            Err(DoorContributionError::ProposedValueConflict),
+        ),
+    ] {
+        assert_eq!(
+            checked_recording_case(
+                Some(old),
+                next,
+                CheckedLabelRecording::NewlyRecordedLabel {
+                    request_id,
+                    history_ordinal: 2,
+                },
+                true,
+            ),
+            expected
+        );
+    }
+}
+
+/// ´test:integration:door-label-recording-refuses-null-new-label´
+#[test]
+fn door_label_recording_refuses_null_new_label() {
+    let prediction = serde_json::json!({"decision":"allow","reason":"look"});
+    let null = serde_json::Value::Null;
+    let row = DoorLearnedHistoryRow {
+        filed_at: "10",
+        would_do: &prediction,
+        label: &null,
+        source_ordinal: 0,
+    };
+    assert_eq!(
+        checked_recording_case(None, row, CheckedLabelRecording::NoNewLabel, false),
+        Ok(())
+    );
+    assert_eq!(
+        checked_recording_case(
+            None,
+            row,
+            CheckedLabelRecording::NewlyRecordedLabel {
+                request_id: "request-1",
+                history_ordinal: 0,
+            },
+            false,
+        ),
+        Err(DoorContributionError::ProposedValueConflict)
+    );
+}
+
+/// ´test:integration:door-first-label-requires-recorded-event´
+#[test]
+fn door_first_label_requires_recorded_event() {
+    let prediction = serde_json::json!({"decision":"allow","reason":"look"});
+    let label = serde_json::json!({"treatment":"allow"});
+    let row = DoorLearnedHistoryRow {
+        filed_at: "10",
+        would_do: &prediction,
+        label: &label,
+        source_ordinal: 1,
+    };
+    assert_eq!(
+        checked_recording_case(
+            None,
+            row,
+            CheckedLabelRecording::NewlyRecordedLabel {
+                request_id: "request-1",
+                history_ordinal: 1,
+            },
+            true,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        checked_recording_case(None, row, CheckedLabelRecording::NoNewLabel, true),
+        Err(DoorContributionError::ProposedValueConflict)
+    );
+}
+
 /// A later effect observation retains the history entry that recorded the label.
 /// # Panics
 /// Panics only if the isolated checked rows no longer preserve their source.
