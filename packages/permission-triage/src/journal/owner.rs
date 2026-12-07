@@ -18,6 +18,7 @@ use sha2::{Digest as _, Sha256};
 use super::{CallerRole, Journal, Scope};
 use crate::requests::{AddressedQuery, SNAPSHOT_SCHEMA, failure, kinds};
 
+mod service;
 mod stage;
 pub use stage::OwnerStage;
 
@@ -1452,6 +1453,33 @@ impl super::ReviewJournal {
             object.insert("fresh_claim".to_owned(), json!(answer.fresh_claim));
         }
         Ok(reply)
+    }
+
+    /// Stage a checked gateway command through the common in-process service
+    /// entry. This callable adds no helper selector or execution authority.
+    ///
+    /// # Errors
+    /// Refuses the same authority, preimage, domain or commit failures as
+    /// `addressed_service`.
+    #[allow(clippy::too_many_arguments)] // The selected loop, domain and admission remain separate checks.
+    pub fn addressed_gateway_service(
+        &self,
+        caller: &CallerRole,
+        loop_entry: &crate::role::RegistryEntry,
+        nested: &dyn NestedSchemas,
+        input: &[u8],
+        due: Instant,
+        admit: impl FnOnce(&request_core::serial::PreparedTotals) -> Result<(), Error>,
+    ) -> Result<Value, Error> {
+        self.addressed_service(
+            caller,
+            loop_entry,
+            nested,
+            input,
+            &service::GatewayService,
+            due,
+            admit,
+        )
     }
 
     /// Consume the first eligible approval under the registered permission
@@ -3123,12 +3151,11 @@ mod addressed_tests {
         let envelope = json!({"schema":1,"command":"gateway-claim",
             "operation_id":"2".repeat(32),"preimages":preimages,
             "document":{"schema":1,"id":id,"claim":"claim-one"}});
-        let result = review.addressed_service(
+        let result = review.addressed_gateway_service(
             &caller,
             loop_entry,
             &EmptyDomains,
             &serde_json::to_vec(&envelope).expect("closed service envelope"),
-            &UnreachedService,
             Instant::now() + Duration::from_secs(30),
             |_| Ok(()),
         );
