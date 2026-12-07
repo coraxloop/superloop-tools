@@ -591,6 +591,23 @@ pub struct HeldPreparedSet<'g> {
     data: &'g PreparedRetainedSet,
 }
 
+/// Reason a prepared set cannot lend evidence through a guard.
+#[derive(Debug)]
+pub enum PreparedViewFailure {
+    /// The held root, lock or acquisition binding is unavailable or changed.
+    Guard(String),
+    /// The requested reference differs from the prepared evidence.
+    Evidence(String),
+}
+
+impl std::fmt::Display for PreparedViewFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Guard(cause) | Self::Evidence(cause) => formatter.write_str(cause),
+        }
+    }
+}
+
 impl PreparedRetainedSet {
     /// Borrow the prepared set only through its original, still-held acquisition.
     ///
@@ -600,27 +617,29 @@ impl PreparedRetainedSet {
         &'g self,
         guard: &'g RetainedInstallationGuard,
         reference: &ProgramSetRef,
-    ) -> Result<HeldPreparedSet<'g>> {
-        guard.check_held()?;
+    ) -> std::result::Result<HeldPreparedSet<'g>, PreparedViewFailure> {
+        guard.check_held().map_err(PreparedViewFailure::Guard)?;
         let same_acquisition = self
             .acquisition
             .upgrade()
             .is_some_and(|acquisition| Arc::ptr_eq(&acquisition, &guard.acquisition));
         if !same_acquisition || self.retained_root != guard.root_path() {
-            return Err("prepared set belongs to another or released installation guard".into());
+            return Err(PreparedViewFailure::Guard(
+                "prepared set belongs to another or released installation guard".into(),
+            ));
         }
         if &self.reference != reference {
-            return Err(
+            return Err(PreparedViewFailure::Evidence(
                 "prepared set differs from requested set identity or inventory digest".into(),
-            );
+            ));
         }
         Ok(HeldPreparedSet { guard, data: self })
     }
 }
 
 impl HeldPreparedSet<'_> {
-    fn check_held(&self) -> Result<()> {
-        self.guard.check_held()
+    fn check_held(&self) -> std::result::Result<(), PreparedViewFailure> {
+        self.guard.check_held().map_err(PreparedViewFailure::Guard)
     }
 
     /// Return the exact types consumed by the selection descriptor constructor.
@@ -630,7 +649,10 @@ impl HeldPreparedSet<'_> {
     /// Refuses a changed retained-root or installation-lock identity.
     pub fn descriptor_parts(
         &self,
-    ) -> Result<(ProgramSetRef, String, String, Vec<InvocationIdentity>)> {
+    ) -> std::result::Result<
+        (ProgramSetRef, String, String, Vec<InvocationIdentity>),
+        PreparedViewFailure,
+    > {
         self.check_held()?;
         Ok((
             self.data.reference.clone(),
@@ -642,35 +664,37 @@ impl HeldPreparedSet<'_> {
 
     /// # Errors
     /// Refuses a changed retained-root or installation-lock identity.
-    pub fn retained_root(&self) -> Result<&Path> {
+    pub fn retained_root(&self) -> std::result::Result<&Path, PreparedViewFailure> {
         self.check_held()?;
         Ok(&self.data.retained_root)
     }
 
     /// # Errors
     /// Refuses a changed retained-root or installation-lock identity.
-    pub fn checked_file_count(&self) -> Result<usize> {
+    pub fn checked_file_count(&self) -> std::result::Result<usize, PreparedViewFailure> {
         self.check_held()?;
         Ok(self.data.file_count)
     }
 
     /// # Errors
     /// Refuses a changed retained-root or installation-lock identity.
-    pub fn checker_implementation(&self) -> Result<&'static str> {
+    pub fn checker_implementation(&self) -> std::result::Result<&'static str, PreparedViewFailure> {
         self.check_held()?;
         Ok(self.data.checker_implementation)
     }
 
     /// # Errors
     /// Refuses a changed retained-root or installation-lock identity.
-    pub fn context(&self) -> Result<&PrerequisiteContext> {
+    pub fn context(&self) -> std::result::Result<&PrerequisiteContext, PreparedViewFailure> {
         self.check_held()?;
         Ok(&self.data.context)
     }
 
     /// # Errors
     /// Refuses a changed retained-root or installation-lock identity.
-    pub fn prerequisite_results(&self) -> Result<&[PrerequisiteResult]> {
+    pub fn prerequisite_results(
+        &self,
+    ) -> std::result::Result<&[PrerequisiteResult], PreparedViewFailure> {
         self.check_held()?;
         Ok(&self.data.prerequisite_results)
     }
@@ -969,27 +993,25 @@ impl RetainedSelectionAdapter {
         reference: &ProgramSetRef,
         after_check: impl FnOnce(),
     ) -> std::result::Result<VerifiedSetDescriptor<'g, Self>, MaintenanceCause> {
-        self.check_held()?;
-        after_check();
         let prepared = self
             .prepared
             .iter()
-            .find(|entry| &entry.reference == reference)
-            .ok_or_else(|| {
-                MaintenanceCause::SetUnavailable(
-                    "set has no prepared evidence in this installation acquisition".into(),
-                )
-            })?;
-        let parts = match prepared
+            .find(|entry| &entry.reference == reference);
+        self.check_held()?;
+        after_check();
+        let Some(prepared) = prepared else {
+            self.check_held()?;
+            return Err(MaintenanceCause::SetUnavailable(
+                "set has no prepared evidence in this installation acquisition".into(),
+            ));
+        };
+        let parts = prepared
             .view(&self.guard, reference)
             .and_then(|view| view.descriptor_parts())
-        {
-            Ok(parts) => parts,
-            Err(error) => {
-                self.check_held()?;
-                return Err(MaintenanceCause::SetUnavailable(error));
-            }
-        };
+            .map_err(|error| match error {
+                PreparedViewFailure::Guard(cause) => MaintenanceCause::Invalid(cause),
+                PreparedViewFailure::Evidence(cause) => MaintenanceCause::SetUnavailable(cause),
+            })?;
         VerifiedSetDescriptor::from_prepared(self, parts.0, parts.1, parts.2, parts.3)
     }
 }
@@ -2289,12 +2311,18 @@ mod retained_tests {
         assert_eq!(second_format, "serial_v1");
         assert_ne!(first_vectors[0], second_vectors[0]);
         assert_eq!(second_vectors[0].arguments, vec!["--fixture", "--other"]);
-        assert!(first_prepared.view(&guard, &second_reference).is_err());
+        assert!(matches!(
+            first_prepared.view(&guard, &second_reference),
+            Err(PreparedViewFailure::Evidence(_))
+        ));
         let wrong_digest = ProgramSetRef {
             inventory_sha256: "0".repeat(64),
             ..first_reference.clone()
         };
-        assert!(first_prepared.view(&guard, &wrong_digest).is_err());
+        assert!(matches!(
+            first_prepared.view(&guard, &wrong_digest),
+            Err(PreparedViewFailure::Evidence(_))
+        ));
         assert!(prepare_retained_set(&guard, &wrong_digest, &checker, &context).is_err());
         guard.release().expect("release maintenance");
     }
@@ -2335,8 +2363,14 @@ mod retained_tests {
                 fs::set_permissions(&lock, fs::Permissions::from_mode(0o644))
                     .expect("replacement lock mode");
             }
-            assert!(prepared.view(&guard, &reference).is_err());
-            assert!(view.descriptor_parts().is_err());
+            assert!(matches!(
+                prepared.view(&guard, &reference),
+                Err(PreparedViewFailure::Guard(_))
+            ));
+            assert!(matches!(
+                view.descriptor_parts(),
+                Err(PreparedViewFailure::Guard(_))
+            ));
             assert!(view.retained_root().is_err());
             assert!(view.checked_file_count().is_err());
             assert!(view.checker_implementation().is_err());
@@ -2713,32 +2747,36 @@ mod retained_tests {
     /// ´test:unit:retained-selection-adapter-classifies-lost-guard-after-check´
     #[test]
     fn retained_selection_adapter_classifies_lost_guard_after_check() {
-        let fixture = Fixture::new();
-        fixture.inventory();
-        let staged = fixture.stage(Duration::from_secs(1)).expect("stage");
-        let reference = ProgramSetRef {
-            identity: staged.set_identity,
-            inventory_sha256: staged.inventory_sha256,
-        };
-        let root = fixture.path("sets");
-        let guard = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
-            .expect("maintenance guard");
-        let mut adapter = RetainedSelectionAdapter::new(guard);
-        adapter
-            .prepare(
-                &reference,
-                &FixtureChecker(PrerequisiteStatus::Passed),
-                &PrerequisiteContext::current(),
-            )
-            .expect("prepare under guard");
-        let lock = root.join(".installation-maintenance.lock");
-        let Err(cause) = adapter.verify_set_after_check(&reference, || {
-            fs::rename(&lock, root.join("replaced-lock")).expect("replace stable lock name");
-        }) else {
-            panic!("lost guard must refuse");
-        };
-        assert!(matches!(cause, MaintenanceCause::Invalid(_)), "{cause:?}");
-        adapter.release().expect("release old descriptor");
+        for prepared in [false, true] {
+            let fixture = Fixture::new();
+            fixture.inventory();
+            let staged = fixture.stage(Duration::from_secs(1)).expect("stage");
+            let reference = ProgramSetRef {
+                identity: staged.set_identity,
+                inventory_sha256: staged.inventory_sha256,
+            };
+            let root = fixture.path("sets");
+            let guard = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
+                .expect("maintenance guard");
+            let mut adapter = RetainedSelectionAdapter::new(guard);
+            if prepared {
+                adapter
+                    .prepare(
+                        &reference,
+                        &FixtureChecker(PrerequisiteStatus::Passed),
+                        &PrerequisiteContext::current(),
+                    )
+                    .expect("prepare under guard");
+            }
+            let lock = root.join(".installation-maintenance.lock");
+            let Err(cause) = adapter.verify_set_after_check(&reference, || {
+                fs::rename(&lock, root.join("replaced-lock")).expect("replace stable lock name");
+            }) else {
+                panic!("lost guard must refuse");
+            };
+            assert!(matches!(cause, MaintenanceCause::Invalid(_)), "{cause:?}");
+            adapter.release().expect("release old descriptor");
+        }
     }
 
     /// ´test:unit:installation-verification-refuses-wrong-expected-digest-and-damaged-closure´
