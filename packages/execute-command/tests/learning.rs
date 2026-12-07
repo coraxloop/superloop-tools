@@ -1,8 +1,9 @@
 use execute_command::learning::{
     CheckedContributionRows, CheckedLearnedRows, DoorContributionError, DoorContributionView,
     DoorEffect, DoorLearnedHistoryRow, DoorRequestView, Feedback, LearnedCapacityOutcome,
-    LearnedCapacityReason, LearnedCapacityView, ShapeCounts, calculate_door_contributions,
-    calculate_door_record_contributions, derive_learned_capacity,
+    LearnedCapacityReason, LearnedCapacityView, LearnedEvidenceContribution, LearnedEvidenceTarget,
+    ShapeCounts, ShapeRowTarget, calculate_door_contributions, calculate_door_record_contributions,
+    derive_learned_capacity,
 };
 use execute_command::record::{
     CompletionDisposition, EffectPublication, HookRecordFailure, ReviewState,
@@ -707,7 +708,7 @@ fn door_learned_capacity_prefers_group_count_over_index_bytes() {
 /// ´test:integration:door-learned-first-and-later-label-keep-one-credit-and-source´
 #[test]
 fn door_learned_first_and_later_label_keep_one_credit_and_source() {
-    // L1 and L2 in tab:superlooplane:door-contribution-reference-cases.
+    // L1, L1a and L2 in tab:superlooplane:door-contribution-reference-cases.
     let prediction = serde_json::json!({"decision":"undecided","reason":"look"});
     let none = serde_json::Value::Null;
     let label = serde_json::json!({"treatment":"allow","reason":"reviewed"});
@@ -760,11 +761,29 @@ fn door_learned_first_and_later_label_keep_one_credit_and_source() {
         },
     )
     .expect("first label");
-    assert_eq!(result.record.new_shape.counts.labels_after_undecided, 1);
+    assert_eq!(
+        result.record.new_shape.counts,
+        ShapeCounts {
+            requests: 1,
+            would_undecided: 1,
+            labels_allow: 1,
+            labels_after_undecided: 1,
+            effect_pending: 1,
+            ..ShapeCounts::default()
+        }
+    );
     assert_eq!(result.learned.old_evidence, None);
     let evidence = result.learned.new_evidence.expect("new evidence");
     assert_eq!(evidence.target.label_class, "allow");
     assert_eq!(evidence.target.request_id, "run:a");
+    assert_eq!(
+        (
+            evidence.target.shape.class.as_str(),
+            evidence.target.shape.operation.as_str(),
+            evidence.target.shape.shape_key.as_str()
+        ),
+        ("c", "read", "s")
+    );
     assert_eq!(evidence.source_request_id, "run:a");
     assert_eq!(evidence.source_ordinal, 1);
     assert_eq!(
@@ -778,11 +797,56 @@ fn door_learned_first_and_later_label_keep_one_credit_and_source() {
         }))
     );
 
-    check_later_label(
+    assert_eq!(
+        serde_json::to_string(result.learned.group.as_ref().expect("first group"))
+            .expect("compact group"),
+        r#"{"allow":1,"citations":["run:a"],"history":[{"filed_at":"10","id":"run:a","label":{"reason":"reviewed","treatment":"allow"},"would_do":{"decision":"undecided","reason":"look"}}],"refuse":0}"#
+    );
+
+    let (completed, group) = check_intervening_completion(
         labelled,
         after,
         result.learned.group.as_ref().expect("first group"),
     );
+    check_later_label(completed, after, &group);
+}
+
+/// Check L1a's effect completion without advancing the owner-label source.
+/// # Panics
+/// Panics only if the isolated checked transition changes its learned evidence.
+fn check_intervening_completion<'a>(
+    labelled: DoorRequestView<'a>,
+    history: DoorLearnedHistoryRow<'a>,
+    prior: &serde_json::Value,
+) -> (DoorRequestView<'a>, serde_json::Value) {
+    let completed = DoorRequestView {
+        effect: DoorEffect::Completed,
+        ..labelled
+    };
+    let result = calculate_door_contributions(
+        DoorContributionView {
+            before: Some(labelled),
+            after: completed,
+        },
+        checked_mode(),
+        CheckedLearnedRows {
+            before: Some(history),
+            after: history,
+            prior_group: Some(prior),
+            available: true,
+            group_count: Some(1),
+            index_bytes: Some(400),
+            retirement: false,
+        },
+    )
+    .expect("intervening completion");
+    assert_eq!(result.learned.group, Some(prior.clone()));
+    assert_eq!(result.learned.old_evidence, result.learned.new_evidence);
+    assert_eq!(
+        result.learned.new_evidence.expect("source").source_ordinal,
+        1
+    );
+    (completed, prior.clone())
 }
 
 /// Check a second label's source and unchanged credit against literal rows.
@@ -811,7 +875,7 @@ fn check_later_label(
             before: Some(before),
             after: DoorLearnedHistoryRow {
                 label: &later_label,
-                source_ordinal: 2,
+                source_ordinal: 3,
                 ..before
             },
             prior_group: Some(prior),
@@ -833,7 +897,7 @@ fn check_later_label(
         })
     );
     assert_eq!(later.learned.old_evidence.expect("old").source_ordinal, 1);
-    assert_eq!(later.learned.new_evidence.expect("new").source_ordinal, 2);
+    assert_eq!(later.learned.new_evidence.expect("new").source_ordinal, 3);
 }
 
 /// A later effect observation retains the history entry that recorded the label.
@@ -890,15 +954,21 @@ fn door_learned_non_label_transition_keeps_source() {
         },
     )
     .expect("non-labelling effect");
-    assert_eq!(result.learned.old_evidence, result.learned.new_evidence);
-    assert_eq!(
-        result
-            .learned
-            .new_evidence
-            .expect("retained source")
-            .source_ordinal,
-        7
-    );
+    let expected = LearnedEvidenceContribution {
+        target: LearnedEvidenceTarget {
+            shape: ShapeRowTarget {
+                class: "c".into(),
+                operation: "read".into(),
+                shape_key: "s".into(),
+            },
+            label_class: "allow",
+            request_id: "run:a".into(),
+        },
+        source_request_id: "run:a".into(),
+        source_ordinal: 7,
+    };
+    assert_eq!(result.learned.old_evidence, Some(expected.clone()));
+    assert_eq!(result.learned.new_evidence, Some(expected));
     assert_eq!(result.learned.group, Some(prior));
 }
 
@@ -911,7 +981,6 @@ fn door_learned_non_label_transition_keeps_source() {
 fn door_learned_credited_prior_group_requires_citation() {
     let prediction = serde_json::json!({"decision":"undecided","reason":"look"});
     let null = serde_json::Value::Null;
-    let prior = serde_json::json!({"allow":1,"refuse":0,"history":[],"citations":[]});
     let after = DoorRequestView {
         id: "run:a",
         class: "c",
@@ -923,8 +992,15 @@ fn door_learned_credited_prior_group_requires_citation() {
         },
         ..door_record()
     };
-    assert_eq!(
-        calculate_door_contributions(
+    for (allow, refuse, citations, valid) in [
+        (1, 0, serde_json::json!([]), false),
+        (0, 1, serde_json::json!([]), false),
+        (1, 0, serde_json::json!(["run:a"]), true),
+    ] {
+        let prior = serde_json::json!({
+            "allow":allow,"refuse":refuse,"history":[],"citations":citations
+        });
+        let result = calculate_door_contributions(
             DoorContributionView {
                 before: None,
                 after,
@@ -944,9 +1020,13 @@ fn door_learned_credited_prior_group_requires_citation() {
                 index_bytes: Some(400),
                 retirement: false,
             },
-        ),
-        Err(DoorContributionError::InvalidCommittedState),
-    );
+        );
+        if valid {
+            assert!(result.is_ok(), "a credited group with a citation is valid");
+        } else {
+            assert_eq!(result, Err(DoorContributionError::InvalidCommittedState));
+        }
+    }
 }
 
 /// ´test:integration:door-learned-first-request-materializes-one-checked-group´
@@ -994,10 +1074,20 @@ fn door_learned_first_request_materializes_one_checked_group() {
     assert_eq!(result.record.new_shape.shape.class, "c");
     assert_eq!(result.record.new_shape.shape.operation, "read");
     assert_eq!(result.record.new_shape.shape.shape_key, "s");
+    assert_eq!(
+        result.record.new_shape.member.shape,
+        result.record.new_shape.shape
+    );
     assert_eq!(result.record.new_shape.member.request_id, "run:a");
-    assert_eq!(result.record.new_shape.counts.requests, 1);
-    assert_eq!(result.record.new_shape.counts.would_undecided, 1);
-    assert_eq!(result.record.new_shape.counts.effect_pending, 1);
+    assert_eq!(
+        result.record.new_shape.counts,
+        ShapeCounts {
+            requests: 1,
+            would_undecided: 1,
+            effect_pending: 1,
+            ..ShapeCounts::default()
+        }
+    );
     assert_eq!(result.learned.new_evidence, None);
     assert_eq!(
         result.learned.capacity,
