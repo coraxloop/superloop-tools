@@ -382,7 +382,6 @@ impl<Phase: Serialize> Report<Phase> {
             format!("selection observed at: {}", self.selection_observed_at_utc),
             format!("serving observed at: {}", self.serving_observed_at_utc),
             format!("observations conclusive: {}", self.observations_conclusive),
-            format!("wall: {} s", self.wall_seconds),
         ];
         if let Some(id) = &self.maintenance_id {
             lines.push(format!("maintenance: {id}"));
@@ -422,6 +421,7 @@ impl<Phase: Serialize> Report<Phase> {
         if let Some(digest) = &self.preview_sha256 {
             lines.push(digest.clone());
         }
+        lines.push(format!("wall: {} s", self.wall_seconds));
         Ok(lines.join("\n") + "\n")
     }
 
@@ -591,6 +591,37 @@ mod tests {
             Report::capture(candidate),
             Err(ReportError::InvalidAttestation)
         ));
+    }
+
+    /// ´test:unit:verified-attestation-requires-instant´
+    #[test]
+    fn verified_attestation_requires_instant() {
+        let mut candidate = input();
+        candidate.attestations.push(Attestation {
+            route: "route-a".into(),
+            act: ActV1::SuppressionStarted,
+            holder: "holder-a".into(),
+            instant_utc: None,
+            receipt: Some("receipt-a".into()),
+            state: AttestationState::Verified,
+        });
+        assert!(matches!(
+            Report::capture(candidate),
+            Err(ReportError::InvalidAttestation)
+        ));
+    }
+
+    /// ´test:unit:conversion-report-wall-closes-text´
+    #[test]
+    fn conversion_report_wall_closes_text() {
+        let mut candidate = input();
+        candidate.report_kind = ReportKind::Preview;
+        candidate.outcome = Outcome::Complete;
+        let digest = "a".repeat(64);
+        candidate.preview_sha256 = Some(digest.clone());
+        let text = Report::capture(candidate).unwrap().human_text().unwrap();
+        assert!(text.contains(&digest));
+        assert_eq!(text.lines().last(), Some("wall: 1 s"));
     }
 
     /// ´test:unit:conversion-report-refuses-unmeasured-wall´
