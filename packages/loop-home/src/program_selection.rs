@@ -6955,6 +6955,26 @@ mod tests {
             }
         }
 
+        if std::env::var_os("SUPERLOOP_SELECTION_RESOLVER_REFUSAL_CHILD").is_none() {
+            let output = Command::new(std::env::current_exe().expect("test image"))
+                .args([
+                    "--exact",
+                    "program_selection::tests::selection_resolver_refusal_grants_no_admission",
+                    "--nocapture",
+                ])
+                .env("SUPERLOOP_SELECTION_RESOLVER_REFUSAL_CHILD", "1")
+                .output()
+                .expect("isolated resolver refusal witness");
+            assert!(
+                output.status.success(),
+                "isolated resolver refusal witness: {output:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+                "isolated resolver refusal witness selected no test: {output:?}"
+            );
+            return;
+        }
         let fixture = Fixture::new();
         fixture.prepare_admission();
         let root =
