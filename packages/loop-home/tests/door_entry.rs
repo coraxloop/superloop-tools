@@ -285,7 +285,7 @@ fn invocation(case: &str, fixture: &Fixture) -> Invocation {
             .arguments
             .push(fixture.0.join("rubric").to_string_lossy().into());
     }
-    if matches!(case, "vendor" | "cancellation") {
+    if vendor_case(case) {
         let events = fixture.0.join("events");
         let vendor = if case == "vendor" {
             concat!(
@@ -330,7 +330,7 @@ fn invocation(case: &str, fixture: &Fixture) -> Invocation {
             ),
             include_str!("../src/runner/sign_in_policy.py"),
             include_str!("../src/runner/program_policy.py"),
-            include_str!("../src/runner/agent_runner.py"),
+            runner_source(case),
             json!(events.join("done-pending")),
             json!(events.join("done-pending")),
             json!(events.join("done-pending")),
@@ -347,6 +347,26 @@ fn invocation(case: &str, fixture: &Fixture) -> Invocation {
         result.input = "{}".into();
     }
     result
+}
+
+fn runner_source(case: &str) -> String {
+    let source = include_str!("../src/runner/agent_runner.py");
+    if case == "cancellation-second-signal" {
+        let injection =
+            "os.kill(os.getpid(), signal.SIGTERM)\n            vendor_code = process.poll()";
+        let modified = source.replacen("vendor_code = process.poll()", injection, 1);
+        assert_ne!(modified, source, "runner cleanup injection");
+        modified
+    } else {
+        source.to_owned()
+    }
+}
+
+fn vendor_case(case: &str) -> bool {
+    matches!(
+        case,
+        "vendor" | "cancellation" | "cancellation-second-signal"
+    )
 }
 
 fn completed_cancellation(fixture: &Fixture, signalled: bool) {
@@ -542,7 +562,7 @@ fn run(case: &str, operation: Operation) {
     }
     let mut signalled = false;
     let result = output(&mut command, |pid| {
-        if case == "cancellation"
+        if matches!(case, "cancellation" | "cancellation-second-signal")
             && !signalled
             && fixture.0.join("events/ready").try_exists().unwrap()
         {
@@ -554,7 +574,7 @@ fn run(case: &str, operation: Operation) {
             signalled = true;
         }
     });
-    if case == "cancellation" {
+    if matches!(case, "cancellation" | "cancellation-second-signal") {
         completed_cancellation(&fixture, signalled);
         writeln!(std::io::stdout().lock(), "door receiver case {case} passed")
             .expect("fixture result");
@@ -658,6 +678,7 @@ fn door_receiver_retains_entry_and_measures_consumer() {
         "rubric-owner",
         "vendor",
         "cancellation",
+        "cancellation-second-signal",
         "registry-uid",
         "private-owner",
         "invocation-unsealed",
