@@ -657,6 +657,53 @@ fn door_learned_capacity_counts_group_punctuation_and_replacement() {
     );
 }
 
+/// ´test:integration:door-learned-capacity-counts-escaped-utf8-key´
+#[test]
+fn door_learned_capacity_counts_escaped_utf8_key() {
+    let group = serde_json::json!({"allow":0,"refuse":0,"history":[],"citations":[]});
+    // The compact index has 24 envelope bytes, 36 encoded key bytes,
+    // one separator byte and 50 group bytes. The key contains UTF-8,
+    // a quote, a backslash and a newline.
+    assert_eq!(
+        derive_learned_capacity(LearnedCapacityView {
+            available: true,
+            group_count: Some(0),
+            index_bytes: Some(24),
+            class: "c",
+            operation: "read",
+            shape_key: "é\"\\\n",
+            prior_group: None,
+            proposed_group: Some(&group),
+        }),
+        Ok(LearnedCapacityOutcome::Updated {
+            group_count: 1,
+            index_bytes: 111,
+        }),
+    );
+}
+
+/// ´test:integration:door-learned-capacity-prefers-group-count-over-index-bytes´
+#[test]
+fn door_learned_capacity_prefers_group_count_over_index_bytes() {
+    let group = serde_json::json!({"allow":0,"refuse":0,"citations":[],"history":[]});
+    // A new group breaches both index limits. The selected reason is stable.
+    assert_eq!(
+        derive_learned_capacity(LearnedCapacityView {
+            available: true,
+            group_count: Some(512),
+            index_bytes: Some(4_194_304),
+            class: "c",
+            operation: "read",
+            shape_key: "s",
+            prior_group: None,
+            proposed_group: Some(&group),
+        }),
+        Ok(LearnedCapacityOutcome::Unavailable(
+            LearnedCapacityReason::ShapeIndexCapacity,
+        )),
+    );
+}
+
 /// ´test:integration:door-learned-first-and-later-label-keep-one-credit-and-source´
 #[test]
 fn door_learned_first_and_later_label_keep_one_credit_and_source() {
@@ -776,10 +823,15 @@ fn check_later_label(
     )
     .expect("later label");
     let group = later.learned.group.expect("bounded group");
-    assert_eq!(group["allow"], 1);
-    assert_eq!(group["citations"], serde_json::json!(["run:a"]));
-    assert_eq!(group["history"].as_array().expect("history").len(), 1);
-    assert_eq!(group["history"][0]["label"]["reason"], "later review");
+    assert_eq!(
+        group,
+        serde_json::json!({
+            "allow":1,"refuse":0,"citations":["run:a"],
+            "history":[{"id":"run:a","filed_at":"10",
+                "would_do":{"decision":"undecided","reason":"look"},
+                "label":{"treatment":"allow","reason":"later review"}}]
+        })
+    );
     assert_eq!(later.learned.old_evidence.expect("old").source_ordinal, 1);
     assert_eq!(later.learned.new_evidence.expect("new").source_ordinal, 2);
 }
