@@ -136,6 +136,7 @@ impl Store {
         let limit = match reason.as_str() {
             Some("shape index capacity") => json!({"shapes":512}),
             Some("index byte capacity") => json!({"bytes":MAX_LEARNED_BYTES}),
+            Some("group history byte capacity") => json!({"history_bytes":65_536}),
             _ => Value::Null,
         };
         json!({"state":state,"reason":reason,"shapes":shapes,"limit":limit,
@@ -207,7 +208,11 @@ impl Store {
             && (index["schema"] == 1
                 || matches!(
                     index["reason"].as_str(),
-                    Some("shape index capacity" | "index byte capacity")
+                    Some(
+                        "shape index capacity"
+                            | "index byte capacity"
+                            | "group history byte capacity"
+                    )
                 ))
         {
             return Ok(self.learned_status());
@@ -233,7 +238,11 @@ impl Store {
             && (index["schema"] == 1
                 || matches!(
                     index["reason"].as_str(),
-                    Some("shape index capacity" | "index byte capacity")
+                    Some(
+                        "shape index capacity"
+                            | "index byte capacity"
+                            | "group history byte capacity"
+                    )
                 )
                 || index["reason"]
                     .as_str()

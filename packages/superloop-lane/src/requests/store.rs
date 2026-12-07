@@ -2959,7 +2959,9 @@ impl Store {
         if index["unavailable"] == true
             && matches!(
                 index["reason"].as_str(),
-                Some("shape index capacity" | "index byte capacity")
+                Some(
+                    "shape index capacity" | "index byte capacity" | "group history byte capacity"
+                )
             )
         {
             return Err(problem(
@@ -5964,11 +5966,18 @@ pub(crate) mod tests {
     fn learned_index_capacity_status_names_limit() {
         let fixture = Fixture::new();
         let store = fixture.store();
+        store
+            .file(waiting("R", "1a", 3000, Mode::Audit))
+            .expect("create the ordinary request lock");
         for (reason, limit) in [
             ("shape index capacity", json!({"shapes":512})),
             (
                 "index byte capacity",
                 json!({"bytes":super::MAX_LEARNED_BYTES}),
+            ),
+            (
+                "group history byte capacity",
+                json!({"history_bytes":65_536}),
             ),
         ] {
             store
@@ -5979,6 +5988,24 @@ pub(crate) mod tests {
                 .expect("capacity status");
             assert_eq!(status["learned_index"]["limit"], limit);
             assert!(status["learned_index"]["rebuild"].is_null());
+            assert_eq!(status["learned_index"]["reason"], reason);
+            assert!(status["learned_index"]["remedy"]
+                .as_str()
+                .is_some_and(|text| text.contains("rebuilding unchanged custody cannot reduce")));
+            let refusal = store
+                .learned_judgement("git", "git-upload", "git:upload")
+                .expect_err("capacity is not a readable learned group");
+            assert!(
+                refusal.detail.contains(reason),
+                "reason={reason}; detail={}",
+                refusal.detail
+            );
+            assert_eq!(
+                store
+                    .heal_learned_at_start()
+                    .expect("capacity stays unavailable")["reason"],
+                reason
+            );
         }
     }
 
