@@ -6939,4 +6939,38 @@ mod tests {
         assert_conflict_precondition(&error, MaintenancePrecondition::RevisionAdvance);
         assert_eq!(fs::read(&document).expect("unchanged selection"), before);
     }
+
+    /// # Panics
+    /// Panics if a refused retained-set pin grants admission or keeps its lease.
+    /// ´claim:loophome:resolver-refusal-grants-no-admission´
+    /// ´test:unit:selection-resolver-refusal-grants-no-admission´
+    #[test]
+    fn selection_resolver_refusal_grants_no_admission() {
+        struct RefusingResolver(std::cell::Cell<usize>);
+
+        impl ProgramSetResolver for RefusingResolver {
+            fn pin(&self, _reference: &ProgramSetRef) -> Result<PinnedProgramSet, String> {
+                self.0.set(self.0.get() + 1);
+                Err("fixture retained pin refused".into())
+            }
+        }
+
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let registration = fixture.registration();
+        let resolver = RefusingResolver(std::cell::Cell::new(0));
+        let error = root
+            .admit(&registration, &resolver, &FixturePhase)
+            .expect_err("resolver refusal must grant no admission");
+        assert_eq!(resolver.0.get(), 1);
+        assert_eq!(error.kind(), SelectionFailureKind::SetUnavailable);
+        assert!(error.detail().contains("fixture retained pin refused"));
+        root.wait_exclusive_lease(&registration, std::time::Duration::ZERO)
+            .expect("failed admission released its lease")
+            .release()
+            .expect("release exclusive probe");
+    }
 }
