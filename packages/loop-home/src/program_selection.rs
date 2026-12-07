@@ -5319,6 +5319,25 @@ mod tests {
     }
 
     /// # Panics
+    /// Panics if a present selection with no publication lock is treated as absent.
+    /// ´claim:loophome:selection-observation-missing-lock-with-document´
+    /// ´test:unit:selection-observation-missing-lock-with-document´
+    #[test]
+    fn selection_observation_missing_lock_with_document() {
+        let fixture = Fixture::new();
+        fixture.prepare_admission();
+        fs::remove_file(fixture.selection.join("alpha.selection.publication.lock"))
+            .expect("remove publication lock but keep selection document");
+        let root =
+            SelectionRoot::open_bound(&fixture.selection, nix::unistd::Uid::effective().as_raw())
+                .expect("selection root");
+        let error = root
+            .observe_selection_nonblocking(&fixture.registration())
+            .expect_err("present selection without publication lock must refuse");
+        assert_eq!(error.kind(), SelectionFailureKind::Missing);
+    }
+
+    /// # Panics
     /// Panics if a checked active selection is not returned with its binding.
     /// ´claim:loophome:selection-observation-present´
     /// ´test:unit:selection-observation-present´
