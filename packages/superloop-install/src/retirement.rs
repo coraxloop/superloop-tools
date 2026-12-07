@@ -734,7 +734,7 @@ pub fn pin_retained_set(
 }
 
 /// Resolve the protected set reference into checked executable capabilities.
-/// The retained-root path comes from the caller's protected configuration.
+/// The caller supplies the retained root from protected configuration.
 #[derive(Debug)]
 pub struct RetainedSetResolver {
     retained_root: PathBuf,
@@ -963,6 +963,35 @@ impl RetainedSelectionAdapter {
         self.prepared.push(prepared);
         Ok(())
     }
+
+    fn verify_set_after_check<'g>(
+        &'g self,
+        reference: &ProgramSetRef,
+        after_check: impl FnOnce(),
+    ) -> std::result::Result<VerifiedSetDescriptor<'g, Self>, MaintenanceCause> {
+        self.check_held()?;
+        after_check();
+        let prepared = self
+            .prepared
+            .iter()
+            .find(|entry| &entry.reference == reference)
+            .ok_or_else(|| {
+                MaintenanceCause::SetUnavailable(
+                    "set has no prepared evidence in this installation acquisition".into(),
+                )
+            })?;
+        let parts = match prepared
+            .view(&self.guard, reference)
+            .and_then(|view| view.descriptor_parts())
+        {
+            Ok(parts) => parts,
+            Err(error) => {
+                self.check_held()?;
+                return Err(MaintenanceCause::SetUnavailable(error));
+            }
+        };
+        VerifiedSetDescriptor::from_prepared(self, parts.0, parts.1, parts.2, parts.3)
+    }
 }
 
 impl InstallationMaintenanceGuard for RetainedSelectionAdapter {
@@ -974,21 +1003,7 @@ impl InstallationMaintenanceGuard for RetainedSelectionAdapter {
         &'g self,
         reference: &ProgramSetRef,
     ) -> std::result::Result<VerifiedSetDescriptor<'g, Self>, MaintenanceCause> {
-        self.check_held()?;
-        let prepared = self
-            .prepared
-            .iter()
-            .find(|entry| &entry.reference == reference)
-            .ok_or_else(|| {
-                MaintenanceCause::SetUnavailable(
-                    "set has no prepared evidence in this installation acquisition".into(),
-                )
-            })?;
-        let parts = prepared
-            .view(&self.guard, reference)
-            .and_then(|view| view.descriptor_parts())
-            .map_err(MaintenanceCause::SetUnavailable)?;
-        VerifiedSetDescriptor::from_prepared(self, parts.0, parts.1, parts.2, parts.3)
+        self.verify_set_after_check(reference, || {})
     }
 
     fn release(self) -> std::result::Result<(), SelectionReleaseFailure> {
@@ -2675,6 +2690,39 @@ mod retained_tests {
             .pin(&reference)
             .expect("resolve pinned set");
         assert_eq!(selected.reference(), &reference);
+    }
+
+    /// # Panics
+    /// Panics only if a lost guard is reported as an unavailable set.
+    /// ´test:unit:retained-selection-adapter-classifies-lost-guard-after-check´
+    #[test]
+    fn retained_selection_adapter_classifies_lost_guard_after_check() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let staged = fixture.stage(Duration::from_secs(1)).expect("stage");
+        let reference = ProgramSetRef {
+            identity: staged.set_identity,
+            inventory_sha256: staged.inventory_sha256,
+        };
+        let root = fixture.path("sets");
+        let guard = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
+            .expect("maintenance guard");
+        let mut adapter = RetainedSelectionAdapter::new(guard);
+        adapter
+            .prepare(
+                &reference,
+                &FixtureChecker(PrerequisiteStatus::Passed),
+                &PrerequisiteContext::current(),
+            )
+            .expect("prepare under guard");
+        let lock = root.join(".installation-maintenance.lock");
+        let Err(cause) = adapter.verify_set_after_check(&reference, || {
+            fs::rename(&lock, root.join("replaced-lock")).expect("replace stable lock name");
+        }) else {
+            panic!("lost guard must refuse");
+        };
+        assert!(matches!(cause, MaintenanceCause::Invalid(_)), "{cause:?}");
+        adapter.release().expect("release old descriptor");
     }
 
     /// ´test:unit:installation-verification-refuses-wrong-expected-digest-and-damaged-closure´
