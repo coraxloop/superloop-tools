@@ -569,7 +569,7 @@ mod prepared_invocations {
     /// The installer adapter validates the parts before construction. Consuming
     /// release of that guard cannot occur while its view is still used:
     ///
-    /// ```compile_fail
+    /// ```compile_fail,E0505
     /// use loop_home::program_selection::{
     ///     InstallationMaintenanceGuard, InstallationReleaseFailure, MaintenanceCause,
     ///     ProgramSetRef, VerifiedSetDescriptor,
@@ -590,7 +590,32 @@ mod prepared_invocations {
     ///     &guard, reference, "serial_v1".into(), "route-v1".into(), Vec::new(),
     /// ).unwrap();
     /// guard.release().unwrap();
-    /// let _ = view;
+    /// drop(view);
+    /// ```
+    ///
+    /// With the release omitted, the same borrowed view compiles:
+    ///
+    /// ```
+    /// use loop_home::program_selection::{
+    ///     InstallationMaintenanceGuard, InstallationReleaseFailure, MaintenanceCause,
+    ///     ProgramSetRef, VerifiedSetDescriptor,
+    /// };
+    /// struct Held;
+    /// impl InstallationMaintenanceGuard for Held {
+    ///     fn check_held(&self) -> Result<(), MaintenanceCause> { Ok(()) }
+    ///     fn verify_set<'g>(
+    ///         &'g self, _: &ProgramSetRef,
+    ///     ) -> Result<VerifiedSetDescriptor<'g, Self>, MaintenanceCause> {
+    ///         unreachable!()
+    ///     }
+    ///     fn release(self) -> Result<(), InstallationReleaseFailure> { Ok(()) }
+    /// }
+    /// let guard = Held;
+    /// let reference = ProgramSetRef { identity: "set".into(), inventory_sha256: "a".repeat(64) };
+    /// let view = VerifiedSetDescriptor::from_prepared(
+    ///     &guard, reference, "serial_v1".into(), "route-v1".into(), Vec::new(),
+    /// ).unwrap();
+    /// drop(view);
     /// ```
     pub struct GuardBoundDescriptor<'g, G: InstallationMaintenanceGuard + ?Sized> {
         guard: &'g G,
