@@ -452,12 +452,13 @@ fn policy(key: &Key, value: &Value, domains: &dyn NestedSchemas) -> bool {
                 && match value["available"].as_bool() {
                     Some(true) => {
                         value["reason"].is_null()
-                            && value["group_count"]
-                                .as_u64()
-                                .is_some_and(|count| count <= 512)
-                            && value["index_bytes"]
-                                .as_u64()
-                                .is_some_and(|bytes| (24..=4_194_304).contains(&bytes))
+                            && matches!(
+                                (value["group_count"].as_u64(), value["index_bytes"].as_u64()),
+                                (Some(count), Some(bytes))
+                                    if count <= 512
+                                        && (24..=4_194_304).contains(&bytes)
+                                        && (count == 0) == (bytes == 24)
+                            )
                     }
                     Some(false) => {
                         matches!(
@@ -869,6 +870,16 @@ mod tests {
             "available":true,"reason":null,"group_count":0,"index_bytes":24
         });
         assert!(validate_value(&policy_key, &available, &FixtureDomains).is_ok());
+        let mut empty_with_extra_bytes = available.clone();
+        empty_with_extra_bytes["index_bytes"] = json!(100);
+        assert!(validate_value(&policy_key, &empty_with_extra_bytes, &FixtureDomains).is_err());
+        let mut nonempty_with_empty_bytes = available.clone();
+        nonempty_with_empty_bytes["group_count"] = json!(3);
+        assert!(validate_value(&policy_key, &nonempty_with_empty_bytes, &FixtureDomains).is_err());
+        let mut nonempty = available.clone();
+        nonempty["group_count"] = json!(1);
+        nonempty["index_bytes"] = json!(100);
+        assert!(validate_value(&policy_key, &nonempty, &FixtureDomains).is_ok());
         let mut missing_total = available.clone();
         missing_total
             .as_object_mut()

@@ -454,7 +454,7 @@ This index locates every matching line in the tracked corpus outside this docume
 |``packages/request-core/src/serial/indexes.rs:629,631,671,673``|D264; the fixture name and refusal exercise a domain-valid stored value altered under a stale checksum.|
 |``packages/request-core/src/serial/read.rs:1396``|D264; the damaged-leftmost fixture alters a stored pending value under a stale checksum and expects its refusal.|
 |``packages/request-core/src/serial/key.rs:274,275,282``|Typed approval-key digest fields keep their declared optional and full-width encodings; these are not addressed-row checksums.|
-|``packages/request-core/src/serial/schema.rs:648,732,785,786``|Checked policy-manifest and approval digest shapes follow their row formats; these are not the addressed-row checksum D264.|
+|``packages/request-core/src/serial/schema.rs:649,733,786,787``|Checked policy-manifest and approval digest shapes follow their row formats; these are not the addressed-row checksum D264.|
 |``packages/request-core/src/review.rs:5,111``|D036; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
 |``packages/request-core/tests/gateway.rs:6``|Controlled fixture/oracle/reference evidence for this package’s inventoried uses; no independent production authority. Preserve algorithm vectors and reader-shape fixtures until the associated migration.|
 |``packages/run-worker/meson.build:55,56``|D213; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
