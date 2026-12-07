@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use crate::record::{EffectPublication, publication_pending};
 use crate::request::Judgement;
 
+const LEARNED_HISTORY_MAX_BYTES: u64 = 65_536;
+
 /// Label evidence already authenticated and decoded by the custody owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Feedback {
@@ -427,7 +429,7 @@ pub fn derive_learned_capacity(
         .map(|value| checked_group_bytes(value, ContributionSide::Committed))
         .transpose()?;
     if let Some(group) = view.prior_group
-        && checked_history_bytes(group, ContributionSide::Committed)? > 65_536
+        && checked_history_bytes(group, ContributionSide::Committed)? > LEARNED_HISTORY_MAX_BYTES
     {
         return Err(DoorContributionError::InvalidCommittedState);
     }
@@ -436,7 +438,7 @@ pub fn derive_learned_capacity(
         .map(|value| checked_group_bytes(value, ContributionSide::Proposed))
         .transpose()?;
     if let Some(group) = view.proposed_group
-        && checked_history_bytes(group, ContributionSide::Proposed)? > 65_536
+        && checked_history_bytes(group, ContributionSide::Proposed)? > LEARNED_HISTORY_MAX_BYTES
     {
         return Ok(LearnedCapacityOutcome::Unavailable(
             LearnedCapacityReason::GroupHistoryByteCapacity,
@@ -674,7 +676,7 @@ fn checked_prior_group(value: &Value) -> Result<Value, DoorContributionError> {
         || (value["allow"].as_u64().unwrap_or_default() > 0
             || value["refuse"].as_u64().unwrap_or_default() > 0)
             && value["citations"].as_array().is_some_and(Vec::is_empty)
-        || checked_history_bytes(value, ContributionSide::Committed)? > 65_536
+        || checked_history_bytes(value, ContributionSide::Committed)? > LEARNED_HISTORY_MAX_BYTES
     {
         return Err(DoorContributionError::InvalidCommittedState);
     }
