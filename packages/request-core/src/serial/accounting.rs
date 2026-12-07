@@ -67,4 +67,26 @@ mod tests {
         // 75 key bytes + 36 envelope bytes + 49 normalized canonical JSON bytes.
         assert_eq!(entry_charge(&key, &short), Ok(160));
     }
+
+    /// ´test:unit:gateway-member-charge-matches-encoded-entry´
+    #[test]
+    fn gateway_member_charge_matches_encoded_entry() {
+        let key = Key::new(
+            Table::GatewayMembers,
+            vec![
+                Field::String("loop".into()),
+                Field::String("a".repeat(64)),
+                Field::String("filed".into()),
+                Field::Unsigned(7),
+                Field::String("b".repeat(64)),
+            ],
+        )
+        .expect("gateway key");
+        let key_bytes = 1 + 6 + 66 + 7 + 8 + 66;
+        assert_eq!(key.encode().len(), key_bytes);
+        assert_eq!(
+            entry_charge(&key, &Value::Null),
+            Ok((key_bytes + 36 + 4) as u64)
+        );
+    }
 }

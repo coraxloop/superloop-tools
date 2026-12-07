@@ -540,7 +540,7 @@ pub fn validate_value(key: &Key, value: &Value, domains: &dyn NestedSchemas) -> 
         }
         Table::ReviewIds => exact(value, &["ordinal"]) && unsigned(&value["ordinal"]),
         Table::Pending => value.is_null() && domains.kind(key_string(key, 0)).is_some(),
-        Table::RunMembers | Table::ShapeMembers => value.is_null(),
+        Table::GatewayMembers | Table::RunMembers | Table::ShapeMembers => value.is_null(),
         Table::Runs => {
             exact(
                 value,
@@ -769,6 +769,11 @@ mod tests {
                 vec![s("permission-case"), s("filed"), u(1), s(&id)],
                 Value::Null,
             ),
+            (
+                Table::GatewayMembers,
+                vec![s("loop"), s(&"a".repeat(64)), s("filed"), u(1), s(&id)],
+                Value::Null,
+            ),
             (Table::RunMembers, vec![s("run"), s(&id)], Value::Null),
             (
                 Table::Runs,
@@ -829,7 +834,7 @@ mod tests {
                 json!({"schema":1,"store":identity}),
             ),
         ];
-        assert_eq!(cases.len(), 16);
+        assert_eq!(cases.len(), 17);
         for (table, fields, value) in cases {
             let key = Key::new(table, fields).expect("declared key shape");
             assert_eq!(Key::decode(table, &key.encode()), Ok(key.clone()));

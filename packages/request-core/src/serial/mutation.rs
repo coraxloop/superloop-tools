@@ -150,6 +150,31 @@ pub(super) fn pending_key(current: &Value) -> Result<Option<Key>, Error> {
     )?))
 }
 
+pub(super) fn gateway_member_key(current: &Value, body: &Value) -> Result<Option<Key>, Error> {
+    if current["kind"] != "gateway-proposal" {
+        return Ok(None);
+    }
+    let field = |value: &Value, name: &str| {
+        value[name]
+            .as_str()
+            .map(|text| Field::String(text.to_owned()))
+            .ok_or_else(|| conflict(format!("gateway {name} absent")))
+    };
+    let filed = current["filed_ns"]
+        .as_u64()
+        .ok_or_else(|| conflict("gateway filing instant absent"))?;
+    Ok(Some(Key::new(
+        Table::GatewayMembers,
+        vec![
+            field(body, "loop_name")?,
+            field(body, "gateway_id")?,
+            field(current, "state")?,
+            Field::Unsigned(filed),
+            field(current, "id")?,
+        ],
+    )?))
+}
+
 fn logical_bytes(value: &Value) -> Result<u64, Error> {
     value["logical_bytes"]
         .as_u64()
@@ -316,6 +341,7 @@ impl Opened {
             touched_review_ids: BTreeSet::new(),
             touched_payloads: BTreeSet::new(),
             touched_pending: BTreeSet::new(),
+            touched_gateway_members: BTreeSet::new(),
             touched_run_members: BTreeSet::new(),
             touched_unresolved: BTreeSet::new(),
             touched_operations: BTreeSet::new(),
@@ -351,6 +377,7 @@ pub struct Mutation<'a> {
     touched_review_ids: BTreeSet<(String, String)>,
     touched_payloads: BTreeSet<(String, String)>,
     touched_pending: BTreeSet<Vec<u8>>,
+    touched_gateway_members: BTreeSet<Vec<u8>>,
     touched_run_members: BTreeSet<Vec<u8>>,
     touched_unresolved: BTreeSet<Vec<u8>>,
     touched_operations: BTreeSet<String>,
@@ -741,6 +768,7 @@ impl Mutation<'_> {
     fn inspected_member(&self, key: Key, value: Value) -> Result<super::IndexedRequest, Error> {
         let id_field = match key.table() {
             Table::Pending => 3,
+            Table::GatewayMembers => 4,
             Table::RunMembers => 1,
             Table::Unresolved => 0,
             _ => return Err(conflict("selected index table")),
@@ -753,6 +781,7 @@ impl Mutation<'_> {
         let proposed = self.previous_requests.contains_key(&id)
             || match key.table() {
                 Table::Pending => self.touched_pending.contains(&encoded),
+                Table::GatewayMembers => self.touched_gateway_members.contains(&encoded),
                 Table::RunMembers => self.touched_run_members.contains(&encoded),
                 Table::Unresolved => self.touched_unresolved.contains(&encoded),
                 _ => false,
@@ -763,6 +792,16 @@ impl Mutation<'_> {
         if key.table() == Table::Pending && pending_key(&request.current)?.as_ref() != Some(&key) {
             return Err(escalation_agreement_fault(
                 "selected pending member differs",
+                &key,
+                &id,
+                proposed,
+            ));
+        }
+        if key.table() == Table::GatewayMembers
+            && gateway_member_key(&request.current, &request.body)?.as_ref() != Some(&key)
+        {
+            return Err(escalation_agreement_fault(
+                "selected gateway member differs",
                 &key,
                 &id,
                 proposed,
@@ -821,7 +860,7 @@ impl Mutation<'_> {
         self.guarded(|this| {
             if !matches!(
                 prefix.table(),
-                Table::Pending | Table::RunMembers | Table::Unresolved
+                Table::Pending | Table::GatewayMembers | Table::RunMembers | Table::Unresolved
             ) {
                 return Err(Error::new("request-store-schema", "selected index prefix"));
             }
@@ -1163,6 +1202,12 @@ impl Mutation<'_> {
         if key.table() == Table::Pending {
             self.touched_pending.insert(encoded.clone());
             if let Some(Field::String(id)) = key.fields.get(3) {
+                self.touched_requests.insert(id.clone());
+            }
+        }
+        if key.table() == Table::GatewayMembers {
+            self.touched_gateway_members.insert(encoded.clone());
+            if let Some(Field::String(id)) = key.fields.get(4) {
                 self.touched_requests.insert(id.clone());
             }
         }
@@ -1799,6 +1844,7 @@ impl Mutation<'_> {
             {
                 return Err(conflict(format!("prior pending membership remains: {id}")));
             }
+            self.check_gateway_for_request(id)?;
         }
         for encoded in &self.touched_pending {
             let key = Key::decode(Table::Pending, encoded)?;
@@ -1815,6 +1861,7 @@ impl Mutation<'_> {
                 )));
             }
         }
+        self.check_touched_gateway_members()?;
         for encoded in &self.touched_run_members {
             let key = Key::decode(Table::RunMembers, encoded)?;
             let [Field::String(run), Field::String(id)] = key.fields.as_slice() else {
@@ -1828,6 +1875,61 @@ impl Mutation<'_> {
                 return Err(conflict(format!(
                     "run membership differs from final request: {id}"
                 )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_gateway_for_request(&self, id: &str) -> Result<(), Error> {
+        let request = self
+            .request(id)?
+            .ok_or_else(|| Error::new("request-store-integrity", "gateway member owner absent"))?;
+        let gateway = gateway_member_key(&request.current, &request.body)?;
+        if let Some(key) = &gateway
+            && self.row(key)?.is_none()
+        {
+            return Err(conflict(format!(
+                "gateway membership absent for final request: {id}"
+            )));
+        }
+        if let Some(Some(before)) = self.previous_requests.get(id)
+            && before["kind"] == "gateway-proposal"
+        {
+            let role = before["body"]
+                .as_str()
+                .ok_or_else(|| conflict("prior gateway body role absent"))?;
+            let body_key = Key::new(
+                Table::Payloads,
+                vec![Field::String(id.to_owned()), Field::String(role.to_owned())],
+            )?;
+            let body = self.row(&body_key)?.ok_or_else(|| {
+                Error::new("request-store-integrity", "prior gateway body absent")
+            })?;
+            if let Some(previous_key) = gateway_member_key(before, &body)?
+                && gateway.as_ref() != Some(&previous_key)
+                && self.row(&previous_key)?.is_some()
+            {
+                return Err(conflict(format!("prior gateway membership remains: {id}")));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_touched_gateway_members(&self) -> Result<(), Error> {
+        for encoded in &self.touched_gateway_members {
+            let key = Key::decode(Table::GatewayMembers, encoded)?;
+            let Some(Field::String(id)) = key.fields.get(4) else {
+                return Err(conflict("gateway member identity"));
+            };
+            if self.row(&key)?.is_some() {
+                let request = self.request(id)?.ok_or_else(|| {
+                    Error::new("request-store-integrity", "gateway member owner absent")
+                })?;
+                if gateway_member_key(&request.current, &request.body)?.as_ref() != Some(&key) {
+                    return Err(conflict(format!(
+                        "gateway membership differs from final request: {id}"
+                    )));
+                }
             }
         }
         Ok(())

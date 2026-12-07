@@ -137,7 +137,7 @@ pub struct IndexedRequest {
     pub request: CheckedRequest,
 }
 
-/// One owned page selected by a pending, run-member or unresolved index.
+/// One owned page selected by a pending, gateway, run-member or unresolved index.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IndexPage {
     pub members: Vec<IndexedRequest>,
@@ -342,7 +342,7 @@ impl ReadScope<'_> {
         deadline(self.due, self.expired)?;
         if !matches!(
             prefix.table(),
-            Table::Pending | Table::RunMembers | Table::Unresolved
+            Table::Pending | Table::GatewayMembers | Table::RunMembers | Table::Unresolved
         ) {
             return Err(unavailable("request index page key table"));
         }
@@ -477,6 +477,7 @@ fn selected_request(
             return Ok((request, None));
         }
         Table::Pending => 3,
+        Table::GatewayMembers => 4,
         Table::RunMembers => 1,
         Table::Unresolved => 0,
         _ => return Err(integrity(key, "unsupported request page table")),
@@ -508,6 +509,14 @@ fn selected_request(
         trace_key(key);
         row(read, identity, key, domains)
     })?;
+    if key.table() == Table::GatewayMembers
+        && super::mutation::gateway_member_key(&request.current, &request.body)
+            .map_err(|_| integrity(key, "gateway member binding"))?
+            .as_ref()
+            != Some(key)
+    {
+        return Err(integrity(key, "gateway member differs from current"));
+    }
     Ok((request, Some(selected)))
 }
 
@@ -696,7 +705,7 @@ impl ReadOpened {
         })
     }
 
-    /// Read checked requests selected by pending, run-member or unresolved keys.
+    /// Read checked requests selected by pending, gateway, run-member or unresolved keys.
     /// Each index value, selected current row and payload come from one snapshot.
     ///
     /// # Errors
@@ -732,7 +741,7 @@ impl ReadOpened {
     ) -> Result<IndexPage, Error> {
         if !matches!(
             prefix.table(),
-            Table::Pending | Table::RunMembers | Table::Unresolved
+            Table::Pending | Table::GatewayMembers | Table::RunMembers | Table::Unresolved
         ) {
             return Err(unavailable("request index page key table"));
         }
@@ -1008,6 +1017,10 @@ pub(super) mod tests {
 
     fn body(value: &Value) -> bool {
         value["allowed"] == true
+    }
+
+    fn gateway_body(value: &Value) -> bool {
+        value["loop_name"].is_string() && value["gateway_id"].is_string()
     }
 
     fn answer(body: &Value, value: &Value) -> bool {
@@ -1773,6 +1786,131 @@ pub(super) mod tests {
             reader
                 .request_with_deadline(&first_id, &kinds, &nested, due, |_| true)
                 .is_err()
+        );
+    }
+
+    /// ´test:unit:gateway-members-select-only-bound-prefix-and-continue´
+    #[test]
+    #[allow(clippy::too_many_lines)] // The fixture uses three bindings to check selection and continuation.
+    fn gateway_members_select_only_bound_prefix_and_continue() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        super::super::open::tests::fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let writer = open(&root).expect("writer");
+        let kinds = [Kind {
+            name: "gateway-proposal",
+            service: true,
+            body: gateway_body,
+            answer,
+        }];
+        let nested = super::super::open::tests::FixtureDomains;
+        let domains = KindSchemas::new(&kinds, &nested);
+        let mut mutation = writer.begin_mutation(&domains).expect("mutation");
+        let gateway_a = "a".repeat(64);
+        let gateway_b = "b".repeat(64);
+        for (number, loop_name, gateway_id) in [
+            (0_u64, "alpha", gateway_a.as_str()),
+            (1, "alpha", gateway_a.as_str()),
+            (2, "alpha", gateway_b.as_str()),
+            (3, "beta", gateway_a.as_str()),
+        ] {
+            let id = format!("{number:064x}");
+            let mut current = json!({
+                "id":id,"kind":"gateway-proposal","worker":"actor","run":"run",
+                "filed_ns":number + 1,"state":"filed","waiter_gone":false,
+                "body":"body/0","decision":null,"decision_state":null,"review":null,
+                "service_claim":null,"service_result":null,"history_tip":0,"logical_bytes":0,
+            });
+            let body = json!({"loop_name":loop_name,"gateway_id":gateway_id});
+            let (history, _) =
+                super::super::open::tests::charged_initial(&mut current, &body, &"1".repeat(32));
+            mutation.add_payload(&id, "body/0", &body).expect("body");
+            mutation.set_current(&id, None, &current).expect("current");
+            mutation.append_history(&id, 0, &history).expect("history");
+            mutation
+                .set_pending("gateway-proposal", "filed", number + 1, &id, true)
+                .expect("pending");
+            mutation.add_run_member("run", &id).expect("run member");
+            mutation
+                .set_gateway_member(loop_name, gateway_id, "filed", number + 1, &id, true)
+                .expect("gateway member");
+        }
+        mutation
+            .set_run("run", None, &json!({"state":"live","custody":".launch-run","live":4,"pending":4,"corrections":0,"unpublished":0,"logical_bytes":0}))
+            .expect("run");
+        mutation
+            .adjust_kind_count("gateway-proposal", "filed", 4)
+            .expect("kind count");
+        assert_eq!(mutation.commit(), Ok(1));
+        let reader = open_read_only(&root).expect("reader");
+        let prefix = KeyPrefix::new(
+            Table::GatewayMembers,
+            vec![
+                Field::String("alpha".into()),
+                Field::String(gateway_a.clone()),
+            ],
+        )
+        .expect("gateway prefix");
+        let due = Instant::now() + Duration::from_secs(30);
+        let first = reader
+            .index_page_bounded(
+                &prefix,
+                None,
+                &kinds,
+                &nested,
+                due,
+                PageBudget::new(1, |_| false),
+            )
+            .expect("first page");
+        assert_eq!(first.members.len(), 1);
+        assert_eq!(
+            first.members[0].request.current["id"],
+            format!("{:064x}", 0)
+        );
+        let after = first.continuation.expect("continuation");
+        let last = reader
+            .index_page_bounded(
+                &prefix,
+                Some(&after),
+                &kinds,
+                &nested,
+                due,
+                PageBudget::new(2, |_| false),
+            )
+            .expect("last page");
+        assert_eq!(last.members.len(), 1);
+        assert_eq!(last.members[0].request.current["id"], format!("{:064x}", 1));
+        assert!(last.continuation.is_none());
+        let other = KeyPrefix::new(
+            Table::GatewayMembers,
+            vec![Field::String("alpha".into()), Field::String(gateway_b)],
+        )
+        .expect("other gateway");
+        assert!(
+            reader
+                .index_page_bounded(
+                    &other,
+                    Some(&after),
+                    &kinds,
+                    &nested,
+                    due,
+                    PageBudget::new(2, |_| false)
+                )
+                .is_err()
+        );
+        let mut inspection = writer.begin_mutation(&domains).expect("inspection");
+        let selected = inspection
+            .inspect_members(&prefix, due, 1024 * 1024, |_| Ok(true))
+            .expect("complete inspection");
+        assert_eq!(selected.len(), 2);
+        assert_eq!(inspection.take_accessed_ranges(), vec![prefix.bounds()]);
+        assert_eq!(
+            inspection
+                .take_accessed_keys()
+                .iter()
+                .filter(|key| key.table() == Table::GatewayMembers)
+                .count(),
+            2
         );
     }
 

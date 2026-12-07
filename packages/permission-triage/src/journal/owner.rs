@@ -359,6 +359,53 @@ fn stage_run_summary(
     write.set_run(&next.run, prior_run.as_ref(), &run)
 }
 
+/// Keep a gateway proposal's selected membership with its current state.
+///
+/// # Errors
+/// Refuses a missing gateway identity or an invalid membership change.
+fn stage_gateway_membership(
+    write: &mut Mutation<'_>,
+    old: Option<&Request>,
+    next: &Request,
+) -> Result<(), Error> {
+    if next.kind != "gateway-proposal" {
+        return Ok(());
+    }
+    let loop_name = next
+        .body
+        .get("loop_name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::new("request-store-schema", "gateway loop name"))?;
+    let gateway_id = next
+        .body
+        .get("gateway_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::new("request-store-schema", "gateway identity"))?;
+    if let Some(old) = old
+        && old.state != next.state
+    {
+        write.set_gateway_member(
+            loop_name,
+            gateway_id,
+            old.state.as_str(),
+            old.filed_ns,
+            &old.id,
+            false,
+        )?;
+    }
+    if old.is_none_or(|old| old.state != next.state) {
+        write.set_gateway_member(
+            loop_name,
+            gateway_id,
+            next.state.as_str(),
+            next.filed_ns,
+            &next.id,
+            true,
+        )?;
+    }
+    Ok(())
+}
+
 /// Stage one owner-validated filing or current-state change through the named
 /// request, history, membership and summary writes. The caller retains the
 /// transaction until it has staged its operation outcome and commits it.
@@ -437,6 +484,7 @@ fn stage_current_change(
     let event = json!({"operation_id":operation_id,"previous":ordinal.checked_sub(1),
         "current":current,"journal":journal_event});
     write.append_history(&next.id, ordinal, &event)?;
+    stage_gateway_membership(write, old.as_ref(), next)?;
     if old.as_ref().and_then(|row| row.review.as_ref()) != next.review.as_ref()
         && let Some(review) = next.review.as_ref()
     {
@@ -4125,6 +4173,11 @@ mod addressed_tests {
             write.add_payload(&id, "body/0", &body).expect("body");
             write.set_current(&id, None, &current).expect("current");
             write.append_history(&id, 0, &event).expect("initial event");
+            if kind == "gateway-proposal" {
+                write
+                    .set_gateway_member(loop_name, &gateway.repeat(64), "filed", 1, &id, true)
+                    .expect("gateway membership");
+            }
             write
                 .set_pending(kind, "filed", 1, &id, true)
                 .expect("pending");
@@ -4156,6 +4209,249 @@ mod addressed_tests {
             .expect("live count");
         write.commit().expect("populated fixture commit");
         (directory, review, ids)
+    }
+
+    fn selected_gateway_ids(
+        root: &File,
+        loop_name: &str,
+        gateway: &str,
+        state: &str,
+    ) -> Vec<String> {
+        let reader = request_core::serial::open_read_only(root).expect("checked reader");
+        let prefix = KeyPrefix::new(
+            Table::GatewayMembers,
+            vec![
+                Field::String(loop_name.to_owned()),
+                Field::String(gateway.to_owned()),
+                Field::String(state.to_owned()),
+            ],
+        )
+        .expect("gateway selection");
+        let page = reader
+            .index_page(
+                &prefix,
+                None,
+                &kinds(),
+                &EmptyDomains,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .expect("checked gateway page");
+        assert!(page.continuation.is_none());
+        page.members
+            .into_iter()
+            .map(|member| {
+                member.request.current["id"]
+                    .as_str()
+                    .expect("member identity")
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    /// ´test:unit:gateway-owner-membership-follows-filing-and-service-states´
+    #[test]
+    #[allow(clippy::too_many_lines)] // One proposal follows the owner path through each service state.
+    fn gateway_owner_membership_follows_filing_and_service_states() {
+        let (directory, _review, ids) = populated_owner(0);
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let store = request_core::serial::open(&root).expect("checked store");
+        let registry = kinds();
+        let domains = KindSchemas::new(&registry, &EmptyDomains);
+        let gateway_a = "a".repeat(64);
+        let gateway_b = "b".repeat(64);
+        assert_eq!(
+            selected_gateway_ids(&root, "alpha", &gateway_a, "filed"),
+            vec![ids[1].clone()]
+        );
+        assert_eq!(
+            selected_gateway_ids(&root, "alpha", &gateway_b, "filed"),
+            vec![ids[2].clone()]
+        );
+        assert_eq!(
+            selected_gateway_ids(&root, "beta", &gateway_a, "filed"),
+            vec![ids[3].clone()]
+        );
+
+        let new_id = "f".repeat(64);
+        let new = Request::filed(
+            new_id.clone(),
+            "gateway-proposal".to_owned(),
+            json!({"schema":1,"loop_name":"alpha","gateway_id":gateway_a,
+                "registration_digest":"a".repeat(64),"proposal":{
+                    "schema":1,"lane":"worker","seq":5,"argv":["true"],
+                    "reason":"fixture","queued_unix_ms":1,"timeout_seconds":1}}),
+            "actor".to_owned(),
+            "shared-run".to_owned(),
+            2,
+        );
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("filing mutation");
+        stage_current_change(&mut write, None, &new, &"5".repeat(32), None)
+            .expect("gateway filing");
+        write.commit().expect("filed gateway batch");
+        assert_eq!(
+            selected_gateway_ids(&root, "alpha", &gateway_a, "filed"),
+            vec![ids[1].clone(), new_id]
+        );
+
+        let id = &ids[1];
+        for (number, state) in ["marked", "service-pending", "completed"]
+            .iter()
+            .enumerate()
+        {
+            let mut write = store
+                .begin_mutation_until(
+                    &domains,
+                    Instant::now() + Duration::from_secs(30),
+                    Duration::from_millis(10),
+                )
+                .expect("state mutation");
+            let prior = write
+                .request(id)
+                .expect("checked current")
+                .expect("gateway row");
+            let old_state = prior.current["state"].as_str().expect("state").to_owned();
+            let mut next = checked_request(&prior).expect("domain row");
+            match *state {
+                "marked" => next.mark_for_review().expect("mark"),
+                "service-pending" => next
+                    .triage_decision(
+                        request_core::Decision {
+                            answer: json!({"outcome":"approve"}),
+                            reason: "fixture".to_owned(),
+                        },
+                        &registry,
+                    )
+                    .expect("triage"),
+                "completed" => {
+                    next.claim_service("claim-one").expect("claim");
+                    next.complete_service("claim-one", json!({"outcome":"completed"}))
+                        .expect("complete");
+                }
+                _ => unreachable!("closed fixture states"),
+            }
+            stage_current_change(
+                &mut write,
+                Some(&prior),
+                &next,
+                &format!("{:032x}", number + 6),
+                None,
+            )
+            .expect("gateway transition");
+            write.commit().expect("transition batch");
+            assert!(!selected_gateway_ids(&root, "alpha", &gateway_a, &old_state).contains(id));
+            assert!(selected_gateway_ids(&root, "alpha", &gateway_a, state).contains(id));
+        }
+
+        let unchanged = &ids[3];
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("same-state mutation");
+        let prior = write
+            .request(unchanged)
+            .expect("checked current")
+            .expect("gateway row");
+        let mut next = checked_request(&prior).expect("domain row");
+        next.mark_waiter_gone();
+        stage_current_change(&mut write, Some(&prior), &next, &"b".repeat(32), None)
+            .expect("same-state transition");
+        write.commit().expect("unchanged membership not rewritten");
+        assert_eq!(
+            selected_gateway_ids(&root, "beta", &gateway_a, "filed"),
+            vec![unchanged.clone()]
+        );
+
+        let withdrawn = &ids[2];
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("withdrawal mutation");
+        let prior = write
+            .request(withdrawn)
+            .expect("checked current")
+            .expect("gateway row");
+        let mut next = checked_request(&prior).expect("domain row");
+        next.mark_waiter_gone();
+        next.triage_decision(
+            request_core::Decision {
+                answer: json!({"outcome":"abandon"}),
+                reason: "fixture".to_owned(),
+            },
+            &registry,
+        )
+        .expect("withdrawal decision");
+        assert!(!next.claim_service("withdraw-one").expect("departed claim"));
+        stage_current_change(&mut write, Some(&prior), &next, &"9".repeat(32), None)
+            .expect("withdrawn transition");
+        write.commit().expect("withdrawn batch");
+        assert_eq!(
+            selected_gateway_ids(&root, "alpha", &gateway_b, "filed"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            selected_gateway_ids(&root, "alpha", &gateway_b, "completed"),
+            vec![withdrawn.clone()]
+        );
+    }
+
+    /// ´test:unit:gateway-owner-missing-final-member-refuses-batch´
+    #[test]
+    fn gateway_owner_missing_final_member_refuses_batch() {
+        let (directory, _review, ids) = populated_owner(0);
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let store = request_core::serial::open(&root).expect("checked store");
+        let registry = kinds();
+        let domains = KindSchemas::new(&registry, &EmptyDomains);
+        let id = &ids[1];
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("mutation");
+        let prior = write
+            .request(id)
+            .expect("checked current")
+            .expect("gateway row");
+        let mut next = checked_request(&prior).expect("domain row");
+        next.mark_for_review().expect("mark");
+        stage_current_change(&mut write, Some(&prior), &next, &"a".repeat(32), None)
+            .expect("stage marked row and member");
+        write
+            .set_gateway_member("alpha", &"a".repeat(64), "marked", 1, id, false)
+            .expect("remove final member");
+        let error = write
+            .commit()
+            .expect_err("missing final member refuses batch");
+        assert_eq!(error.class, "request-store-conflict");
+        let after = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("read after refusal")
+            .request(id)
+            .expect("checked row")
+            .expect("unchanged row");
+        assert_eq!(after.current, prior.current);
+        assert_eq!(
+            selected_gateway_ids(&root, "alpha", &"a".repeat(64), "filed"),
+            vec![id.clone()]
+        );
     }
 
     /// ´test:unit:addressed-populated-owner-selects-checked-rows´

@@ -182,6 +182,48 @@ impl Mutation<'_> {
         })
     }
 
+    /// Change one gateway proposal's checked loop and gateway membership.
+    /// The caller validates the registered loop binding before this write.
+    ///
+    /// # Errors
+    /// Refuses a member whose key differs from the checked request and body,
+    /// an occupied membership, or a removal without a checked member.
+    pub fn set_gateway_member(
+        &mut self,
+        loop_name: &str,
+        gateway_id: &str,
+        state: &str,
+        filed_ns: u64,
+        id: &str,
+        present: bool,
+    ) -> Result<(), Error> {
+        self.guarded(|this| {
+            let key = Key::new(
+                Table::GatewayMembers,
+                vec![
+                    name(loop_name),
+                    name(gateway_id),
+                    name(state),
+                    Field::Unsigned(filed_ns),
+                    name(id),
+                ],
+            )?;
+            if present {
+                let request = this.request(id)?.ok_or_else(|| missing(Table::Requests))?;
+                if super::mutation::gateway_member_key(&request.current, &request.body)?.as_ref()
+                    != Some(&key)
+                {
+                    return Err(conflict(format!(
+                        "gateway membership differs from current request: {id}"
+                    )));
+                }
+                this.replace(&key, None, Some(&Value::Null))
+            } else {
+                this.replace(&key, Some(&Value::Null), None)
+            }
+        })
+    }
+
     /// Keep a run's logical request membership, including after retirement.
     ///
     /// # Errors
@@ -746,6 +788,264 @@ mod tests {
             .expect("count");
         assert_eq!(write.commit(), Ok(1));
         (temp, opened, id, filed)
+    }
+
+    /// ´test:unit:gateway-membership-follows-state-and-refuses-missing-final-member´
+    #[test]
+    #[allow(clippy::too_many_lines)] // One fixture follows the same proposal through every state.
+    fn gateway_membership_follows_state_and_refuses_missing_final_member() {
+        let temp = tempfile::tempdir().expect("fixture root");
+        fixture(temp.path());
+        let root = File::open(temp.path()).expect("root descriptor");
+        let opened = open(&root).expect("fixture open");
+        let id = "a".repeat(64);
+        let gateway = "b".repeat(64);
+        let body = json!({"loop_name":"alpha","gateway_id":gateway});
+        let mut filed = current(&id, "filed", 0);
+        filed["kind"] = json!("gateway-proposal");
+        let (first_event, _) =
+            super::super::open::tests::charged_initial(&mut filed, &body, &"1".repeat(32));
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("file write");
+        write.add_payload(&id, "body/0", &body).expect("body");
+        write.set_current(&id, None, &filed).expect("current");
+        write.append_history(&id, 0, &first_event).expect("history");
+        write
+            .set_pending("gateway-proposal", "filed", 1, &id, true)
+            .expect("pending");
+        write.add_run_member("run", &id).expect("run member");
+        write
+            .set_gateway_member("alpha", &gateway, "filed", 1, &id, true)
+            .expect("gateway member");
+        write.set_run("run", None, &json!({"state":"live","custody":".launch-run","live":1,"pending":1,"corrections":0,"unpublished":0,"logical_bytes":0}))
+            .expect("run");
+        write
+            .adjust_kind_count("gateway-proposal", "filed", 1)
+            .expect("count");
+        assert_eq!(write.commit(), Ok(1));
+
+        let mut write = opened
+            .begin_mutation(&FixtureDomains)
+            .expect("withdrawal write");
+        let before = write
+            .request(&id)
+            .expect("checked request")
+            .expect("current")
+            .current;
+        let mut withdrawn = before.clone();
+        withdrawn["waiter_gone"] = json!(true);
+        withdrawn["history_tip"] = json!(1);
+        write
+            .set_current(&id, Some(&before), &withdrawn)
+            .expect("withdrawn current");
+        write
+            .append_history(&id, 1, &history(&"2".repeat(32), Some(0), &withdrawn))
+            .expect("withdrawn history");
+        assert_eq!(write.commit(), Ok(2));
+        let checked = opened
+            .begin_mutation(&FixtureDomains)
+            .expect("withdrawal read");
+        let filed_key = Key::new(
+            Table::GatewayMembers,
+            vec![
+                name("alpha"),
+                name(&gateway),
+                name("filed"),
+                Field::Unsigned(1),
+                name(&id),
+            ],
+        )
+        .expect("filed member key");
+        assert_eq!(checked.row(&filed_key), Ok(Some(Value::Null)));
+        assert_eq!(
+            checked
+                .request(&id)
+                .expect("request")
+                .expect("current")
+                .current["waiter_gone"],
+            true
+        );
+        drop(checked);
+
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("state write");
+        let before = write
+            .request(&id)
+            .expect("checked request")
+            .expect("current")
+            .current;
+        let mut marked = before.clone();
+        marked["state"] = json!("marked");
+        marked["history_tip"] = json!(2);
+        write
+            .set_current(&id, Some(&before), &marked)
+            .expect("marked current");
+        write
+            .append_history(&id, 2, &history(&"3".repeat(32), Some(1), &marked))
+            .expect("marked history");
+        write
+            .set_pending("gateway-proposal", "filed", 1, &id, false)
+            .expect("old pending");
+        write
+            .set_pending("gateway-proposal", "marked", 1, &id, true)
+            .expect("new pending");
+        write
+            .set_gateway_member("alpha", &gateway, "filed", 1, &id, false)
+            .expect("old gateway member");
+        write
+            .set_gateway_member("alpha", &gateway, "marked", 1, &id, true)
+            .expect("new gateway member");
+        write
+            .adjust_kind_count("gateway-proposal", "filed", -1)
+            .expect("old count");
+        write
+            .adjust_kind_count("gateway-proposal", "marked", 1)
+            .expect("new count");
+        assert_eq!(write.commit(), Ok(3));
+
+        let mut write = opened.begin_mutation(&FixtureDomains).expect("claim write");
+        let before = write
+            .request(&id)
+            .expect("checked request")
+            .expect("current")
+            .current;
+        let mut pending = before.clone();
+        pending["state"] = json!("service-pending");
+        pending["decision"] = json!({"answer":{},"reason":"approved"});
+        pending["decision_state"] = json!("triage-decided");
+        pending["service_claim"] = json!("claim");
+        pending["history_tip"] = json!(3);
+        write
+            .set_current(&id, Some(&before), &pending)
+            .expect("pending current");
+        write
+            .append_history(&id, 3, &history(&"4".repeat(32), Some(2), &pending))
+            .expect("pending history");
+        write
+            .set_pending("gateway-proposal", "marked", 1, &id, false)
+            .expect("old pending");
+        write
+            .set_pending("gateway-proposal", "service-pending", 1, &id, true)
+            .expect("new pending");
+        write
+            .set_gateway_member("alpha", &gateway, "marked", 1, &id, false)
+            .expect("old gateway member");
+        write
+            .set_gateway_member("alpha", &gateway, "service-pending", 1, &id, true)
+            .expect("new gateway member");
+        write
+            .adjust_kind_count("gateway-proposal", "marked", -1)
+            .expect("old count");
+        write
+            .adjust_kind_count("gateway-proposal", "service-pending", 1)
+            .expect("new count");
+        assert_eq!(write.commit(), Ok(4));
+
+        let mut write = opened
+            .begin_mutation(&FixtureDomains)
+            .expect("completion write");
+        let before = write
+            .request(&id)
+            .expect("checked request")
+            .expect("current")
+            .current;
+        let mut completed = before.clone();
+        completed["state"] = json!("completed");
+        completed["service_result"] = json!("service-result/4");
+        completed["history_tip"] = json!(4);
+        write
+            .add_payload(&id, "service-result/4", &json!({}))
+            .expect("result");
+        write
+            .set_current(&id, Some(&before), &completed)
+            .expect("completed current");
+        write
+            .append_history(&id, 4, &history(&"5".repeat(32), Some(3), &completed))
+            .expect("completed history");
+        write
+            .set_pending("gateway-proposal", "service-pending", 1, &id, false)
+            .expect("old pending");
+        write
+            .set_gateway_member("alpha", &gateway, "service-pending", 1, &id, false)
+            .expect("old gateway member");
+        write
+            .set_gateway_member("alpha", &gateway, "completed", 1, &id, true)
+            .expect("completed gateway member");
+        let run_key = Key::new(Table::Runs, vec![name("run")]).expect("run key");
+        let run_before = write.row(&run_key).expect("run read").expect("run row");
+        let mut run_after = run_before.clone();
+        run_after["pending"] = json!(0);
+        write
+            .set_run("run", Some(&run_before), &run_after)
+            .expect("run summary");
+        write
+            .adjust_kind_count("gateway-proposal", "service-pending", -1)
+            .expect("old count");
+        write
+            .adjust_kind_count("gateway-proposal", "completed", 1)
+            .expect("new count");
+        assert_eq!(write.commit(), Ok(5));
+
+        let reader = crate::serial::open_read_only(&root).expect("read-only store");
+        let kinds = [crate::Kind {
+            name: "gateway-proposal",
+            service: true,
+            body: Value::is_object,
+            answer: |_, value| value.is_object(),
+        }];
+        let all_states = KeyPrefix::new(Table::GatewayMembers, vec![name("alpha"), name(&gateway)])
+            .expect("all-state prefix");
+        let due = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let page = reader
+            .index_page(&all_states, None, &kinds, &FixtureDomains, due)
+            .expect("all-state page");
+        assert_eq!(page.members.len(), 1);
+        assert_eq!(page.members[0].request.current["state"], "completed");
+        let pending_prefix = KeyPrefix::new(
+            Table::GatewayMembers,
+            vec![name("alpha"), name(&gateway), name("service-pending")],
+        )
+        .expect("pending prefix");
+        assert_eq!(
+            reader
+                .index_page(&pending_prefix, None, &kinds, &FixtureDomains, due)
+                .expect("pending page")
+                .members
+                .len(),
+            0
+        );
+        drop(reader);
+
+        let mut refused = opened
+            .begin_mutation(&FixtureDomains)
+            .expect("refused write");
+        refused
+            .set_gateway_member("alpha", &gateway, "completed", 1, &id, false)
+            .expect("removed last member");
+        let error = refused.commit().expect_err("final member required");
+        assert_eq!(error.class, "request-store-conflict");
+        assert!(error.detail.contains(&id));
+        let checked = opened
+            .begin_mutation(&FixtureDomains)
+            .expect("read after refusal");
+        assert_eq!(
+            checked
+                .request(&id)
+                .expect("request")
+                .expect("current")
+                .current["state"],
+            "completed"
+        );
+        let key = Key::new(
+            Table::GatewayMembers,
+            vec![
+                name("alpha"),
+                name(&gateway),
+                name("completed"),
+                Field::Unsigned(1),
+                name(&id),
+            ],
+        )
+        .expect("member key");
+        assert_eq!(checked.row(&key), Ok(Some(Value::Null)));
     }
 
     /// ´test:unit:malformed-proposed-charges-refuse-before-staging´

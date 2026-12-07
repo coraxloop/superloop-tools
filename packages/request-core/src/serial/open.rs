@@ -342,6 +342,11 @@ fn initialize_with_identity(
             .insert(key.encode().as_slice(), encoded.as_slice())
             .map_err(unavailable)?;
     }
+    write
+        .open_table(TableDefinition::<&[u8], &[u8]>::new(
+            Table::GatewayMembers.name(),
+        ))
+        .map_err(unavailable)?;
     write.commit().map_err(unavailable)?;
     drop(db);
     sync_data.sync_all().map_err(unavailable)?;

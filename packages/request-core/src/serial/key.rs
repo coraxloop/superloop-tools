@@ -9,6 +9,7 @@ pub enum Table {
     History,
     ReviewIds,
     Pending,
+    GatewayMembers,
     RunMembers,
     Runs,
     Approvals,
@@ -47,6 +48,7 @@ impl Table {
             Self::History => "history",
             Self::ReviewIds => "review_ids",
             Self::Pending => "pending",
+            Self::GatewayMembers => "gateway_members",
             Self::RunMembers => "run_members",
             Self::Runs => "runs",
             Self::Approvals => "approvals",
@@ -74,6 +76,7 @@ impl Table {
             Self::History => &[S, U],
             Self::ReviewIds | Self::RunMembers | Self::Payloads => &[S, S],
             Self::Pending => &[S, S, U, S],
+            Self::GatewayMembers => &[S, S, S, U, S],
             Self::Approvals => &[S, S, S, S, S, S, S, O, O, U, S],
             Self::Shapes | Self::Policy => &[S, S, S],
         }
@@ -223,7 +226,7 @@ fn validate_names(table: Table, fields: &[Field]) -> Result<(), Error> {
         | Table::ReviewIds
         | Table::Payloads => Some(0),
         Table::Pending | Table::ShapeMembers => Some(3),
-        Table::LearnedEvidence => Some(4),
+        Table::GatewayMembers | Table::LearnedEvidence => Some(4),
         Table::RunMembers => Some(1),
         _ => None,
     };
@@ -264,6 +267,9 @@ fn validate_names(table: Table, fields: &[Field]) -> Result<(), Error> {
     {
         return Err(schema("pending state"));
     }
+    if table == Table::GatewayMembers {
+        validate_gateway_names(fields)?;
+    }
     if table == Table::LearnedEvidence
         && string(3).is_some_and(|label| !matches!(label, "allow" | "refuse"))
     {
@@ -302,6 +308,25 @@ fn validate_names(table: Table, fields: &[Field]) -> Result<(), Error> {
         }) {
             return Err(schema("payload role"));
         }
+    }
+    Ok(())
+}
+
+fn validate_gateway_names(fields: &[Field]) -> Result<(), Error> {
+    let string = |index: usize| match fields.get(index) {
+        Some(Field::String(value)) => Some(value.as_str()),
+        _ => None,
+    };
+    if string(0).is_some_and(str::is_empty) {
+        return Err(schema("gateway loop binding"));
+    }
+    if string(1).is_some_and(|id| !crate::hex(id, 64)) {
+        return Err(schema("gateway identity"));
+    }
+    if string(2)
+        .is_some_and(|state| !matches!(state, "filed" | "marked" | "service-pending" | "completed"))
+    {
+        return Err(schema("gateway member state"));
     }
     Ok(())
 }
