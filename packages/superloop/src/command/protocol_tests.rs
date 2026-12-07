@@ -277,10 +277,18 @@ fn selected_policy_change_refuses_old_unclaimed_answer_and_claim() {
     fixture.publish_selected("new");
     let answer = fixture.selected_call("answer", &json!({"schema":1,"answer":{"binding":unanswered["binding"],"review":judged["review"],"answer":"approve","adjudicator":principal,"reason":"late answer"}})).expect_err("old answer refused");
     assert_eq!(answer.rule, "execute-command-persistence-authority");
+    assert_eq!(
+        answer.detail,
+        "policy changed since judgement; file a fresh request before another effect"
+    );
     let claim = fixture
         .selected_call("claim", &json!({"schema":1,"binding":unclaimed["binding"]}))
         .expect_err("old claim refused");
     assert_eq!(claim.rule, "execute-command-persistence-authority");
+    assert_eq!(
+        claim.detail,
+        "policy changed since judgement; file a fresh request before another effect"
+    );
     let status = fixture.selected_ok(
         "status",
         &json!({"schema":1,"binding":unclaimed["binding"],"resolve":null}),
@@ -305,12 +313,33 @@ fn selected_policy_change_completes_existing_claim_once() {
     assert_eq!(claimed["fresh_claim"], true);
     write(&fixture.root.path().join("effect"), "one effect\n");
     fixture.publish_selected("new");
+    let second_claim = fixture
+        .selected_call("claim", &json!({"schema":1,"binding":request["binding"]}))
+        .expect_err("changed policy cannot grant the claim again");
+    assert_eq!(second_claim.rule, "execute-command-persistence-authority");
+    assert_eq!(
+        second_claim.detail,
+        "policy changed since judgement; file a fresh request before another effect"
+    );
+    let before_completion = fixture.selected_ok(
+        "status",
+        &json!({"schema":1,"binding":request["binding"],"resolve":null}),
+    );
+    assert_eq!(before_completion["fresh_claim"], false);
     let outcome = json!({"binding":request["binding"],"outcome":"completed","rationale":"fixture effect observed","queue_wall_ms":null,"judgement_wall_ms":null,"execution_wall_ms":1});
     let complete = json!({"schema":1,"binding":request["binding"],"outcome":outcome});
     let completed = fixture.selected_ok("complete", &complete);
     assert_eq!(completed["outcome"], outcome);
     assert_eq!(completed["fresh_claim"], false);
     assert_eq!(fixture.selected_ok("complete", &complete), completed);
+    let third_claim = fixture
+        .selected_call("claim", &json!({"schema":1,"binding":request["binding"]}))
+        .expect_err("completed claim cannot be granted again");
+    assert_eq!(third_claim.rule, "execute-command-persistence-authority");
+    assert_eq!(
+        third_claim.detail,
+        "policy changed since judgement; file a fresh request before another effect"
+    );
     assert_eq!(
         fs::read_to_string(fixture.root.path().join("effect")).expect("effect"),
         "one effect\n"

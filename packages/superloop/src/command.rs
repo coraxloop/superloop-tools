@@ -237,7 +237,7 @@ fn execute(
 
 /// Exercise the selected reader through the existing direct journal without
 /// changing the installed command dispatch.
-#[allow(dead_code)] // Selection is integrated after its command compatibility evidence.
+#[allow(dead_code)] // The selected reader remains an inactive command seam.
 fn execute_selected(
     action: &str,
     input: &Value,

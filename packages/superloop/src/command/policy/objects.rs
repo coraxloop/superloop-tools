@@ -225,7 +225,7 @@ pub(in crate::command) struct PolicyObjects {
 }
 
 impl PolicyObjects {
-    /// Validate the retained envelope for a command that needs no learned group.
+    /// Validate the retained envelope before any selected policy observation.
     pub(in crate::command) fn admitted_snapshot(
         &self,
     ) -> Result<(SmallPolicySnapshot, String), PolicySelectionRefusal> {
