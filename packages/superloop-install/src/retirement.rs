@@ -2233,6 +2233,10 @@ mod retained_tests {
             }
             assert!(prepared.view(&guard, &reference).is_err());
             assert!(view.descriptor_parts().is_err());
+            assert!(view.retained_root().is_err());
+            assert!(view.checked_file_count().is_err());
+            assert!(view.checker_implementation().is_err());
+            assert!(view.context().is_err());
             assert!(view.prerequisite_results().is_err());
             guard.release().expect("release old guard");
         }
@@ -3197,6 +3201,27 @@ mod retained_tests {
         let error = establish_owner_selection_directory(&home).expect_err("unopenable HOME");
         assert_eq!(error.kind(), SelectionDirectoryErrorKind::InvalidHome);
         assert!(error.to_string().contains(&home.display().to_string()));
+    }
+
+    /// # Panics
+    /// Panics only if a replaceable HOME parent is accepted as safe custody.
+    /// ´test:unit:selection-directory-establishment-refuses-replaceable-home-parent´
+    #[test]
+    fn selection_directory_establishment_refuses_replaceable_home_parent() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let home = fixture.path().join("home");
+        fs::create_dir(&home).expect("owner HOME");
+        fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o777))
+            .expect("replaceable HOME parent");
+        let error = establish_owner_selection_directory(&home)
+            .expect_err("replaceable HOME parent must refuse");
+        assert_eq!(error.kind(), SelectionDirectoryErrorKind::InvalidHome);
+        assert!(
+            error
+                .to_string()
+                .contains(&fixture.path().display().to_string()),
+            "{error}"
+        );
     }
 
     /// # Panics

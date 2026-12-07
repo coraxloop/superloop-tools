@@ -130,10 +130,19 @@ fn close_failed_lock<T>(
     descriptor: std::os::fd::RawFd,
     cause: Errno,
 ) -> InstallationReleaseFailure {
+    close_failed_lock_with(lock, descriptor, cause, close)
+}
+
+fn close_failed_lock_with<T>(
+    lock: T,
+    descriptor: std::os::fd::RawFd,
+    cause: Errno,
+    close_descriptor: impl FnOnce(std::os::fd::RawFd) -> std::result::Result<(), Errno>,
+) -> InstallationReleaseFailure {
     // Flock's Drop retries unlock and panics on failure. Close its descriptor
     // ourselves after preventing that destructor from running.
     std::mem::forget(lock);
-    let cleanup = close(descriptor).err().map(std::io::Error::from);
+    let cleanup = close_descriptor(descriptor).err().map(std::io::Error::from);
     InstallationReleaseFailure {
         role: InstallationLockRole::Maintenance,
         unlock: std::io::Error::from(cause),
@@ -1075,7 +1084,7 @@ mod tests {
     /// ´test:unit:failed-lock-cleanup-forgets-panicking-owner-and-closes-descriptor´
     #[test]
     fn failed_lock_cleanup_forgets_panicking_owner_and_closes_descriptor() {
-        struct PanickingOwner(File);
+        struct PanickingOwner(Flock<File>);
 
         impl std::os::fd::AsRawFd for PanickingOwner {
             fn as_raw_fd(&self) -> std::os::fd::RawFd {
@@ -1090,14 +1099,49 @@ mod tests {
         }
 
         let fixture = tempfile::tempdir().expect("fixture");
-        let file = File::create(fixture.path().join("lock")).expect("lock fixture");
-        let descriptor = file.as_raw_fd();
+        let path = fixture.path().join("lock");
+        let file = File::create(&path).expect("lock fixture");
+        let lock =
+            Flock::lock(file, FlockArg::LockExclusiveNonblock).expect("exclusive fixture lock");
+        let descriptor = lock.as_raw_fd();
         let failure = std::panic::catch_unwind(|| {
-            close_failed_lock(PanickingOwner(file), descriptor, Errno::EIO)
+            close_failed_lock(PanickingOwner(lock), descriptor, Errno::EIO)
         })
         .expect("cleanup avoids a panicking destructor");
         assert_eq!(failure.unlock.raw_os_error(), Some(Errno::EIO as i32));
         assert!(failure.close.is_none());
+        let reopened = File::open(&path).expect("fresh lock descriptor");
+        let _available = Flock::lock(reopened, FlockArg::LockExclusiveNonblock)
+            .expect("failed-lock cleanup released the fixture lock");
+    }
+
+    /// # Panics
+    /// Panics only if the injected closer fails to run or its error is lost.
+    /// ´test:unit:failed-lock-cleanup-preserves-close-error-after-closing´
+    #[test]
+    fn failed_lock_cleanup_preserves_close_error_after_closing() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let path = fixture.path().join("lock");
+        let file = File::create(&path).expect("lock fixture");
+        let lock =
+            Flock::lock(file, FlockArg::LockExclusiveNonblock).expect("exclusive fixture lock");
+        let descriptor = lock.as_raw_fd();
+        let failure = close_failed_lock_with(lock, descriptor, Errno::EIO, |descriptor| {
+            close(descriptor).expect("close held descriptor");
+            Err(Errno::EBADF)
+        });
+        assert_eq!(failure.role, InstallationLockRole::Maintenance);
+        assert_eq!(failure.unlock.raw_os_error(), Some(Errno::EIO as i32));
+        assert_eq!(
+            failure
+                .close
+                .as_ref()
+                .and_then(std::io::Error::raw_os_error),
+            Some(Errno::EBADF as i32)
+        );
+        let reopened = File::open(&path).expect("fresh lock descriptor");
+        let _available = Flock::lock(reopened, FlockArg::LockExclusiveNonblock)
+            .expect("injected closer released the fixture lock");
     }
 
     /// # Panics
