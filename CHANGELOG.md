@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Add a strict, bounded read of the version-one conversion phase record through a held deployment directory, keeping absent, invalid and interrupted records distinct. Compatibility: no installed command reads or writes this record yet; source evidence and phase progression remain with their owners (``sec:superlooplane:conversion-phase-record-proposal``).
 - Add a one-attempt store-selection observation for status callers, distinguishing publication contention from checked absence and retaining typed refusals for unsafe or damaged evidence. Compatibility: no installed status route calls it, and installation retirement keeps its existing reference read (``def:requeststore:program-selection``).
 - Retain the checked inventory file and held retained-root and wrapper directories in the installer's admission pin result. Package callers can take these owned capabilities with the executable pins; the current selection type still accepts only the executable pins. Compatibility: no installed participant route or child handoff changes (``def:requeststore:program-selection``).
 - Add a pure, versioned conversion report model for agreed operator outcomes, observation instants, conclusiveness and the guarded preview token, and document the coordinator interface and remaining phase agreement. Compatibility: no installed command calls the model or changes a store or participant route (``sec:superlooplane:store-conversion-coordinator-proposal``).

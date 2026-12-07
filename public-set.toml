@@ -2174,6 +2174,9 @@ pattern = "packages/superloop-lane/src/requests.rs"
 pattern = "packages/superloop-lane/src/requests/conversion_report.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/requests/conversion_record.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/requests/channel.rs"
 
 [[include.rows]]

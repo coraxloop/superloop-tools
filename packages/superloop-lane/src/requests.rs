@@ -16,6 +16,7 @@ pub(crate) fn decided_enforce(mode: &str, decision: &Value) -> bool {
 mod channel_client;
 pub(crate) mod command;
 pub mod commands;
+pub mod conversion_record;
 pub mod conversion_report;
 pub mod judgement;
 pub mod modes;
