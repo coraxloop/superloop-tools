@@ -411,7 +411,6 @@ fn checked_metadata(database: &impl ReadableDatabase, identity: &str) -> Result<
 pub(super) mod tests {
     use super::*;
     use std::fs::{self, OpenOptions};
-    use std::io::BufRead as _;
     use std::os::unix::fs::symlink;
     use std::path::Path;
     use std::process::{Child, Command, Output, Stdio};
@@ -693,12 +692,20 @@ pub(super) mod tests {
     fn read_only_open_refuses_interrupted_write_needing_recovery() {
         let temp = tempfile::tempdir().expect("fixture root");
         fixture(temp.path());
-        let mut child = spawn_peer(temp.path(), "leave-unfinished-write");
-        let stdout = child.stdout.take().expect("fixture child stdout");
-        let ready = std::io::BufReader::new(stdout)
-            .lines()
-            .any(|line| line.is_ok_and(|line| line == "READY"));
-        assert!(ready, "fixture child did not reach its write");
+        let stderr_path = temp.path().join("fixture-child.stderr");
+        let stderr = File::create(&stderr_path).expect("fixture child stderr file");
+        let mut child = spawn_peer_with_stdio(
+            temp.path(),
+            "leave-unfinished-write",
+            Stdio::null(),
+            Stdio::from(stderr),
+        );
+        wait_for_ready(
+            &mut child,
+            temp.path(),
+            &stderr_path,
+            Duration::from_secs(60),
+        );
         child.kill().expect("stop before cleanup");
         assert!(!child.wait().expect("stopped child").success());
         let root = File::open(temp.path()).expect("root descriptor");
@@ -759,16 +766,52 @@ pub(super) mod tests {
     }
 
     fn spawn_peer(root: &Path, action: &str) -> Child {
-        Command::new(std::env::current_exe().expect("request-core test image"))
+        spawn_peer_with_stdio(root, action, Stdio::piped(), Stdio::piped())
+    }
+
+    fn spawn_peer_with_stdio(root: &Path, action: &str, stdout: Stdio, stderr: Stdio) -> Child {
+        let mut command = Command::new(std::env::current_exe().expect("request-core test image"));
+        command
             .arg("--exact")
             .arg("serial::open::tests::independent_process_child")
             .arg("--nocapture")
             .env("REQUEST_CORE_PEER_ROOT", root)
             .env("REQUEST_CORE_PEER_ACTION", action)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("peer test image")
+            .stdout(stdout)
+            .stderr(stderr);
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("RUST_TEST_") {
+                command.env_remove(key);
+            }
+        }
+        command.spawn().expect("peer test image")
+    }
+
+    fn wait_for_ready(child: &mut Child, root: &Path, stderr_path: &Path, limit: Duration) {
+        let marker = root.join("recovery-ready");
+        let deadline = Instant::now() + limit;
+        loop {
+            if fs::read(&marker).is_ok_and(|bytes| bytes == b"ready") {
+                return;
+            }
+            let before_stop = child.try_wait().expect("fixture child state");
+            if before_stop.is_some() || Instant::now() >= deadline {
+                if before_stop.is_none() {
+                    child.kill().expect("stop stalled fixture child");
+                }
+                let after_stop = child.wait().expect("reap fixture child");
+                let stderr = fs::read_to_string(stderr_path).expect("fixture child stderr");
+                let marker_state = fs::read(&marker);
+                panic!(
+                    "fixture child did not publish readiness; before stop: {before_stop:?}; after stop: {after_stop}; marker: {marker_state:?}; stderr: {stderr}"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn fixture_stage(stage: &str) {
+        writeln!(std::io::stderr(), "fixture stage: {stage}").expect("fixture stage output");
     }
 
     pub fn peer(root: &Path, action: &str) -> Output {
@@ -792,6 +835,9 @@ pub(super) mod tests {
         };
         let action = std::env::var("REQUEST_CORE_PEER_ACTION").expect("peer action");
         let root_path = Path::new(&root_path);
+        if action == "leave-unfinished-write" {
+            fixture_stage("opening root");
+        }
         let root = File::open(root_path).expect("independent root descriptor");
         match action.as_str() {
             "read-diagnostics" => super::super::read::tests::capture_read_diagnostics(&root),
@@ -799,16 +845,18 @@ pub(super) mod tests {
                 super::super::read::tests::capture_no_false_deadline();
             }
             "leave-unfinished-write" => {
+                fixture_stage("opening writable store");
                 let writer = open(&root).expect("independent writer");
+                fixture_stage("beginning write");
                 let write = writer.database.begin_write().expect("unfinished write");
+                fixture_stage("opening metadata table");
                 let mut table = write.open_table(METADATA).expect("metadata table");
+                fixture_stage("inserting metadata row");
                 table
                     .insert(b"unfinished".as_slice(), b"pending".as_slice())
                     .expect("unfinished row");
-                std::io::stdout()
-                    .write_all(b"READY\n")
-                    .expect("ready output");
-                std::io::stdout().flush().expect("ready output");
+                fixture_stage("signaling readiness");
+                fs::write(root_path.join("recovery-ready"), b"ready").expect("ready marker");
                 std::thread::park();
             }
             "write" => {

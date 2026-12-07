@@ -885,16 +885,22 @@ mod tests {
         nonempty["group_count"] = json!(1);
         nonempty["index_bytes"] = json!(100);
         assert!(validate_value(&policy_key, &nonempty, &FixtureDomains).is_ok());
-        let mut missing_total = available.clone();
+        let mut max_groups = nonempty.clone();
+        max_groups["group_count"] = json!(512);
+        assert!(validate_value(&policy_key, &max_groups, &FixtureDomains).is_ok());
+        let mut max_bytes = nonempty.clone();
+        max_bytes["index_bytes"] = json!(4_194_304);
+        assert!(validate_value(&policy_key, &max_bytes, &FixtureDomains).is_ok());
+        let mut missing_total = available;
         missing_total
             .as_object_mut()
             .expect("policy object")
             .remove("index_bytes");
         assert!(validate_value(&policy_key, &missing_total, &FixtureDomains).is_err());
-        let mut too_many_groups = available.clone();
+        let mut too_many_groups = max_groups;
         too_many_groups["group_count"] = json!(513);
         assert!(validate_value(&policy_key, &too_many_groups, &FixtureDomains).is_err());
-        let mut too_many_bytes = available;
+        let mut too_many_bytes = max_bytes;
         too_many_bytes["index_bytes"] = json!(4_194_305);
         assert!(validate_value(&policy_key, &too_many_bytes, &FixtureDomains).is_err());
         let unavailable = json!({

@@ -41,6 +41,7 @@ const RUN_FILE: &str = "door-requests.json";
 const SHAPES_FILE: &str = "door-shapes.json";
 const LEARNED_FILE: &str = "door-learned.json";
 const MAX_LEARNED_BYTES: usize = 4 * 1_048_576;
+const MAX_LEARNED_HISTORY_BYTES: usize = 65_536;
 const LOCK_FILE: &str = "door-requests.lock";
 // A writer holds the lock through every leaf and directory sync, and loaded-disk
 // journal waits can exceed two seconds; readers get the writers' 15-second
@@ -2844,7 +2845,7 @@ impl Store {
                             || group["history"].as_array().is_none_or(|rows| {
                                 rows.len() > 8
                                     || serde_json::to_vec(rows)
-                                        .is_ok_and(|bytes| bytes.len() > 65_536)
+                                        .is_ok_and(|bytes| bytes.len() > MAX_LEARNED_HISTORY_BYTES)
                             })
                             || group["citations"].as_array().is_none_or(|ids| {
                                 ids.len() > 8
@@ -2912,7 +2913,7 @@ impl Store {
                 ids.truncate(8);
             }
         }
-        if let Some(history) = group["history"].as_array_mut() {
+        let history_over_capacity = group["history"].as_array_mut().is_some_and(|history| {
             history.retain(|old| old["id"] != row["id"]);
             // Only bounded judgement evidence enters the prompt, never a full
             // request, environment, effect, or an unbounded custody history.
@@ -2929,6 +2930,10 @@ impl Store {
                     .then_with(|| b["id"].as_str().cmp(&a["id"].as_str()))
             });
             history.truncate(8);
+            serde_json::to_vec(history).is_ok_and(|bytes| bytes.len() > MAX_LEARNED_HISTORY_BYTES)
+        });
+        if history_over_capacity {
+            *index = json!({"unavailable":true,"reason":"group history byte capacity"});
         }
     }
 
@@ -6006,6 +6011,93 @@ pub(crate) mod tests {
                     .expect("capacity stays unavailable")["reason"],
                 reason
             );
+        }
+    }
+
+    /// ´test:unit:rebuild-history-capacity-keeps-custody-and-names-capacity´
+    #[test]
+    fn rebuild_history_capacity_keeps_custody_and_names_capacity() {
+        for (extra, expected_bytes) in [("", 65_536), ("d", 65_537)] {
+            let fixture = Fixture::new();
+            fixture.configure_door();
+            let store = fixture.store();
+            store
+                .file(waiting("R", "01", 3000, Mode::Audit))
+                .expect("initial custody");
+            let mut records = Vec::new();
+            let mut history = Vec::new();
+            for ordinal in 1..=8 {
+                let mut value =
+                    waiting("R", &format!("{ordinal:02x}"), 3000, Mode::Audit).into_value();
+                value["filed_at"] = json!(ordinal.to_string());
+                value["would_do"]["reason"] = json!("\u{0001}".repeat(211));
+                let mut row = RequestRecord::decode(value).expect("valid proposed request");
+                let mut reason = "\u{0001}".repeat(if ordinal == 1 { 910 } else { 900 });
+                if ordinal == 1 {
+                    reason.push_str("abc");
+                    reason.push_str(extra);
+                }
+                row.triage("allow", &reason, "owner", "2")
+                    .expect("valid direct label");
+                let row = RequestRecord::decode(row.value().clone())
+                    .expect("labelled request validates as stored");
+                crate::requests::command::validate_label(row.value())
+                    .expect("label bindings validate");
+                history.push(json!({
+                    "id":row.value()["id"],
+                    "filed_at":row.value()["filed_at"],
+                    "would_do":row.value()["would_do"],
+                    "label":row.value()["label"],
+                }));
+                records.push(row);
+            }
+            assert_eq!(
+                serde_json::to_vec(&history)
+                    .expect("independent history encoding")
+                    .len(),
+                expected_bytes
+            );
+            let custody = super::encode_run("R", 1, &records).expect("bounded custody");
+            store
+                .fixture_replace_run_bytes("R", &custody)
+                .expect("fixture custody");
+            let before = fs::read(fixture.run_file("R")).expect("custody before rebuild");
+            let result = fixture
+                .command(&["rebuild-index", "alpha"], b"")
+                .expect("rebuild result");
+            let after = fs::read(fixture.run_file("R")).expect("custody after rebuild");
+            assert_eq!(before, after, "rebuild keeps canonical custody");
+            let status = fixture
+                .command(&["status", "alpha"], b"")
+                .expect("status after rebuild");
+            if expected_bytes == super::MAX_LEARNED_HISTORY_BYTES {
+                assert_eq!(result["state"], "current");
+                assert_eq!(status["learned_index"]["state"], "current");
+                assert_eq!(store.read_learned().expect("bounded index")["schema"], 1);
+            } else {
+                assert_eq!(result["state"], "unavailable");
+                assert_eq!(status["learned_index"]["state"], "unavailable");
+                assert_eq!(result["reason"], "group history byte capacity");
+                assert_eq!(
+                    status["learned_index"]["reason"],
+                    "group history byte capacity"
+                );
+                assert_eq!(
+                    status["learned_index"]["limit"],
+                    json!({"history_bytes":65_536})
+                );
+                assert!(status["learned_index"]["rebuild"].is_null());
+                assert_eq!(
+                    store.read_learned().expect("capacity index")["reason"],
+                    "group history byte capacity"
+                );
+                let refusal = store
+                    .learned_judgement("git", "git-upload", "git:upload")
+                    .expect_err("capacity lookup");
+                assert!(refusal.detail.contains("group history byte capacity"));
+                assert!(!refusal.detail.contains("index damaged"));
+                assert!(!refusal.detail.contains("rebuild-index"));
+            }
         }
     }
 
