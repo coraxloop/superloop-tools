@@ -16,6 +16,7 @@ use loop_home::program_selection::{
 use serde::{Deserialize, Serialize};
 
 type Result<T> = std::result::Result<T, String>;
+const SUPPORTED_INSTALL_FORMATS: [&str; 2] = ["legacy_journal", "serial_v1"];
 
 /// Capture expected bytes from a reviewed staged release, never from live targets.
 #[derive(Debug, Parser)]
@@ -563,8 +564,11 @@ impl RuntimePrerequisiteChecker for ProductionPrerequisiteChecker {
 }
 
 /// Per-set byte and runtime evidence prepared during one installation acquisition.
-/// The owned data can be kept beside a guard; it only yields a publication view for
-/// the same uninterrupted acquisition.
+///
+/// The retained-root path is bound to the held root identity by the acquisition
+/// token; every view rechecks that identity through its guard. The owned data can
+/// be kept beside the guard but yields a publication view only for that same
+/// uninterrupted acquisition.
 #[derive(Debug)]
 pub struct PreparedRetainedSet {
     acquisition: Weak<()>,
@@ -747,10 +751,7 @@ fn pin_retained_set_with(
     if report.inventory_sha256 != reference.inventory_sha256 {
         return Err("carried inventory digest differs from the selected reference".into());
     }
-    if !matches!(
-        descriptor.store_format.as_str(),
-        "legacy_journal" | "serial_v1"
-    ) {
+    if !SUPPORTED_INSTALL_FORMATS.contains(&descriptor.store_format.as_str()) {
         return Err("retained descriptor has an unknown store format".into());
     }
     let payload = filesystem::retained_payload_root(&wrapper)?;
@@ -840,10 +841,7 @@ pub fn prepare_retained_set(
             "carried inventory digest differs from the independently expected digest".into(),
         );
     }
-    if !matches!(
-        descriptor.store_format.as_str(),
-        "legacy_journal" | "serial_v1"
-    ) {
+    if !SUPPORTED_INSTALL_FORMATS.contains(&descriptor.store_format.as_str()) {
         return Err(format!(
             "unknown descriptor store_format {}",
             descriptor.store_format
@@ -1117,10 +1115,7 @@ fn verify_under_guard(
     }
     report.completed_phase = Some("reference");
     report.failed_phase = Some("descriptor-format");
-    if !matches!(
-        descriptor.store_format.as_str(),
-        "legacy_journal" | "serial_v1"
-    ) {
+    if !SUPPORTED_INSTALL_FORMATS.contains(&descriptor.store_format.as_str()) {
         return Err(format!(
             "unknown descriptor store_format {}; ask deployment maintenance to check the reviewed target format",
             descriptor.store_format
