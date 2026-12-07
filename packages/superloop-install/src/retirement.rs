@@ -2611,6 +2611,7 @@ mod retained_tests {
     /// Panics only if admission opens unrelated data or maintenance skips it.
     /// ´test:unit:admission-pin-opens-only-needed-executables´
     #[test]
+    #[allow(clippy::print_stderr)] // State which observation the caller's identity can support.
     fn admission_pin_opens_only_needed_executables() {
         let fixture = Fixture::new();
         fixture.inventory();
@@ -2629,7 +2630,24 @@ mod retained_tests {
         let unrelated_data = root.join(&reference.identity).join("payload/data");
         fs::set_permissions(&unrelated_data, fs::Permissions::from_mode(0o000))
             .expect("make unrelated data unopenable");
+        assert_eq!(
+            fs::metadata(&unrelated_data)
+                .expect("unrelated data metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0
+        );
         assert!(pin_retained_set(&root, &reference).is_ok());
+        if nix::unistd::Uid::effective().as_raw() == 0 {
+            eprintln!(
+                "admission pin hook observed no data-file pin; permission-bit evidence is unavailable under root"
+            );
+        } else {
+            eprintln!(
+                "admission pin hook observed no data-file pin; non-root success independently proves no read open of the zero-permission data file"
+            );
+        }
         let guard = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
             .expect("maintenance guard");
         assert!(
