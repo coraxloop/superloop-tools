@@ -278,3 +278,114 @@ fn gateway_stager_records_only_a_new_named_claim() {
     assert!(!repeated.newly_acquired);
     assert!(!stage.has_staged(&id));
 }
+
+/// ´test:unit:gateway-stager-commits-matching-completion´
+#[test]
+fn gateway_stager_commits_matching_completion() {
+    let (_directory, root, id) = staged_fixture();
+    let store = request_core::serial::open(&root).expect("checked store");
+    let registry = kinds();
+    let domains = KindSchemas::new(&registry, &FixtureDomains);
+    let mut write = store
+        .begin_mutation_until(
+            &domains,
+            Instant::now() + Duration::from_secs(30),
+            Duration::from_millis(10),
+        )
+        .expect("claim mutation");
+    let before = write.request(&id).expect("checked row").expect("named row");
+    let operation = "4".repeat(32);
+    let mut stage = OwnerStage::new(&mut write, &operation);
+    assert!(
+        stage
+            .stage_service(&GatewayService, &claim(&id, "claim-one"), Some(&before))
+            .expect("claim staged")
+            .newly_acquired
+    );
+    assert!(stage.has_staged(&id));
+    drop(stage);
+    write.commit().expect("claim commit");
+
+    let result = json!({"outcome":"complete","performed":true});
+    let mut write = store
+        .begin_mutation_until(
+            &domains,
+            Instant::now() + Duration::from_secs(30),
+            Duration::from_millis(10),
+        )
+        .expect("completion mutation");
+    let before = write.request(&id).expect("checked row").expect("named row");
+    let operation = "5".repeat(32);
+    let mut stage = OwnerStage::new(&mut write, &operation);
+    stage
+        .stage_service(
+            &GatewayService,
+            &completion(&id, "claim-one", &result),
+            Some(&before),
+        )
+        .expect("matching completion staged");
+    assert!(stage.has_staged(&id));
+    drop(stage);
+    write.commit().expect("completion commit");
+
+    let read = store
+        .begin_mutation_until(
+            &domains,
+            Instant::now() + Duration::from_secs(30),
+            Duration::from_millis(10),
+        )
+        .expect("result read");
+    let checked = read.request(&id).expect("checked row").expect("named row");
+    let completed = checked_request(&checked).expect("validated completed request");
+    assert_eq!(completed.state, State::Completed);
+    assert_eq!(completed.service_claim.as_deref(), Some("claim-one"));
+    assert_eq!(completed.service_result, Some(result));
+}
+
+/// ´test:unit:gateway-stager-commits-waiter-departure-once´
+#[test]
+fn gateway_stager_commits_waiter_departure_once() {
+    let (_directory, root, id) = staged_fixture();
+    let store = request_core::serial::open(&root).expect("checked store");
+    let registry = kinds();
+    let domains = KindSchemas::new(&registry, &FixtureDomains);
+    let command = withdrawal(&id);
+    let mut write = store
+        .begin_mutation_until(
+            &domains,
+            Instant::now() + Duration::from_secs(30),
+            Duration::from_millis(10),
+        )
+        .expect("withdrawal mutation");
+    let before = write.request(&id).expect("checked row").expect("named row");
+    let operation = "6".repeat(32);
+    let mut stage = OwnerStage::new(&mut write, &operation);
+    stage
+        .stage_service(&GatewayService, &command, Some(&before))
+        .expect("departure staged");
+    assert!(stage.has_staged(&id));
+    drop(stage);
+    write.commit().expect("departure commit");
+
+    let mut write = store
+        .begin_mutation_until(
+            &domains,
+            Instant::now() + Duration::from_secs(30),
+            Duration::from_millis(10),
+        )
+        .expect("repeated withdrawal mutation");
+    let before = write.request(&id).expect("checked row").expect("named row");
+    assert!(
+        checked_request(&before)
+            .expect("validated request")
+            .waiter_gone
+    );
+    let operation = "7".repeat(32);
+    let mut stage = OwnerStage::new(&mut write, &operation);
+    stage
+        .stage_service(&GatewayService, &command, Some(&before))
+        .expect("repeated departure admitted");
+    assert!(!stage.has_staged(&id));
+    drop(stage);
+    write.commit().expect("unchanged retry commit");
+}
