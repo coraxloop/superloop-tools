@@ -671,6 +671,9 @@ fn checked_prior_group(value: &Value) -> Result<Value, DoorContributionError> {
                     .is_none_or(|id| id.len() > 160 || id.trim().is_empty())
             })
         })
+        || (value["allow"].as_u64().unwrap_or_default() > 0
+            || value["refuse"].as_u64().unwrap_or_default() > 0)
+            && value["citations"].as_array().is_some_and(Vec::is_empty)
         || checked_history_bytes(value, ContributionSide::Committed)? > 65_536
     {
         return Err(DoorContributionError::InvalidCommittedState);

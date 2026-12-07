@@ -731,19 +731,43 @@ fn door_learned_first_and_later_label_keep_one_credit_and_source() {
         }))
     );
 
+    check_later_label(
+        labelled,
+        after,
+        result.learned.group.as_ref().expect("first group"),
+    );
+}
+
+/// Check a second label's source and unchanged credit against literal rows.
+/// # Panics
+/// Panics only if the checked relabel differs from the retained group.
+fn check_later_label(
+    labelled: DoorRequestView<'_>,
+    before: DoorLearnedHistoryRow<'_>,
+    prior: &serde_json::Value,
+) {
+    let later_label = serde_json::json!({"treatment":"allow","reason":"later review"});
+    let later_record = DoorRequestView {
+        feedback: Feedback {
+            labelled_at: Some(30),
+            ..labelled.feedback
+        },
+        ..labelled
+    };
     let later = calculate_door_contributions(
         DoorContributionView {
             before: Some(labelled),
-            after: labelled,
+            after: later_record,
         },
         checked_mode(),
         CheckedLearnedRows {
-            before: Some(after),
+            before: Some(before),
             after: DoorLearnedHistoryRow {
+                label: &later_label,
                 source_ordinal: 2,
-                ..after
+                ..before
             },
-            prior_group: result.learned.group.as_ref(),
+            prior_group: Some(prior),
             available: true,
             group_count: Some(1),
             index_bytes: Some(400),
@@ -755,8 +779,122 @@ fn door_learned_first_and_later_label_keep_one_credit_and_source() {
     assert_eq!(group["allow"], 1);
     assert_eq!(group["citations"], serde_json::json!(["run:a"]));
     assert_eq!(group["history"].as_array().expect("history").len(), 1);
+    assert_eq!(group["history"][0]["label"]["reason"], "later review");
     assert_eq!(later.learned.old_evidence.expect("old").source_ordinal, 1);
     assert_eq!(later.learned.new_evidence.expect("new").source_ordinal, 2);
+}
+
+/// A later effect observation retains the history entry that recorded the label.
+/// # Panics
+/// Panics only if the isolated checked rows no longer preserve their source.
+/// ´claim:learning:non-labelling-transition-retains-label-source´
+/// ´test:integration:door-learned-non-label-transition-keeps-source´
+#[test]
+fn door_learned_non_label_transition_keeps_source() {
+    let prediction = serde_json::json!({"decision":"undecided","reason":"look"});
+    let label = serde_json::json!({"treatment":"allow","reason":"reviewed"});
+    let prior = serde_json::json!({
+        "allow":1,"refuse":0,"citations":["run:a"],
+        "history":[{"id":"run:a","filed_at":"10","would_do":prediction,"label":label}]
+    });
+    let before = DoorRequestView {
+        id: "run:a",
+        class: "c",
+        operation: "read",
+        shape_key: "s",
+        feedback: Feedback {
+            adjudicated: true,
+            would_do: None,
+            treatment: Some(Judgement::Allow),
+            labelled_at: Some(20),
+            ..door_record().feedback
+        },
+        effect: DoorEffect::Pending,
+        ..door_record()
+    };
+    let history = DoorLearnedHistoryRow {
+        filed_at: "10",
+        would_do: &prediction,
+        label: &label,
+        source_ordinal: 7,
+    };
+    let result = calculate_door_contributions(
+        DoorContributionView {
+            before: Some(before),
+            after: DoorRequestView {
+                effect: DoorEffect::Completed,
+                ..before
+            },
+        },
+        checked_mode(),
+        CheckedLearnedRows {
+            before: Some(history),
+            after: history,
+            prior_group: Some(&prior),
+            available: true,
+            group_count: Some(1),
+            index_bytes: Some(400),
+            retirement: false,
+        },
+    )
+    .expect("non-labelling effect");
+    assert_eq!(result.learned.old_evidence, result.learned.new_evidence);
+    assert_eq!(
+        result
+            .learned
+            .new_evidence
+            .expect("retained source")
+            .source_ordinal,
+        7
+    );
+    assert_eq!(result.learned.group, Some(prior));
+}
+
+/// Stored learned credit requires at least one retained citation.
+/// # Panics
+/// Panics only if a malformed committed group is accepted by the calculation.
+/// ´claim:learning:credited-prior-group-requires-citation´
+/// ´test:integration:door-learned-credited-prior-group-requires-citation´
+#[test]
+fn door_learned_credited_prior_group_requires_citation() {
+    let prediction = serde_json::json!({"decision":"undecided","reason":"look"});
+    let null = serde_json::Value::Null;
+    let prior = serde_json::json!({"allow":1,"refuse":0,"history":[],"citations":[]});
+    let after = DoorRequestView {
+        id: "run:a",
+        class: "c",
+        operation: "read",
+        shape_key: "s",
+        feedback: Feedback {
+            would_do: None,
+            ..door_record().feedback
+        },
+        ..door_record()
+    };
+    assert_eq!(
+        calculate_door_contributions(
+            DoorContributionView {
+                before: None,
+                after,
+            },
+            checked_mode(),
+            CheckedLearnedRows {
+                before: None,
+                after: DoorLearnedHistoryRow {
+                    filed_at: "10",
+                    would_do: &prediction,
+                    label: &null,
+                    source_ordinal: 0,
+                },
+                prior_group: Some(&prior),
+                available: true,
+                group_count: Some(1),
+                index_bytes: Some(400),
+                retirement: false,
+            },
+        ),
+        Err(DoorContributionError::InvalidCommittedState),
+    );
 }
 
 /// ´test:integration:door-learned-first-request-materializes-one-checked-group´
