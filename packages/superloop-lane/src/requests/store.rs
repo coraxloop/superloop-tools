@@ -6009,6 +6009,126 @@ pub(crate) mod tests {
         }
     }
 
+    /// ´test:unit:shared-history-capacity-counts-valid-escaped-door-rows´
+    #[test]
+    #[allow(clippy::too_many_lines)] // The eight validated inputs and independent byte counts stay together.
+    fn shared_history_capacity_counts_valid_escaped_door_rows() {
+        use execute_command::learning::{
+            CheckedContributionRows, CheckedLearnedRows, DoorContributionView, DoorEffect,
+            DoorLearnedHistoryRow, DoorRequestView, Feedback, LearnedCapacityOutcome,
+            LearnedCapacityReason, calculate_door_contributions,
+        };
+        use execute_command::request::Judgement;
+
+        for (extra, expected_bytes) in [("", 65_536), ("d", 65_537)] {
+            let mut records = Vec::new();
+            let mut history = Vec::new();
+            for ordinal in 1..=8 {
+                let mut value =
+                    waiting("R", &format!("{ordinal:02x}"), 3000, Mode::Audit).into_value();
+                value["filed_at"] = json!(ordinal.to_string());
+                value["would_do"]["reason"] = json!("\u{0001}".repeat(211));
+                let mut row = RequestRecord::decode(value).expect("valid proposed request");
+                let mut reason = "\u{0001}".repeat(if ordinal == 1 { 910 } else { 900 });
+                if ordinal == 1 {
+                    reason.push_str("abc");
+                    reason.push_str(extra);
+                }
+                row.triage("allow", &reason, "owner", "2")
+                    .expect("valid direct label");
+                let row = RequestRecord::decode(row.value().clone())
+                    .expect("labelled request validates as stored");
+                crate::requests::command::validate_label(row.value())
+                    .expect("label bindings validate");
+                history.push(json!({
+                    "id":row.value()["id"],
+                    "filed_at":row.value()["filed_at"],
+                    "would_do":row.value()["would_do"],
+                    "label":row.value()["label"],
+                }));
+                records.push(row);
+            }
+            history.reverse();
+            assert_eq!(
+                serde_json::to_vec(&history).expect("compact JSON").len(),
+                expected_bytes,
+                "the brackets, separators and escaped strings are counted independently"
+            );
+            let prior = json!({
+                "allow":7,
+                "refuse":0,
+                "history":history[1..].to_vec(),
+                "citations":(1..=7).rev().map(|n| format!("R:{n:02x}")).collect::<Vec<_>>(),
+            });
+            let key = json!(["git", "git-upload", "git:upload"]).to_string();
+            let encoded_key = serde_json::to_string(&key).expect("index key");
+            let index_bytes = u64::try_from(
+                24 + encoded_key.len() + serde_json::to_vec(&prior).expect("prior group").len(),
+            )
+            .expect("bounded index");
+            let after = records.last().expect("eighth request").value();
+            let view = DoorRequestView {
+                id: after["id"].as_str().expect("id"),
+                run: after["run"].as_str().expect("run"),
+                class: after["class"].as_str().expect("class"),
+                operation: after["operation"].as_str().expect("operation"),
+                shape_key: after["shape_key"].as_str().expect("shape"),
+                feedback: Feedback {
+                    adjudicated: true,
+                    enforced: false,
+                    would_do: Some(Judgement::Allow),
+                    treatment: Some(Judgement::Allow),
+                    labelled_at: Some(2),
+                },
+                effect: DoorEffect::Pending,
+                owner_state: Some("adjudicated"),
+            };
+            let result = calculate_door_contributions(
+                DoorContributionView {
+                    before: None,
+                    after: view,
+                },
+                CheckedContributionRows {
+                    before_mode_setting: None,
+                    after_mode_setting: None,
+                },
+                CheckedLearnedRows {
+                    before: None,
+                    after: DoorLearnedHistoryRow {
+                        filed_at: after["filed_at"].as_str().expect("filed time"),
+                        would_do: &after["would_do"],
+                        label: &after["label"],
+                        source_ordinal: 1,
+                    },
+                    prior_group: Some(&prior),
+                    available: true,
+                    group_count: Some(1),
+                    index_bytes: Some(index_bytes),
+                    retirement: false,
+                },
+            )
+            .expect("checked shared calculation");
+            if expected_bytes == 65_536 {
+                assert!(matches!(
+                    result.learned.capacity,
+                    LearnedCapacityOutcome::Updated { .. }
+                ));
+                assert_eq!(
+                    result.learned.group.expect("bounded group")["history"],
+                    json!(history)
+                );
+            } else {
+                assert_eq!(
+                    result.learned.capacity,
+                    LearnedCapacityOutcome::Unavailable(
+                        LearnedCapacityReason::GroupHistoryByteCapacity
+                    )
+                );
+                assert!(result.learned.group.is_none());
+            }
+        }
+    }
+
     /// ´test:unit:refused-learned-rebuild-is-not-rescanned-on-each-write´
     #[test]
     fn refused_learned_rebuild_is_not_rescanned_on_each_write() {
