@@ -764,51 +764,58 @@ fn checked_door_contribution(
     execute_command::learning::DoorContributionError,
 > {
     use execute_command::learning::{
-        ContributionSide, DoorContributionError, DoorContributionView, DoorEffect, DoorRequestView,
-        calculate_door_contributions,
+        ContributionSide, DoorContributionView, calculate_door_contributions,
     };
-
-    fn view(
-        row: &RequestRecord,
-        side: ContributionSide,
-    ) -> Result<DoorRequestView<'_>, DoorContributionError> {
-        let value = row.value();
-        let fault = match side {
-            ContributionSide::Committed => DoorContributionError::InvalidCommittedState,
-            ContributionSide::Proposed => DoorContributionError::ProposedValueConflict,
-        };
-        let effect = match value["effect"]["state"].as_str() {
-            Some("pending") => DoorEffect::Pending,
-            Some("completed") => DoorEffect::Completed,
-            Some("refused") => DoorEffect::Refused,
-            Some("interrupted") => DoorEffect::Interrupted,
-            Some("not-started") => DoorEffect::NotStarted,
-            Some("incomplete") => DoorEffect::Incomplete,
-            Some("unknown") => DoorEffect::Unknown,
-            _ => return Err(fault),
-        };
-        Ok(DoorRequestView {
-            id: row.id(),
-            run: row.run(),
-            class: value["class"].as_str().ok_or(fault)?,
-            operation: value["operation"].as_str().ok_or(fault)?,
-            shape_key: value["shape_key"].as_str().ok_or(fault)?,
-            feedback: super::command::feedback(value),
-            effect,
-            owner_state: value["state"].as_str(),
-        })
-    }
 
     calculate_door_contributions(
         DoorContributionView {
             before: before
-                .map(|row| view(row, ContributionSide::Committed))
+                .map(|row| door_request_view(row.value(), ContributionSide::Committed))
                 .transpose()?,
-            after: view(after, ContributionSide::Proposed)?,
+            after: door_request_view(after.value(), ContributionSide::Proposed)?,
         },
         settings,
         learned,
     )
+}
+
+/// Interpret one side of the door calculation. The entry above supplies only
+/// validated records; the value seam lets fixtures distinguish malformed sides.
+fn door_request_view(
+    value: &Value,
+    side: execute_command::learning::ContributionSide,
+) -> Result<
+    execute_command::learning::DoorRequestView<'_>,
+    execute_command::learning::DoorContributionError,
+> {
+    use execute_command::learning::{
+        ContributionSide, DoorContributionError, DoorEffect, DoorRequestView,
+    };
+
+    let fault = match side {
+        ContributionSide::Committed => DoorContributionError::InvalidCommittedState,
+        ContributionSide::Proposed => DoorContributionError::ProposedValueConflict,
+    };
+    let effect = match value["effect"]["state"].as_str() {
+        Some("pending") => DoorEffect::Pending,
+        Some("completed") => DoorEffect::Completed,
+        Some("refused") => DoorEffect::Refused,
+        Some("interrupted") => DoorEffect::Interrupted,
+        Some("not-started") => DoorEffect::NotStarted,
+        Some("incomplete") => DoorEffect::Incomplete,
+        Some("unknown") => DoorEffect::Unknown,
+        _ => return Err(fault),
+    };
+    Ok(DoorRequestView {
+        id: value["id"].as_str().ok_or(fault)?,
+        run: value["run"].as_str().ok_or(fault)?,
+        class: value["class"].as_str().ok_or(fault)?,
+        operation: value["operation"].as_str().ok_or(fault)?,
+        shape_key: value["shape_key"].as_str().ok_or(fault)?,
+        feedback: super::command::feedback(value),
+        effect,
+        owner_state: value["state"].as_str(),
+    })
 }
 
 /// One checked request's contribution to the legacy `door-shapes` group.
@@ -7213,16 +7220,49 @@ pub(crate) mod tests {
             CheckedContributionRows, CheckedLabelRecording, CheckedLearnedRows,
             DoorLearnedHistoryRow, ShapeCounts,
         };
+        use serde_json::Value;
+
+        const COUNT_NAMES: [&str; 18] = [
+            "requests",
+            "would_allow",
+            "would_refuse",
+            "would_undecided",
+            "would_refer",
+            "labels_allow",
+            "labels_refuse",
+            "agreements",
+            "corrections",
+            "labels_after_undecided",
+            "labels_after_refer",
+            "effect_completed",
+            "effect_refused",
+            "effect_interrupted",
+            "effect_not_started",
+            "effect_incomplete",
+            "effect_unknown",
+            "effect_pending",
+        ];
 
         fn shared_count(counts: &ShapeCounts, name: &str) -> i64 {
             let count = match name {
                 "requests" => counts.requests,
-                "would_undecided" => counts.would_undecided,
                 "would_allow" => counts.would_allow,
+                "would_refuse" => counts.would_refuse,
+                "would_undecided" => counts.would_undecided,
+                "would_refer" => counts.would_refer,
+                "labels_allow" => counts.labels_allow,
                 "labels_refuse" => counts.labels_refuse,
+                "agreements" => counts.agreements,
                 "corrections" => counts.corrections,
-                "effect_pending" => counts.effect_pending,
+                "labels_after_undecided" => counts.labels_after_undecided,
+                "labels_after_refer" => counts.labels_after_refer,
                 "effect_completed" => counts.effect_completed,
+                "effect_refused" => counts.effect_refused,
+                "effect_interrupted" => counts.effect_interrupted,
+                "effect_not_started" => counts.effect_not_started,
+                "effect_incomplete" => counts.effect_incomplete,
+                "effect_unknown" => counts.effect_unknown,
+                "effect_pending" => counts.effect_pending,
                 _ => panic!("unknown fixture counter: {name}"),
             };
             i64::try_from(count).expect("bounded fixture count")
@@ -7238,22 +7278,139 @@ pub(crate) mod tests {
             }
         }
 
+        fn workspace_effect_row(ending: &str) -> RequestRecord {
+            use execute_command::workspace::{Envelope, Grant, canonical_digest, learned_key};
+
+            let grant = Grant::decode(json!({
+                "schema":1,"loop":"alpha","run":"R","node":"fixture-node",
+                "workspace":"/work/R","baseline_env":[["PATH","/usr/bin"]],
+                "resources":{},"shells":["/bin/sh"],
+                "quick_policy_digest":"a".repeat(64),
+                "blacklist_digest":"b".repeat(64),"executor_protocol":1
+            }))
+            .expect("fixture grant");
+            let envelope = Envelope::decode(json!({
+                "schema":3,"grant_digest":grant.digest().expect("grant digest"),
+                "cwd":["checkout"],"execution":{"kind":"Argv","words":[b"custom".to_vec(),vec![255]]},
+                "env_additions":[],"deadline_ms":1000
+            }))
+            .expect("fixture envelope");
+            let digest = grant.quick_policy_digest.clone();
+            let shape = learned_key("compute", &envelope, &grant, &digest)
+                .expect("workspace shape")[2]
+                .clone();
+            let (reason, node_reason, outcome, output_bytes) = match ending {
+                "refused" => (
+                    "door-output-limit-refusal",
+                    "node-output-limit",
+                    json!({"kind":"Signalled","signal":15}),
+                    1,
+                ),
+                "interrupted" => (
+                    "door-disconnect-refusal",
+                    "node-input-closed",
+                    json!({"kind":"Signalled","signal":15}),
+                    1,
+                ),
+                "not-started" => (
+                    "door-workspace-not-started",
+                    "node-input-closed",
+                    json!({"kind":"TimedOut"}),
+                    0,
+                ),
+                "incomplete" => (
+                    "door-workspace-incomplete",
+                    "node-output-incomplete",
+                    json!({"kind":"Exited","code":0}),
+                    1,
+                ),
+                "unknown" => (
+                    "door-workspace-unknown",
+                    "unobserved",
+                    json!({"kind":"Unknown"}),
+                    1,
+                ),
+                _ => panic!("unknown fixture effect: {ending}"),
+            };
+            let mut row = waiting("R", "1a", 3000, Mode::Audit).into_value();
+            row["schema"] = json!(7);
+            row["class"] = json!("compute");
+            row["operation"] = json!("compute-workspace");
+            row["shape_key"] = json!(shape);
+            row["state"] = json!("observed");
+            row["effect"]
+                .as_object_mut()
+                .expect("effect")
+                .remove("bound");
+            row["effect"]
+                .as_object_mut()
+                .expect("effect")
+                .remove("output_bytes");
+            row["effect"]["workspace"] = json!({
+                "execution_digest":canonical_digest(&envelope.execution).expect("execution digest"),
+                "context_digest":shape,"envelope":envelope,"grant":grant,
+                "policy_revision":digest,"blacklist_revision":"black-1",
+                "result":{"outcome":outcome,"wall_seconds":if ending == "unknown" { Value::Null } else { json!(0.0) },
+                    "user_cpu_seconds":null,"system_cpu_seconds":null},
+                "admission_wall_seconds":null,"steps":[]
+            });
+            row["effect"]["state"] = json!(ending);
+            row["effect"]["reason"] = json!(reason);
+            row["effect"]["ref_check"] = json!("not-applicable");
+            row["effect"]["exit_status"] =
+                row["effect"]["workspace"]["result"]["outcome"]["code"].clone();
+            row["effect"]["workspace_node"] = json!({
+                "node_reason":node_reason,"entry_version":"0.11.0","entry_version_differs":false,
+                "output_incomplete":matches!(ending,"incomplete" | "unknown"),
+                "child_started":if ending == "unknown" { Value::Null } else { json!(ending != "not-started") },
+                "start_failure":null,"output_bytes":output_bytes,
+                "result":row["effect"]["workspace"]["result"],
+                "steps":row["effect"]["workspace"]["steps"],
+                "ending":ending,
+                "cause":match ending {
+                    "not-started" | "interrupted" => Some("input-closed"),
+                    "refused" => Some("output-limit"),
+                    "incomplete" => Some("held-output"),
+                    "unknown" => Some("route-incomplete"),
+                    _ => None,
+                },
+                "door_cause":null
+            });
+            RequestRecord::decode(row).expect("validated workspace effect")
+        }
+
         fn expected_count(request: Option<&RequestRecord>, name: &str) -> i64 {
             let Some(request) = request else {
                 return 0;
             };
             let value = request.value();
+            let prediction = value["would_do"]["decision"].as_str();
+            let treatment = value["label"]["treatment"].as_str();
             let counted = match name {
                 "requests" => true,
-                "would_undecided" => value["would_do"]["decision"] == "undecided",
-                "would_allow" => value["would_do"]["decision"] == "allow",
-                "labels_refuse" => value["label"]["treatment"] == "refuse",
-                "corrections" => {
-                    value["would_do"]["decision"] == "allow"
-                        && value["label"]["treatment"] == "refuse"
-                }
+                "would_allow" => prediction == Some("allow"),
+                "would_refuse" => prediction == Some("refuse"),
+                "would_undecided" => prediction == Some("undecided"),
+                "would_refer" => prediction == Some("refer"),
+                "labels_allow" => treatment == Some("allow"),
+                "labels_refuse" => treatment == Some("refuse"),
+                "agreements" => matches!(
+                    (prediction, treatment),
+                    (Some("allow"), Some("allow")) | (Some("refuse"), Some("refuse"))
+                ),
+                "corrections" => matches!(
+                    (prediction, treatment),
+                    (Some("allow"), Some("refuse")) | (Some("refuse"), Some("allow"))
+                ),
+                "labels_after_undecided" => prediction == Some("undecided") && treatment.is_some(),
+                "labels_after_refer" => prediction == Some("refer") && treatment.is_some(),
                 "effect_pending" => value["effect"]["state"] == "pending",
                 "effect_completed" => value["effect"]["state"] == "completed",
+                "effect_refused" => value["effect"]["state"] == "refused",
+                "effect_interrupted" => value["effect"]["state"] == "interrupted",
+                "effect_not_started" => value["effect"]["state"] == "not-started",
+                "effect_incomplete" => value["effect"]["state"] == "incomplete",
+                "effect_unknown" => value["effect"]["state"] == "unknown",
                 _ => panic!("unknown fixture counter: {name}"),
             };
             i64::from(counted)
@@ -7321,6 +7478,21 @@ pub(crate) mod tests {
             );
             assert_eq!(shared.record.new_shape.member.request_id, after.id());
             assert_eq!(shared.record.new_summary.targets.run, after.run());
+            if let Some(before) = before {
+                let old = shared.record.old_shape.as_ref().expect("old shape target");
+                assert_eq!(
+                    old.shape.class,
+                    before.value()["class"].as_str().expect("old class")
+                );
+                assert_eq!(
+                    old.shape.operation,
+                    before.value()["operation"].as_str().expect("old operation")
+                );
+                assert_eq!(
+                    old.shape.shape_key,
+                    before.value()["shape_key"].as_str().expect("old shape key")
+                );
+            }
             if after.value()["label"].is_null() {
                 assert!(shared.learned.new_evidence.is_none());
             } else {
@@ -7335,7 +7507,11 @@ pub(crate) mod tests {
                     "newly recorded labels move the source; other transitions retain it"
                 );
             }
-            for &(name, difference) in expected {
+            for name in COUNT_NAMES {
+                let difference = expected
+                    .iter()
+                    .find_map(|&(field, difference)| (field == name).then_some(difference))
+                    .unwrap_or(0);
                 let part = i64::from(next.counts.contains(&name))
                     - i64::from(prior.as_ref().is_some_and(|c| c.counts.contains(&name)));
                 let counted = next_recount[name].as_i64().unwrap_or(0)
@@ -7417,6 +7593,71 @@ pub(crate) mod tests {
             1,
             false,
             &[("effect_pending", -1), ("effect_completed", 1)],
+        );
+
+        let mut changed_key = decided.value().clone();
+        changed_key["shape_key"] = json!("fixture:write");
+        let changed_key = RequestRecord::decode(changed_key).expect("new shape key");
+        check_delta(Some(&decided), Some(&changed_key), 0, 0, false, &[]);
+
+        for (ending, counter) in [
+            ("refused", "effect_refused"),
+            ("interrupted", "effect_interrupted"),
+            ("not-started", "effect_not_started"),
+            ("incomplete", "effect_incomplete"),
+            ("unknown", "effect_unknown"),
+        ] {
+            let row = workspace_effect_row(ending);
+            check_delta(
+                None,
+                Some(&row),
+                0,
+                0,
+                false,
+                &[("requests", 1), ("would_allow", 1), (counter, 1)],
+            );
+        }
+
+        let error = super::checked_door_contribution(
+            Some(&corrected),
+            &effected,
+            CheckedContributionRows {
+                before_mode_setting: None,
+                after_mode_setting: None,
+            },
+            CheckedLearnedRows {
+                before: Some(history(&corrected, 1)),
+                after: history(&effected, 2),
+                label_recording: CheckedLabelRecording::NoNewLabel,
+                prior_group: None,
+                available: false,
+                group_count: None,
+                index_bytes: None,
+                retirement: false,
+            },
+        )
+        .expect_err("unchanged label cannot move its source");
+        assert_eq!(
+            error,
+            execute_command::learning::DoorContributionError::ProposedValueConflict
+        );
+    }
+
+    /// ´test:unit:door-contribution-projection-classes-malformed-sides´
+    #[test]
+    fn door_contribution_projection_classes_malformed_sides() {
+        use execute_command::learning::{ContributionSide, DoorContributionError};
+
+        let mut malformed = fixture_request("R", "1a", 3000, Mode::Audit, "allow").into_value();
+        malformed["effect"]["state"] = json!("unrecognized");
+        assert!(RequestRecord::decode(malformed.clone()).is_err());
+        assert_eq!(
+            super::door_request_view(&malformed, ContributionSide::Committed).unwrap_err(),
+            DoorContributionError::InvalidCommittedState
+        );
+        assert_eq!(
+            super::door_request_view(&malformed, ContributionSide::Proposed).unwrap_err(),
+            DoorContributionError::ProposedValueConflict
         );
     }
 
