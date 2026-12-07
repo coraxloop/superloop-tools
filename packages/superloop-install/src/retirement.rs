@@ -762,18 +762,19 @@ fn pin_retained_set_with(
         .collect();
     let mut executables = BTreeMap::new();
     for entry in &inventory.files {
+        if !needed.contains(&entry.destination) {
+            continue;
+        }
         let file = filesystem::pin_retained_file_with(&payload, entry, || {
             after_open(&entry.destination);
         })?;
-        if needed.contains(&entry.destination) {
-            if entry.mode & 0o111 == 0 {
-                return Err(format!(
-                    "retained invocation is not executable: {}",
-                    entry.destination.display()
-                ));
-            }
-            executables.insert(entry.destination.clone(), file);
+        if entry.mode & 0o111 == 0 {
+            return Err(format!(
+                "retained invocation is not executable: {}",
+                entry.destination.display()
+            ));
         }
+        executables.insert(entry.destination.clone(), file);
     }
     let programs = descriptor
         .invocations
@@ -2365,6 +2366,15 @@ mod retained_tests {
         )
         .expect("change payload bytes without changing identity or mode");
         assert!(pin_retained_set(&fixture.path("sets"), &reference).is_ok());
+        fs::write(
+            fixture
+                .path("sets")
+                .join(&reference.identity)
+                .join("payload/bin/hook"),
+            b"changed executable bytes under the same inode",
+        )
+        .expect("change executable bytes in place");
+        assert!(pin_retained_set(&fixture.path("sets"), &reference).is_ok());
     }
 
     /// # Panics
@@ -2431,12 +2441,87 @@ mod retained_tests {
                 .expect_err("wrong digest")
                 .contains("selected reference")
         );
+        let wrong_identity = ProgramSetRef {
+            identity: "0".repeat(64),
+            ..reference.clone()
+        };
+        assert!(pin_retained_set(&root, &wrong_identity).is_err());
         fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).expect("unsafe root mode");
         assert!(
             pin_retained_set(&root, &reference)
                 .expect_err("unsafe custody")
                 .contains("not writable by another account")
         );
+    }
+
+    /// # Panics
+    /// Panics only if admission opens unrelated data or maintenance skips it.
+    /// ´test:unit:admission-pin-opens-only-needed-executables´
+    #[test]
+    fn admission_pin_opens_only_needed_executables() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let staged = fixture.stage(Duration::from_secs(1)).expect("stage");
+        let reference = ProgramSetRef {
+            identity: staged.set_identity,
+            inventory_sha256: staged.inventory_sha256,
+        };
+        let root = fixture.path("sets");
+        let mut opened = Vec::new();
+        pin_retained_set_with(&root, &reference, |path| opened.push(path.to_path_buf()))
+            .expect("pin needed programs");
+        assert!(opened.contains(&PathBuf::from("bin/hook")));
+        assert!(opened.contains(&PathBuf::from("bin/door")));
+        assert!(!opened.contains(&PathBuf::from("data")));
+        fs::write(
+            root.join(&reference.identity).join("payload/data"),
+            b"damaged data",
+        )
+        .expect("damage unrelated data");
+        assert!(pin_retained_set(&root, &reference).is_ok());
+        let guard = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
+            .expect("maintenance guard");
+        assert!(
+            prepare_retained_set(
+                &guard,
+                &reference,
+                &FixtureChecker(PrerequisiteStatus::Passed),
+                &PrerequisiteContext::current(),
+            )
+            .is_err()
+        );
+        guard.release().expect("release guard");
+    }
+
+    /// # Panics
+    /// Panics only if a wrapper or root changed during pinning is admitted.
+    /// ´test:unit:admission-pin-refuses-wrapper-or-root-swap´
+    #[test]
+    fn admission_pin_refuses_wrapper_or_root_swap() {
+        for swap_root in [false, true] {
+            let fixture = Fixture::new();
+            fixture.inventory();
+            let staged = fixture.stage(Duration::from_secs(1)).expect("stage");
+            let reference = ProgramSetRef {
+                identity: staged.set_identity,
+                inventory_sha256: staged.inventory_sha256,
+            };
+            let root = fixture.path("sets");
+            let changed = if swap_root {
+                root.clone()
+            } else {
+                root.join(&reference.identity)
+            };
+            let mut swapped = false;
+            let result = pin_retained_set_with(&root, &reference, |_| {
+                if !swapped {
+                    fs::rename(&changed, changed.with_extension("moved"))
+                        .expect("swap stable name");
+                    swapped = true;
+                }
+            });
+            assert!(result.is_err(), "changed stable name must refuse");
+        }
     }
 
     /// ´test:unit:installation-verification-refuses-wrong-expected-digest-and-damaged-closure´
