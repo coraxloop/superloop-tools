@@ -750,6 +750,67 @@ fn encode_run(run: &str, revision: u64, requests: &[RequestRecord]) -> Result<Ve
     Ok(bytes)
 }
 
+/// Project validated lane rows into the shared door contribution calculation.
+/// The receiving owner supplies the checked mode and learned rows from its live
+/// mutation; this projection neither reads custody nor stages a write.
+#[allow(dead_code)] // Reserved for the addressed owner stage; no production caller yet.
+fn checked_door_contribution(
+    before: Option<&RequestRecord>,
+    after: &RequestRecord,
+    settings: execute_command::learning::CheckedContributionRows,
+    learned: execute_command::learning::CheckedLearnedRows<'_>,
+) -> Result<
+    execute_command::learning::DoorContribution,
+    execute_command::learning::DoorContributionError,
+> {
+    use execute_command::learning::{
+        ContributionSide, DoorContributionError, DoorContributionView, DoorEffect, DoorRequestView,
+        calculate_door_contributions,
+    };
+
+    fn view(
+        row: &RequestRecord,
+        side: ContributionSide,
+    ) -> Result<DoorRequestView<'_>, DoorContributionError> {
+        let value = row.value();
+        let fault = match side {
+            ContributionSide::Committed => DoorContributionError::InvalidCommittedState,
+            ContributionSide::Proposed => DoorContributionError::ProposedValueConflict,
+        };
+        let effect = match value["effect"]["state"].as_str() {
+            Some("pending") => DoorEffect::Pending,
+            Some("completed") => DoorEffect::Completed,
+            Some("refused") => DoorEffect::Refused,
+            Some("interrupted") => DoorEffect::Interrupted,
+            Some("not-started") => DoorEffect::NotStarted,
+            Some("incomplete") => DoorEffect::Incomplete,
+            Some("unknown") => DoorEffect::Unknown,
+            _ => return Err(fault),
+        };
+        Ok(DoorRequestView {
+            id: row.id(),
+            run: row.run(),
+            class: value["class"].as_str().ok_or(fault)?,
+            operation: value["operation"].as_str().ok_or(fault)?,
+            shape_key: value["shape_key"].as_str().ok_or(fault)?,
+            feedback: super::command::feedback(value),
+            effect,
+            owner_state: value["state"].as_str(),
+        })
+    }
+
+    calculate_door_contributions(
+        DoorContributionView {
+            before: before
+                .map(|row| view(row, ContributionSide::Committed))
+                .transpose()?,
+            after: view(after, ContributionSide::Proposed)?,
+        },
+        settings,
+        learned,
+    )
+}
+
 /// One checked request's contribution to the legacy `door-shapes` group.
 /// This legacy view keys by class and shape key; the shared door calculation
 /// keys by class, operation and shape key.
@@ -7146,7 +7207,37 @@ pub(crate) mod tests {
 
     /// ´test:unit:shape-contribution-deltas-match-independent-recount´
     #[test]
+    #[allow(clippy::too_many_lines)] // All four transitions share the same independent recount.
     fn shape_contribution_deltas_match_independent_recount() {
+        use execute_command::learning::{
+            CheckedContributionRows, CheckedLabelRecording, CheckedLearnedRows,
+            DoorLearnedHistoryRow, ShapeCounts,
+        };
+
+        fn shared_count(counts: &ShapeCounts, name: &str) -> i64 {
+            let count = match name {
+                "requests" => counts.requests,
+                "would_undecided" => counts.would_undecided,
+                "would_allow" => counts.would_allow,
+                "labels_refuse" => counts.labels_refuse,
+                "corrections" => counts.corrections,
+                "effect_pending" => counts.effect_pending,
+                "effect_completed" => counts.effect_completed,
+                _ => panic!("unknown fixture counter: {name}"),
+            };
+            i64::try_from(count).expect("bounded fixture count")
+        }
+
+        fn history(row: &RequestRecord, source_ordinal: u64) -> DoorLearnedHistoryRow<'_> {
+            let value = row.value();
+            DoorLearnedHistoryRow {
+                filed_at: value["filed_at"].as_str().expect("validated filing time"),
+                would_do: &value["would_do"],
+                label: &value["label"],
+                source_ordinal,
+            }
+        }
+
         fn expected_count(request: Option<&RequestRecord>, name: &str) -> i64 {
             let Some(request) = request else {
                 return 0;
@@ -7179,19 +7270,85 @@ pub(crate) mod tests {
         fn check_delta(
             before: Option<&RequestRecord>,
             after: Option<&RequestRecord>,
+            before_source: u64,
+            after_source: u64,
+            records_label: bool,
             expected: &[(&str, i64)],
         ) {
+            let after = after.expect("fixture has a proposed row");
             let prior = before.map(super::ShapeContribution::from_request);
-            let next = after.map(super::ShapeContribution::from_request);
+            let next = super::ShapeContribution::from_request(after);
             let prior_recount = recount(before);
-            let next_recount = recount(after);
+            let next_recount = recount(Some(after));
+            let shared = super::checked_door_contribution(
+                before,
+                after,
+                CheckedContributionRows {
+                    before_mode_setting: None,
+                    after_mode_setting: None,
+                },
+                CheckedLearnedRows {
+                    before: before.map(|row| history(row, before_source)),
+                    after: history(after, after_source),
+                    label_recording: if records_label {
+                        CheckedLabelRecording::NewlyRecordedLabel {
+                            request_id: after.id(),
+                            history_ordinal: after_source,
+                        }
+                    } else {
+                        CheckedLabelRecording::NoNewLabel
+                    },
+                    prior_group: None,
+                    available: false,
+                    group_count: None,
+                    index_bytes: None,
+                    retirement: false,
+                },
+            )
+            .expect("shared contribution from validated rows");
+            let target = &shared.record.new_shape.shape;
+            assert_eq!(
+                target.class,
+                after.value()["class"].as_str().expect("class")
+            );
+            assert_eq!(
+                target.operation,
+                after.value()["operation"].as_str().expect("operation")
+            );
+            assert_eq!(
+                target.shape_key,
+                after.value()["shape_key"].as_str().expect("shape key")
+            );
+            assert_eq!(shared.record.new_shape.member.request_id, after.id());
+            assert_eq!(shared.record.new_summary.targets.run, after.run());
+            if after.value()["label"].is_null() {
+                assert!(shared.learned.new_evidence.is_none());
+            } else {
+                assert_eq!(
+                    shared
+                        .learned
+                        .new_evidence
+                        .as_ref()
+                        .expect("labelled evidence")
+                        .source_ordinal,
+                    after_source,
+                    "newly recorded labels move the source; other transitions retain it"
+                );
+            }
             for &(name, difference) in expected {
-                let part = i64::from(next.as_ref().is_some_and(|c| c.counts.contains(&name)))
+                let part = i64::from(next.counts.contains(&name))
                     - i64::from(prior.as_ref().is_some_and(|c| c.counts.contains(&name)));
                 let counted = next_recount[name].as_i64().unwrap_or(0)
                     - prior_recount[name].as_i64().unwrap_or(0);
-                let independent = expected_count(after, name) - expected_count(before, name);
+                let independent = expected_count(Some(after), name) - expected_count(before, name);
+                let shared_delta = shared_count(&shared.record.new_shape.counts, name)
+                    - shared
+                        .record
+                        .old_shape
+                        .as_ref()
+                        .map_or(0, |shape| shared_count(&shape.counts, name));
                 assert_eq!(part, difference, "contribution delta for {name}");
+                assert_eq!(shared_delta, difference, "shared contribution for {name}");
                 assert_eq!(
                     independent, difference,
                     "independent fixture recount for {name}"
@@ -7204,6 +7361,9 @@ pub(crate) mod tests {
         check_delta(
             None,
             Some(&filed),
+            0,
+            0,
+            false,
             &[
                 ("requests", 1),
                 ("would_undecided", 1),
@@ -7215,6 +7375,9 @@ pub(crate) mod tests {
         check_delta(
             Some(&filed),
             Some(&decided),
+            0,
+            0,
+            false,
             &[("would_undecided", -1), ("would_allow", 1)],
         );
 
@@ -7233,6 +7396,9 @@ pub(crate) mod tests {
         check_delta(
             Some(&decided),
             Some(&corrected),
+            0,
+            1,
+            true,
             &[("labels_refuse", 1), ("corrections", 1)],
         );
 
@@ -7247,6 +7413,9 @@ pub(crate) mod tests {
         check_delta(
             Some(&corrected),
             Some(&effected),
+            1,
+            1,
+            false,
             &[("effect_pending", -1), ("effect_completed", 1)],
         );
     }
