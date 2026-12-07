@@ -1227,7 +1227,15 @@ fn door_first_label_requires_recorded_event() {
         Ok(())
     );
     assert_eq!(
-        checked_recording_case(None, row, CheckedLabelRecording::NoNewLabel, true),
+        checked_recording_case(
+            None,
+            DoorLearnedHistoryRow {
+                source_ordinal: 0,
+                ..row
+            },
+            CheckedLabelRecording::NoNewLabel,
+            true,
+        ),
         Err(DoorContributionError::ProposedValueConflict)
     );
 }
