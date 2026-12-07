@@ -800,10 +800,10 @@ pub(super) fn verify_retained_wrapper(
     descriptor_bytes: &[u8],
     report_bytes: &[u8],
 ) -> Result<()> {
-    let (actual_inventory, actual_descriptor, actual_report) = retained_metadata(wrapper)?;
-    if actual_inventory != inventory_bytes
-        || actual_descriptor != descriptor_bytes
-        || actual_report != report_bytes
+    let actual = retained_metadata(wrapper)?;
+    if actual.inventory_bytes != inventory_bytes
+        || actual.descriptor_bytes != descriptor_bytes
+        || actual.report_bytes != report_bytes
     {
         return Err("retained metadata differs from reviewed bytes".into());
     }
@@ -815,7 +815,14 @@ pub(super) fn verify_retained_wrapper(
     Ok(())
 }
 
-pub(super) fn retained_metadata(wrapper: &File) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+pub(super) struct RetainedMetadata {
+    pub inventory_file: File,
+    pub inventory_bytes: Vec<u8>,
+    pub descriptor_bytes: Vec<u8>,
+    pub report_bytes: Vec<u8>,
+}
+
+pub(super) fn retained_metadata(wrapper: &File) -> Result<RetainedMetadata> {
     let before = owned_directory(wrapper)?;
     if before.mode() & 0o777 != 0o755 {
         return Err("retained wrapper must have mode 0755".into());
@@ -835,17 +842,18 @@ pub(super) fn retained_metadata(wrapper: &File) -> Result<(Vec<u8>, Vec<u8>, Vec
     {
         return Err("retained wrapper must contain exactly four members".into());
     }
-    let read = |name| -> Result<Vec<u8>> {
+    let read = |name| -> Result<(File, Vec<u8>)> {
         let file = optional_file(wrapper, Path::new(name))?
             .ok_or_else(|| format!("retained metadata missing: {name}"))?;
         if owned_file(&file)?.mode() & 0o777 != 0o644 {
             return Err(format!("retained metadata {name} must have mode 0644"));
         }
-        read_owned_bytes(&file)
+        let bytes = read_owned_bytes(&file)?;
+        Ok((file, bytes))
     };
-    let inventory = read("inventory.json")?;
-    let descriptor = read("set.json")?;
-    let report = read("staging-report.json")?;
+    let (inventory_file, inventory_bytes) = read("inventory.json")?;
+    let (_, descriptor_bytes) = read("set.json")?;
+    let (_, report_bytes) = read("staging-report.json")?;
     let payload = directory_child(wrapper, Path::new("payload"))
         .map_err(|cause| error("open retained payload", cause))?;
     let payload_info = owned_directory(&payload)?;
@@ -855,7 +863,12 @@ pub(super) fn retained_metadata(wrapper: &File) -> Result<(Vec<u8>, Vec<u8>, Vec
     if !stable(&before, &owned_directory(wrapper)?) {
         return Err("retained wrapper changed during metadata reading".into());
     }
-    Ok((inventory, descriptor, report))
+    Ok(RetainedMetadata {
+        inventory_file,
+        inventory_bytes,
+        descriptor_bytes,
+        report_bytes,
+    })
 }
 
 pub(super) fn retained_payload(wrapper: &File) -> Result<Vec<Entry>> {

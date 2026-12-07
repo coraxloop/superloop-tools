@@ -385,6 +385,7 @@ struct InspectedRetainedSet {
     report: RetainedSetReport,
     descriptor: RetainedSetDescriptor,
     inventory: Inventory,
+    inventory_file: File,
     wrapper: File,
 }
 
@@ -399,8 +400,12 @@ fn inspect_retained_with_descriptor(
     }
     let wrapper = filesystem::optional_directory(root, Path::new(identity))?
         .ok_or("published wrapper is absent")?;
-    let (inventory_bytes, descriptor_bytes, report_bytes) =
-        filesystem::retained_metadata(&wrapper)?;
+    let filesystem::RetainedMetadata {
+        inventory_file,
+        inventory_bytes,
+        descriptor_bytes,
+        report_bytes,
+    } = filesystem::retained_metadata(&wrapper)?;
     let inventory: Inventory = serde_json::from_slice(&inventory_bytes)
         .map_err(|error| format!("read carried inventory: {error}"))?;
     inventory_validate(&inventory)?;
@@ -444,6 +449,7 @@ fn inspect_retained_with_descriptor(
         report,
         descriptor,
         inventory,
+        inventory_file,
         wrapper,
     })
 }
@@ -700,14 +706,56 @@ impl HeldPreparedSet<'_> {
     }
 }
 
+/// Held inventory and directory capabilities checked for one selected set.
+/// These handles are retained from admission's own metadata and custody checks.
+#[derive(Debug)]
+pub struct AdmissionInventoryEvidence {
+    reference: ProgramSetRef,
+    retained_root: File,
+    wrapper: File,
+    inventory_file: File,
+}
+
+impl AdmissionInventoryEvidence {
+    /// Exact selected reference checked against the held inventory bytes.
+    #[must_use]
+    pub const fn reference(&self) -> &ProgramSetRef {
+        &self.reference
+    }
+
+    /// Held retained-root directory used for admission.
+    #[must_use]
+    pub const fn retained_root(&self) -> &File {
+        &self.retained_root
+    }
+
+    /// Held wrapper directory beneath that root.
+    #[must_use]
+    pub const fn wrapper(&self) -> &File {
+        &self.wrapper
+    }
+
+    /// The inventory file whose exact bytes admission checked.
+    #[must_use]
+    pub const fn inventory_file(&self) -> &File {
+        &self.inventory_file
+    }
+}
+
 /// File capabilities for one selected retained set, with exact invocation keys.
 #[derive(Debug)]
 pub struct AdmissionPinnedSet {
-    reference: ProgramSetRef,
+    evidence: AdmissionInventoryEvidence,
     programs: Vec<PinnedInvocation>,
 }
 
 impl AdmissionPinnedSet {
+    /// Borrow the checked inventory and retained-directory capabilities.
+    #[must_use]
+    pub const fn inventory_evidence(&self) -> &AdmissionInventoryEvidence {
+        &self.evidence
+    }
+
     /// Resolve one complete program path and ordered fixed argument vector.
     ///
     /// # Errors
@@ -737,10 +785,21 @@ impl AdmissionPinnedSet {
         Ok(first)
     }
 
-    /// Hand the already checked handles to the selection's admission type.
+    /// Split the checked executable pins and owned inventory evidence.
+    #[must_use]
+    pub fn into_parts(self) -> (PinnedProgramSet, AdmissionInventoryEvidence) {
+        let Self { evidence, programs } = self;
+        (
+            PinnedProgramSet::new(evidence.reference.clone(), programs),
+            evidence,
+        )
+    }
+
+    /// Hand the already checked executable handles to the selection's admission type.
+    /// Selection's current type cannot yet carry the inventory evidence.
     #[must_use]
     pub fn into_selection_pins(self) -> PinnedProgramSet {
-        PinnedProgramSet::new(self.reference, self.programs)
+        self.into_parts().0
     }
 }
 
@@ -793,6 +852,7 @@ fn pin_retained_set_with(
         report,
         descriptor,
         inventory,
+        inventory_file,
         wrapper,
     } = inspect_retained_with_descriptor(&root, retained_root, &reference.identity, false)?;
     if report.inventory_sha256 != reference.inventory_sha256 {
@@ -848,7 +908,12 @@ fn pin_retained_set_with(
     filesystem::named_directory_still_matches(&root, Path::new(&reference.identity), &wrapper)?;
     filesystem::directory_still_matches_path(&root, retained_root)?;
     Ok(AdmissionPinnedSet {
-        reference: reference.clone(),
+        evidence: AdmissionInventoryEvidence {
+            reference: reference.clone(),
+            retained_root: root,
+            wrapper,
+            inventory_file,
+        },
         programs,
     })
 }
@@ -1827,7 +1892,7 @@ pub fn retire(args: &RetireArgs) -> Result<usize> {
 mod retained_tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+    use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _, symlink};
 
     struct Fixture {
         root: tempfile::TempDir,
@@ -2574,6 +2639,13 @@ mod retained_tests {
             inventory_sha256: staged.inventory_sha256,
         };
         let root = fixture.path("sets");
+        assert_eq!(
+            pin_retained_set(&root, &reference)
+                .expect("checked reference")
+                .inventory_evidence()
+                .reference(),
+            &reference
+        );
         let wrong = ProgramSetRef {
             inventory_sha256: "0".repeat(64),
             ..reference.clone()
@@ -2604,6 +2676,97 @@ mod retained_tests {
             pin_retained_set(&root, &reference)
                 .expect_err("unsafe custody")
                 .contains("not writable by another account")
+        );
+    }
+
+    /// # Panics
+    /// Panics only if the pin loses its checked inventory file or held directories.
+    /// ´test:unit:admission-inventory-evidence-retains-checked-capabilities´
+    #[test]
+    fn admission_inventory_evidence_retains_checked_capabilities() {
+        let fixture = Fixture::new();
+        fixture.inventory();
+        let staged = fixture.stage(Duration::from_secs(1)).expect("stage");
+        let reference = ProgramSetRef {
+            identity: staged.set_identity,
+            inventory_sha256: staged.inventory_sha256,
+        };
+        let root = fixture.path("sets");
+        let wrapper = root.join(&reference.identity);
+        let inventory_path = wrapper.join("inventory.json");
+        let checked_bytes = fs::read(&inventory_path).expect("checked inventory bytes");
+        let root_before = fs::metadata(&root).expect("retained root identity");
+        let wrapper_before = fs::metadata(&wrapper).expect("wrapper identity");
+        let inventory_before = fs::metadata(&inventory_path).expect("inventory identity");
+        let mut swapped = false;
+        let pinned = pin_retained_set_with(&root, &reference, |_| {
+            if !swapped {
+                fs::rename(&inventory_path, wrapper.join("inventory-old.json"))
+                    .expect("move checked inventory name");
+                fs::write(&inventory_path, b"replacement inventory")
+                    .expect("replace inventory name");
+                fs::set_permissions(&inventory_path, fs::Permissions::from_mode(0o644))
+                    .expect("replacement inventory mode");
+                swapped = true;
+            }
+        })
+        .expect("pin from checked inventory file");
+        assert!(swapped);
+        let (selection_pins, evidence) = pinned.into_parts();
+        assert_eq!(selection_pins.reference(), &reference);
+        assert_eq!(evidence.reference(), &reference);
+        let mut held_bytes = vec![0; checked_bytes.len()];
+        evidence
+            .inventory_file()
+            .read_exact_at(&mut held_bytes, 0)
+            .expect("read held inventory file");
+        assert_eq!(held_bytes, checked_bytes);
+        assert_eq!(filesystem::digest(&held_bytes), reference.inventory_sha256);
+        let held_inventory = evidence
+            .inventory_file()
+            .metadata()
+            .expect("held inventory identity");
+        assert_eq!(
+            (held_inventory.dev(), held_inventory.ino()),
+            (inventory_before.dev(), inventory_before.ino())
+        );
+        let replaced_inventory =
+            fs::metadata(&inventory_path).expect("replacement inventory identity");
+        assert_ne!(
+            (held_inventory.dev(), held_inventory.ino()),
+            (replaced_inventory.dev(), replaced_inventory.ino())
+        );
+
+        let moved_root = root.with_extension("moved");
+        fs::rename(&root, &moved_root).expect("move retained root name");
+        fs::create_dir(&root).expect("replace retained root name");
+        fs::create_dir(root.join(&reference.identity)).expect("replace wrapper name");
+        let held_root = evidence
+            .retained_root()
+            .metadata()
+            .expect("held root identity");
+        let held_wrapper = evidence
+            .wrapper()
+            .metadata()
+            .expect("held wrapper identity");
+        assert_eq!(
+            (held_root.dev(), held_root.ino()),
+            (root_before.dev(), root_before.ino())
+        );
+        assert_eq!(
+            (held_wrapper.dev(), held_wrapper.ino()),
+            (wrapper_before.dev(), wrapper_before.ino())
+        );
+        let new_root = fs::metadata(&root).expect("new root identity");
+        let new_wrapper =
+            fs::metadata(root.join(&reference.identity)).expect("new wrapper identity");
+        assert_ne!(
+            (held_root.dev(), held_root.ino()),
+            (new_root.dev(), new_root.ino())
+        );
+        assert_ne!(
+            (held_wrapper.dev(), held_wrapper.ino()),
+            (new_wrapper.dev(), new_wrapper.ino())
         );
     }
 
