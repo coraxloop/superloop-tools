@@ -499,7 +499,7 @@ pub(crate) const fn addressed_approval_request_fixture<'a>(
     role: &'a CallerRole,
     verdict: &'a EscalationRecord,
 ) -> ApprovalRequest<'a> {
-    const REQUEST_DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const REQUEST_DIGEST: &str = "41b8f04f4d70cfab1e54fc6c272b814e886ff043f1e4f877be1365c9f9ea7994";
     const RUBRIC_DIGEST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     ApprovalRequest {
         tool_use_id: "use-two",
@@ -521,19 +521,11 @@ pub(crate) const fn addressed_approval_request_with_command_fixture<'a>(
     role: &'a CallerRole,
     verdict: &'a EscalationRecord,
     command: &'a str,
+    digest: &'a str,
 ) -> ApprovalRequest<'a> {
     let mut request = addressed_approval_request_fixture(role, verdict);
     request.command = command;
-    request
-}
-
-#[cfg(test)]
-pub(crate) const fn addressed_approval_request_with_digest_fixture<'a>(
-    role: &'a CallerRole,
-    verdict: &'a EscalationRecord,
-) -> ApprovalRequest<'a> {
-    let mut request = addressed_approval_request_fixture(role, verdict);
-    request.request_digest = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    request.request_digest = digest;
     request
 }
 

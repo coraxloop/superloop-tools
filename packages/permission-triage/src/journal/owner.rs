@@ -18,6 +18,9 @@ use sha2::{Digest as _, Sha256};
 use super::{CallerRole, Journal, Scope};
 use crate::requests::{AddressedQuery, SNAPSHOT_SCHEMA, failure, kinds};
 
+mod stage;
+pub use stage::OwnerStage;
+
 /// Keep permission-event meaning with the journal owner while another domain
 /// supplies validation for its own nested request values.
 struct PermissionEvidence<'a> {
@@ -513,65 +516,10 @@ fn stage_current_change(
     Ok(ordinal)
 }
 
-/// A checked request mutation borrowed from the permission owner. A service
-/// stager can name a transition, but cannot open or commit the transaction.
-#[allow(dead_code)] // Service methods become callers when the subordinate module is wired.
-pub struct OwnerStage<'stage, 'store> {
-    write: &'stage mut Mutation<'store>,
-    operation_id: &'stage str,
-    named: Vec<String>,
-    outcomes: Vec<Value>,
-}
-
-#[allow(dead_code)] // The service module consumes the remaining constrained methods.
-impl OwnerStage<'_, '_> {
-    /// Read one checked current request under this mutation's exclusion.
-    pub(crate) fn request(&self, id: &str) -> Result<Option<CheckedRequest>, Error> {
-        self.write.request(id)
-    }
-
-    /// Compare a named complete current-row preimage before staging.
-    pub(crate) fn preimage(
-        &self,
-        id: &str,
-        expected: Option<&Value>,
-    ) -> Result<Option<CheckedRequest>, Error> {
-        checked_preimage(self.write, id, expected)
-    }
-
-    /// Stage an owner-validated named transition and its outcome reference.
-    /// The caller validates its domain transition before calling this method.
-    pub(crate) fn stage_current(
-        &mut self,
-        before: Option<&CheckedRequest>,
-        next: &Request,
-        journal_event: Option<&Value>,
-    ) -> Result<u64, Error> {
-        let ordinal =
-            stage_current_change(self.write, before, next, self.operation_id, journal_event)?;
-        self.named.push(next.id.clone());
-        self.outcomes
-            .push(json!({"request_id":next.id,"ordinal":ordinal}));
-        Ok(ordinal)
-    }
-
-    /// Ask the separately owned service module to stage one validated command.
-    /// Door contribution changes remain unavailable until their shared domain
-    /// calculation can be checked inside this transaction.
-    pub(crate) fn stage_service(
-        &mut self,
-        stager: &impl ServiceStager,
-        command: &ValidatedServiceCommand,
-        before: Option<&CheckedRequest>,
-    ) -> Result<StagedServiceAnswer, Error> {
-        service_staging_available(command.action())?;
-        stager.stage_service(self, command, before)
-    }
-}
-
 /// A service stage returns one of the existing closed domain results. The
 /// result is provisional until the common owner entry commits it.
 #[allow(dead_code)] // The service entry consumes this after the module is wired.
+#[derive(Debug)]
 pub struct StagedServiceAnswer {
     result: ServiceResult,
     newly_acquired: bool,
@@ -601,6 +549,7 @@ impl StagedServiceAnswer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)] // Converted by the service entry when wired.
 enum ServiceResult {
     Claimed(bool),
@@ -1092,9 +1041,10 @@ fn checked_service_authority(
     {
         return Err(failure("service requires a registered loop root"));
     }
-    if let Some(entry) = caller.entry()
-        && (entry.state_root() != journal.registered_root.as_deref()
-            || entry.name() != loop_entry.name())
+    let entry = caller
+        .entry()
+        .ok_or_else(|| Error::new("requests-authority", command.id()))?;
+    if entry.state_root() != journal.registered_root.as_deref() || entry.name() != loop_entry.name()
     {
         return Err(Error::new("requests-authority", command.id()));
     }
@@ -1234,16 +1184,12 @@ fn run_addressed_mutation(
         }));
     }
     let (staged, named, outcomes) = {
-        let mut owner_stage = OwnerStage {
-            write: &mut write,
-            operation_id,
-            named: Vec::new(),
-            outcomes: Vec::new(),
-        };
+        let mut owner_stage = OwnerStage::new(&mut write, operation_id);
         let Some(staged) = stage(&mut owner_stage)? else {
             return Ok(None);
         };
-        (staged, owner_stage.named, owner_stage.outcomes)
+        let (named, outcomes) = owner_stage.finish();
+        (staged, named, outcomes)
     };
     let generation_key = Key::new(
         Table::Metadata,
@@ -1276,7 +1222,6 @@ fn stage_addressed_change(
     expected: &BTreeMap<String, Value>,
 ) -> Result<Value, Error> {
     let registry = kinds();
-    let operation_id = stage.operation_id;
     match command {
         AddressedChange::File(record) => {
             record.validate(&registry)?;
@@ -1332,11 +1277,7 @@ fn stage_addressed_change(
             for (before, next) in befores.iter().zip(&selected.requests) {
                 let old = checked_request(before)?;
                 checked_change_authority(journal, caller, command.name(), Some(&old), next)?;
-                let ordinal = stage_decided(stage.write, before, next, operation_id, caller)?;
-                stage.named.push(next.id.clone());
-                stage
-                    .outcomes
-                    .push(json!({"request_id":next.id,"ordinal":ordinal}));
+                stage.stage_decided(before, next, caller)?;
             }
             Ok(result)
         }
@@ -1348,20 +1289,11 @@ fn stage_addressed_change(
                 .preimage(id, Some(prior))?
                 .ok_or_else(|| Error::new("requests-unknown-id", id))?;
             let mut next = checked_request(&before)?;
-            next.review_at_with_index(now_ns, |review_id| {
-                let key = Key::new(
-                    Table::ReviewIds,
-                    vec![
-                        Field::String(id.to_owned()),
-                        Field::String(review_id.to_owned()),
-                    ],
-                )?;
-                Ok(stage.write.checked_row(&key)?.is_some())
-            })?;
+            next.review_at_with_index(now_ns, |review_id| stage.review_id_occupied(id, review_id))?;
             let old = checked_request(&before)?;
             checked_change_authority(journal, caller, command.name(), Some(&old), &next)?;
             let ordinal = stage.stage_current(Some(&before), &next, None)?;
-            complete_request_result(stage.write, &next, ordinal)
+            stage.complete_request_result(&next, ordinal)
         }
         AddressedChange::Adjudicate(document) => {
             let id = document["id"]
@@ -1378,12 +1310,8 @@ fn stage_addressed_change(
             let next = selected.adjudicate(document, &registry)?;
             let old = checked_request(&before)?;
             checked_change_authority(journal, caller, command.name(), Some(&old), &next)?;
-            let ordinal = stage_decided(stage.write, &before, &next, operation_id, caller)?;
-            stage.named.push(id.to_owned());
-            stage
-                .outcomes
-                .push(json!({"request_id":id,"ordinal":ordinal}));
-            complete_request_result(stage.write, &next, ordinal)
+            let ordinal = stage.stage_decided(&before, &next, caller)?;
+            stage.complete_request_result(&next, ordinal)
         }
     }
 }
@@ -1491,7 +1419,7 @@ impl super::ReviewJournal {
             |stage| {
                 let before = stage.preimage(command.id(), Some(&envelope.expected))?;
                 let service_answer = stage.stage_service(stager, command, before.as_ref())?;
-                if service_answer.newly_acquired && stage.named.is_empty() {
+                if service_answer.newly_acquired && !stage.has_staged(command.id()) {
                     return Err(Error::new(
                         "request-store-integrity",
                         "fresh claim has no staged row",
@@ -1551,12 +1479,10 @@ impl super::ReviewJournal {
         if request.mode() != super::Mode::Enforce {
             return Err(failure("consuming approval requires enforce mode"));
         }
-        if operation_id.len() != 32
-            || !operation_id
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        if request.request_digest()
+            != super::request_digest(request.tool(), request.cwd(), request.command())
         {
-            return Err(failure("operation identity"));
+            return Err(failure("approval request digest differs from command"));
         }
         let verdict = super::escalation_value(request.verdict()).map_err(failure)?;
         let input = json!({"command":"consume-approval","document":{
@@ -1567,81 +1493,31 @@ impl super::ReviewJournal {
             "owner_rubric_digest":request.owner_rubric_digest(),
             "domain_rubric_digest":request.domain_rubric_digest(),
             "loop_name":request.role().loop_name()}});
-        let directory = self.journal.request_directory()?;
-        let _outer = super::request_lock::acquire(&directory, &self.journal)?;
-        let store = request_core::serial::open(&directory)?;
-        let registry = kinds();
-        let evidence = PermissionEvidence { nested };
-        let domains = KindSchemas::new(&registry, &evidence);
-        let mut write = store.begin_mutation_until(&domains, due, Duration::from_millis(10))?;
-        if let Some(operation) = write.replay(operation_id, &input)? {
-            return operation
-                .get("result")
-                .and_then(Value::as_str)
-                .map(|event| Some(event.to_owned()))
-                .ok_or_else(|| {
+        let answer = run_addressed_mutation(
+            &self.journal,
+            nested,
+            operation_id,
+            &input,
+            due,
+            |_| addressed_caller(&self.journal, request.role()),
+            |stage| {
+                let Some(event_id) = stage.consume_approval(request)? else {
+                    return Ok(None);
+                };
+                Ok(Some(StagedMutationAnswer {
+                    result: Value::String(event_id),
+                    newly_acquired: false,
+                }))
+            },
+            admit,
+        )?;
+        answer
+            .map(|answer| {
+                answer.result.as_str().map(str::to_owned).ok_or_else(|| {
                     Error::new("request-store-integrity", "saved approval result absent")
-                });
-        }
-        let prefix = approval_match_prefix(request)?;
-        let loop_name = request
-            .role()
-            .loop_name()
-            .ok_or_else(|| failure("approval request has no loop name"))?;
-        let Some(selected) = write.select_approval(&prefix, |candidate| {
-            approval_candidate(candidate, request, loop_name)
-        })?
-        else {
-            return Ok(None);
-        };
-        let source = approval_journal(selected.source())?;
-        let event_id = selected.correlation().event_id.clone();
-        let request_id = selected.correlation().canonical_request_id.clone();
-        let before = write
-            .request(&request_id)?
-            .ok_or_else(|| Error::new("request-store-integrity", "approval request absent"))?;
-        if before.current != *selected.current() {
-            return Err(Error::new(
-                "request-store-integrity",
-                "approval current row changed during selection",
-            ));
-        }
-        let next = checked_request(&before)?;
-        let consumption = super::approval_consumed_value(source, request).map_err(failure)?;
-        write.change_approval(selected.key(), Some(selected.value()), None)?;
-        stage_current_change(
-            &mut write,
-            Some(&before),
-            &next,
-            operation_id,
-            Some(&consumption),
-        )?;
-        let after = write
-            .request(&request_id)?
-            .ok_or_else(|| Error::new("request-store-integrity", "approval request absent"))?;
-        let ordinal = stage_current_change(
-            &mut write,
-            Some(&after),
-            &next,
-            operation_id,
-            Some(&verdict),
-        )?;
-        let generation_key = Key::new(
-            Table::Metadata,
-            vec![Field::String("generation".to_owned())],
-        )?;
-        let generation = write
-            .checked_row(&generation_key)?
-            .and_then(|value| value.as_u64())
-            .and_then(|value| value.checked_add(1))
-            .ok_or_else(|| failure("operation generation"))?;
-        let totals = write.prepare_totals()?;
-        admit(&totals)?;
-        let operation = json!({"input":input,"generation":generation,
-            "outcomes":[{"request_id":request_id,"ordinal":ordinal}],"result":event_id});
-        write.add_operation(operation_id, &operation, &[request_id])?;
-        write.commit()?;
-        Ok(Some(event_id))
+                })
+            })
+            .transpose()
     }
 }
 
@@ -2878,6 +2754,347 @@ mod addressed_tests {
         }
     }
 
+    struct StageProbe<'a> {
+        other_id: Option<&'a str>,
+        omit_withdrawal: bool,
+        false_claim: bool,
+    }
+
+    impl ServiceStager for StageProbe<'_> {
+        fn stage_service(
+            &self,
+            stage: &mut OwnerStage<'_, '_>,
+            _: &ValidatedServiceCommand,
+            before: Option<&CheckedRequest>,
+        ) -> Result<StagedServiceAnswer, Error> {
+            let before = before.expect("checked named row");
+            let mut next = checked_request(before)?;
+            if !self.omit_withdrawal {
+                next.mark_waiter_gone();
+            }
+            if let Some(other_id) = self.other_id {
+                next.id = other_id.to_owned();
+            }
+            stage.stage_current(Some(before), &next, None)?;
+            Ok(if self.false_claim {
+                StagedServiceAnswer::claimed(true)
+            } else {
+                StagedServiceAnswer::waiter_gone()
+            })
+        }
+    }
+
+    struct SwallowedStageRefusal;
+
+    impl ServiceStager for SwallowedStageRefusal {
+        fn stage_service(
+            &self,
+            stage: &mut OwnerStage<'_, '_>,
+            _: &ValidatedServiceCommand,
+            before: Option<&CheckedRequest>,
+        ) -> Result<StagedServiceAnswer, Error> {
+            let before = before.expect("checked named row");
+            let mut next = checked_request(before)?;
+            next.mark_waiter_gone();
+            stage.stage_current(Some(before), &next, None)?;
+            let suppressed = stage.stage_current(Some(before), &next, None);
+            assert_eq!(
+                suppressed.expect_err("second stage must refuse").class,
+                "request-store-conflict"
+            );
+            Ok(StagedServiceAnswer::waiter_gone())
+        }
+    }
+
+    struct ExtraDecidedRow<'a> {
+        other_id: &'a str,
+        caller: &'a CallerRole,
+    }
+
+    impl ServiceStager for ExtraDecidedRow<'_> {
+        fn stage_service(
+            &self,
+            stage: &mut OwnerStage<'_, '_>,
+            _: &ValidatedServiceCommand,
+            before: Option<&CheckedRequest>,
+        ) -> Result<StagedServiceAnswer, Error> {
+            let other = stage
+                .request(self.other_id)?
+                .ok_or_else(|| Error::new("requests-unknown-id", self.other_id))?;
+            let mut unrelated = checked_request(&other)?;
+            unrelated.mark_waiter_gone();
+            stage.stage_decided(&other, &unrelated, self.caller)?;
+            let before = before.expect("checked named row");
+            let mut next = checked_request(before)?;
+            next.mark_waiter_gone();
+            stage.stage_current(Some(before), &next, None)?;
+            Ok(StagedServiceAnswer::waiter_gone())
+        }
+    }
+
+    struct ServiceDomains;
+
+    impl NestedSchemas for ServiceDomains {
+        fn kind(&self, name: &str) -> Option<bool> {
+            EmptyDomains.kind(name)
+        }
+
+        fn valid(&self, domain: DomainValue<'_>, value: &Value) -> bool {
+            match domain {
+                DomainValue::OperationDocument {
+                    command: "gateway-withdraw",
+                } => value.is_object(),
+                DomainValue::OperationResult {
+                    command: "gateway-withdraw",
+                } => value.as_object().is_some_and(|result| {
+                    result.contains_key("result") && result.contains_key("rows")
+                }),
+                _ => EmptyDomains.valid(domain, value),
+            }
+        }
+
+        fn body(&self, kind: &str, body: &Value) -> bool {
+            EmptyDomains.body(kind, body)
+        }
+
+        fn answer(&self, kind: &str, body: &Value, answer: &Value) -> bool {
+            EmptyDomains.answer(kind, body, answer)
+        }
+
+        fn door_class(&self, kind: &str, body: &Value) -> Option<String> {
+            EmptyDomains.door_class(kind, body)
+        }
+    }
+
+    /// ´test:unit:service-stage-confines-the-named-row-and-engine-transition´
+    #[test]
+    fn service_stage_confines_the_named_row_and_engine_transition() {
+        let (directory, review, ids) = populated_owner(0);
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let store = request_core::serial::open(&root).expect("checked store");
+        let registry = kinds();
+        let domains = KindSchemas::new(&registry, &EmptyDomains);
+        let id = &ids[1];
+        let command = ValidatedServiceCommand::parse(
+            ServiceAction::GatewayWithdraw,
+            &json!({"schema":1,"id":id}),
+        )
+        .expect("closed withdrawal");
+        let operation = "c".repeat(32);
+        for probe in [
+            StageProbe {
+                other_id: Some(&ids[2]),
+                omit_withdrawal: false,
+                false_claim: false,
+            },
+            StageProbe {
+                other_id: None,
+                omit_withdrawal: true,
+                false_claim: false,
+            },
+            StageProbe {
+                other_id: None,
+                omit_withdrawal: false,
+                false_claim: true,
+            },
+        ] {
+            let mut write = store
+                .begin_mutation_until(
+                    &domains,
+                    Instant::now() + Duration::from_secs(30),
+                    Duration::from_millis(10),
+                )
+                .expect("fixture mutation");
+            let before = write.request(id).expect("checked row").expect("named row");
+            let mut stage = OwnerStage::new(&mut write, &operation);
+            assert_eq!(
+                stage
+                    .stage_service(&probe, &command, Some(&before))
+                    .expect_err("wrong stage must refuse")
+                    .class,
+                "request-store-conflict"
+            );
+        }
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("fixture mutation");
+        let before = write.request(id).expect("checked row").expect("named row");
+        let mut stage = OwnerStage::new(&mut write, &operation);
+        let answer = stage
+            .stage_service(
+                &StageProbe {
+                    other_id: None,
+                    omit_withdrawal: false,
+                    false_claim: false,
+                },
+                &command,
+                Some(&before),
+            )
+            .expect("engine transition accepted");
+        assert!(stage.has_staged(id));
+        assert!(!answer.newly_acquired);
+        drop(stage);
+        drop(write);
+        assert_eq!(
+            ask(&review, &json!({"schema":1,"query":"rows","ids":[id]}))
+                .expect("uncommitted change absent")["rows"][0]["record"]["current"]["waiter_gone"],
+            false
+        );
+    }
+
+    /// ´test:unit:service-stage-refuses-a-suppressed-error-after-a-write´
+    #[test]
+    fn service_stage_refuses_a_suppressed_error_after_a_write() {
+        let (directory, review, ids) = populated_owner(0);
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let store = request_core::serial::open(&root).expect("checked store");
+        let registry = kinds();
+        let domains = KindSchemas::new(&registry, &EmptyDomains);
+        let id = &ids[1];
+        let command = ValidatedServiceCommand::parse(
+            ServiceAction::GatewayWithdraw,
+            &json!({"schema":1,"id":id}),
+        )
+        .expect("closed withdrawal");
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("fixture mutation");
+        let before = write.request(id).expect("checked row").expect("named row");
+        let operation = "d".repeat(32);
+        let mut stage = OwnerStage::new(&mut write, &operation);
+        assert_eq!(
+            stage
+                .stage_service(&SwallowedStageRefusal, &command, Some(&before))
+                .expect_err("suppressed stage error must refuse")
+                .class,
+            "request-store-conflict"
+        );
+        drop(stage);
+        drop(write);
+        assert_eq!(
+            ask(&review, &json!({"schema":1,"query":"rows","ids":[id]}))
+                .expect("uncommitted change absent")["rows"][0]["record"]["current"]["waiter_gone"],
+            false
+        );
+    }
+
+    /// ´test:unit:service-stage-refuses-an-extra-decided-row´
+    #[test]
+    fn service_stage_refuses_an_extra_decided_row() {
+        let (directory, review, ids) = populated_owner(0);
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let store = request_core::serial::open(&root).expect("checked store");
+        let registry = kinds();
+        let domains = KindSchemas::new(&registry, &EmptyDomains);
+        let command = ValidatedServiceCommand::parse(
+            ServiceAction::GatewayWithdraw,
+            &json!({"schema":1,"id":ids[1]}),
+        )
+        .expect("closed withdrawal");
+        let caller = addressed_caller(directory.path());
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("fixture mutation");
+        let before = write
+            .request(&ids[1])
+            .expect("checked row")
+            .expect("named row");
+        let operation = "c".repeat(32);
+        let mut stage = OwnerStage::new(&mut write, &operation);
+        let error = stage
+            .stage_service(
+                &ExtraDecidedRow {
+                    other_id: &ids[2],
+                    caller: &caller,
+                },
+                &command,
+                Some(&before),
+            )
+            .expect_err("an additional decided row must refuse the service stage");
+        assert_eq!(error.class, "request-store-conflict");
+        drop(stage);
+        drop(write);
+        let answer = ask(
+            &review,
+            &json!({"schema":1,"query":"rows","ids":[ids[1],ids[2]]}),
+        )
+        .expect("uncommitted changes absent");
+        assert_eq!(answer["rows"][0]["record"]["current"]["waiter_gone"], false);
+        assert_eq!(answer["rows"][1]["record"]["current"]["waiter_gone"], false);
+    }
+
+    /// ´test:unit:service-stage-refuses-an-unnecessary-departed-row-rewrite´
+    #[test]
+    fn service_stage_refuses_an_unnecessary_departed_row_rewrite() {
+        let (directory, _review, ids) = populated_owner(0);
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let store = request_core::serial::open(&root).expect("checked store");
+        let registry = kinds();
+        let domains = KindSchemas::new(&registry, &EmptyDomains);
+        let id = &ids[1];
+        let command = ValidatedServiceCommand::parse(
+            ServiceAction::GatewayWithdraw,
+            &json!({"schema":1,"id":id}),
+        )
+        .expect("closed withdrawal");
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("departure mutation");
+        let before = write
+            .request(id)
+            .expect("checked row")
+            .expect("gateway row");
+        let mut departed = checked_request(&before).expect("domain row");
+        departed.mark_waiter_gone();
+        stage_current_change(&mut write, Some(&before), &departed, &"b".repeat(32), None)
+            .expect("stage departure");
+        write.commit().expect("commit departure");
+
+        let mut write = store
+            .begin_mutation_until(
+                &domains,
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(10),
+            )
+            .expect("retry mutation");
+        let already_departed = write
+            .request(id)
+            .expect("checked row")
+            .expect("gateway row");
+        assert_eq!(already_departed.current["waiter_gone"], true);
+        let operation = "c".repeat(32);
+        let mut stage = OwnerStage::new(&mut write, &operation);
+        let error = stage
+            .stage_service(
+                &StageProbe {
+                    other_id: None,
+                    omit_withdrawal: false,
+                    false_claim: false,
+                },
+                &command,
+                Some(&already_departed),
+            )
+            .expect_err("unchanged row must not be rewritten");
+        assert_eq!(error.class, "request-store-conflict");
+        assert!(!stage.has_staged(id));
+    }
+
     /// ´test:unit:addressed-service-checks-gateway-binding-before-staging´
     #[test]
     fn addressed_service_checks_gateway_binding_before_staging() {
@@ -2889,6 +3106,15 @@ mod addressed_tests {
         let entries = BTreeMap::from([("another-loop.env".to_owned(), entry.into_bytes())]);
         let registry = crate::parse_registry(b"another-loop.env\n", &entries);
         let loop_entry = &registry.entries()[0];
+        let caller = crate::role::resolve_role(
+            Some(&registry),
+            0,
+            "main",
+            "/workspace/project",
+            None,
+            false,
+        );
+        assert!(caller.entry().is_some());
         let id = &ids[1];
         let selected = ask(&review, &json!({"schema":1,"query":"rows","ids":[id]}))
             .expect("checked gateway row");
@@ -2898,7 +3124,7 @@ mod addressed_tests {
             "operation_id":"2".repeat(32),"preimages":preimages,
             "document":{"schema":1,"id":id,"claim":"claim-one"}});
         let result = review.addressed_service(
-            &CallerRole::Unknown,
+            &caller,
             loop_entry,
             &EmptyDomains,
             &serde_json::to_vec(&envelope).expect("closed service envelope"),
@@ -2912,11 +3138,68 @@ mod addressed_tests {
         );
     }
 
+    /// ´test:unit:addressed-service-refuses-an-unmatched-caller-before-replay´
+    #[test]
+    fn addressed_service_refuses_an_unmatched_caller_before_replay() {
+        let (directory, review, ids) = populated_owner(0);
+        let entry = format!(
+            "LOOP_NAME=alpha\nLOOP_CWD=/workspace/project\nLOOP_SID=main\nLOOP_STATE_ROOT={}\n",
+            directory.path().display()
+        );
+        let entries = BTreeMap::from([("alpha.env".to_owned(), entry.into_bytes())]);
+        let registry = crate::parse_registry(b"alpha.env\n", &entries);
+        let caller = crate::role::resolve_role(
+            Some(&registry),
+            0,
+            "main",
+            "/workspace/project",
+            None,
+            false,
+        );
+        let id = &ids[1];
+        let selected = ask(&review, &json!({"schema":1,"query":"rows","ids":[id]}))
+            .expect("checked gateway row");
+        let preimage = selected["rows"][0]["record"]["current"].clone();
+        let preimages = BTreeMap::from([(id.clone(), preimage)]);
+        let envelope = json!({"schema":1,"command":"gateway-withdraw",
+            "operation_id":"2".repeat(32),"preimages":preimages,
+            "document":{"schema":1,"id":id}});
+        let input = serde_json::to_vec(&envelope).expect("closed service envelope");
+        let first = review
+            .addressed_service(
+                &caller,
+                &registry.entries()[0],
+                &ServiceDomains,
+                &input,
+                &StageProbe {
+                    other_id: None,
+                    omit_withdrawal: false,
+                    false_claim: false,
+                },
+                Instant::now() + Duration::from_secs(30),
+                |_| Ok(()),
+            )
+            .expect("registered caller commits the outcome");
+        assert_eq!(first["replayed"], false);
+        let error = review
+            .addressed_service(
+                &CallerRole::Unknown,
+                &registry.entries()[0],
+                &ServiceDomains,
+                &input,
+                &UnreachedService,
+                Instant::now() + Duration::from_secs(30),
+                |_| Ok(()),
+            )
+            .expect_err("unmatched caller must refuse before saved outcome replay");
+        assert_eq!(error.class, "requests-authority");
+    }
+
     fn permission_source() -> Value {
         json!({
             "schema":2,"event":"escalated","event_id":"event-one",
             "recorded_at":"2026-09-03T00:00:00.000000000Z","tool_use_id":"use-one",
-            "request_digest":"a".repeat(64),"tool":"Bash","cwd":"/workspace/project",
+            "request_digest":super::super::request_digest("Bash", "/workspace/project", "printf one"),"tool":"Bash","cwd":"/workspace/project",
             "command":"printf one","classification":"suspicious","reason":"fixture",
             "scope":"loop","mode":"enforce","would_be_decision":"deny",
             "emitted_decision":"deny","general_rubric_digest":"b".repeat(64),
@@ -3146,7 +3429,11 @@ mod addressed_tests {
                 Field::String("orchestrator".to_owned()),
                 Field::String("Bash".to_owned()),
                 Field::String("/workspace/project".to_owned()),
-                Field::String("a".repeat(64)),
+                Field::String(super::super::request_digest(
+                    "Bash",
+                    "/workspace/project",
+                    "printf one",
+                )),
                 Field::String("b".repeat(64)),
                 Field::OptionalString(None),
                 Field::OptionalString(None),
@@ -3253,10 +3540,13 @@ mod addressed_tests {
             Ok(Some("event-one".to_owned())),
             "a lost reply reads the saved result"
         );
+        let changed_digest =
+            super::super::request_digest("Bash", "/workspace/project", "printf changed");
         let changed_input = crate::hook::addressed_approval_request_with_command_fixture(
             &caller,
             &verdict,
             "printf changed",
+            &changed_digest,
         );
         let stale = review
             .addressed_consume_approval(
@@ -3297,14 +3587,145 @@ mod addressed_tests {
         );
     }
 
-    /// ´test:unit:addressed-approval-skips-mismatched-source-fields´
+    /// ´test:unit:addressed-approval-checks-digest-before-saved-replay´
     #[test]
-    fn addressed_approval_skips_mismatched_source_fields() {
+    fn addressed_approval_checks_digest_before_saved_replay() {
         let (_directory, review, caller, _id) = approved_owner();
         let verdict = crate::hook::addressed_approval_verdict_fixture();
-        let changed =
-            crate::hook::addressed_approval_request_with_digest_fixture(&caller, &verdict);
+        let approval = crate::hook::addressed_approval_request_fixture(&caller, &verdict);
+        let operation_id = "7".repeat(32);
         let due = || Instant::now() + Duration::from_secs(30);
+        assert_eq!(
+            review.addressed_consume_approval(
+                &approval,
+                &ChangeDomains,
+                &operation_id,
+                due(),
+                |_| Ok(()),
+            ),
+            Ok(Some("event-one".to_owned()))
+        );
+        let wrong_digest = "0".repeat(64);
+        let invalid = crate::hook::addressed_approval_request_with_command_fixture(
+            &caller,
+            &verdict,
+            "printf other",
+            &wrong_digest,
+        );
+        let error = review
+            .addressed_consume_approval(&invalid, &ChangeDomains, &operation_id, due(), |_| Ok(()))
+            .expect_err("a bad digest refuses before the saved operation is read");
+        assert_eq!(error.class, "requests-permission");
+    }
+
+    /// ´test:unit:addressed-approval-retries-an-empty-selection-under-the-same-identity´
+    #[test]
+    fn addressed_approval_retries_an_empty_selection_under_the_same_identity() {
+        let (directory, review) = empty_owner();
+        let caller = addressed_caller(directory.path());
+        let verdict = crate::hook::addressed_approval_verdict_fixture();
+        let approval = crate::hook::addressed_approval_request_fixture(&caller, &verdict);
+        let operation_id = "7".repeat(32);
+        let due = || Instant::now() + Duration::from_secs(30);
+        assert_eq!(
+            review.addressed_consume_approval(
+                &approval,
+                &ChangeDomains,
+                &operation_id,
+                due(),
+                |_| Ok(()),
+            ),
+            Ok(None)
+        );
+
+        let source = permission_source();
+        let id = request_core::request_id(b"event-one");
+        let filed = Request::filed(
+            id.clone(),
+            "permission-case".to_owned(),
+            source.clone(),
+            "orchestrator".to_owned(),
+            "event-one".to_owned(),
+            request_core::parse_utc_time("2026-09-03T00:00:00.000000000Z").expect("source time"),
+        );
+        review
+            .addressed_change(
+                &caller,
+                &ChangeDomains,
+                AddressedChange::File(&filed),
+                &BTreeMap::new(),
+                &"d".repeat(32),
+                due(),
+                |_| Ok(()),
+            )
+            .expect("canonical source filing");
+        let root = File::open(directory.path()).expect("registered descriptor");
+        let current = request_core::serial::open_read_only(&root)
+            .expect("checked reader")
+            .request(&id, &kinds(), &ChangeDomains, due())
+            .expect("checked source")
+            .expect("source row")
+            .current;
+        let triage = json!({"schema":1,"items":[{"id":id,"decision":{
+            "answer":{"outcome":"adjudicated-approved",
+                "request_digest":source["request_digest"]},"reason":"approved"}}]});
+        review
+            .addressed_change(
+                &caller,
+                &ChangeDomains,
+                AddressedChange::Triage(&triage),
+                &BTreeMap::from([(id, current)]),
+                &"e".repeat(32),
+                due(),
+                |_| Ok(()),
+            )
+            .expect("decision and approval member");
+        assert_eq!(
+            review.addressed_consume_approval(
+                &approval,
+                &ChangeDomains,
+                &operation_id,
+                due(),
+                |_| Ok(()),
+            ),
+            Ok(Some("event-one".to_owned())),
+            "the earlier empty selection did not bind the operation identity"
+        );
+    }
+
+    /// ´test:unit:addressed-approval-refuses-bad-digest-and-leaves-nonmatching-source´
+    #[test]
+    fn addressed_approval_refuses_bad_digest_and_leaves_nonmatching_source() {
+        let (_directory, review, caller, _id) = approved_owner();
+        let verdict = crate::hook::addressed_approval_verdict_fixture();
+        let invalid = crate::hook::addressed_approval_request_with_command_fixture(
+            &caller,
+            &verdict,
+            "printf other",
+            "41b8f04f4d70cfab1e54fc6c272b814e886ff043f1e4f877be1365c9f9ea7994",
+        );
+        let due = || Instant::now() + Duration::from_secs(30);
+        assert_eq!(
+            review
+                .addressed_consume_approval(
+                    &invalid,
+                    &ChangeDomains,
+                    &"1".repeat(32),
+                    due(),
+                    |_| Ok(()),
+                )
+                .expect_err("receiving owner checks the request digest before selection")
+                .class,
+            "requests-permission"
+        );
+        let changed_digest =
+            super::super::request_digest("Bash", "/workspace/project", "printf other");
+        let changed = crate::hook::addressed_approval_request_with_command_fixture(
+            &caller,
+            &verdict,
+            "printf other",
+            &changed_digest,
+        );
         assert_eq!(
             review.addressed_consume_approval(
                 &changed,
@@ -4511,38 +4932,46 @@ mod addressed_tests {
         let gateway = ids.get(1).expect("gateway identity");
         let other_gateway = ids.get(2).expect("other gateway identity");
         let foreign_gateway = ids.get(3).expect("foreign gateway identity");
-        let first = ask(
-            &review,
-            &json!({"schema":1,"query":"run-rows",
-            "run":"shared-run","cursor":null}),
-        )
-        .expect("first page");
-        assert_eq!(at(&first, "/rows").as_array().expect("rows").len(), 256);
-        assert_eq!(at(&first, "/complete"), &Value::Bool(false));
-        let continuation = at(&first, "/cursor").as_str().expect("exclusive last key");
-        let second = ask(
-            &review,
-            &json!({"schema":1,"query":"run-rows",
-            "run":"shared-run","cursor":continuation}),
-        )
-        .expect("next page");
-        assert_eq!(at(&second, "/rows").as_array().expect("rows").len(), 2);
-        assert_eq!(at(&second, "/complete"), &Value::Bool(true));
-        assert_eq!(at(&second, "/cursor"), &Value::Null);
-        let selected = at(&first, "/rows")
-            .as_array()
-            .expect("first rows")
-            .iter()
-            .chain(at(&second, "/rows").as_array().expect("second rows"))
-            .map(|row| at(row, "/current/id").as_str().expect("selected id"))
-            .collect::<Vec<_>>();
+        let mut cursor: Option<String> = None;
+        let mut selected = Vec::new();
+        let mut pages = 0;
+        loop {
+            let page = ask(
+                &review,
+                &json!({"schema":1,"query":"run-rows",
+                "run":"shared-run","cursor":cursor.as_deref()}),
+            )
+            .expect("selected page");
+            let rows = at(&page, "/rows").as_array().expect("rows");
+            rows.first().expect("selected page is nonempty");
+            assert!(rows.len() <= 256);
+            selected.extend(rows.iter().map(|row| {
+                at(row, "/current/id")
+                    .as_str()
+                    .expect("selected id")
+                    .to_owned()
+            }));
+            assert!(selected.len() <= 258);
+            pages += 1;
+            if at(&page, "/complete") == &Value::Bool(true) {
+                assert_eq!(at(&page, "/cursor"), &Value::Null);
+                break;
+            }
+            cursor = Some(
+                at(&page, "/cursor")
+                    .as_str()
+                    .expect("exclusive last key")
+                    .to_owned(),
+            );
+        }
+        assert!(pages >= 2);
         assert_eq!(selected.len(), 258);
-        let distinct: std::collections::BTreeSet<_> = selected.iter().copied().collect();
+        let distinct: std::collections::BTreeSet<_> = selected.iter().collect();
         assert_eq!(distinct.len(), selected.len());
-        assert!(selected.contains(&door.as_str()));
-        assert!(selected.contains(&gateway.as_str()));
-        assert!(!selected.contains(&other_gateway.as_str()));
-        assert!(!selected.contains(&foreign_gateway.as_str()));
+        assert!(selected.contains(door));
+        assert!(selected.contains(gateway));
+        assert!(!selected.contains(other_gateway));
+        assert!(!selected.contains(foreign_gateway));
     }
 
     /// ´test:unit:addressed-named-writes-stage-filing-and-current-transitions´
