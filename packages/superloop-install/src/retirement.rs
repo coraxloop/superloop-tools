@@ -2549,11 +2549,22 @@ mod retained_tests {
                 .expect_err("wrong digest")
                 .contains("selected reference")
         );
+        fixture.write("source/opt/tools/data", b"different reviewed data", 0o600);
+        fixture.inventory();
+        let other = fixture
+            .stage(Duration::from_secs(1))
+            .expect("stage other set");
+        assert_ne!(other.set_identity, reference.identity);
+        assert_ne!(other.inventory_sha256, reference.inventory_sha256);
         let wrong_identity = ProgramSetRef {
-            identity: "0".repeat(64),
+            identity: other.set_identity,
             ..reference.clone()
         };
-        assert!(pin_retained_set(&root, &wrong_identity).is_err());
+        assert!(
+            pin_retained_set(&root, &wrong_identity)
+                .expect_err("real wrapper with wrong digest")
+                .contains("selected reference")
+        );
         fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).expect("unsafe root mode");
         assert!(
             pin_retained_set(&root, &reference)
@@ -2581,11 +2592,9 @@ mod retained_tests {
         assert!(opened.contains(&PathBuf::from("bin/hook")));
         assert!(opened.contains(&PathBuf::from("bin/door")));
         assert!(!opened.contains(&PathBuf::from("data")));
-        fs::write(
-            root.join(&reference.identity).join("payload/data"),
-            b"damaged data",
-        )
-        .expect("damage unrelated data");
+        let unrelated_data = root.join(&reference.identity).join("payload/data");
+        fs::set_permissions(&unrelated_data, fs::Permissions::from_mode(0o000))
+            .expect("make unrelated data unopenable");
         assert!(pin_retained_set(&root, &reference).is_ok());
         let guard = RetainedInstallationGuard::acquire(&root, Duration::from_secs(1))
             .expect("maintenance guard");
@@ -2624,11 +2633,18 @@ mod retained_tests {
             let result = pin_retained_set_with(&root, &reference, |_| {
                 if !swapped {
                     fs::rename(&changed, changed.with_extension("moved"))
-                        .expect("swap stable name");
+                        .expect("move stable name");
+                    fs::create_dir(&changed).expect("replace with another directory");
                     swapped = true;
                 }
             });
-            assert!(result.is_err(), "changed stable name must refuse");
+            let error = result.expect_err("changed stable name must refuse");
+            if swap_root {
+                assert!(error.contains("retained root"), "{error}");
+                assert!(error.contains(&root.display().to_string()), "{error}");
+            } else {
+                assert!(error.contains("retained wrapper name changed"), "{error}");
+            }
         }
     }
 
