@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The first report schema names only acts agreed for this version.
-pub const SCHEMA: u32 = 1;
+/// The second report schema adds explicit record absence and early entry failure.
+pub const SCHEMA: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,8 +60,18 @@ pub enum ParticipantsMayWork {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum SelectionObservation {
+    NotTaken,
     Observed { value: String },
     Unavailable { reason: String },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordState {
+    NotRead,
+    Present,
+    NoConversion,
+    Unreadable,
 }
 
 /// Evidence provenance is checked by the future owner adapter, not by this value.
@@ -138,6 +148,8 @@ pub enum ReportError {
     InvalidReadiness,
     InvalidWall,
     InconsistentObservation,
+    InvalidRecordState,
+    MissingEntryFailureReason,
 }
 
 /// The caller supplies a typed phase; this boundary does not decide phase values.
@@ -147,10 +159,13 @@ pub struct ReportInput<Phase> {
     pub registered_store: String,
     pub maintenance_id: Option<String>,
     pub recorded_phase: Option<Phase>,
+    pub record_state: RecordState,
+    pub record_read_at_utc: Option<String>,
+    pub last_completed_phase_at_utc: Option<String>,
     pub selection_observation: SelectionObservation,
-    pub selection_observed_at_utc: String,
+    pub selection_observed_at_utc: Option<String>,
     pub serving_observation: ServingObservation,
-    pub serving_observed_at_utc: String,
+    pub serving_observed_at_utc: Option<String>,
     pub observations_conclusive: bool,
     pub observed_expected: Vec<ObservedExpected>,
     pub completed_acts: Vec<CompletedAct>,
@@ -159,6 +174,7 @@ pub struct ReportInput<Phase> {
     pub attestations: Vec<Attestation>,
     pub preview_sha256: Option<String>,
     pub outcome: Outcome,
+    pub entry_failure_reason: Option<String>,
     pub wall_seconds: f64,
 }
 
@@ -171,10 +187,13 @@ pub struct Report<Phase> {
     registered_store: String,
     maintenance_id: Option<String>,
     recorded_phase: Option<Phase>,
+    record_state: RecordState,
+    record_read_at_utc: Option<String>,
+    last_completed_phase_at_utc: Option<String>,
     selection_observation: SelectionObservation,
-    selection_observed_at_utc: String,
+    selection_observed_at_utc: Option<String>,
     serving_state: ServingState,
-    serving_observed_at_utc: String,
+    serving_observed_at_utc: Option<String>,
     participants_may_work: ParticipantsMayWork,
     observations_conclusive: bool,
     observed_expected: Vec<ObservedExpected>,
@@ -184,6 +203,7 @@ pub struct Report<Phase> {
     attestations: Vec<Attestation>,
     preview_sha256: Option<String>,
     outcome: Outcome,
+    entry_failure_reason: Option<String>,
     wall_seconds: f64,
 }
 
@@ -212,8 +232,37 @@ fn validate_acts(acts: &[CompletedAct]) -> Result<(), ReportError> {
 }
 
 fn validate_observations<Phase>(input: &ReportInput<Phase>) -> Result<(), ReportError> {
-    if !valid_utc_instant(&input.selection_observed_at_utc)
-        || !valid_utc_instant(&input.serving_observed_at_utc)
+    if input
+        .record_read_at_utc
+        .as_deref()
+        .is_some_and(|value| !valid_utc_instant(value))
+        || input
+            .last_completed_phase_at_utc
+            .as_deref()
+            .is_some_and(|value| !valid_utc_instant(value))
+        || input
+            .selection_observed_at_utc
+            .as_deref()
+            .is_some_and(|value| !valid_utc_instant(value))
+        || input
+            .serving_observed_at_utc
+            .as_deref()
+            .is_some_and(|value| !valid_utc_instant(value))
+    {
+        return Err(ReportError::InvalidInstant);
+    }
+    if matches!(&input.selection_observation, SelectionObservation::NotTaken)
+        != input.selection_observed_at_utc.is_none()
+        || matches!(
+            &input.serving_observation,
+            ServingObservation::Observed { .. }
+        ) && input.serving_observed_at_utc.is_none()
+    {
+        return Err(ReportError::InvalidInstant);
+    }
+    if input.outcome != Outcome::EntryFailed
+        && input.record_state != RecordState::NoConversion
+        && (input.selection_observed_at_utc.is_none() || input.serving_observed_at_utc.is_none())
     {
         return Err(ReportError::InvalidInstant);
     }
@@ -229,7 +278,7 @@ fn validate_observations<Phase>(input: &ReportInput<Phase>) -> Result<(), Report
     if input.observations_conclusive
         && (matches!(
             &input.selection_observation,
-            SelectionObservation::Unavailable { .. }
+            SelectionObservation::Unavailable { .. } | SelectionObservation::NotTaken
         ) || matches!(&input.serving_observation, ServingObservation::NotObserved)
             || input
                 .attestations
@@ -237,6 +286,61 @@ fn validate_observations<Phase>(input: &ReportInput<Phase>) -> Result<(), Report
                 .any(|a| a.state == AttestationState::Missing))
     {
         return Err(ReportError::InconsistentObservation);
+    }
+    Ok(())
+}
+
+fn validate_record_shape<Phase>(input: &ReportInput<Phase>) -> Result<(), ReportError> {
+    if input.outcome == Outcome::EntryFailed {
+        if input
+            .entry_failure_reason
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            return Err(ReportError::MissingEntryFailureReason);
+        }
+    } else if input.entry_failure_reason.is_some() {
+        return Err(ReportError::InvalidRecordState);
+    }
+    match input.record_state {
+        RecordState::NotRead => {
+            if input.report_kind != ReportKind::Readiness && input.outcome != Outcome::EntryFailed
+                || input.recorded_phase.is_some()
+                || input.record_read_at_utc.is_some()
+                || input.last_completed_phase_at_utc.is_some()
+            {
+                return Err(ReportError::InvalidRecordState);
+            }
+        }
+        RecordState::Present => {
+            if input.maintenance_id.is_none()
+                || input.recorded_phase.is_none()
+                || input.report_kind == ReportKind::Status
+                    && (input.record_read_at_utc.is_none()
+                        || input.last_completed_phase_at_utc.is_none())
+            {
+                return Err(ReportError::InvalidRecordState);
+            }
+        }
+        RecordState::NoConversion => {
+            if input.report_kind != ReportKind::Status
+                || input.outcome != Outcome::Complete
+                || input.maintenance_id.is_some()
+                || input.recorded_phase.is_some()
+                || input.record_read_at_utc.is_none()
+                || input.last_completed_phase_at_utc.is_some()
+            {
+                return Err(ReportError::InvalidRecordState);
+            }
+        }
+        RecordState::Unreadable => {
+            if input.outcome != Outcome::EntryFailed
+                || input.recorded_phase.is_some()
+                || input.last_completed_phase_at_utc.is_some()
+            {
+                return Err(ReportError::InvalidRecordState);
+            }
+        }
     }
     Ok(())
 }
@@ -261,12 +365,17 @@ impl<Phase: Serialize> Report<Phase> {
             if input.maintenance_id.is_some()
                 || input.recorded_phase.is_some()
                 || input.preview_sha256.is_some()
+                || input.record_state != RecordState::NotRead
             {
                 return Err(ReportError::InvalidReadiness);
             }
-        } else if input.report_kind != ReportKind::Status && input.maintenance_id.is_none() {
+        } else if input.report_kind != ReportKind::Status
+            && input.outcome != Outcome::EntryFailed
+            && input.maintenance_id.is_none()
+        {
             return Err(ReportError::MissingIdentity);
         }
+        validate_record_shape(&input)?;
         if input
             .next_action
             .as_ref()
@@ -325,6 +434,9 @@ impl<Phase: Serialize> Report<Phase> {
             registered_store: input.registered_store,
             maintenance_id: input.maintenance_id,
             recorded_phase: input.recorded_phase,
+            record_state: input.record_state,
+            record_read_at_utc: input.record_read_at_utc,
+            last_completed_phase_at_utc: input.last_completed_phase_at_utc,
             selection_observation: input.selection_observation,
             selection_observed_at_utc: input.selection_observed_at_utc,
             serving_state,
@@ -338,6 +450,7 @@ impl<Phase: Serialize> Report<Phase> {
             attestations: input.attestations,
             preview_sha256: input.preview_sha256,
             outcome: input.outcome,
+            entry_failure_reason: input.entry_failure_reason,
             wall_seconds: input.wall_seconds,
         })
     }
@@ -375,14 +488,31 @@ impl<Phase: Serialize> Report<Phase> {
                 "recorded phase: {}",
                 serde_json::to_string(&self.recorded_phase)?
             ),
+            format!("record: {}", token(&self.record_state)?),
             format!(
                 "selection: {}",
                 serde_json::to_string(&self.selection_observation)?
             ),
-            format!("selection observed at: {}", self.selection_observed_at_utc),
-            format!("serving observed at: {}", self.serving_observed_at_utc),
             format!("observations conclusive: {}", self.observations_conclusive),
         ];
+        if let Some(instant) = &self.record_read_at_utc {
+            lines.push(format!("record read at: {instant}"));
+        }
+        if let Some(instant) = &self.last_completed_phase_at_utc {
+            lines.push(format!("last completed phase at: {instant}"));
+        }
+        if let Some(instant) = &self.selection_observed_at_utc {
+            lines.push(format!("selection observed at: {instant}"));
+        }
+        if let Some(instant) = &self.serving_observed_at_utc {
+            lines.push(format!("serving observed at: {instant}"));
+        }
+        if self.record_read_at_utc.is_some() && self.selection_observed_at_utc.is_some() {
+            lines.push("record and selection reads: separate, not one snapshot".into());
+        }
+        if let Some(reason) = &self.entry_failure_reason {
+            lines.push(format!("entry failure: {reason}"));
+        }
         if let Some(id) = &self.maintenance_id {
             lines.push(format!("maintenance: {id}"));
         }
@@ -458,12 +588,15 @@ mod tests {
             registered_store: "store-a".into(),
             maintenance_id: Some("window-a".into()),
             recorded_phase: Some("drained"),
+            record_state: RecordState::Present,
+            record_read_at_utc: Some("2026-12-06T00:00:00Z".into()),
+            last_completed_phase_at_utc: Some("2026-12-06T00:00:00Z".into()),
             selection_observation: SelectionObservation::Unavailable {
                 reason: "busy".into(),
             },
-            selection_observed_at_utc: "2026-12-06T00:00:00Z".into(),
+            selection_observed_at_utc: Some("2026-12-06T00:00:00Z".into()),
             serving_observation: ServingObservation::NotObserved,
-            serving_observed_at_utc: "2026-12-06T00:00:01Z".into(),
+            serving_observed_at_utc: Some("2026-12-06T00:00:01Z".into()),
             observations_conclusive: false,
             observed_expected: vec![],
             completed_acts: vec![],
@@ -472,6 +605,7 @@ mod tests {
             attestations: vec![],
             preview_sha256: None,
             outcome: Outcome::StoppedHeld,
+            entry_failure_reason: None,
             wall_seconds: 1.0,
         }
     }
@@ -527,6 +661,9 @@ mod tests {
         candidate.report_kind = ReportKind::Readiness;
         candidate.maintenance_id = None;
         candidate.recorded_phase = None;
+        candidate.record_state = RecordState::NotRead;
+        candidate.record_read_at_utc = None;
+        candidate.last_completed_phase_at_utc = None;
         candidate.preview_sha256 = Some(digest);
         assert!(matches!(
             Report::capture(candidate),
@@ -639,23 +776,23 @@ mod tests {
     #[test]
     fn conversion_observation_instants_are_calendar_valid_utc() {
         let mut candidate = input();
-        candidate.selection_observed_at_utc = "Z".into();
+        candidate.selection_observed_at_utc = Some("Z".into());
         assert!(matches!(
             Report::capture(candidate.clone()),
             Err(ReportError::InvalidInstant)
         ));
-        candidate.selection_observed_at_utc = "2026-02-29T00:00:00Z".into();
+        candidate.selection_observed_at_utc = Some("2026-02-29T00:00:00Z".into());
         assert!(matches!(
             Report::capture(candidate.clone()),
             Err(ReportError::InvalidInstant)
         ));
-        candidate.selection_observed_at_utc = "2026-12-06T00:00:00.125Z".into();
-        candidate.serving_observed_at_utc = "2026-12-06T00:00:01+00:00".into();
+        candidate.selection_observed_at_utc = Some("2026-12-06T00:00:00.125Z".into());
+        candidate.serving_observed_at_utc = Some("2026-12-06T00:00:01+00:00".into());
         assert!(matches!(
             Report::capture(candidate.clone()),
             Err(ReportError::InvalidInstant)
         ));
-        candidate.serving_observed_at_utc = "2026-12-06T00:00:01Z".into();
+        candidate.serving_observed_at_utc = Some("2026-12-06T00:00:01Z".into());
         let report = Report::capture(candidate).unwrap();
         assert!(report.machine_json().unwrap().contains("00:00:00.125Z"));
     }
@@ -718,6 +855,60 @@ mod tests {
         assert!(matches!(
             Report::capture(candidate),
             Err(ReportError::InvalidDigest)
+        ));
+    }
+
+    /// ´test:unit:conversion-status-distinguishes-absent-record´
+    #[test]
+    fn conversion_status_distinguishes_absent_record() {
+        let mut candidate = input();
+        candidate.record_state = RecordState::NoConversion;
+        candidate.maintenance_id = None;
+        candidate.recorded_phase = None;
+        candidate.last_completed_phase_at_utc = None;
+        candidate.selection_observation = SelectionObservation::NotTaken;
+        candidate.selection_observed_at_utc = None;
+        candidate.serving_observed_at_utc = None;
+        candidate.outcome = Outcome::Complete;
+        let report = Report::capture(candidate).unwrap();
+        assert_eq!(report.exit_status(), 0);
+        let machine = report.machine_json().unwrap();
+        assert!(machine.contains("\"record_state\":\"no_conversion\""));
+        assert!(machine.contains("\"participants_may_work\":\"unknown\""));
+        assert!(
+            report
+                .human_text()
+                .unwrap()
+                .contains("record: no_conversion")
+        );
+    }
+
+    /// ´test:unit:conversion-early-entry-failure-has-no-invented-instant´
+    #[test]
+    fn conversion_early_entry_failure_has_no_invented_instant() {
+        let mut candidate = input();
+        candidate.record_state = RecordState::Unreadable;
+        candidate.maintenance_id = None;
+        candidate.recorded_phase = None;
+        candidate.last_completed_phase_at_utc = None;
+        candidate.selection_observation = SelectionObservation::NotTaken;
+        candidate.selection_observed_at_utc = None;
+        candidate.serving_observed_at_utc = None;
+        candidate.outcome = Outcome::EntryFailed;
+        candidate.entry_failure_reason = Some("record refused: damaged bytes".into());
+        let report = Report::capture(candidate.clone()).unwrap();
+        assert_eq!(report.exit_status(), 4);
+        let machine = report.machine_json().unwrap();
+        assert!(machine.contains("\"selection_observed_at_utc\":null"));
+        assert!(machine.contains("\"serving_observed_at_utc\":null"));
+        let text = report.human_text().unwrap();
+        assert!(text.contains("entry failure: record refused: damaged bytes"));
+        assert!(!text.contains("selection observed at:"));
+        assert_eq!(text.lines().last(), Some("wall: 1 s"));
+        candidate.entry_failure_reason = Some(" ".into());
+        assert!(matches!(
+            Report::capture(candidate),
+            Err(ReportError::MissingEntryFailureReason)
         ));
     }
 }
