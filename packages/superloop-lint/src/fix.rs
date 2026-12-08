@@ -178,14 +178,27 @@ pub fn fix_profile(
     let mut outcome = FixOutcome::default();
     let mut findings = Vec::new();
     let mut by_file: BTreeMap<PathBuf, Vec<&CoveredAsset>> = BTreeMap::new();
+    let mut name_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
 
     for asset in assets {
         outcome.covered += 1;
+        *name_counts
+            .entry((
+                asset.test().owner().to_owned(),
+                asset.test().function().to_owned(),
+            ))
+            .or_default() += 1;
         by_file
             .entry(asset.test().path().to_path_buf())
             .or_default()
             .push(asset);
     }
+
+    let python = PythonSweepContext {
+        root,
+        name_counts: &name_counts,
+        dry_run,
+    };
 
     for (path, file_assets) in by_file {
         let text = match fs::read_to_string(root.join(&path)) {
@@ -198,6 +211,18 @@ pub fn fix_profile(
                 continue;
             }
         };
+
+        if crate::python::is_python(&path) {
+            fix_python_file(
+                &python,
+                &path,
+                &text,
+                &file_assets,
+                &mut outcome,
+                &mut findings,
+            );
+            continue;
+        }
 
         let mut edits = Vec::new();
 
@@ -245,6 +270,82 @@ pub fn fix_profile(
     }
 
     (outcome, findings)
+}
+
+struct PythonSweepContext<'a> {
+    root: &'a Path,
+    name_counts: &'a BTreeMap<(String, String), usize>,
+    dry_run: bool,
+}
+
+fn fix_python_file(
+    context: &PythonSweepContext<'_>,
+    path: &Path,
+    text: &str,
+    assets: &[&CoveredAsset],
+    outcome: &mut FixOutcome,
+    findings: &mut Vec<Finding>,
+) {
+    let targets: Vec<_> = assets
+        .iter()
+        .map(|asset| {
+            let function = asset.test();
+            let colliding = context
+                .name_counts
+                .get(&(function.owner().to_owned(), function.function().to_owned()))
+                .is_some_and(|count| *count > 1);
+            (
+                function.location().offset(),
+                function.function().to_owned(),
+                asset.standard_place_text(),
+                colliding,
+            )
+        })
+        .collect();
+    match crate::python::repair_source(text, &targets) {
+        Ok((rewritten, statuses)) => {
+            for (asset, status) in assets.iter().zip(statuses) {
+                match status {
+                    crate::python::RepairStatus::Kept => outcome.unchanged += 1,
+                    crate::python::RepairStatus::Inserted => outcome.inserted += 1,
+                    crate::python::RepairStatus::Replaced => outcome.repaired += 1,
+                    crate::python::RepairStatus::Refused(reason) => {
+                        outcome.refused += 1;
+                        findings.push(unfixable_python(asset, reason));
+                    }
+                }
+            }
+            if rewritten != text {
+                outcome.files_changed += 1;
+                if !context.dry_run
+                    && let Err(error) = fs::write(context.root.join(path), rewritten)
+                {
+                    findings.push(Finding::TraversalFailure {
+                        path: crate::pattern::display_path(path),
+                        message: error.to_string(),
+                    });
+                }
+            }
+        }
+        Err(reason) => {
+            for asset in assets {
+                outcome.refused += 1;
+                findings.push(unfixable_python(
+                    asset,
+                    format!("{reason}; expected {}", asset.standard_place_text()),
+                ));
+            }
+        }
+    }
+}
+
+fn unfixable_python(asset: &CoveredAsset, reason: String) -> Finding {
+    Finding::UnfixableStandardPlace {
+        owner: asset.test().package().to_owned(),
+        asset: asset.test().function().to_owned(),
+        reason,
+        location: asset.test().location().clone(),
+    }
 }
 
 /// Write the derived label at the standard place of every covered notice.
@@ -347,11 +448,6 @@ pub fn fix_todos(
 
 /// Decide what one asset's standard place needs, if anything.
 fn plan(asset: &CoveredAsset) -> Result<Option<(Repair, LineEdit)>, String> {
-    if crate::python::is_python(asset.test().path()) {
-        return Err(
-            "python-docstrings: automatic documentation repair is not supported".to_owned(),
-        );
-    }
     let wanted = asset.standard_place_text();
     let test = asset.test();
     let line = format!("{}/// {wanted}", test.indent());
@@ -474,7 +570,7 @@ fn plan(asset: &CoveredAsset) -> Result<Option<(Repair, LineEdit)>, String> {
 }
 
 /// Whether a line is one acute-delimited span and nothing else.
-fn is_sole_attestation(line: &str) -> bool {
+pub fn is_sole_attestation(line: &str) -> bool {
     let acute = profile::ACUTE;
     let mut characters = line.chars();
 

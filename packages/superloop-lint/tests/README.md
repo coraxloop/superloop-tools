@@ -7,6 +7,7 @@
 |(`test:integration:runtime-fixture-has-an-isolated-writer`)|identity|Executable fixture descriptors belong to a separately reaped writer process.|
 |(`test:integration:python-runtime-is-evidence-beside-stable-build-identity`)|identity|Build reports retain the reader process's runtime and change only that member when the same reader protocol reports another implementation version.|
 |(`test:integration:mixed-python-readers-refuse-before-publication`)|identity|An invocation observing different Python readers refuses rather than publishing a verdict that attributes both readings to one interpreter.|
+|(`test:integration:unusable-python-readers-refuse-before-publication`)|identity|A reader missing a required capability or answering outside the protocol refuses before either build artifact is published.|
 |(`test:integration:repository-programme-policy-is-deferred`)|cli|Explicit local ownership defers opaque rows and keeps their checker visible.|
 |(`test:integration:unknown-policy-without-programme-still-refuses`)|cli|A bare unknown activation keeps the existing loader refusal.|
 |(`test:integration:catalogued-policy-cannot-claim-programme`)|cli|A published policy cannot be claimed by a local checker.|
@@ -21,6 +22,7 @@
 |(`test:integration:python-docstrings-participate-in-production-resolution`)|carrier|An owned Python unittest method mints a claim that a Markdown record can cite, and the active profiles count its docstring as a labelled test site.|
 |(`test:integration:duplicate-python-claims-are-named`)|carrier|A second Python test minting the same claim is refused with the claim's name and both sites instead of disappearing from the label census.|
 |(`test:integration:python-source-boundaries-are-explicit`)|carrier|Python syntax errors refuse by name, while ordinary strings and files outside the owned test-path convention never mint a claim.|
+|(`test:integration:python-fix-repairs-only-safe-docstring-shapes`)|fix|A Python sweep writes only shapes with a reliable source map and preserves a correct docstring even when its spelling is outside the writer's subset.|
 |(`test:integration:an-export-round-trips-through-the-import-loader`)|cli|Export writes every fixture mint with its kind and head, and the import loader reads it back with the same relation.|
 |(`test:integration:an-exported-code-font-title-round-trips`)|cli|A code-formatted title exports its words and the published row is accepted by the same registry reader used by an importing corpus.|
 |(`test:integration:export-refuses-a-head-with-no-words`)|cli|Export refuses a mint whose heading has no words and leaves its requested output absent, naming the label, file, and invalid field.|

@@ -18,7 +18,7 @@ Install `superloop-lint` and `superloop-pack` from the same tools build together
 
 ## Overview · `sec:indexlinter:readme-overview`
 
-This package is the checker the label calculus names as its gate. It reads the corpus's authored prose and its Rust sources, harvests every mint into its owner's registry, resolves every citation against those registries, validates every environment head against the kind registry read from the record's own tables, and reports what does not hold. Beside the gate it runs the inventory profiles for tests, to-do notices and declared constants, the claim census of the test documentation policy, the burn registers that ratchet a migration down to zero, and three generated surfaces — ADR-T-017's two projections, the in-file test index and per-folder test matrix, plus ADR-T-018's constant pins — which it verifies against their derived content and rewrites on request. Indexes and constant pins compare byte for byte; folder matrices ignore table-cell padding, optional outer pipes, and valid delimiter width or alignment while keeping cell content, row order and row count exact. Equivalent matrix layouts are preserved by the writer.
+This package is the checker the label calculus names as its gate. It reads the corpus's authored prose, Rust sources and selected Python test sources, harvests every mint into its owner's registry, resolves every citation against those registries, validates every environment head against the kind registry read from the record's own tables, and reports what does not hold. Beside the gate it runs the inventory profiles for tests, to-do notices and declared constants, the claim census of the test documentation policy, the burn registers that ratchet a migration down to zero, and three generated surfaces — ADR-T-017's two projections, the in-file test index and per-folder test matrix, plus ADR-T-018's constant pins — which it verifies against their derived content and rewrites on request. Indexes and constant pins compare byte for byte; folder matrices ignore table-cell padding, optional outer pipes, and valid delimiter width or alignment while keeping cell content, row order and row count exact. Equivalent matrix layouts are preserved by the writer.
 
 A claim's projected gloss is the introductory prose before the first trimmed `# ` rustdoc heading. Section headings and their bodies remain in the source documentation but do not enter the test index or folder matrix claim cell.
 
@@ -35,6 +35,29 @@ linter check --root . | jq .
 linter coverage --root . | jq .
 linter project --root . --write | jq .
 ```
+
+## Python test reading · `sec:indexlinter:python-test-reading`
+
+The label graph reads selected Python test files to derive labels and find citations even when their owner activates no test profile. The test profile decides which of those tests are *judged* for inventory conformance; omitting it does not prevent reading. A separate owner partition and `non_participating` also leave the files readable. A global corpus ignore removes a file before partitioning and therefore keeps it out of Python reading, but also removes it from every other check. The corpus may be Git tracked, tracked exclusive or as written; Python selection is applied to its surviving, attributed paths.
+
+For each path, selection strips the deepest containing workspace package directory, if any, or uses the repository root as its base. The remaining path must have `ci` or `tests` as its first component, a basename beginning `test_`, and the exact lowercase `.py` extension. Thus `packages/demo/tests/test_build.py` qualifies when `packages/demo` is a workspace package, whereas `scripts/test_build.py`, `ci/build_test.py` and `ci_extra/test_build.py` do not. An owner partition root does not replace the package or repository base.
+
+The reader parses source without importing or executing it. It counts ordinary and async `test_` functions, including methods and definitions behind syntactic control flow, but excludes functions nested beneath another function. It does not ask a test framework what it would collect. Every selected Python test currently has the `integration` class. Its label retains the entire function name and replaces underscores with hyphens: `test_build_ok` derives `´test:integration:test-build-ok´`. Bare function names collide within an owner, including across files, classes and Rust tests. A collision, or a name whose derived label fails the label grammar, requires the author to choose a different function name; the linter does not guess one.
+
+Put the complete label alone on the last nonblank *logical* line of the decoded docstring, the string literal that is the function's first statement. The delimiters in the label below are acute accents, not apostrophes or backticks. A claim, if authored, stands immediately above the test label.
+
+```python
+def test_build_ok():
+    """Checks a successful build.
+
+    ´test:integration:test-build-ok´
+    """
+    pass
+```
+
+Python reading requires a working `python3` on `PATH` that supports isolated mode, string-valued AST constants, source end positions and the reader's JSON protocol. It uses only Python's standard library; corpus dependencies and test framework installation are unnecessary. The interpreter must understand the source syntax in the files the command reads. If that command reads no Python file, no interpreter is needed. In particular, `fix --profile test` reads only sources whose owners activate `profile.tests-conform`.
+
+`superloop-lint fix --profile test --root ROOT` previews a Python docstring sweep; `--write` applies it from a clean tree. It leaves an already correct site byte-identical, even if its quote spelling is outside the writer's subset. It inserts a triple-double-quoted first-statement docstring in a block suite with none, adds a label line to an ordinary multiline triple-quoted docstring with a reliable source map, and replaces a wrong sole test attestation only when that final line is physically isolated. It refuses an earlier misplaced test attestation, a one-line docstring needing expansion, a one-line suite, prefixed or concatenated strings, ambiguous line endings or spans, and a final line mixing a test label with authored words. A final line with one claim occurrence beside ordinary words keeps those words and receives the new label below. The finding names the expected label and the precise limitation. Before writing, it rereads the candidate and checks test identities and expected labels, code outside docstrings, every unedited docstring's value, and the edited docstring's authored lines after removing the new label and separator or checking the replaced sole attestation. If verification fails, the entire file stays unchanged; repairable sites in other files still proceed.
 
 ## Judging command output · `sec:indexlinter:judging-command-output`
 
@@ -165,7 +188,7 @@ If this fails: the inventory stops being the tests that actually run. The census
 
 **Section (check)** · `sec:indexlinter:area-check`
 
-If this fails: a citation stops meaning that somebody said the thing. The two passes are kept strictly apart so that the order the corpus is traversed in decides nothing; resolution is total so that a label-shaped span reaching no mint fails rather than lapsing into text; and derived labels are seeded before the harvest so that prose citing a test breaks when the test is renamed instead of leaving a quiet lie behind. Weaken any of the three and the corpus goes on checking clean while accumulating references to statements nobody made, which is the exact condition the calculus exists to prevent. A declaration that activates nothing reports `nothing_governed` once beside any label-calculus findings, because the check still reads every workspace package's Rust sources for the labels they derive and the citations they carry whatever is activated, while prose joins that harvest only for an owner activating `labels.mints-well-formed`; a declaration the loader refused receives no such report, because the command has already refused it rather than measured a corpus.
+If this fails: a citation stops meaning that somebody said the thing. The two passes are kept strictly apart so that the order the corpus is traversed in decides nothing; resolution is total so that a label-shaped span reaching no mint fails rather than lapsing into text; and derived labels are seeded before the harvest so that prose citing a test breaks when the test is renamed instead of leaving a quiet lie behind. Weaken any of the three and the corpus goes on checking clean while accumulating references to statements nobody made, which is the exact condition the calculus exists to prevent. A declaration that activates nothing reports `nothing_governed` once beside any label-calculus findings, because the check still reads every workspace package's Rust sources and selected Python test files for the labels they derive and the citations they carry whatever is activated, while prose joins that harvest only for an owner activating `labels.mints-well-formed`; a declaration the loader refused receives no such report, because the command has already refused it rather than measured a corpus.
 
 **Section (claim)** · `sec:indexlinter:area-claim`
 

@@ -29,6 +29,7 @@
 //! | [`clamps_offsets_past_the_end`] | report | An offset beyond the end of a source clamps to the end rather than panicking, so a caller's arithmetic mistake costs an imprecise location and never the whole run. |
 //! | [`near_misses_are_warnings_and_the_rest_are_failures`] | report | The severity split falls in one place: a near miss and the three reports of an activation that reaches nothing are warnings, and every other finding is a failure. A span that merely looks like a label therefore cannot fail a run, and neither can a report of what an activation reached, while anything the calculus actually rejects always does. |
 //! | [`traversal_failures_do_not_duplicate_message_keys_when_flattened`] | report | A flattened traversal-failure finding emits one JSON `message` key: the generic human sentence carries that name, while the finding's own cause uses a distinct key strict JSON consumers can parse. |
+//! | [`python_label_message_preserves_structured_identity`] | report | A literal JSON baseline pins the missing-label finding's serialized fields while the Python message names its site, label and repair command. |
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -395,7 +396,7 @@ pub enum Finding {
         #[serde(rename = "reason")]
         message: String,
     },
-    /// A Rust carrier source could not be parsed, so its census is unknown.
+    /// A Rust or Python carrier source could not be parsed, so its census is unknown.
     SourceParseFailure {
         /// The path that could not be parsed.
         path: String,
@@ -1830,20 +1831,38 @@ impl fmt::Display for Finding {
                 asset,
                 reason,
                 location,
-            } => write!(
-                formatter,
-                "{location}: {asset} of owner {owner} does not carry {label} at the standard place: {reason}"
-            ),
+            } => {
+                if crate::python::is_python(location.path()) {
+                    write!(
+                        formatter,
+                        "{location}: Python test {asset} of owner {owner} needs ´{label}´. Put that complete label alone on the last nonblank line of its docstring, the string that is the function's first statement: {reason}. From the repository root, preview with superloop-lint fix --profile test --root .; apply supported repairs with --write from a clean tree."
+                    )
+                } else {
+                    write!(
+                        formatter,
+                        "{location}: {asset} of owner {owner} does not carry {label} at the standard place: {reason}"
+                    )
+                }
+            }
             Self::WrongInventoryLabel {
                 expected,
                 found,
                 owner,
                 asset,
                 location,
-            } => write!(
-                formatter,
-                "{location}: {asset} of owner {owner} carries {found} at the standard place, but derives {expected}"
-            ),
+            } => {
+                if crate::python::is_python(location.path()) {
+                    write!(
+                        formatter,
+                        "{location}: Python test {asset} of owner {owner} carries ´{found}´, but needs ´{expected}´. Put the expected complete label alone on the last nonblank line of its docstring, the string that is the function's first statement. From the repository root, preview with superloop-lint fix --profile test --root .; apply supported repairs with --write from a clean tree."
+                    )
+                } else {
+                    write!(
+                        formatter,
+                        "{location}: {asset} of owner {owner} carries {found} at the standard place, but derives {expected}"
+                    )
+                }
+            }
             Self::CollidingDerivation {
                 asset,
                 owner,
@@ -2475,7 +2494,7 @@ impl fmt::Display for Finding {
 
 #[cfg(test)]
 mod tests {
-    use super::{Finding, Location, Severity, UngovernedCause};
+    use super::{Finding, Location, MissingLabelReason, Severity, UngovernedCause};
     use crate::label::Label;
     use crate::pattern::BytePath;
     use crate::report::ReportedFinding;
@@ -2638,5 +2657,49 @@ mod tests {
         );
         assert!(object.contains_key("message"));
         assert!(object.contains_key("reason"));
+    }
+
+    /// A literal JSON baseline pins the missing-label finding's serialized fields
+    /// while the Python message names its site, label and repair command.
+    ///
+    /// # Panics
+    /// Panics only if the stable finding cannot be serialized or labels cannot be parsed.
+    ///
+    /// The literal serialization pins the fields used for allowance fingerprints.
+    /// ´claim:report:python-label-advice-keeps-allowance-identity´
+    /// ´test:unit:python-label-message-preserves-structured-identity´
+    #[test]
+    fn python_label_message_preserves_structured_identity() {
+        let location = Location::new("ci/test_build.py", "def test_build_ok():\n", 0);
+        let expected = Label::parse("test:integration:test-build-ok").expect("label");
+        let missing = Finding::MissingInventoryLabel {
+            label: expected.clone(),
+            owner: "PROJECTA".to_owned(),
+            asset: "test_build_ok".to_owned(),
+            reason: MissingLabelReason::NoDocComment,
+            location: location.clone(),
+        };
+        let baseline = r#"{"code":"missing_inventory_label","label":"test:integration:test-build-ok","owner":"PROJECTA","asset":"test_build_ok","reason":"no_doc_comment","location":{"path":"ci/test_build.py","line":1,"column":1,"offset":0}}"#;
+        assert_eq!(
+            serde_json::to_string(&missing).expect("serialize"),
+            baseline
+        );
+        let message = missing.to_string();
+        assert!(
+            message.contains("ci/test_build.py:1:1: Python test test_build_ok of owner PROJECTA")
+        );
+        assert!(message.contains("´test:integration:test-build-ok´"));
+        assert!(message.contains("last nonblank line of its docstring"));
+        assert!(message.contains("fix --profile test"));
+        let wrong = Finding::WrongInventoryLabel {
+            expected,
+            found: Label::parse("test:integration:old-name").expect("wrong label"),
+            owner: "PROJECTA".to_owned(),
+            asset: "test_build_ok".to_owned(),
+            location,
+        };
+        let message = wrong.to_string();
+        assert!(message.contains("´test:integration:old-name´"));
+        assert!(message.contains("´test:integration:test-build-ok´"));
     }
 }

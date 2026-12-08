@@ -258,6 +258,7 @@ pub use profile::{
 };
 pub use program::{LiteralDefect, LiteralSet, MarkNumbered, PrefixBound, PrefixNumbers, Sighting};
 pub use prose::{BlockKind, ProseBlock, ProseScan, scan_markdown};
+pub use python::check_reader_readiness;
 pub use reference::{
     Candidate, Lexicon, SelectionPlan as ReferenceSelectionPlan, candidates, cited, cited_in,
     is_self_reference,

@@ -396,7 +396,11 @@ fn misplaced_labels(asset: &CoveredAsset) -> Vec<Label> {
         return Vec::new();
     };
 
-    let lines = doc.lines();
+    misplaced_labels_in_lines(doc.lines())
+}
+
+/// Test-kind attestations before the standard place, shared with the writer.
+pub fn misplaced_labels_in_lines(lines: &[String]) -> Vec<Label> {
     let Some((_final_line, earlier)) = lines.split_last() else {
         return Vec::new();
     };
