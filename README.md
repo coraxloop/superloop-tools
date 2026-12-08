@@ -58,6 +58,8 @@ The serial request-store record (`rec:requeststore:serial-design`) is the approv
 
 This is version 0.16.0; before 1.0 backwards compatibility is explicitly excluded, every release may change any interface, file format or command, and compatibility code (a reader that accepts an older form, a shim, a deprecated alias) is a defect to be reported, not a courtesy.
 
+Choose the release number by (`alg:contributing:release`).
+
 ## Public releases · `sec:publictools:public-releases`
 
 A public release is a selected source tree with independent Git history. The first release has one root commit; each later release adds one commit over the previous public release. The publication manifest declares the included sources and explains exclusions. A cut requires an explicit publishing identity and both committed licence files.
