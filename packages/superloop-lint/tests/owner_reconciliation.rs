@@ -5,7 +5,7 @@
 //!
 //! | Test | Area | Claim |
 //! |------|------|-------|
-//! | [`the_repository_owner_surface_reconciles_in_both_directions`] | owners | The declared partition attributes every live path exactly once to the 30 manifest owners and the crateless repository owner, with the declared shape exclusions and the imported generic owner added without a partition; its 46 crate-to-crate may-cite rows equal internal path dependencies, its eleven edges to the imported generic owner are declaration-authoritative and reach no partition of this tree, thirteen edges reach the crateless repository owner, and no imported owner receives a manifest edge. |
+//! | [`the_repository_owner_surface_reconciles_in_both_directions`] | owners | The declared partition attributes every live path exactly once to the 30 manifest owners and the crateless repository owner, with the declared shape exclusions and the imported generic owner added without a partition; its 47 crate-to-crate may-cite rows equal internal path dependencies, its eleven edges to the imported generic owner are declaration-authoritative and reach no partition of this tree, thirteen edges reach the crateless repository owner, and no imported owner receives a manifest edge. |
 
 //! Repository owner-partition and manifest-reach integration tests.
 
@@ -210,7 +210,7 @@ fn manifest_reach(
 /// The declared partition attributes every live path exactly once to the
 /// 30 manifest owners and the crateless repository owner, with the declared shape
 /// exclusions and the imported generic owner added without a partition;
-/// its 46 crate-to-crate may-cite rows equal internal path dependencies,
+/// its 47 crate-to-crate may-cite rows equal internal path dependencies,
 /// its eleven edges to the imported
 /// generic owner are declaration-authoritative and reach no partition of this
 /// tree, thirteen edges reach the crateless repository owner, and no imported owner
