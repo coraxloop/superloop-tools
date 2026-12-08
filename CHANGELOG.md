@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-08
+
 ### Added
 
 - Place host lane scratch beneath checked owner-controlled cache junctions, and add `superloop migrate-cache NAME --dry-run` with digest-bound `--expect-digest HEX` and a recoverable stage. The owner-side command checks lane drivers before namespace entry; the namespace-root receiver counts loop-UID processes through procfs before any rename and runs no executable. Compatibility: existing loops require a quiescent migration; `XDG_CACHE_HOME` moves to `<loop>/cache/` and entry `TMPDIR` to `<loop>/tmp/files/`. An unmigrated loop's `verify` refuses at status 4, while a migrated loop with an absent scratch leaf can report status 3 until entry creates it. Today's lane workspaces remain where they are (``tab:workercontracts:loop-roots``).
@@ -1401,7 +1403,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/coraxloop/superloop-tools/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/coraxloop/superloop-tools/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/coraxloop/superloop-tools/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/coraxloop/superloop-tools/compare/v0.14.3...v0.15.0
