@@ -128,7 +128,7 @@ fn run_evidence(run: &str, directory: &File) -> (Value, bool) {
     for name in [".codex-lane.lock", ".claude-lane.lock"] {
         match read_child(directory, name, LOCK_MAX_BYTES) {
             Ok(None) => {}
-            Err(_) => {
+            Err(()) => {
                 invalid = true;
             }
             Ok(Some((bytes, modified))) => {

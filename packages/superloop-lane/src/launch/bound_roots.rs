@@ -341,6 +341,8 @@ mod tests {
     ///
     /// # Panics
     /// Panics only if fixture setup or the refusal assertions fail.
+    ///
+    /// ´test:unit:bound-roots-unopenable-run-names-both-failures´
     #[test]
     fn bound_roots_unopenable_run_names_both_failures() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -372,6 +374,8 @@ mod tests {
     ///
     /// # Panics
     /// Panics only if fixture setup or the refusal assertions fail.
+    ///
+    /// ´test:unit:bound-roots-nonregular-and-oversized-evidence-refuses´
     #[test]
     fn bound_roots_nonregular_and_oversized_evidence_refuses() {
         let root = fixture();
