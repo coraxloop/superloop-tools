@@ -10,6 +10,9 @@ use nix::fcntl::{OFlag, OpenHow, ResolveFlag, open, openat2};
 use nix::mount::{MsFlags, mount};
 use nix::sys::stat::{Mode, SFlag, fstat};
 
+use crate::ensure::{StandardRoot, require_root, standard_roots};
+use crate::registry::validate_name;
+
 const USAGE: &str = "usage: superloop bind-custody UID LOOP_HOME ENTERED TIER";
 
 /// A refused custody path and its reason.
@@ -43,6 +46,80 @@ fn refused(path: &Path, reason: impl Into<String>) -> CustodyFailure {
 
 fn flags() -> OFlag {
     OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC
+}
+
+/// Held owner-controlled lane scratch root for a host writer.
+#[derive(Debug)]
+pub struct PinnedLaneScratch {
+    /// Checked leaf descriptor; subsequent operations use this instead of its pathname.
+    pub leaf: OwnedFd,
+    /// Named path for diagnostics and an operator's inventory.
+    pub path: PathBuf,
+}
+
+fn scratch_component(parent: &OwnedFd, row: &StandardRoot) -> Result<OwnedFd, CustodyFailure> {
+    let name = row
+        .path
+        .file_name()
+        .ok_or_else(|| refused(&row.path, "missing component"))?;
+    let how = OpenHow::new()
+        .flags(OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+        .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH);
+    openat2(parent, Path::new(name), how).map_err(|error| refused(&row.path, error.to_string()))
+}
+
+/// Pin the owner-owned scratch leaf beneath the declared cache junctions.
+///
+/// # Errors
+/// Refuses a substituted, linked, misowned, wrongly moded or ACL-bearing root,
+/// or either junction containing an undeclared child.
+pub fn pin_lane_scratch(
+    caller_home: &Path,
+    name: &str,
+    loop_uid: u32,
+) -> Result<PinnedLaneScratch, CustodyFailure> {
+    validate_name(name).map_err(|error| refused(caller_home, error.to_string()))?;
+    let rows = standard_roots(caller_home, name);
+    let cache = caller_home.join(".cache");
+    let partition = cache.join("loops");
+    let junction = partition.join(name);
+    let temporary = junction.join("tmp");
+    let leaf = temporary.join("lanes");
+    let owner = (
+        nix::unistd::Uid::effective().as_raw(),
+        nix::unistd::Gid::effective().as_raw(),
+    );
+    let loop_identity = (loop_uid, loop_uid);
+    let root = open(Path::new("/"), flags(), Mode::empty())
+        .map_err(|error| refused(Path::new("/"), error.to_string()))?;
+    let relative = cache
+        .strip_prefix("/")
+        .map_err(|error| refused(&cache, error.to_string()))?;
+    let how = OpenHow::new()
+        .flags(flags())
+        .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_BENEATH);
+    let mut held =
+        openat2(&root, relative, how).map_err(|error| refused(&cache, error.to_string()))?;
+    for path in [&cache, &partition, &junction, &temporary, &leaf] {
+        if path != &cache {
+            held = scratch_component(
+                &held,
+                rows.iter()
+                    .find(|row| row.path == *path)
+                    .ok_or_else(|| refused(path, "undeclared scratch root"))?,
+            )?;
+        }
+        let row = rows
+            .iter()
+            .find(|row| row.path == *path)
+            .ok_or_else(|| refused(path, "undeclared scratch root"))?;
+        require_root(&held, row, owner, loop_identity)
+            .map_err(|failure| refused(&failure.path, failure.reason))?;
+    }
+    Ok(PinnedLaneScratch {
+        leaf: held,
+        path: leaf,
+    })
 }
 
 /// Walk normal directory components beneath a held descriptor.

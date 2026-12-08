@@ -72,6 +72,16 @@ fn run_main(started: Instant) -> ExitCode {
     match arguments.get(1).and_then(|argument| argument.to_str()) {
         Some("inventory") => return run_inventory(arguments.into_iter().skip(1), started),
         Some("retire") => return run_retirement(arguments.into_iter().skip(1), started),
+        Some("retained-list") => return run_retained_list(arguments.into_iter().skip(1), started),
+        Some("retained-verify") => {
+            return run_retained_verify(arguments.into_iter().skip(1), started);
+        }
+        Some("retained-install-verify") => {
+            return run_retained_install_verify(arguments.into_iter().skip(1), started);
+        }
+        Some("selection-root-establish") => {
+            return run_selection_root_establish(arguments.into_iter().skip(1), started);
+        }
         _ => {}
     }
     let args = match parse_args_from::<Args, _, _>(std::env::args_os()) {
@@ -152,6 +162,145 @@ fn run_retirement(
     match parse_args_from::<superloop_install::retirement::RetireArgs, _, _>(arguments) {
         Ok(args) => {
             publish_retirement_result(superloop_install::retirement::retire(&args), started)
+        }
+        Err(exit) => publish_parse_exit(exit, started.elapsed()),
+    }
+}
+
+fn run_retained_list(
+    arguments: impl Iterator<Item = std::ffi::OsString>,
+    started: Instant,
+) -> ExitCode {
+    match parse_args_from::<superloop_install::retirement::RetainedListArgs, _, _>(arguments) {
+        Ok(args) => match superloop_install::retirement::retained_list(&args) {
+            Ok(text) => publish_control_text(text.as_bytes(), started.elapsed(), 0, "ok"),
+            Err(error) => publish_control_text(
+                format!("superloop-install: retained_list_refused: {error}\nlimits: listing proved no payload or runtime check, installation, selection or retirement eligibility\n").as_bytes(),
+                started.elapsed(), 1, "FAILED"
+            ),
+        },
+        Err(exit) => publish_parse_exit(exit, started.elapsed()),
+    }
+}
+
+fn run_retained_verify(
+    arguments: impl Iterator<Item = std::ffi::OsString>,
+    started: Instant,
+) -> ExitCode {
+    match parse_args_from::<superloop_install::retirement::RetainedVerifyArgs, _, _>(arguments) {
+        Ok(args) => match superloop_install::retirement::retained_verify(&args) {
+            Ok(text) => publish_control_text(text.as_bytes(), started.elapsed(), 0, "ok"),
+            Err(error) => publish_control_text(
+                format!("superloop-install: retained_verify_refused: {error}\nlimits: verification proved no independent review approval, runtime compatibility, installation, selection or retirement eligibility\n").as_bytes(),
+                started.elapsed(), 1, "FAILED"
+            ),
+        },
+        Err(exit) => publish_parse_exit(exit, started.elapsed()),
+    }
+}
+
+fn run_retained_install_verify(
+    arguments: impl Iterator<Item = std::ffi::OsString>,
+    started: Instant,
+) -> ExitCode {
+    use superloop_install::retirement::{
+        PrerequisiteContext, ProductionPrerequisiteChecker, RetainedInstallVerifyArgs,
+        retained_install_verify_with,
+    };
+    match parse_args_from::<RetainedInstallVerifyArgs, _, _>(arguments) {
+        Ok(args) => {
+            let report = retained_install_verify_with(
+                &args,
+                &ProductionPrerequisiteChecker,
+                &PrerequisiteContext::current(),
+                Duration::from_secs(30),
+            );
+            let status = u8::from(report.outcome != "verified");
+            match serde_json::to_string(&report) {
+                Ok(text) => publish_control_text(
+                    format!("{text}\n").as_bytes(),
+                    started.elapsed(),
+                    status,
+                    if status == 0 { "ok" } else { "FAILED" },
+                ),
+                Err(_error) => publish_boundary_failure(INTERNAL_DIAGNOSTIC, started.elapsed(), 1),
+            }
+        }
+        Err(exit) => publish_parse_exit(exit, started.elapsed()),
+    }
+}
+
+fn run_selection_root_establish(
+    arguments: impl Iterator<Item = std::ffi::OsString>,
+    started: Instant,
+) -> ExitCode {
+    match parse_args_from::<superloop_install::retirement::SelectionRootEstablishArgs, _, _>(
+        arguments,
+    ) {
+        Ok(_args) => {
+            let home = match loop_home::app::caller_home(std::env::var_os("HOME").as_deref()) {
+                Ok(home) => home,
+                Err(error) => {
+                    return publish_control_text(
+                        format!(
+                            "superloop-install: selection_root_establish_refused: invalid HOME: {error}; ask the deployment owner to correct HOME before trying again\nlimits: no store selection, lock file or participant registration was created or changed\n"
+                        )
+                        .as_bytes(),
+                        started.elapsed(),
+                        1,
+                        "FAILED",
+                    );
+                }
+            };
+            let result = superloop_install::retirement::establish_owner_selection_directory(&home);
+            match result {
+                Ok(report) => {
+                    let outcome = if report.created {
+                        "created"
+                    } else {
+                        "already-valid"
+                    };
+                    let path = match serde_json::to_string(&report.path) {
+                        Ok(path) => path,
+                        Err(_error) => {
+                            return publish_boundary_failure(
+                                INTERNAL_DIAGNOSTIC,
+                                started.elapsed(),
+                                1,
+                            );
+                        }
+                    };
+                    publish_control_text(
+                        format!(
+                            "selection-root-establish path={path} owner={} mode={:04o} outcome={outcome}\nlimits: no store selection, lock file or participant registration was created or changed\n",
+                            report.owner, report.mode
+                        )
+                        .as_bytes(),
+                        started.elapsed(),
+                        0,
+                        "ok",
+                    )
+                }
+                Err(error) => {
+                    let direction = match error.kind() {
+                        superloop_install::retirement::SelectionDirectoryErrorKind::InvalidHome => {
+                            "ask the deployment owner to correct HOME before trying again"
+                        }
+                        superloop_install::retirement::SelectionDirectoryErrorKind::Custody => {
+                            "ask the deployment owner to examine and correct custody before trying again"
+                        }
+                    };
+                    publish_control_text(
+                        format!(
+                            "superloop-install: selection_root_establish_refused: {error}; {direction}\nlimits: no store selection, lock file or participant registration was created or changed\n"
+                        )
+                        .as_bytes(),
+                        started.elapsed(),
+                        1,
+                        "FAILED",
+                    )
+                }
+            }
         }
         Err(exit) => publish_parse_exit(exit, started.elapsed()),
     }

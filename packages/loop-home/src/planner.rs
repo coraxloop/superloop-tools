@@ -104,6 +104,16 @@ fn home_text(record: &LoopRecord) -> String {
     record.home.to_string_lossy().into_owned()
 }
 
+/// Recognize the installed portal route shared by entry and owner-side tools.
+pub(crate) fn portal_route(podman: &[String]) -> bool {
+    podman.get(1).is_some_and(|word| word == "--host")
+        && podman.first().is_some_and(|word| {
+            Path::new(word)
+                .file_name()
+                .is_some_and(|name| name == "flatpak-spawn")
+        })
+}
+
 /// Apply the existing entry priority on the host before the engine client starts.
 /// The portal starts that client from another process, so the caller's niceness
 /// and marker cannot establish the host chain.
@@ -113,12 +123,7 @@ pub(crate) fn host_priority_prefixed(
     podman: &[String],
     arguments: impl IntoIterator<Item = String>,
 ) -> Vec<String> {
-    let portal = podman.get(1).is_some_and(|word| word == "--host")
-        && podman.first().is_some_and(|word| {
-            Path::new(word)
-                .file_name()
-                .is_some_and(|name| name == "flatpak-spawn")
-        });
+    let portal = portal_route(podman);
     let (front, engine): (Vec<String>, &[String]) = if portal {
         (
             vec![
@@ -356,7 +361,7 @@ fn entry_plan_inner(
     let command_uid = record.uid;
     let command_name = &record.name;
     let execution = format!(
-        "mail_group=$({} _mail-group {} {})\ngroup_option=--clear-groups\nif [ -n \"$mail_group\" ]; then group_option=--groups=$mail_group; fi\nexec {setpriv} --reuid={} --regid={} \"$group_option\" {env_program} -i HOME=\"$h\" USER={} LOGNAME={} SHELL=/bin/bash PATH=\"{entered_path}\" TERM={} LANG={} TMPDIR={cache_home}/tmp XDG_RUNTIME_DIR=\"$h/.run\" XDG_CONFIG_HOME=\"$h/.config\" XDG_CACHE_HOME={cache_home} XDG_DATA_HOME=\"$h/.local/share\" XDG_STATE_HOME=\"$h/.local/state\" {}{}{}",
+        "mail_group=$({} _mail-group {} {})\ngroup_option=--clear-groups\nif [ -n \"$mail_group\" ]; then group_option=--groups=$mail_group; fi\nexec {setpriv} --reuid={} --regid={} \"$group_option\" {env_program} -i HOME=\"$h\" USER={} LOGNAME={} SHELL=/bin/bash PATH=\"{entered_path}\" TERM={} LANG={} TMPDIR={cache_home}/tmp/files XDG_RUNTIME_DIR=\"$h/.run\" XDG_CONFIG_HOME=\"$h/.config\" XDG_CACHE_HOME={cache_home}/cache XDG_DATA_HOME=\"$h/.local/share\" XDG_STATE_HOME=\"$h/.local/state\" {}{}{}",
         shell_word(&executable.to_string_lossy()),
         shell_word(&caller_home.to_string_lossy()),
         shell_word(&record.name),

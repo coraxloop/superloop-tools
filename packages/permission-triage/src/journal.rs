@@ -49,6 +49,7 @@ const LOCK_RELEASE_BUDGET_DIVISOR: u32 = 4;
 const LOCK_STALE_AFTER: Duration = Duration::from_secs(60);
 pub(crate) const LOCK_BUDGET_FLOOR: Duration = Duration::from_millis(10);
 mod owner;
+pub use owner::AddressedChange;
 mod request_lock;
 mod requests;
 static EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);

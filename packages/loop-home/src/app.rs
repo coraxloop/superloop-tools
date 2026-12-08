@@ -22,7 +22,7 @@ use crate::verify::{
 };
 use crate::{CommandSpec, LoopError, LoopRecord, Runner, load_registry, registry_path};
 
-const USAGE: &str = "usage: superloop [--json] {enter <name> [--] <cmd> [args...]|driver-launch LOOP RUN --driver-bin PATH --run-dir DIR --backend {codex|claude} -- ARGS...|provision <name>|run-bridge gpg|ssh <name> [--] [args...]|verify <name>|show <name>}";
+const USAGE: &str = "usage: superloop [--json] {enter <name> [--] <cmd> [args...]|driver-host LOOP --backend {codex|claude} [--host-settings ABSOLUTE_PATH] -- ARGS...|driver-launch LOOP RUN --driver-bin PATH --run-dir DIR --backend {codex|claude} -- ARGS...|provision <name>|migrate-cache <name> {--dry-run|--expect-digest HEX}|run-bridge gpg|ssh <name> [--] [args...]|verify <name>|show <name>}";
 static NEXT_REPORT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct ReportFile {
@@ -172,7 +172,11 @@ fn take_global_options(arguments: &mut Vec<String>) -> bool {
     json
 }
 
-pub(crate) fn caller_home(home: Option<&OsStr>) -> Result<PathBuf, LoopError> {
+/// Interpret HOME as the entry does; this checks only nonempty UTF-8, not path custody.
+///
+/// # Errors
+/// Refuses a missing, empty or non-UTF-8 HOME value.
+pub fn caller_home(home: Option<&OsStr>) -> Result<PathBuf, LoopError> {
     home.and_then(OsStr::to_str)
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
@@ -586,7 +590,7 @@ pub(crate) fn entry_custody(
     }
 }
 
-fn entry_executable() -> Result<PathBuf, LoopError> {
+pub(crate) fn entry_executable() -> Result<PathBuf, LoopError> {
     std::env::current_exe()
         .ok()
         .filter(|path| path.to_str().is_some())
@@ -1031,7 +1035,7 @@ pub fn lane_install_private_dispatch(
 }
 
 /// Legacy helper words; the dedicated door receiver has its own fixed grammar.
-pub(crate) const INTERCEPTED_WORDS: [&str; 12] = [
+pub(crate) const INTERCEPTED_WORDS: [&str; 13] = [
     "_supervise-command",
     "bind-custody",
     "_mail-worker-birth",
@@ -1044,6 +1048,7 @@ pub(crate) const INTERCEPTED_WORDS: [&str; 12] = [
     "ensure-roots",
     "inspect-roots",
     "lane-install-private",
+    "_migrate-cache",
 ];
 
 /// Run `superloop` with an injected external-command runner.
@@ -1065,6 +1070,15 @@ where
     E: io::Write,
 {
     let mut arguments: Vec<OsString> = arguments.into_iter().map(Into::into).collect();
+    if arguments
+        .first()
+        .is_some_and(|word| word == "migrate-cache")
+    {
+        return crate::cache_migration::public_entry(&arguments[1..], runner, output, error);
+    }
+    if arguments.first().is_some_and(|word| word == "driver-host") {
+        return crate::driver_host::entry(&arguments[1..], error, priority);
+    }
     if arguments.first().is_some_and(|word| {
         matches!(
             word.to_str(),
@@ -1194,6 +1208,10 @@ where
                 lane_bin.display()
             )),
         );
+    }
+    if intercepted == Some(12) {
+        arguments.remove(0);
+        return crate::cache_migration::private_entry(&arguments, output, error);
     }
     let caller_home = std::env::var_os("HOME");
     let registry_env = std::env::var_os("ENTER_LOOP_REGISTRY");

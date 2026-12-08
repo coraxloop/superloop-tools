@@ -6,6 +6,7 @@ pkg_loop_home_rust = files(
   'src/anchor/tests.rs',
   'src/ancestor_owners.py',
   'src/app.rs',
+  'src/cache_migration.rs',
   'src/custody.rs',
   'src/door_entry.rs',
   'src/door_entry/identity.rs',
@@ -13,6 +14,7 @@ pkg_loop_home_rust = files(
   'src/door_frame.rs',
   'src/door_frame/tests.rs',
   'src/driver_launch.rs',
+  'src/driver_host.rs',
   'src/ensure.rs',
   'src/error.rs',
   'src/lib.rs',
@@ -68,6 +70,7 @@ pkg_loop_home_rust = files(
   'src/mail/node_sending.rs',
   'src/mail/node_sending/recovery.rs',
   'src/planner.rs',
+  'src/program_selection.rs',
   'src/registry.rs',
   'src/runner.rs',
   'src/runner/agent_runner.py',
@@ -78,6 +81,7 @@ pkg_loop_home_rust = files(
   'src/verify.rs',
   'src/workers_settings.rs',
   'tests/door_entry.rs',
+  'tests/driver_host.rs',
   'tests/reply_custody.rs',
   'tests/support/bounded.rs',
 )
@@ -126,7 +130,7 @@ dependency_ledger += ['''
 
 dependency_ledger += ['''
 {"kind":"payload","path":"packages/loop-home/src/ancestor_owners.py","form":"python","sha256":"86432698c5cf7e3322fc262c97b3d77a545ab3e3f94c7c622260e786a66fdb20","owner":"loop-home","interpreter":"Python 3 standard library","execution_host":"host or namespace receiver","version_authority":"packages/loop-home/Cargo.toml","contract":"UID-map foundation with verified procfs reads; legacy caller migration is separate","calls":[]}
-{"kind":"payload","path":"packages/loop-home/src/runner/agent_runner.py","form":"python","sha256":"0df2a33b063c573e41faf03b318093f5150eaa0bada8b3ce39555573cab1ad15","owner":"loop-home","interpreter":"Python 3 standard library","execution_host":"entered loop","version_authority":"packages/loop-home/Cargo.toml","contract":"Run the configured Codex executable with tool-free exec arguments and record bounded result evidence","calls":[{"callee":"external:configured-codex-agent","selector":"program argument","anchor":"subprocess.Popen(argv","contract":"Pinned agent path receives tool-free Codex exec JSON arguments with bounded streams and process-group cleanup","lookup":"configured-external","execution_host":"entered loop"}]}
+{"kind":"payload","path":"packages/loop-home/src/runner/agent_runner.py","form":"python","sha256":"101a1554211ab653c33d32853f898262480dd5a7dfe4544267a77e112a10a1ee","owner":"loop-home","interpreter":"Python 3 standard library","execution_host":"entered loop","version_authority":"packages/loop-home/Cargo.toml","contract":"Run the configured Codex executable with tool-free exec arguments and record bounded result evidence","calls":[{"callee":"external:configured-codex-agent","selector":"program argument","anchor":"subprocess.Popen(argv","contract":"Pinned agent path receives tool-free Codex exec JSON arguments with bounded streams and process-group cleanup","lookup":"configured-external","execution_host":"entered loop"}]}
 {"kind":"payload","path":"packages/loop-home/src/runner/program_policy.py","form":"python","sha256":"6606a879ecba33ab3e4cc44ed8500fa8eabca01e72f3b252a91ed17a22630050","owner":"loop-home","interpreter":"Python 3 standard library","execution_host":"entered loop","version_authority":"packages/loop-home/Cargo.toml","contract":"Admit vendor executable ownership, mode and link-free ancestry under the loop identity","calls":[]}
 {"kind":"payload","path":"packages/loop-home/src/runner/sign_in_policy.py","form":"python","sha256":"dd9122bc5602a69311a34abc278db96d11e79e19dc8cf71b4ca05c657b09bfb6","owner":"loop-home","interpreter":"Python 3 standard library","execution_host":"entered loop","version_authority":"packages/loop-home/Cargo.toml","contract":"Shared credential custody predicate embedded in metadata and agent programs","calls":[]}
 ''']
@@ -164,6 +168,10 @@ dependency_ledger += ['''
 {"kind":"call","site":"packages/loop-home/src/anchor/tests.rs:& image#1","caller":"loop-home","owner":"LOOPHOME","selector":"& image","callee":"external:anchor-fixture-executable","lookup":"configured-external","setting":"anchor_fixture_image","contract":"Prepare held execution under descriptor exhaustion without spawning a child"}
 {"kind":"call","site":"packages/loop-home/src/anchor/tests.rs:std :: env :: current_exe () . expect (\"test executable\")#1","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test executable\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Isolate descriptor exhaustion and stdin replacement in the same test binary"}
 {"kind":"call","site":"packages/loop-home/src/door_frame/tests.rs:std :: env :: current_exe () . expect (\"door frame test executable\")#1","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"door frame test executable\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Bounded isolated override probes require a positive selected test count"}
+{"kind":"call","site":"packages/loop-home/src/program_selection.rs:std :: env :: current_exe () . expect (\"test image\")#1","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test image\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Run the handed-lease witness without concurrent fixture child starts and require the selected test to execute"}
+{"kind":"call","site":"packages/loop-home/src/program_selection.rs:std :: env :: current_exe () . expect (\"test image\")#2","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test image\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Run the handed-release witness without concurrent fixture child starts and require the selected test to execute"}
+{"kind":"call","site":"packages/loop-home/src/program_selection.rs:std :: env :: current_exe () . expect (\"test image\")#3","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test image\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Run the inherited-lease witness without concurrent fixture child starts and require the selected test to execute"}
+{"kind":"call","site":"packages/loop-home/src/program_selection.rs:std :: env :: current_exe () . expect (\"test image\")#4","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test image\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Run the resolver-refusal lease probe without concurrent fixture child starts and require the selected test to execute"}
 ''']
 
 dependency_ledger += ['''
@@ -198,4 +206,15 @@ dependency_ledger += ['''
 
 dependency_ledger += ['''
 {"kind":"call","site":"packages/loop-home/src/mail/service_runtime_tests.rs:std :: env :: current_exe () . expect (\"test image\")#1","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test image\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Pipe-controlled namespace-root helper repairs only its marked source while the service fixture uses its separate reserved identity; EOF ends and reaps the helper"}
+''']
+
+dependency_ledger += ['''
+{"kind":"call","site":"packages/loop-home/src/cache_migration.rs:\"/usr/bin/setpriv\"#1","caller":"loop-home","owner":"LOOPHOME","selector":"\"/usr/bin/setpriv\"","callee":"external:/usr/bin/setpriv","lookup":"test-executable","contract":"Run the public migration route under the loop identity and verify its named host-owner refusal"}
+{"kind":"call","site":"packages/loop-home/src/cache_migration.rs:\"/usr/bin/setpriv\"#2","caller":"loop-home","owner":"LOOPHOME","selector":"\"/usr/bin/setpriv\"","callee":"external:/usr/bin/setpriv","lookup":"test-executable","contract":"Write directories and files through the loop identity under umask 0022 in both closed children"}
+{"kind":"call","site":"packages/loop-home/src/cache_migration.rs:\"/usr/bin/setpriv\"#3","caller":"loop-home","owner":"LOOPHOME","selector":"\"/usr/bin/setpriv\"","callee":"external:/usr/bin/setpriv","lookup":"test-executable","contract":"Prove migrated and freshly created private objects remain readable by the loop identity"}
+{"kind":"call","site":"packages/loop-home/src/cache_migration.rs:\"/usr/bin/setpriv\"#4","caller":"loop-home","owner":"LOOPHOME","selector":"\"/usr/bin/setpriv\"","callee":"external:/usr/bin/setpriv","lookup":"test-executable","contract":"Prove migrated and freshly created private objects refuse an unrelated identity"}
+{"kind":"call","site":"packages/loop-home/src/cache_migration.rs:\"/usr/bin/podman\"#1","caller":"loop-home","owner":"LOOPHOME","selector":"\"/usr/bin/podman\"","callee":"external:/usr/bin/podman","lookup":"test-executable","contract":"Run normal and busy migration fixtures under the existing rootless namespace route"}
+{"kind":"call","site":"packages/loop-home/src/cache_migration.rs:\"/usr/bin/podman\"#2","caller":"loop-home","owner":"LOOPHOME","selector":"\"/usr/bin/podman\"","callee":"external:/usr/bin/podman","lookup":"test-executable","contract":"Run a loop-identity process from the parent so the namespace receiver must detect it"}
+{"kind":"call","site":"packages/loop-home/src/cache_migration.rs:\"/usr/bin/podman\"#3","caller":"loop-home","owner":"LOOPHOME","selector":"\"/usr/bin/podman\"","callee":"external:/usr/bin/podman","lookup":"test-executable","contract":"Remove only the marked migration fixture after its namespace round completes"}
+{"kind":"call","site":"packages/loop-home/src/cache_migration.rs:& binary#1","caller":"loop-home","owner":"LOOPHOME","selector":"& binary","callee":"bin/superloop","lookup":"test-executable","setting":"SUPERLOOP_TEST_BINARY","contract":"Exercise the public cache migration preview against live, dead and malformed loop-owned run evidence"}
 ''']

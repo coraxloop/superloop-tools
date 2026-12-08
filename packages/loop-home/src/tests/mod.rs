@@ -306,7 +306,7 @@ if [ -d "$gpg_dir" ]; then gpg_environment="GNUPGHOME=$gpg_dir"; fi
 mail_group=$(/fixture/superloop _mail-group /caller alpha)
 group_option=--clear-groups
 if [ -n "$mail_group" ]; then group_option=--groups=$mail_group; fi
-exec setpriv --reuid=41001 --regid=41001 "$group_option" env -i HOME="$h" USER=alpha LOGNAME=alpha SHELL=/bin/bash PATH="$h/.local/bin:/usr/local/bin:/usr/bin:/bin:/fixture" TERM=vt100 LANG=C.UTF-8 TMPDIR=/caller/.cache/loops/alpha/tmp XDG_RUNTIME_DIR="$h/.run" XDG_CONFIG_HOME="$h/.config" XDG_CACHE_HOME=/caller/.cache/loops/alpha XDG_DATA_HOME="$h/.local/share" XDG_STATE_HOME="$h/.local/state" ${HOST_NICENESS_CHAIN:+HOST_NICENESS_CHAIN=$HOST_NICENESS_CHAIN} ${gpg_environment:+"$gpg_environment"} printf ok"#;
+exec setpriv --reuid=41001 --regid=41001 "$group_option" env -i HOME="$h" USER=alpha LOGNAME=alpha SHELL=/bin/bash PATH="$h/.local/bin:/usr/local/bin:/usr/bin:/bin:/fixture" TERM=vt100 LANG=C.UTF-8 TMPDIR=/caller/.cache/loops/alpha/tmp/files XDG_RUNTIME_DIR="$h/.run" XDG_CONFIG_HOME="$h/.config" XDG_CACHE_HOME=/caller/.cache/loops/alpha/cache XDG_DATA_HOME="$h/.local/share" XDG_STATE_HOME="$h/.local/state" ${HOST_NICENESS_CHAIN:+HOST_NICENESS_CHAIN=$HOST_NICENESS_CHAIN} ${gpg_environment:+"$gpg_environment"} printf ok"#;
     let expected_outer = r#"set -e
 h=/srv/alpha
 /fixture/superloop ensure-roots 41001 alpha /caller /fixture/report
@@ -346,7 +346,7 @@ if [ -d "$gpg_dir" ]; then gpg_environment="GNUPGHOME=$gpg_dir"; fi
 mail_group=$(/fixture/superloop _mail-group /caller alpha)
 group_option=--clear-groups
 if [ -n "$mail_group" ]; then group_option=--groups=$mail_group; fi
-exec setpriv --reuid=41001 --regid=41001 "$group_option" env -i HOME="$h" USER=alpha LOGNAME=alpha SHELL=/bin/bash PATH="$h/.local/bin:/usr/local/bin:/usr/bin:/bin:/fixture" TERM=vt100 LANG=C.UTF-8 TMPDIR=/caller/.cache/loops/alpha/tmp XDG_RUNTIME_DIR="$h/.run" XDG_CONFIG_HOME="$h/.config" XDG_CACHE_HOME=/caller/.cache/loops/alpha XDG_DATA_HOME="$h/.local/share" XDG_STATE_HOME="$h/.local/state" ${HOST_NICENESS_CHAIN:+HOST_NICENESS_CHAIN=$HOST_NICENESS_CHAIN} ${gpg_environment:+"$gpg_environment"} printf ok' sh "$t" "$h" <&9 9<&- &
+exec setpriv --reuid=41001 --regid=41001 "$group_option" env -i HOME="$h" USER=alpha LOGNAME=alpha SHELL=/bin/bash PATH="$h/.local/bin:/usr/local/bin:/usr/bin:/bin:/fixture" TERM=vt100 LANG=C.UTF-8 TMPDIR=/caller/.cache/loops/alpha/tmp/files XDG_RUNTIME_DIR="$h/.run" XDG_CONFIG_HOME="$h/.config" XDG_CACHE_HOME=/caller/.cache/loops/alpha/cache XDG_DATA_HOME="$h/.local/share" XDG_STATE_HOME="$h/.local/state" ${HOST_NICENESS_CHAIN:+HOST_NICENESS_CHAIN=$HOST_NICENESS_CHAIN} ${gpg_environment:+"$gpg_environment"} printf ok' sh "$t" "$h" <&9 9<&- &
 child=$!
 exec 9<&-
 if [ -n "$signal" ]; then forward "$signal"; fi
@@ -475,7 +475,7 @@ mount --bind "$t/ssh_config.d" /etc/ssh/ssh_config.d
 mail_group=$(/fixture/superloop _mail-group /caller alpha)
 group_option=--clear-groups
 if [ -n "$mail_group" ]; then group_option=--groups=$mail_group; fi
-exec setpriv --reuid=41001 --regid=41001 "$group_option" env -i HOME="$h" USER=alpha LOGNAME=alpha SHELL=/bin/bash PATH="$h/.local/bin:/usr/local/bin:/usr/bin:/bin:/fixture" TERM=vt100 LANG=C.UTF-8 TMPDIR=/caller/.cache/loops/alpha/tmp XDG_RUNTIME_DIR="$h/.run" XDG_CONFIG_HOME="$h/.config" XDG_CACHE_HOME=/caller/.cache/loops/alpha XDG_DATA_HOME="$h/.local/share" XDG_STATE_HOME="$h/.local/state" ${HOST_NICENESS_CHAIN:+HOST_NICENESS_CHAIN=$HOST_NICENESS_CHAIN} GNUPGHOME="$h/.config/custody/gpg" GH_CONFIG_DIR="$h/.config/custody/gh" /bin/sh -c 'if [ ! -x "$HOME/.config/custody" ]; then reason=forge-config-inaccessible; elif [ ! -e "$GH_CONFIG_DIR" ]; then reason=forge-config-absent; elif [ ! -d "$GH_CONFIG_DIR" ]; then reason=forge-config-not-directory; elif [ ! -r "$GH_CONFIG_DIR" ] || [ ! -w "$GH_CONFIG_DIR" ] || [ ! -x "$GH_CONFIG_DIR" ]; then reason=forge-config-inaccessible; else exec "$@"; fi; printf '\''superloop: %s: GH_CONFIG_DIR; run superloop provision LOOP\n'\'' "$reason" >&2; exit 1' forge-entry printf ok"#;
+exec setpriv --reuid=41001 --regid=41001 "$group_option" env -i HOME="$h" USER=alpha LOGNAME=alpha SHELL=/bin/bash PATH="$h/.local/bin:/usr/local/bin:/usr/bin:/bin:/fixture" TERM=vt100 LANG=C.UTF-8 TMPDIR=/caller/.cache/loops/alpha/tmp/files XDG_RUNTIME_DIR="$h/.run" XDG_CONFIG_HOME="$h/.config" XDG_CACHE_HOME=/caller/.cache/loops/alpha/cache XDG_DATA_HOME="$h/.local/share" XDG_STATE_HOME="$h/.local/state" ${HOST_NICENESS_CHAIN:+HOST_NICENESS_CHAIN=$HOST_NICENESS_CHAIN} GNUPGHOME="$h/.config/custody/gpg" GH_CONFIG_DIR="$h/.config/custody/gh" /bin/sh -c 'if [ ! -x "$HOME/.config/custody" ]; then reason=forge-config-inaccessible; elif [ ! -e "$GH_CONFIG_DIR" ]; then reason=forge-config-absent; elif [ ! -d "$GH_CONFIG_DIR" ]; then reason=forge-config-not-directory; elif [ ! -r "$GH_CONFIG_DIR" ] || [ ! -w "$GH_CONFIG_DIR" ] || [ ! -x "$GH_CONFIG_DIR" ]; then reason=forge-config-inaccessible; else exec "$@"; fi; printf '\''superloop: %s: GH_CONFIG_DIR; run superloop provision LOOP\n'\'' "$reason" >&2; exit 1' forge-entry printf ok"#;
     assert_eq!(plan.inner_script, expected_inner);
     assert!(!plan.inner_script.contains("gpg_dir="));
     let baseline = entry_plan(
@@ -2391,6 +2391,23 @@ fn pinning_accepts_loop_owned_directories_and_holds_what_it_checked() {
             assert_eq!((stat.st_dev, stat.st_ino), (metadata.dev(), metadata.ino()));
         }
     }
+    let (_directory, home, rows, uid) = ensure_fixture("scratch custody");
+    run_fixture(&rows, uid);
+    let gid = fs::metadata(&home).expect("owner metadata").gid();
+    let pinned = crate::custody::pin_lane_scratch(&home, "alpha", uid).expect("closed leaf");
+    let original = fstat(&pinned.leaf).expect("held leaf");
+    let junction = home.join(".cache/loops/alpha/tmp");
+    fs::rename(junction.join("lanes"), junction.join("moved")).expect("move held leaf");
+    assert_eq!(
+        fstat(&pinned.leaf).expect("still held").st_ino,
+        original.st_ino
+    );
+    assert!(crate::custody::pin_lane_scratch(&home, "alpha", uid).is_err());
+    assert_eq!(
+        inspect_roots(&rows, (uid, gid), (uid, gid)).status(),
+        4,
+        "unexpected junction child refuses read-only inspection"
+    );
 }
 
 /// Every loop-controlled directory component refuses a planted symbolic link at open.
@@ -2534,6 +2551,7 @@ fn shared_group_correction_reports_old_and_new_gid() {
         path: home.join(".var/loops/alpha/inbox"),
         owner: RootOwner::Shared(gid),
         mode: 0o710,
+        acl: crate::ensure::RootAclPolicy::Existing,
         ensure: EnsureClass::Created,
     });
     run_fixture(&rows, uid);
@@ -2606,6 +2624,9 @@ fn ensure_report_parses_decimal_group_suffix_and_refuses_malformed_groups() {
 fn standard_roots_pin_all_table_rows() {
     use EnsureClass::{Checked, Created, CreatedWhenParentPresent, WhenPresent};
     use RootOwner::{Loop, Owner};
+    if crate::cache_migration::tests::exercise_public_child() {
+        return;
+    }
     let (_directory, home, rows, _uid) = ensure_fixture("rows");
     let expected = [
         (".var", Owner, 0o711, Checked),
@@ -2660,8 +2681,11 @@ fn standard_roots_pin_all_table_rows() {
             CreatedWhenParentPresent,
         ),
         (".cache/loops", Owner, 0o711, Created),
-        (".cache/loops/alpha", Loop, 0o700, Created),
-        (".cache/loops/alpha/tmp", Loop, 0o700, Created),
+        (".cache/loops/alpha", Owner, 0o711, Created),
+        (".cache/loops/alpha/cache", Loop, 0o700, Created),
+        (".cache/loops/alpha/tmp", Owner, 0o711, Created),
+        (".cache/loops/alpha/tmp/files", Loop, 0o700, Created),
+        (".cache/loops/alpha/tmp/lanes", Owner, 0o700, Created),
     ];
     assert_eq!(rows.len(), expected.len());
     assert_eq!(
@@ -2672,7 +2696,12 @@ fn standard_roots_pin_all_table_rows() {
                 path: home.join(path),
                 owner,
                 mode,
-                ensure
+                acl: if path.starts_with(".cache/loops") {
+                    crate::ensure::RootAclPolicy::Absent
+                } else {
+                    crate::ensure::RootAclPolicy::Existing
+                },
+                ensure,
             })
             .collect::<Vec<_>>()
     );
@@ -2680,9 +2709,10 @@ fn standard_roots_pin_all_table_rows() {
         rows.iter()
             .filter(|row| matches!(row.ensure, Checked | Created))
             .count(),
-        25
+        28
     );
     assert!(!rows.iter().any(|row| row.path == home.join(".config")));
+    crate::cache_migration::tests::exercise_migration_fixture();
 }
 
 /// Empty partitions acquire every created row with its final owner and mode.
@@ -2693,7 +2723,7 @@ fn standard_roots_pin_all_table_rows() {
 fn ensure_creates_all_required_rows_and_reports_in_order() {
     let (_directory, _home, rows, uid) = ensure_fixture("create");
     let (counts, report) = run_fixture(&rows, uid);
-    assert_eq!(counts.created, 23);
+    assert_eq!(counts.created, 26);
     assert_eq!(counts.corrected, 0);
     let mut expected = String::new();
     for row in rows.iter().filter(|row| row.ensure == EnsureClass::Created) {
@@ -2753,6 +2783,7 @@ fn complete_ensure_counts_one_open_and_stat_per_row() {
         .filter(|row| matches!(row.ensure, EnsureClass::Checked | EnsureClass::Created))
         .count()
         + 1;
+    assert_eq!(required, 29);
     assert_eq!(syscall_counts(), (required, required));
     for row in &rows[22..26] {
         fs::create_dir(&row.path).expect("custody row");
@@ -2760,7 +2791,8 @@ fn complete_ensure_counts_one_open_and_stat_per_row() {
     }
     reset_syscall_counts();
     run_fixture(&rows, uid);
-    assert_eq!(syscall_counts(), (rows.len() + 1, rows.len() + 1));
+    assert_eq!(rows.len() + 1, 33);
+    assert_eq!(syscall_counts(), (33, 33));
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3072,10 +3104,11 @@ fn expected_base_opening_trace(rows: &[StandardRoot], home: &Path) -> Vec<(Strin
     ));
     trace.push((String::from("fstat"), config));
     for row in rows.iter().filter(|row| row.ensure != EnsureClass::Checked) {
-        let operation = if row
-            .path
-            .parent()
-            .is_some_and(|parent| parent.ends_with(".var/loops"))
+        let operation = if crate::ensure::is_junction(row)
+            || row
+                .path
+                .parent()
+                .is_some_and(|parent| parent.ends_with(".var/loops"))
         {
             "openat2 O_RDONLY"
         } else {
@@ -3083,6 +3116,10 @@ fn expected_base_opening_trace(rows: &[StandardRoot], home: &Path) -> Vec<(Strin
         };
         trace.push((operation.to_owned(), row.path.clone()));
     }
+    trace.push((
+        String::from("openat2 O_PATH"),
+        home.join(".cache/loops/.cache-migrate-alpha"),
+    ));
     trace
 }
 
@@ -3126,10 +3163,11 @@ fn prepare_walk_matches_base_opens_for_complete_home_and_each_table_refusal() {
             ));
             expected.push((String::from("fstat"), config));
             for row in rows.iter().filter(|row| row.ensure != EnsureClass::Checked) {
-                let operation = if row
-                    .path
-                    .parent()
-                    .is_some_and(|parent| parent.ends_with(".var/loops"))
+                let operation = if crate::ensure::is_junction(row)
+                    || row
+                        .path
+                        .parent()
+                        .is_some_and(|parent| parent.ends_with(".var/loops"))
                 {
                     "openat2 O_RDONLY"
                 } else {
@@ -3794,6 +3832,22 @@ fn host_settings_missing_unknown_and_custody_refuse() {
     );
     assert!(
         nontable
+            .to_string()
+            .contains(path.to_string_lossy().as_ref())
+    );
+    fs::write(&path, "backend_argv.codex = [\"relative-program\"]\n").expect("invalid host vector");
+    let bad_vector = crate::workers_settings::read_host_execution_settings(
+        home,
+        &row,
+        Some(&root),
+        "codex",
+        None,
+    )
+    .expect_err("invalid host vector");
+    assert_eq!(bad_vector.status(), 2);
+    assert!(bad_vector.to_string().contains("backend_argv.codex"));
+    assert!(
+        bad_vector
             .to_string()
             .contains(path.to_string_lossy().as_ref())
     );
@@ -4631,6 +4685,7 @@ fn entry_command_inventory_has_no_mail_words() {
             "ensure-roots",
             "inspect-roots",
             "lane-install-private",
+            "_migrate-cache",
         ]
     );
     assert_eq!(

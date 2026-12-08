@@ -12,6 +12,86 @@ pub enum EffectPublication {
     Recorded,
 }
 
+/// A recorded effect with no published owner-facing state remains unpublished.
+#[must_use]
+pub const fn publication_pending(state: Option<&str>, effect: EffectPublication) -> bool {
+    state.is_none() && matches!(effect, EffectPublication::Recorded)
+}
+
+/// A local observation of the door's final write, not proof of peer receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FinalWriteObservation {
+    Unknown,
+    NotAttempted,
+    Failed,
+    SucceededLocally,
+}
+
+impl FinalWriteObservation {
+    /// Decode the four values accepted in an ending record.
+    ///
+    /// # Errors
+    /// Refuses a value outside the closed local-observation vocabulary.
+    pub fn parse(value: &str) -> Result<Self, DoorReplyEvidenceError> {
+        match value {
+            "unknown" => Ok(Self::Unknown),
+            "not-attempted" => Ok(Self::NotAttempted),
+            "failed" => Ok(Self::Failed),
+            "succeeded-locally" => Ok(Self::SucceededLocally),
+            _ => Err(DoorReplyEvidenceError::InvalidObservation),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::NotAttempted => "not-attempted",
+            Self::Failed => "failed",
+            Self::SucceededLocally => "succeeded-locally",
+        }
+    }
+}
+
+/// The owner supplies checked request and effect/result facts for a reply mutation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DoorReplyEvidence<'a> {
+    pub named_request_id: &'a str,
+    pub checked_request_id: &'a str,
+    pub effect: EffectPublication,
+    pub result_recorded: bool,
+    pub final_write: FinalWriteObservation,
+}
+
+/// A fault in the supplied observation or its checked association.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DoorReplyEvidenceError {
+    InvalidObservation,
+    RequestMismatch,
+    ResultNotRecorded,
+}
+
+/// Validate a local final-write observation against a checked recorded result.
+///
+/// This checks supplied domain facts only. The owner still verifies its named
+/// precondition and operation identity, and C1 observes the transport itself.
+///
+/// # Errors
+/// Refuses a mismatched request or an effect without a recorded result.
+pub fn validate_door_reply_evidence(
+    evidence: DoorReplyEvidence<'_>,
+) -> Result<FinalWriteObservation, DoorReplyEvidenceError> {
+    if evidence.named_request_id.is_empty()
+        || evidence.named_request_id != evidence.checked_request_id
+    {
+        return Err(DoorReplyEvidenceError::RequestMismatch);
+    }
+    if evidence.effect != EffectPublication::Recorded || !evidence.result_recorded {
+        return Err(DoorReplyEvidenceError::ResultNotRecorded);
+    }
+    Ok(evidence.final_write)
+}
+
 /// Publication facts supplied by the owner of a command's custody record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReviewState<'a> {

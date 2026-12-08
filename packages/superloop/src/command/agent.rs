@@ -2,7 +2,6 @@
 
 use super::*;
 use execute_command::request::Verdict;
-use execute_command::snapshot::PolicySnapshot;
 use execute_command::triage::{Profile, RunnerOutcome};
 use nix::fcntl::{FcntlArg, fcntl};
 use nix::sys::signal::{Signal, killpg};
@@ -45,7 +44,7 @@ fn drain(
     }
 }
 
-fn rubric_text(policy: &PolicySnapshot) -> Result<String, Error> {
+fn rubric_text(policy: &PolicyObservations<'_>) -> Result<String, Error> {
     let rubric = &policy.rubric.value;
     let bytes = if let Some(text) = rubric["text"].as_str() {
         text.as_bytes().to_vec()
@@ -189,7 +188,7 @@ fn capture(child: Child, input: &[u8], budget: Duration) -> Result<Option<Vec<u8
 }
 
 pub(super) fn judge(
-    policy: &PolicySnapshot,
+    policy: &PolicyObservations<'_>,
     request: &Request,
     class: &str,
 ) -> Result<Verdict, Error> {
@@ -221,7 +220,7 @@ pub(super) fn judge(
 }
 
 fn judge_profile(
-    policy: &PolicySnapshot,
+    policy: &PolicyObservations<'_>,
     request: &Request,
     class: &str,
 ) -> Result<Verdict, Error> {
@@ -279,7 +278,7 @@ fn judge_profile(
         .arg(budget.as_millis().to_string())
         .arg("snapshot-input")
         .arg((now + budget).as_secs_f64().to_string())
-        .arg(&policy.loop_name)
+        .arg(policy.loop_name)
         .arg(nix::unistd::Uid::effective().to_string())
         .process_group(0)
         .stdin(Stdio::piped())

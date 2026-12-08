@@ -21,6 +21,7 @@
 //! | [`runtime_fixture_has_an_isolated_writer`] | identity | Executable fixture descriptors belong to a separately reaped writer process. |
 //! | [`python_runtime_is_evidence_beside_stable_build_identity`] | identity | Build reports retain the reader process's runtime and change only that member when the same reader protocol reports another implementation version. |
 //! | [`mixed_python_readers_refuse_before_publication`] | identity | An invocation observing different Python readers refuses rather than publishing a verdict that attributes both readings to one interpreter. |
+//! | [`unusable_python_readers_refuse_before_publication`] | identity | A reader missing a required capability or answering outside the protocol refuses before either build artifact is published. |
 //! | [`repository_programme_policy_is_deferred`] | cli | Explicit local ownership defers opaque rows and keeps their checker visible. |
 //! | [`unknown_policy_without_programme_still_refuses`] | cli | A bare unknown activation keeps the existing loader refusal. |
 //! | [`catalogued_policy_cannot_claim_programme`] | cli | A published policy cannot be claimed by a local checker. |
@@ -35,7 +36,10 @@
 //! | [`python_docstrings_participate_in_production_resolution`] | carrier | An owned Python unittest method mints a claim that a Markdown record can cite, and the active profiles count its docstring as a labelled test site. |
 //! | [`duplicate_python_claims_are_named`] | carrier | A second Python test minting the same claim is refused with the claim's name and both sites instead of disappearing from the label census. |
 //! | [`python_source_boundaries_are_explicit`] | carrier | Python syntax errors refuse by name, while ordinary strings and files outside the owned test-path convention never mint a claim. |
+//! | [`python_fix_repairs_only_safe_docstring_shapes`] | fix | A Python sweep writes only shapes with a reliable source map and preserves a correct docstring even when its spelling is outside the writer's subset. |
 //! | [`an_export_round_trips_through_the_import_loader`] | cli | Export writes every fixture mint with its kind and head, and the import loader reads it back with the same relation. |
+//! | [`an_exported_code_font_title_round_trips`] | cli | A code-formatted title exports its words and the published row is accepted by the same registry reader used by an importing corpus. |
+//! | [`export_refuses_a_head_with_no_words`] | cli | Export refuses a mint whose heading has no words and leaves its requested output absent, naming the label, file, and invalid field. |
 //! | [`two_exports_over_one_tree_are_byte_identical`] | cli | Two exports of one immutable tree have identical bytes, including the source header. |
 //! | [`an_export_refuses_an_unknown_owner`] | cli | An export whose owner is absent refuses as a command failure and writes no document. |
 //! | [`export_refuses_bad_configuration_and_output_path`] | cli | Export refuses a bad configuration before writing and reports an output failure by its path. |
@@ -215,8 +219,13 @@ if result.returncode:
     sys.stderr.buffer.write(result.stderr)
     sys.exit(result.returncode)
 record = json.loads(result.stdout)
+if os.environ.get('FIXTURE_PYTHON_MALFORMED'):
+    print('outside reader protocol')
+    sys.exit(0)
+if os.environ.get('FIXTURE_PYTHON_OLD') and 'ok' in record:
+    record['ok'] = False
 version = os.environ['FIXTURE_PYTHON_VERSION']
-if os.environ.get('FIXTURE_PYTHON_MIXED'):
+if os.environ.get('FIXTURE_PYTHON_MIXED') and 'ok' not in record:
     counter = pathlib.Path(os.environ['FIXTURE_PYTHON_COUNTER'])
     number = int(counter.read_text()) if counter.exists() else 0
     counter.write_text(str(number + 1))
@@ -359,6 +368,52 @@ fn mixed_python_readers_refuse_before_publication() {
         String::from_utf8_lossy(&output.stderr).contains("mixed Python reader runtimes"),
         "{output:?}"
     );
+}
+
+/// A reader missing a required capability or answering outside the protocol
+/// refuses before either build artifact is published.
+///
+/// # Panics
+/// Panics only if the fixture cannot be built or a refusal publishes a result.
+///
+/// ´claim:identity:unusable-python-readers-refuse-before-publication´
+/// ´test:integration:unusable-python-readers-refuse-before-publication´
+#[test]
+fn unusable_python_readers_refuse_before_publication() {
+    let root = python_fixture();
+    let reader = runtime_reader();
+    for (variable, expected) in [
+        ("FIXTURE_PYTHON_OLD", "lacks isolated mode"),
+        ("FIXTURE_PYTHON_MALFORMED", "outside its protocol"),
+    ] {
+        let report = reader.path().join("report.json");
+        let stamp = reader.path().join("stamp");
+        let paths = std::iter::once(reader.path().to_path_buf())
+            .chain(std::env::split_paths(
+                &std::env::var_os("PATH").expect("PATH"),
+            ))
+            .collect::<Vec<_>>();
+        let output = Command::new(env!("CARGO_BIN_EXE_superloop-lint"))
+            .env("PATH", std::env::join_paths(paths).expect("reader PATH"))
+            .env("FIXTURE_PYTHON_VERSION", "9.8.7-final0")
+            .env(variable, "1")
+            .args(["check", "--root"])
+            .arg(root.path())
+            .arg("--write-report")
+            .arg(&report)
+            .arg("--write-stamp")
+            .arg(&stamp)
+            .output()
+            .expect("reader refusal");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(!report.exists());
+        assert!(!stamp.exists());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{output:?}"
+        );
+    }
 }
 
 fn check_carrier(root: &Path) -> (std::process::Output, serde_json::Value) {
@@ -785,6 +840,12 @@ fn invalid_macro_carriers_refuse_by_name() {
 #[test]
 fn python_docstrings_participate_in_production_resolution() {
     let root = python_fixture();
+    write(
+        root.path(),
+        "ci/test_joined.py",
+        "(\n    \"\"\"An ordinary module docstring.\"\"\"\n        \"\"\" Joined at eight.\"\"\"\n      \"\"\" Then stepped back to six.\"\"\"\n)\n",
+    );
+    track(root.path());
     let (output, report) = check_carrier(root.path());
     assert!(output.status.success(), "{report}\n{output:?}");
     assert_eq!(report["profile"]["covered"], 1, "{report}");
@@ -974,7 +1035,8 @@ fn python_source_boundaries_are_explicit() {
     }
     write(root.path(), "ci/test_docstring_carrier.py", fixture);
     track(root.path());
-    let output = Command::new(env!("CARGO_BIN_EXE_superloop-lint"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_superloop-lint"));
+    command
         .args([
             "fix",
             "--profile",
@@ -983,21 +1045,41 @@ fn python_source_boundaries_are_explicit() {
             "--allow-dirty",
             "--root",
         ])
-        .arg(root.path())
-        .output()
-        .expect("repair entry");
-    assert_eq!(output.status.code(), Some(3), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("python-docstrings"),
-        "{output:?}"
-    );
+        .arg(root.path());
+    let output = command.output().expect("repair entry");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(
         fs::read_to_string(root.path().join("ci/test_docstring_carrier.py"))
             .expect("unchanged Python"),
         fixture
     );
 
+    assert_inactive_fix_needs_no_python(root.path(), &mut command);
     assert_missing_python_refusal(root.path());
+}
+
+fn assert_inactive_fix_needs_no_python(root: &Path, command: &mut Command) {
+    declare(
+        root,
+        "root_owner = \"PROJECTA\"\nowners = [\"PROJECTA\"]\npartitions = [{ name = \"python-tests\", owner = \"PROJECTA\", pattern = '*VCHAR' }]\nmay_cite = []\n",
+        FIXTURE_ENVIRONMENTS,
+        "policies = [{ owner = \"PROJECTA\", policy = \"labels.mints-well-formed\" }]\n",
+        "[PROJECTA.\"labels.mints-well-formed\"]\nallowances = []\n",
+    );
+    let reader = runtime_reader();
+    let paths = std::iter::once(reader.path().to_path_buf())
+        .chain(std::env::split_paths(
+            &std::env::var_os("PATH").expect("PATH"),
+        ))
+        .collect::<Vec<_>>();
+    let output = command
+        .env("PATH", std::env::join_paths(paths).expect("reader PATH"))
+        .env("FIXTURE_PYTHON_OLD", "1")
+        .output()
+        .expect("inactive test profile");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("fix report");
+    assert!(report["runtime"]["python"].is_null(), "{report}");
 }
 
 fn assert_missing_python_refusal(root: &Path) {
@@ -1013,11 +1095,110 @@ fn assert_missing_python_refusal(root: &Path) {
         .arg(root)
         .output()
         .expect("check without Python");
-    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains("python-docstrings: cannot start python3"),
+        String::from_utf8_lossy(&output.stderr).contains("python3 cannot start"),
         "{output:?}"
     );
+}
+
+/// A Python sweep writes only shapes with a reliable source map and preserves
+/// a correct docstring even when its spelling is outside the writer's subset.
+///
+/// # Panics
+/// Panics only if the fixture cannot be built or the sweep damages a source.
+///
+/// ´claim:fix:python-docstring-repair-keeps-unsafe-sites-unchanged´
+/// ´test:integration:python-fix-repairs-only-safe-docstring-shapes´
+#[test]
+fn python_fix_repairs_only_safe_docstring_shapes() {
+    let root = carrier_fixture();
+    let missing = "def test_missing():\r\n    pass\r\n";
+    let wrong = "def test_wrong():\n    \"\"\"Checks a result.\n\n    ´test:integration:old-name´\n    \"\"\"\n    pass\n";
+    let correct = "def test_correct():\n    r'''´test:integration:test-correct´'''\n    pass\n";
+    let unsafe_site = "def test_unsafe():\n    \"\"\"One line.\"\"\"\n    pass\n";
+    let claim = "def test_claim():\n    \"\"\"Checks a result.\n\n    ´claim:carrier:does-work´\n    \"\"\"\n    pass\n";
+    let mixed = "def test_mixed():\n    \"\"\"Checks a result.\n\n    ´test:integration:old-name´ ´claim:carrier:authored-words´\n    \"\"\"\n    pass\n";
+    let prose = "def test_prose():\n    \"\"\"Checks a result.\n    \"\"\"\n    pass\n\ndef test_joined():\n    (\n    \"\"\"Joined\"\"\"\n        \"\"\" at eight\"\"\"\n      \"\"\" then six\"\"\"\n    )\n    pass\n";
+    let inline = "def test_inline(): pass\n";
+    write(root.path(), "ci/test_missing.py", missing);
+    write(root.path(), "ci/test_wrong.py", wrong);
+    write(root.path(), "ci/test_correct.py", correct);
+    write(root.path(), "ci/test_unsafe.py", unsafe_site);
+    write(root.path(), "ci/test_claim.py", claim);
+    write(root.path(), "ci/test_mixed.py", mixed);
+    write(root.path(), "ci/test_prose.py", prose);
+    write(root.path(), "ci/test_inline.py", inline);
+    track(root.path());
+    let output = Command::new(env!("CARGO_BIN_EXE_superloop-lint"))
+        .args([
+            "fix",
+            "--profile",
+            "test",
+            "--write",
+            "--allow-dirty",
+            "--root",
+        ])
+        .arg(root.path())
+        .output()
+        .expect("Python sweep");
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("fix report");
+    assert_eq!(report["inserted"], 3, "{report}");
+    assert_eq!(report["repaired"], 1, "{report}");
+    assert_eq!(report["unchanged"], 1, "{report}");
+    assert_eq!(report["refused"], 4, "{report}");
+    assert!(
+        report
+            .to_string()
+            .contains("mixes a label with authored words"),
+        "{report}"
+    );
+    assert!(
+        report
+            .to_string()
+            .contains("concatenated or nonliteral source"),
+        "{report}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("ci/test_missing.py")).expect("inserted"),
+        "def test_missing():\r\n    \"\"\"´test:integration:test-missing´\"\"\"\r\n    pass\r\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("ci/test_wrong.py")).expect("replaced"),
+        "def test_wrong():\n    \"\"\"Checks a result.\n\n    ´test:integration:test-wrong´\n    \"\"\"\n    pass\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("ci/test_mixed.py")).expect("mixed"),
+        mixed
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("ci/test_prose.py")).expect("prose"),
+        "def test_prose():\n    \"\"\"Checks a result.\n\n    ´test:integration:test-prose´\n    \"\"\"\n    pass\n\ndef test_joined():\n    (\n    \"\"\"Joined\"\"\"\n        \"\"\" at eight\"\"\"\n      \"\"\" then six\"\"\"\n    )\n    pass\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("ci/test_correct.py")).expect("correct"),
+        correct
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("ci/test_unsafe.py")).expect("unsafe"),
+        unsafe_site
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("ci/test_inline.py")).expect("inline"),
+        inline
+    );
+    assert!(
+        fs::read_to_string(root.path().join("ci/test_claim.py"))
+            .expect("claim")
+            .contains("´claim:carrier:does-work´\n    ´test:integration:test-claim´")
+    );
+    assert!(
+        report.to_string().contains("one-line docstring"),
+        "{report}"
+    );
+    assert!(report.to_string().contains("one-line suite"), "{report}");
 }
 
 fn imported_fixture(document: &RegistryDocument) -> tempfile::TempDir {
@@ -1073,6 +1254,75 @@ fn an_export_round_trips_through_the_import_loader() {
         loaded.imports().get("PROJECTA").expect("imported owner"),
         &document
     );
+}
+
+/// A code-formatted title exports its words and the published row is accepted
+/// by the same registry reader used by an importing corpus.
+///
+/// # Panics
+/// Panics only if the temporary fixture cannot be created, written, tracked, executed, or parsed.
+///
+/// ´claim:cli:exported-code-font-titles-round-trip-through-the-registry-reader´
+/// ´test:integration:an-exported-code-font-title-round-trips´
+#[test]
+fn an_exported_code_font_title_round_trips() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    write(
+        root.path(),
+        "adr/fixture.md",
+        "# `Sample Guide` · `guide:demo:sample`\n",
+    );
+    ensure_fixture_surface(root.path());
+    track(root.path());
+    let out = root.path().join("registry.toml");
+    let output = Command::new(env!("CARGO_BIN_EXE_superloop-lint"))
+        .args(["export", "--owner", "PROJECTA", "--root"])
+        .arg(root.path())
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .expect("export fixture");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document = RegistryDocument::parse(&fs::read_to_string(out).expect("read registry"))
+        .expect("the reader accepts the exported row");
+    assert_eq!(document.labels[0].head, "Sample Guide");
+}
+
+/// Export refuses a mint whose heading has no words and leaves its requested
+/// output absent, naming the label, file, and invalid field.
+///
+/// # Panics
+/// Panics only if the temporary fixture cannot be created, written, tracked, or executed.
+///
+/// ´claim:cli:export-refuses-a-headless-label-before-writing´
+/// ´test:integration:export-refuses-a-head-with-no-words´
+#[test]
+fn export_refuses_a_head_with_no_words() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    write(root.path(), "adr/fixture.md", "# · `guide:demo:empty`\n");
+    ensure_fixture_surface(root.path());
+    track(root.path());
+    let out = root.path().join("registry.toml");
+    let output = Command::new(env!("CARGO_BIN_EXE_superloop-lint"))
+        .args(["export", "--owner", "PROJECTA", "--root"])
+        .arg(root.path())
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .expect("export fixture");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    assert!(!out.exists());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("guide:demo:empty"), "{stderr}");
+    assert!(stderr.contains("adr/fixture.md"), "{stderr}");
+    assert!(stderr.contains("empty head"), "{stderr}");
 }
 
 /// Two exports of one immutable tree have identical bytes, including the source header.

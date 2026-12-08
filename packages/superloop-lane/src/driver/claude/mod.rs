@@ -322,7 +322,7 @@ where
         .into_iter()
         .map(Into::into)
         .collect::<Vec<OsString>>();
-    let budget = super::option_value(&arguments, b't')
+    let budget = superloop_cli_common::driver_arguments::option_value(&arguments, b't')
         .and_then(|value| value.to_str()?.parse().ok())
         .unwrap_or(0);
     let home = home::resolve(&arguments).map_err(|error| ClaudeUsageError::Home(error, budget))?;

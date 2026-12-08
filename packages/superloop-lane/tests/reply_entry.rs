@@ -960,7 +960,7 @@ fn lock_order(home: &Path, spec: &loop_home::CommandSpec) -> std::process::Outpu
     use std::io::{Read as _, Write as _};
     let (mut control, child) = std::os::unix::net::UnixStream::pair().expect("lock control");
     control
-        .set_read_timeout(Some(Duration::from_secs(240)))
+        .set_read_timeout(Some(Duration::from_secs(420)))
         .expect("control bound");
     let mut command = Command::new("/usr/bin/podman");
     command

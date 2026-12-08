@@ -5146,10 +5146,7 @@ impl StepLock {
 /// read exactly as it always was. Anything else is not a lock this driver
 /// wrote, and a holder that cannot be identified is never assumed dead.
 fn parse_lock(bytes: &[u8]) -> Option<(u32, Option<u32>)> {
-    let mut lines = std::str::from_utf8(bytes).ok()?.lines();
-    let driver = lines.next()?.parse().ok()?;
-    let child = lines.next().map(str::parse).transpose().ok()?;
-    lines.next().is_none().then_some((driver, child))
+    superloop_cli_common::bound_roots::parse_lock(bytes)
 }
 
 impl Drop for StepLock {

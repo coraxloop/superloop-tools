@@ -41,6 +41,7 @@ const RUN_FILE: &str = "door-requests.json";
 const SHAPES_FILE: &str = "door-shapes.json";
 const LEARNED_FILE: &str = "door-learned.json";
 const MAX_LEARNED_BYTES: usize = 4 * 1_048_576;
+const MAX_LEARNED_HISTORY_BYTES: usize = 65_536;
 const LOCK_FILE: &str = "door-requests.lock";
 // A writer holds the lock through every leaf and directory sync, and loaded-disk
 // journal waits can exceed two seconds; readers get the writers' 15-second
@@ -747,6 +748,142 @@ fn encode_run(run: &str, revision: u64, requests: &[RequestRecord]) -> Result<Ve
         ));
     }
     Ok(bytes)
+}
+
+/// Project validated lane rows into the shared door contribution calculation.
+/// The receiving owner supplies the checked mode and learned rows from its live
+/// mutation; this projection neither reads custody nor stages a write.
+#[allow(dead_code)] // Reserved for the addressed owner stage; no production caller yet.
+fn checked_door_contribution(
+    before: Option<&RequestRecord>,
+    after: &RequestRecord,
+    settings: execute_command::learning::CheckedContributionRows,
+    learned: execute_command::learning::CheckedLearnedRows<'_>,
+) -> Result<
+    execute_command::learning::DoorContribution,
+    execute_command::learning::DoorContributionError,
+> {
+    use execute_command::learning::{
+        ContributionSide, DoorContributionView, calculate_door_contributions,
+    };
+
+    calculate_door_contributions(
+        DoorContributionView {
+            before: before
+                .map(|row| door_request_view(row.value(), ContributionSide::Committed))
+                .transpose()?,
+            after: door_request_view(after.value(), ContributionSide::Proposed)?,
+        },
+        settings,
+        learned,
+    )
+}
+
+/// Interpret one side of the door calculation. The entry above supplies only
+/// validated records; the value seam lets fixtures distinguish malformed sides.
+fn door_request_view(
+    value: &Value,
+    side: execute_command::learning::ContributionSide,
+) -> Result<
+    execute_command::learning::DoorRequestView<'_>,
+    execute_command::learning::DoorContributionError,
+> {
+    use execute_command::learning::{
+        ContributionSide, DoorContributionError, DoorEffect, DoorRequestView,
+    };
+
+    let fault = match side {
+        ContributionSide::Committed => DoorContributionError::InvalidCommittedState,
+        ContributionSide::Proposed => DoorContributionError::ProposedValueConflict,
+    };
+    let effect = match value["effect"]["state"].as_str() {
+        Some("pending") => DoorEffect::Pending,
+        Some("completed") => DoorEffect::Completed,
+        Some("refused") => DoorEffect::Refused,
+        Some("interrupted") => DoorEffect::Interrupted,
+        Some("not-started") => DoorEffect::NotStarted,
+        Some("incomplete") => DoorEffect::Incomplete,
+        Some("unknown") => DoorEffect::Unknown,
+        _ => return Err(fault),
+    };
+    Ok(DoorRequestView {
+        id: value["id"].as_str().ok_or(fault)?,
+        run: value["run"].as_str().ok_or(fault)?,
+        class: value["class"].as_str().ok_or(fault)?,
+        operation: value["operation"].as_str().ok_or(fault)?,
+        shape_key: value["shape_key"].as_str().ok_or(fault)?,
+        feedback: super::command::feedback(value),
+        effect,
+        owner_state: value["state"].as_str(),
+    })
+}
+
+/// One checked request's contribution to the legacy `door-shapes` group.
+/// This legacy view keys by class and shape key; the shared door calculation
+/// keys by class, operation and shape key.
+#[derive(Clone, Debug)]
+struct ShapeContribution {
+    key: (String, String),
+    counts: Vec<&'static str>,
+    request_id: Value,
+    settings: Value,
+}
+
+impl ShapeContribution {
+    fn from_request(request: &RequestRecord) -> Self {
+        let value = request.value();
+        let mut counts = vec!["requests"];
+        counts.push(
+            match value["would_do"]["decision"].as_str().unwrap_or_default() {
+                "allow" => "would_allow",
+                "refuse" => "would_refuse",
+                "refer" => "would_refer",
+                _ => "would_undecided",
+            },
+        );
+        if let Some(treatment) = value["label"]["treatment"].as_str() {
+            counts.push(if treatment == "allow" {
+                "labels_allow"
+            } else {
+                "labels_refuse"
+            });
+            if let Some(name) = super::command::feedback(value).comparison_group() {
+                counts.push(name);
+            }
+        }
+        counts.push(match value["effect"]["state"].as_str() {
+            Some("completed") => "effect_completed",
+            Some("refused") => "effect_refused",
+            Some("interrupted") => "effect_interrupted",
+            Some("not-started") => "effect_not_started",
+            Some("incomplete") => "effect_incomplete",
+            Some("unknown") => "effect_unknown",
+            _ => "effect_pending",
+        });
+        Self {
+            key: (
+                value["class"].as_str().unwrap_or_default().to_owned(),
+                value["shape_key"].as_str().unwrap_or_default().to_owned(),
+            ),
+            counts,
+            request_id: value["id"].clone(),
+            settings: json!({"class":value["class_setting"],"loop":value["loop_setting"],"floor":value["floor"]}),
+        }
+    }
+
+    fn add_to(&self, group: &mut Value) {
+        for name in &self.counts {
+            group[*name] = json!(group[*name].as_u64().unwrap_or(0) + 1);
+        }
+        if let Some(ids) = group["request_ids"].as_array_mut() {
+            ids.push(self.request_id.clone());
+        }
+        if let Some(saved) = group["settings"].as_array_mut()
+            && !saved.contains(&self.settings)
+        {
+            saved.push(self.settings.clone());
+        }
+    }
 }
 
 /// An owner-held per-loop door store. The run's custody owns its requests.
@@ -2143,60 +2280,16 @@ impl Store {
                         format!("loop request list exceeds limit; {LOOP_CAP_REMEDY}"),
                     ));
                 }
-                let value = request.value();
-                let key = (
-                    value["class"].as_str().unwrap_or_default().to_owned(),
-                    value["shape_key"].as_str().unwrap_or_default().to_owned(),
-                );
-                let group = groups.entry(key.clone()).or_insert_with(|| {
+                let contribution = ShapeContribution::from_request(request);
+                let group = groups.entry(contribution.key.clone()).or_insert_with(|| {
                     json!({
-                        "class":key.0,"shape_key":key.1,"requests":0,"would_allow":0,
+                        "class":&contribution.key.0,"shape_key":&contribution.key.1,"requests":0,"would_allow":0,
                         "would_refuse":0,"would_undecided":0,"would_refer":0,"labels_allow":0,"labels_refuse":0,
                         "agreements":0,"corrections":0,"labels_after_undecided":0,"labels_after_refer":0,"effect_completed":0,"effect_refused":0,"effect_interrupted":0,"effect_not_started":0,"effect_incomplete":0,"effect_unknown":0,"effect_pending":0,
                         "request_ids":[],"settings":[]
                     })
                 });
-                for name in [
-                    "requests",
-                    match value["would_do"]["decision"].as_str().unwrap_or_default() {
-                        "allow" => "would_allow",
-                        "refuse" => "would_refuse",
-                        "refer" => "would_refer",
-                        _ => "would_undecided",
-                    },
-                ] {
-                    group[name] = json!(group[name].as_u64().unwrap_or(0) + 1);
-                }
-                if let Some(treatment) = value["label"]["treatment"].as_str() {
-                    let name = if treatment == "allow" {
-                        "labels_allow"
-                    } else {
-                        "labels_refuse"
-                    };
-                    group[name] = json!(group[name].as_u64().unwrap_or(0) + 1);
-                    if let Some(name) = super::command::feedback(value).comparison_group() {
-                        group[name] = json!(group[name].as_u64().unwrap_or(0) + 1);
-                    }
-                }
-                let effect_group = match value["effect"]["state"].as_str() {
-                    Some("completed") => "effect_completed",
-                    Some("refused") => "effect_refused",
-                    Some("interrupted") => "effect_interrupted",
-                    Some("not-started") => "effect_not_started",
-                    Some("incomplete") => "effect_incomplete",
-                    Some("unknown") => "effect_unknown",
-                    _ => "effect_pending",
-                };
-                group[effect_group] = json!(group[effect_group].as_u64().unwrap_or(0) + 1);
-                if let Some(ids) = group["request_ids"].as_array_mut() {
-                    ids.push(value["id"].clone());
-                }
-                let settings = json!({"class":value["class_setting"],"loop":value["loop_setting"],"floor":value["floor"]});
-                if let Some(saved) = group["settings"].as_array_mut()
-                    && !saved.contains(&settings)
-                {
-                    saved.push(settings);
-                }
+                contribution.add_to(group);
             }
         }
         let groups = groups.into_values().collect::<Vec<_>>();
@@ -2820,7 +2913,7 @@ impl Store {
                             || group["history"].as_array().is_none_or(|rows| {
                                 rows.len() > 8
                                     || serde_json::to_vec(rows)
-                                        .is_ok_and(|bytes| bytes.len() > 65_536)
+                                        .is_ok_and(|bytes| bytes.len() > MAX_LEARNED_HISTORY_BYTES)
                             })
                             || group["citations"].as_array().is_none_or(|ids| {
                                 ids.len() > 8
@@ -2888,7 +2981,7 @@ impl Store {
                 ids.truncate(8);
             }
         }
-        if let Some(history) = group["history"].as_array_mut() {
+        let history_over_capacity = group["history"].as_array_mut().is_some_and(|history| {
             history.retain(|old| old["id"] != row["id"]);
             // Only bounded judgement evidence enters the prompt, never a full
             // request, environment, effect, or an unbounded custody history.
@@ -2905,6 +2998,10 @@ impl Store {
                     .then_with(|| b["id"].as_str().cmp(&a["id"].as_str()))
             });
             history.truncate(8);
+            serde_json::to_vec(history).is_ok_and(|bytes| bytes.len() > MAX_LEARNED_HISTORY_BYTES)
+        });
+        if history_over_capacity {
+            *index = json!({"unavailable":true,"reason":"group history byte capacity"});
         }
     }
 
@@ -2935,7 +3032,9 @@ impl Store {
         if index["unavailable"] == true
             && matches!(
                 index["reason"].as_str(),
-                Some("shape index capacity" | "index byte capacity")
+                Some(
+                    "shape index capacity" | "index byte capacity" | "group history byte capacity"
+                )
             )
         {
             return Err(problem(
@@ -5940,11 +6039,18 @@ pub(crate) mod tests {
     fn learned_index_capacity_status_names_limit() {
         let fixture = Fixture::new();
         let store = fixture.store();
+        store
+            .file(waiting("R", "1a", 3000, Mode::Audit))
+            .expect("create the ordinary request lock");
         for (reason, limit) in [
             ("shape index capacity", json!({"shapes":512})),
             (
                 "index byte capacity",
                 json!({"bytes":super::MAX_LEARNED_BYTES}),
+            ),
+            (
+                "group history byte capacity",
+                json!({"history_bytes":65_536}),
             ),
         ] {
             store
@@ -5955,6 +6061,305 @@ pub(crate) mod tests {
                 .expect("capacity status");
             assert_eq!(status["learned_index"]["limit"], limit);
             assert!(status["learned_index"]["rebuild"].is_null());
+            assert_eq!(status["learned_index"]["reason"], reason);
+            assert!(status["learned_index"]["remedy"]
+                .as_str()
+                .is_some_and(|text| text.contains("rebuilding unchanged custody cannot reduce")));
+            let refusal = store
+                .learned_judgement("git", "git-upload", "git:upload")
+                .expect_err("capacity is not a readable learned group");
+            assert!(
+                refusal.detail.contains(reason),
+                "reason={reason}; detail={}",
+                refusal.detail
+            );
+            assert_eq!(
+                store
+                    .heal_learned_at_start()
+                    .expect("capacity stays unavailable")["reason"],
+                reason
+            );
+        }
+    }
+
+    /// ´test:unit:rebuild-history-capacity-keeps-custody-and-names-capacity´
+    #[test]
+    fn rebuild_history_capacity_keeps_custody_and_names_capacity() {
+        for (extra, expected_bytes) in [("", 65_536), ("d", 65_537)] {
+            let fixture = Fixture::new();
+            fixture.configure_door();
+            let store = fixture.store();
+            store
+                .file(waiting("R", "01", 3000, Mode::Audit))
+                .expect("initial custody");
+            let mut records = Vec::new();
+            let mut history = Vec::new();
+            for ordinal in 1..=8 {
+                let mut value =
+                    waiting("R", &format!("{ordinal:02x}"), 3000, Mode::Audit).into_value();
+                value["filed_at"] = json!(ordinal.to_string());
+                value["would_do"]["reason"] = json!("\u{0001}".repeat(211));
+                let mut row = RequestRecord::decode(value).expect("valid proposed request");
+                let mut reason = "\u{0001}".repeat(if ordinal == 1 { 910 } else { 900 });
+                if ordinal == 1 {
+                    reason.push_str("abc");
+                    reason.push_str(extra);
+                }
+                row.triage("allow", &reason, "owner", "2")
+                    .expect("valid direct label");
+                let row = RequestRecord::decode(row.value().clone())
+                    .expect("labelled request validates as stored");
+                crate::requests::command::validate_label(row.value())
+                    .expect("label bindings validate");
+                history.push(json!({
+                    "id":row.value()["id"],
+                    "filed_at":row.value()["filed_at"],
+                    "would_do":row.value()["would_do"],
+                    "label":row.value()["label"],
+                }));
+                records.push(row);
+            }
+            assert_eq!(
+                serde_json::to_vec(&history)
+                    .expect("independent history encoding")
+                    .len(),
+                expected_bytes
+            );
+            let custody = super::encode_run("R", 1, &records).expect("bounded custody");
+            store
+                .fixture_replace_run_bytes("R", &custody)
+                .expect("fixture custody");
+            let before = fs::read(fixture.run_file("R")).expect("custody before rebuild");
+            let result = fixture
+                .command(&["rebuild-index", "alpha"], b"")
+                .expect("rebuild result");
+            let after = fs::read(fixture.run_file("R")).expect("custody after rebuild");
+            assert_eq!(before, after, "rebuild keeps canonical custody");
+            let status = fixture
+                .command(&["status", "alpha"], b"")
+                .expect("status after rebuild");
+            if expected_bytes == super::MAX_LEARNED_HISTORY_BYTES {
+                assert_eq!(result["state"], "current");
+                assert_eq!(status["learned_index"]["state"], "current");
+                assert_eq!(store.read_learned().expect("bounded index")["schema"], 1);
+            } else {
+                assert_eq!(result["state"], "unavailable");
+                assert_eq!(status["learned_index"]["state"], "unavailable");
+                assert_eq!(result["reason"], "group history byte capacity");
+                assert_eq!(
+                    status["learned_index"]["reason"],
+                    "group history byte capacity"
+                );
+                assert_eq!(
+                    status["learned_index"]["limit"],
+                    json!({"history_bytes":65_536})
+                );
+                assert!(status["learned_index"]["rebuild"].is_null());
+                assert_eq!(
+                    store.read_learned().expect("capacity index")["reason"],
+                    "group history byte capacity"
+                );
+                let refusal = store
+                    .learned_judgement("git", "git-upload", "git:upload")
+                    .expect_err("capacity lookup");
+                assert!(refusal.detail.contains("group history byte capacity"));
+                assert!(!refusal.detail.contains("index damaged"));
+                assert!(!refusal.detail.contains("rebuild-index"));
+            }
+        }
+    }
+
+    /// ´test:unit:live-history-capacity-commits-request-and-names-capacity´
+    #[test]
+    fn live_history_capacity_commits_request_and_names_capacity() {
+        let fixture = Fixture::new();
+        fixture.configure_door();
+        let store = fixture.store();
+        let mut history = Vec::new();
+        for ordinal in 1..=8 {
+            let mut value = waiting("R", &format!("{ordinal:02x}"), 3000, Mode::Audit).into_value();
+            value["filed_at"] = json!(ordinal.to_string());
+            value["would_do"]["reason"] = json!("\u{0001}".repeat(211));
+            let mut row = RequestRecord::decode(value).expect("valid request");
+            let mut reason = "\u{0001}".repeat(if ordinal == 1 { 910 } else { 900 });
+            if ordinal == 1 {
+                reason.push_str("abcd");
+            }
+            row.triage("allow", &reason, "owner", "2")
+                .expect("valid direct label");
+            let row = RequestRecord::decode(row.value().clone()).expect("stored row schema");
+            crate::requests::command::validate_label(row.value()).expect("label bindings");
+            history.push(json!({
+                "id":row.value()["id"],
+                "filed_at":row.value()["filed_at"],
+                "would_do":row.value()["would_do"],
+                "label":row.value()["label"],
+            }));
+            if ordinal == 8 {
+                assert_eq!(
+                    serde_json::to_vec(&history)
+                        .expect("independent history encoding")
+                        .len(),
+                    super::MAX_LEARNED_HISTORY_BYTES + 1
+                );
+            }
+            store.file(row.clone()).expect("live filing commits");
+            assert_eq!(
+                store.request(row.id()).expect("custody row").value(),
+                row.value()
+            );
+            if ordinal == 7 {
+                assert_eq!(store.read_learned().expect("bounded index")["schema"], 1);
+            }
+        }
+        let custody: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.run_file("R")).expect("custody bytes"))
+                .expect("custody JSON");
+        assert_eq!(custody["requests"].as_array().expect("requests").len(), 8);
+        let index = store.read_learned().expect("capacity index is readable");
+        assert_eq!(index["unavailable"], true);
+        assert_eq!(index["reason"], "group history byte capacity");
+        assert!(index["groups"].is_null(), "no oversized group is installed");
+        let status = fixture.command(&["status", "alpha"], b"").expect("status");
+        assert_eq!(status["learned_index"]["state"], "unavailable");
+        assert_eq!(
+            status["learned_index"]["reason"],
+            "group history byte capacity"
+        );
+        assert_eq!(
+            status["learned_index"]["limit"],
+            json!({"history_bytes":65_536})
+        );
+        assert!(status["learned_index"]["rebuild"].is_null());
+        let refusal = store
+            .learned_judgement("git", "git-upload", "git:upload")
+            .expect_err("capacity lookup");
+        assert!(refusal.detail.contains("group history byte capacity"));
+        assert!(!refusal.detail.contains("index damaged"));
+        assert!(!refusal.detail.contains("rebuild-index"));
+    }
+
+    /// ´test:unit:shared-history-capacity-counts-valid-escaped-door-rows´
+    #[test]
+    #[allow(clippy::too_many_lines)] // The eight validated inputs and independent byte counts stay together.
+    fn shared_history_capacity_counts_valid_escaped_door_rows() {
+        use execute_command::learning::{
+            CheckedContributionRows, CheckedLabelRecording, CheckedLearnedRows,
+            DoorContributionView, DoorEffect, DoorLearnedHistoryRow, DoorRequestView, Feedback,
+            LearnedCapacityOutcome, LearnedCapacityReason, calculate_door_contributions,
+        };
+        use execute_command::request::Judgement;
+
+        for (extra, expected_bytes) in [("", 65_536), ("d", 65_537)] {
+            let mut records = Vec::new();
+            let mut history = Vec::new();
+            for ordinal in 1..=8 {
+                let mut value =
+                    waiting("R", &format!("{ordinal:02x}"), 3000, Mode::Audit).into_value();
+                value["filed_at"] = json!(ordinal.to_string());
+                value["would_do"]["reason"] = json!("\u{0001}".repeat(211));
+                let mut row = RequestRecord::decode(value).expect("valid proposed request");
+                let mut reason = "\u{0001}".repeat(if ordinal == 1 { 910 } else { 900 });
+                if ordinal == 1 {
+                    reason.push_str("abc");
+                    reason.push_str(extra);
+                }
+                row.triage("allow", &reason, "owner", "2")
+                    .expect("valid direct label");
+                let row = RequestRecord::decode(row.value().clone())
+                    .expect("labelled request validates as stored");
+                crate::requests::command::validate_label(row.value())
+                    .expect("label bindings validate");
+                history.push(json!({
+                    "id":row.value()["id"],
+                    "filed_at":row.value()["filed_at"],
+                    "would_do":row.value()["would_do"],
+                    "label":row.value()["label"],
+                }));
+                records.push(row);
+            }
+            history.reverse();
+            assert_eq!(
+                serde_json::to_vec(&history).expect("compact JSON").len(),
+                expected_bytes,
+                "the brackets, separators and escaped strings are counted independently"
+            );
+            let prior = json!({
+                "allow":7,
+                "refuse":0,
+                "history":history[1..].to_vec(),
+                "citations":(1..=7).rev().map(|n| format!("R:{n:02x}")).collect::<Vec<_>>(),
+            });
+            let key = json!(["git", "git-upload", "git:upload"]).to_string();
+            let encoded_key = serde_json::to_string(&key).expect("index key");
+            let index_bytes = u64::try_from(
+                24 + encoded_key.len() + serde_json::to_vec(&prior).expect("prior group").len(),
+            )
+            .expect("bounded index");
+            let after = records.last().expect("eighth request").value();
+            let view = DoorRequestView {
+                id: after["id"].as_str().expect("id"),
+                run: after["run"].as_str().expect("run"),
+                class: after["class"].as_str().expect("class"),
+                operation: after["operation"].as_str().expect("operation"),
+                shape_key: after["shape_key"].as_str().expect("shape"),
+                feedback: Feedback {
+                    adjudicated: true,
+                    enforced: false,
+                    would_do: Some(Judgement::Allow),
+                    treatment: Some(Judgement::Allow),
+                    labelled_at: Some(2),
+                },
+                effect: DoorEffect::Pending,
+                owner_state: Some("adjudicated"),
+            };
+            let result = calculate_door_contributions(
+                DoorContributionView {
+                    before: None,
+                    after: view,
+                },
+                CheckedContributionRows {
+                    before_mode_setting: None,
+                    after_mode_setting: None,
+                },
+                CheckedLearnedRows {
+                    before: None,
+                    after: DoorLearnedHistoryRow {
+                        filed_at: after["filed_at"].as_str().expect("filed time"),
+                        would_do: &after["would_do"],
+                        label: &after["label"],
+                        source_ordinal: 1,
+                    },
+                    label_recording: CheckedLabelRecording::NewlyRecordedLabel {
+                        request_id: view.id,
+                        history_ordinal: 1,
+                    },
+                    prior_group: Some(&prior),
+                    available: true,
+                    group_count: Some(1),
+                    index_bytes: Some(index_bytes),
+                    retirement: false,
+                },
+            )
+            .expect("checked shared calculation");
+            if expected_bytes == 65_536 {
+                assert!(matches!(
+                    result.learned.capacity,
+                    LearnedCapacityOutcome::Updated { .. }
+                ));
+                assert_eq!(
+                    result.learned.group.expect("bounded group")["history"],
+                    json!(history)
+                );
+            } else {
+                assert_eq!(
+                    result.learned.capacity,
+                    LearnedCapacityOutcome::Unavailable(
+                        LearnedCapacityReason::GroupHistoryByteCapacity
+                    )
+                );
+                assert!(result.learned.group.is_none());
+            }
         }
     }
 
@@ -6805,6 +7210,455 @@ pub(crate) mod tests {
         assert_eq!(group["corrections"], 0);
         assert_eq!(group["effect_completed"], 1);
         assert_eq!(group["effect_refused"], 1);
+    }
+
+    /// ´test:unit:shape-contribution-deltas-match-independent-recount´
+    #[test]
+    #[allow(clippy::too_many_lines)] // All four transitions share the same independent recount.
+    fn shape_contribution_deltas_match_independent_recount() {
+        use execute_command::learning::{
+            CheckedContributionRows, CheckedLabelRecording, CheckedLearnedRows,
+            DoorLearnedHistoryRow, ShapeCounts,
+        };
+        use serde_json::Value;
+
+        const COUNT_NAMES: [&str; 18] = [
+            "requests",
+            "would_allow",
+            "would_refuse",
+            "would_undecided",
+            "would_refer",
+            "labels_allow",
+            "labels_refuse",
+            "agreements",
+            "corrections",
+            "labels_after_undecided",
+            "labels_after_refer",
+            "effect_completed",
+            "effect_refused",
+            "effect_interrupted",
+            "effect_not_started",
+            "effect_incomplete",
+            "effect_unknown",
+            "effect_pending",
+        ];
+
+        fn shared_count(counts: &ShapeCounts, name: &str) -> i64 {
+            let count = match name {
+                "requests" => counts.requests,
+                "would_allow" => counts.would_allow,
+                "would_refuse" => counts.would_refuse,
+                "would_undecided" => counts.would_undecided,
+                "would_refer" => counts.would_refer,
+                "labels_allow" => counts.labels_allow,
+                "labels_refuse" => counts.labels_refuse,
+                "agreements" => counts.agreements,
+                "corrections" => counts.corrections,
+                "labels_after_undecided" => counts.labels_after_undecided,
+                "labels_after_refer" => counts.labels_after_refer,
+                "effect_completed" => counts.effect_completed,
+                "effect_refused" => counts.effect_refused,
+                "effect_interrupted" => counts.effect_interrupted,
+                "effect_not_started" => counts.effect_not_started,
+                "effect_incomplete" => counts.effect_incomplete,
+                "effect_unknown" => counts.effect_unknown,
+                "effect_pending" => counts.effect_pending,
+                _ => panic!("unknown fixture counter: {name}"),
+            };
+            i64::try_from(count).expect("bounded fixture count")
+        }
+
+        fn history(row: &RequestRecord, source_ordinal: u64) -> DoorLearnedHistoryRow<'_> {
+            let value = row.value();
+            DoorLearnedHistoryRow {
+                filed_at: value["filed_at"].as_str().expect("validated filing time"),
+                would_do: &value["would_do"],
+                label: &value["label"],
+                source_ordinal,
+            }
+        }
+
+        fn workspace_effect_row(ending: &str) -> RequestRecord {
+            use execute_command::workspace::{Envelope, Grant, canonical_digest, learned_key};
+
+            let grant = Grant::decode(json!({
+                "schema":1,"loop":"alpha","run":"R","node":"fixture-node",
+                "workspace":"/work/R","baseline_env":[["PATH","/usr/bin"]],
+                "resources":{},"shells":["/bin/sh"],
+                "quick_policy_digest":"a".repeat(64),
+                "blacklist_digest":"b".repeat(64),"executor_protocol":1
+            }))
+            .expect("fixture grant");
+            let envelope = Envelope::decode(json!({
+                "schema":3,"grant_digest":grant.digest().expect("grant digest"),
+                "cwd":["checkout"],"execution":{"kind":"Argv","words":[b"custom".to_vec(),vec![255]]},
+                "env_additions":[],"deadline_ms":1000
+            }))
+            .expect("fixture envelope");
+            let digest = grant.quick_policy_digest.clone();
+            let shape = learned_key("compute", &envelope, &grant, &digest)
+                .expect("workspace shape")[2]
+                .clone();
+            let (reason, node_reason, outcome, output_bytes) = match ending {
+                "refused" => (
+                    "door-output-limit-refusal",
+                    "node-output-limit",
+                    json!({"kind":"Signalled","signal":15}),
+                    1,
+                ),
+                "interrupted" => (
+                    "door-disconnect-refusal",
+                    "node-input-closed",
+                    json!({"kind":"Signalled","signal":15}),
+                    1,
+                ),
+                "not-started" => (
+                    "door-workspace-not-started",
+                    "node-input-closed",
+                    json!({"kind":"TimedOut"}),
+                    0,
+                ),
+                "incomplete" => (
+                    "door-workspace-incomplete",
+                    "node-output-incomplete",
+                    json!({"kind":"Exited","code":0}),
+                    1,
+                ),
+                "unknown" => (
+                    "door-workspace-unknown",
+                    "unobserved",
+                    json!({"kind":"Unknown"}),
+                    1,
+                ),
+                _ => panic!("unknown fixture effect: {ending}"),
+            };
+            let mut row = waiting("R", "1a", 3000, Mode::Audit).into_value();
+            row["schema"] = json!(7);
+            row["class"] = json!("compute");
+            row["operation"] = json!("compute-workspace");
+            row["shape_key"] = json!(shape);
+            row["state"] = json!("observed");
+            row["effect"]
+                .as_object_mut()
+                .expect("effect")
+                .remove("bound");
+            row["effect"]
+                .as_object_mut()
+                .expect("effect")
+                .remove("output_bytes");
+            row["effect"]["workspace"] = json!({
+                "execution_digest":canonical_digest(&envelope.execution).expect("execution digest"),
+                "context_digest":shape,"envelope":envelope,"grant":grant,
+                "policy_revision":digest,"blacklist_revision":"black-1",
+                "result":{"outcome":outcome,"wall_seconds":if ending == "unknown" { Value::Null } else { json!(0.0) },
+                    "user_cpu_seconds":null,"system_cpu_seconds":null},
+                "admission_wall_seconds":null,"steps":[]
+            });
+            row["effect"]["state"] = json!(ending);
+            row["effect"]["reason"] = json!(reason);
+            row["effect"]["ref_check"] = json!("not-applicable");
+            row["effect"]["exit_status"] =
+                row["effect"]["workspace"]["result"]["outcome"]["code"].clone();
+            row["effect"]["workspace_node"] = json!({
+                "node_reason":node_reason,"entry_version":"0.11.0","entry_version_differs":false,
+                "output_incomplete":matches!(ending,"incomplete" | "unknown"),
+                "child_started":if ending == "unknown" { Value::Null } else { json!(ending != "not-started") },
+                "start_failure":null,"output_bytes":output_bytes,
+                "result":row["effect"]["workspace"]["result"],
+                "steps":row["effect"]["workspace"]["steps"],
+                "ending":ending,
+                "cause":match ending {
+                    "not-started" | "interrupted" => Some("input-closed"),
+                    "refused" => Some("output-limit"),
+                    "incomplete" => Some("held-output"),
+                    "unknown" => Some("route-incomplete"),
+                    _ => None,
+                },
+                "door_cause":null
+            });
+            RequestRecord::decode(row).expect("validated workspace effect")
+        }
+
+        fn expected_count(request: Option<&RequestRecord>, name: &str) -> i64 {
+            let Some(request) = request else {
+                return 0;
+            };
+            let value = request.value();
+            let prediction = value["would_do"]["decision"].as_str();
+            let treatment = value["label"]["treatment"].as_str();
+            let counted = match name {
+                "requests" => true,
+                "would_allow" => prediction == Some("allow"),
+                "would_refuse" => prediction == Some("refuse"),
+                "would_undecided" => prediction == Some("undecided"),
+                "would_refer" => prediction == Some("refer"),
+                "labels_allow" => treatment == Some("allow"),
+                "labels_refuse" => treatment == Some("refuse"),
+                "agreements" => matches!(
+                    (prediction, treatment),
+                    (Some("allow"), Some("allow")) | (Some("refuse"), Some("refuse"))
+                ),
+                "corrections" => matches!(
+                    (prediction, treatment),
+                    (Some("allow"), Some("refuse")) | (Some("refuse"), Some("allow"))
+                ),
+                "labels_after_undecided" => prediction == Some("undecided") && treatment.is_some(),
+                "labels_after_refer" => prediction == Some("refer") && treatment.is_some(),
+                "effect_pending" => value["effect"]["state"] == "pending",
+                "effect_completed" => value["effect"]["state"] == "completed",
+                "effect_refused" => value["effect"]["state"] == "refused",
+                "effect_interrupted" => value["effect"]["state"] == "interrupted",
+                "effect_not_started" => value["effect"]["state"] == "not-started",
+                "effect_incomplete" => value["effect"]["state"] == "incomplete",
+                "effect_unknown" => value["effect"]["state"] == "unknown",
+                _ => panic!("unknown fixture counter: {name}"),
+            };
+            i64::from(counted)
+        }
+
+        fn recount(request: Option<&RequestRecord>) -> serde_json::Value {
+            let rows = request.cloned().into_iter().collect();
+            Store::shapes(&[("R".into(), 1, rows)]).expect("fixture recount")["groups"]
+                .as_array()
+                .and_then(|groups| groups.first().cloned())
+                .unwrap_or(serde_json::Value::Null)
+        }
+
+        fn check_delta(
+            before: Option<&RequestRecord>,
+            after: Option<&RequestRecord>,
+            before_source: u64,
+            after_source: u64,
+            records_label: bool,
+            expected: &[(&str, i64)],
+        ) {
+            let after = after.expect("fixture has a proposed row");
+            let prior = before.map(super::ShapeContribution::from_request);
+            let next = super::ShapeContribution::from_request(after);
+            let prior_recount = recount(before);
+            let next_recount = recount(Some(after));
+            let shared = super::checked_door_contribution(
+                before,
+                after,
+                CheckedContributionRows {
+                    before_mode_setting: None,
+                    after_mode_setting: None,
+                },
+                CheckedLearnedRows {
+                    before: before.map(|row| history(row, before_source)),
+                    after: history(after, after_source),
+                    label_recording: if records_label {
+                        CheckedLabelRecording::NewlyRecordedLabel {
+                            request_id: after.id(),
+                            history_ordinal: after_source,
+                        }
+                    } else {
+                        CheckedLabelRecording::NoNewLabel
+                    },
+                    prior_group: None,
+                    available: false,
+                    group_count: None,
+                    index_bytes: None,
+                    retirement: false,
+                },
+            )
+            .expect("shared contribution from validated rows");
+            let target = &shared.record.new_shape.shape;
+            assert_eq!(
+                target.class,
+                after.value()["class"].as_str().expect("class")
+            );
+            assert_eq!(
+                target.operation,
+                after.value()["operation"].as_str().expect("operation")
+            );
+            assert_eq!(
+                target.shape_key,
+                after.value()["shape_key"].as_str().expect("shape key")
+            );
+            assert_eq!(shared.record.new_shape.member.request_id, after.id());
+            assert_eq!(shared.record.new_summary.targets.run, after.run());
+            if let Some(before) = before {
+                let old = shared.record.old_shape.as_ref().expect("old shape target");
+                assert_eq!(
+                    old.shape.class,
+                    before.value()["class"].as_str().expect("old class")
+                );
+                assert_eq!(
+                    old.shape.operation,
+                    before.value()["operation"].as_str().expect("old operation")
+                );
+                assert_eq!(
+                    old.shape.shape_key,
+                    before.value()["shape_key"].as_str().expect("old shape key")
+                );
+            }
+            if after.value()["label"].is_null() {
+                assert!(shared.learned.new_evidence.is_none());
+            } else {
+                assert_eq!(
+                    shared
+                        .learned
+                        .new_evidence
+                        .as_ref()
+                        .expect("labelled evidence")
+                        .source_ordinal,
+                    after_source,
+                    "newly recorded labels move the source; other transitions retain it"
+                );
+            }
+            for name in COUNT_NAMES {
+                let difference = expected
+                    .iter()
+                    .find_map(|&(field, difference)| (field == name).then_some(difference))
+                    .unwrap_or(0);
+                let part = i64::from(next.counts.contains(&name))
+                    - i64::from(prior.as_ref().is_some_and(|c| c.counts.contains(&name)));
+                let counted = next_recount[name].as_i64().unwrap_or(0)
+                    - prior_recount[name].as_i64().unwrap_or(0);
+                let independent = expected_count(Some(after), name) - expected_count(before, name);
+                let shared_delta = shared_count(&shared.record.new_shape.counts, name)
+                    - shared
+                        .record
+                        .old_shape
+                        .as_ref()
+                        .map_or(0, |shape| shared_count(&shape.counts, name));
+                assert_eq!(part, difference, "contribution delta for {name}");
+                assert_eq!(shared_delta, difference, "shared contribution for {name}");
+                assert_eq!(
+                    independent, difference,
+                    "independent fixture recount for {name}"
+                );
+                assert_eq!(counted, independent, "legacy shape record for {name}");
+            }
+        }
+
+        let filed = fixture_request("R", "1a", 3000, Mode::Audit, "undecided");
+        check_delta(
+            None,
+            Some(&filed),
+            0,
+            0,
+            false,
+            &[
+                ("requests", 1),
+                ("would_undecided", 1),
+                ("effect_pending", 1),
+            ],
+        );
+
+        let decided = fixture_request("R", "1a", 3000, Mode::Audit, "allow");
+        check_delta(
+            Some(&filed),
+            Some(&decided),
+            0,
+            0,
+            false,
+            &[("would_undecided", -1), ("would_allow", 1)],
+        );
+
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        store.file(decided.clone()).expect("file before correction");
+        store
+            .triage(
+                "R",
+                &[json!({"id":"R:1a","action":"adjudicate","treatment":"refuse","reason":"fixture correction"})],
+                "owner",
+                "2",
+            )
+            .expect("correction");
+        let corrected = store.request("R:1a").expect("corrected row");
+        check_delta(
+            Some(&decided),
+            Some(&corrected),
+            0,
+            1,
+            true,
+            &[("labels_refuse", 1), ("corrections", 1)],
+        );
+
+        let mut completed = fixture_request("R", "1a", 3000, Mode::Audit, "allow").into_value();
+        completed["effect"]["state"] = json!("completed");
+        completed["effect"]["ref_check"] = json!("not-applicable");
+        completed["effect"]["exit_status"] = json!(0);
+        let completed = RequestRecord::decode(completed).expect("completed effect fixture");
+        let mut effected = corrected.value().clone();
+        effected["effect"] = completed.value()["effect"].clone();
+        let effected = RequestRecord::decode(effected).expect("effected correction");
+        check_delta(
+            Some(&corrected),
+            Some(&effected),
+            1,
+            1,
+            false,
+            &[("effect_pending", -1), ("effect_completed", 1)],
+        );
+
+        let mut changed_key = decided.value().clone();
+        changed_key["shape_key"] = json!("fixture:write");
+        let changed_key = RequestRecord::decode(changed_key).expect("new shape key");
+        check_delta(Some(&decided), Some(&changed_key), 0, 0, false, &[]);
+
+        for (ending, counter) in [
+            ("refused", "effect_refused"),
+            ("interrupted", "effect_interrupted"),
+            ("not-started", "effect_not_started"),
+            ("incomplete", "effect_incomplete"),
+            ("unknown", "effect_unknown"),
+        ] {
+            let row = workspace_effect_row(ending);
+            check_delta(
+                None,
+                Some(&row),
+                0,
+                0,
+                false,
+                &[("requests", 1), ("would_allow", 1), (counter, 1)],
+            );
+        }
+
+        let error = super::checked_door_contribution(
+            Some(&corrected),
+            &effected,
+            CheckedContributionRows {
+                before_mode_setting: None,
+                after_mode_setting: None,
+            },
+            CheckedLearnedRows {
+                before: Some(history(&corrected, 1)),
+                after: history(&effected, 2),
+                label_recording: CheckedLabelRecording::NoNewLabel,
+                prior_group: None,
+                available: false,
+                group_count: None,
+                index_bytes: None,
+                retirement: false,
+            },
+        )
+        .expect_err("unchanged label cannot move its source");
+        assert_eq!(
+            error,
+            execute_command::learning::DoorContributionError::ProposedValueConflict
+        );
+    }
+
+    /// ´test:unit:door-contribution-projection-classes-malformed-sides´
+    #[test]
+    fn door_contribution_projection_classes_malformed_sides() {
+        use execute_command::learning::{ContributionSide, DoorContributionError};
+
+        let mut malformed = fixture_request("R", "1a", 3000, Mode::Audit, "allow").into_value();
+        malformed["effect"]["state"] = json!("unrecognized");
+        assert!(RequestRecord::decode(malformed.clone()).is_err());
+        assert_eq!(
+            super::door_request_view(&malformed, ContributionSide::Committed).unwrap_err(),
+            DoorContributionError::InvalidCommittedState
+        );
+        assert_eq!(
+            super::door_request_view(&malformed, ContributionSide::Proposed).unwrap_err(),
+            DoorContributionError::ProposedValueConflict
+        );
     }
 
     fn assert_published_correction(store: &Store, pending: bool) {

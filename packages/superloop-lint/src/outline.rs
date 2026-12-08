@@ -99,6 +99,7 @@
 //! | [`reads_no_tracking_without_a_document_column`] | outline | Both the head column and the document column are needed to declare tracking: a head column alone declares none, because a head with no document named is not a claim about any document. |
 //! | [`leaves_a_citation_in_a_column_of_the_outline_s_own`] | outline | The display rule reaches the tracking cells and no further: a scope note in a column of the outline's own cites exactly as the prose around it does, so an outline can explain its entries in ordinary language. |
 //! | [`tracks_a_positional_fixture_pair_both_ways`] | outline | cites (´claim:outline:an-outline-and-its-document-agree-in-both-directions´) |
+//! | [`tracks_the_heads_recognized_around_code_spans`] | outline | Tracking follows the heads the scanner actually recognizes: a leading code word leaves a promised row unfulfilled, while code in an attached name leaves a recognized head for an outline to claim. |
 //! | [`reports_a_head_no_positional_row_claims`] | outline | cites (´claim:outline:a-head-no-row-claims-is-reported-at-both-places´) |
 //! | [`reports_a_positional_row_no_head_fulfils`] | outline | cites (´claim:outline:a-row-no-head-fulfils-is-reported-at-both-places´) |
 //! | [`reads_an_outline_that_declares_nothing`] | outline | A document declaring no tracking at all is read as declaring none, with nothing reported, so outline tracking is something a document opts into by writing a table rather than something every document owes. |
@@ -984,6 +985,40 @@ mod tests {
         );
 
         assert_eq!(codes(&findings), Vec::<&str>::new(), "got {findings:?}");
+    }
+
+    /// Tracking follows the heads the scanner actually recognizes: a leading
+    /// code word leaves a promised row unfulfilled, while code in an attached
+    /// name leaves a recognized head for an outline to claim.
+    ///
+    /// ´claim:outline:tracking-follows-code-sensitive-head-recognition´
+    /// ´test:unit:tracks-the-heads-recognized-around-code-spans´
+    #[test]
+    fn tracks_the_heads_recognized_around_code_spans() {
+        let promised = format!("| ``def:fixture:sample`` | ``{TRACKED}`` |");
+        let missing = check(
+            &positional_source(&promised),
+            &tracked_source("**`Preface` Definition (Sample)** · `def:fixture:sample`\n"),
+        );
+        assert!(
+            matches!(
+                missing.as_slice(),
+                [Finding::UnfulfilledOutlineEntry { .. }]
+            ),
+            "{missing:?}"
+        );
+
+        let first = format!("| ``sec:fixture:first`` | ``{TRACKED}`` |");
+        let extra = check(
+            &positional_source(&first),
+            &tracked_source(
+                "## First · `sec:fixture:first`\n\n**Definition (`Sample`)** · `def:fixture:sample`\n",
+            ),
+        );
+        assert!(
+            matches!(extra.as_slice(), [Finding::UnclaimedHead { .. }]),
+            "{extra:?}"
+        );
     }
 
     /// Drift on the document side is caught in the positional register too: an

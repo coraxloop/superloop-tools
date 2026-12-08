@@ -31,6 +31,34 @@ use serde_json::{Value, json};
 
 use store::Store;
 
+/// Shared, already validated policy observations used by direct judgement.
+struct PolicyObservations<'a> {
+    loop_name: &'a str,
+    registry: &'a execute_command::snapshot::Source,
+    modes: &'a execute_command::snapshot::Source,
+    rubric: &'a execute_command::snapshot::Source,
+}
+
+impl<'a> PolicyObservations<'a> {
+    fn legacy(policy: &'a execute_command::snapshot::PolicySnapshot) -> Self {
+        Self {
+            loop_name: &policy.loop_name,
+            registry: &policy.registry,
+            modes: &policy.modes,
+            rubric: &policy.rubric,
+        }
+    }
+
+    fn selected(policy: &'a execute_command::snapshot::SmallPolicySnapshot) -> Self {
+        Self {
+            loop_name: &policy.loop_name,
+            registry: &policy.registry,
+            modes: &policy.modes,
+            rubric: &policy.rubric,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Error {
     rule: String,
@@ -202,6 +230,54 @@ fn execute(
     policy: &execute_command::snapshot::PolicySnapshot,
     directory: &File,
 ) -> Result<Value, Error> {
+    execute_with(action, input, request, authority, directory, |request| {
+        judgement::judge(policy, request)
+    })
+}
+
+/// Exercise the selected reader through the existing direct journal without
+/// changing the installed command dispatch.
+#[allow(dead_code)] // The selected reader remains an inactive command seam.
+fn execute_selected(
+    action: &str,
+    input: &Value,
+    request: Option<Request>,
+    authority: &Authority,
+    reader: &policy::objects::PolicyObjects,
+    directory: &File,
+) -> Result<Value, Error> {
+    let (_, digest) = reader
+        .admitted_snapshot()
+        .map_err(policy::objects::PolicySelectionRefusal::into_command_error)?;
+    if authority.snapshot_digest != digest {
+        return Err(Error::named(
+            "execute-command-snapshot-identity",
+            "selected policy differs from its admitted command binding",
+        ));
+    }
+    execute_with(action, input, request, authority, directory, |request| {
+        let selected = judgement::judge_selected(reader, request).map_err(|error| match error {
+            judgement::HandoffError::Selection(refusal) => refusal.into_command_error(),
+            judgement::HandoffError::Judgement(error) => error,
+        })?;
+        if selected.snapshot_sha256 != digest {
+            return Err(Error::named(
+                "execute-command-snapshot-identity",
+                "selected policy differs from its admitted command binding",
+            ));
+        }
+        Ok(selected.verdict)
+    })
+}
+
+fn execute_with(
+    action: &str,
+    input: &Value,
+    request: Option<Request>,
+    authority: &Authority,
+    directory: &File,
+    decide: impl FnOnce(&Request) -> Result<execute_command::request::Verdict, Error>,
+) -> Result<Value, Error> {
     if action == "status" && input["binding"].is_null() {
         if !input["resolve"].is_null() {
             return Err(Error::shape());
@@ -248,7 +324,7 @@ fn execute(
             }
             return Ok(response(&snapshot, store.review(&binding).as_ref(), false));
         }
-        judge(&mut store, authority, policy, &request, &input["request"])?;
+        judge_with(&mut store, authority, &request, &input["request"], decide)?;
     } else {
         let snapshot = loaded
             .snapshot
@@ -407,12 +483,12 @@ fn validate_input(action: &str, input: &Value) -> Result<(), Error> {
     exact(input, fields)
 }
 
-fn judge(
+fn judge_with(
     store: &mut Store<'_>,
     authority: &Authority,
-    policy: &execute_command::snapshot::PolicySnapshot,
     request: &Request,
     source: &Value,
+    decide: impl FnOnce(&Request) -> Result<execute_command::request::Verdict, Error>,
 ) -> Result<(), Error> {
     let binding = request.binding();
     if request.context().requester.as_str() != authority.principal
@@ -425,7 +501,7 @@ fn judge(
             "request context differs from authenticated identity or current directory",
         ));
     }
-    let verdict = judgement::judge(policy, request)?;
+    let verdict = decide(request)?;
     store.prepare_source(source.clone());
     durable(
         store.commit(

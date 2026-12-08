@@ -14,6 +14,7 @@ tier = 1
 release-group = "loop-home"
 
 [dependencies]
+superloop-cli-common.workspace = true
 tracing = { workspace = true }
 serde.workspace = true
 sha2.workspace = true

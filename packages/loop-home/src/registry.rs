@@ -136,7 +136,39 @@ pub struct Registry {
     rows: Vec<Row>,
 }
 
+/// Why an effective runs root does not identify one registered loop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RunsRootMatchError {
+    Missing,
+    Ambiguous,
+}
+
 impl Registry {
+    /// Match an effective runs root to exactly one registered loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns missing or ambiguous when the registry does not identify one row.
+    pub fn matching_runs_root(
+        &self,
+        home: &Path,
+        runs_root: &Path,
+    ) -> Result<String, RunsRootMatchError> {
+        let mut names = self
+            .rows
+            .iter()
+            .filter(|row| {
+                let default = home.join(".var/loops").join(&row.name).join("runs");
+                row.runs_root.as_deref().unwrap_or(&default) == runs_root
+            })
+            .map(|row| &row.name);
+        let name = names.next().ok_or(RunsRootMatchError::Missing)?;
+        if names.next().is_some() {
+            return Err(RunsRootMatchError::Ambiguous);
+        }
+        Ok(name.clone())
+    }
+
     /// Return a validated row's declared runs root, when present.
     #[must_use]
     pub fn runs_root(&self, name: &str) -> Option<&Path> {

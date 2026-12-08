@@ -458,10 +458,16 @@ pattern = "packages/loop-home/src/ancestor.rs"
 pattern = "packages/loop-home/src/app.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/cache_migration.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/custody.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/driver_launch.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/driver_host.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/ensure.rs"
@@ -477,6 +483,9 @@ pattern = "packages/loop-home/src/mail/reply_entry.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/planner.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/program_selection.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/registry.rs"
@@ -567,6 +576,21 @@ pattern = "packages/permission-triage/src/journal.rs"
 
 [[include.rows]]
 pattern = "packages/permission-triage/src/journal/owner.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/src/journal/owner/stage.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/src/journal/owner/service.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/src/journal/owner/service/door.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/src/journal/owner/service/gateway.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/src/journal/owner/service/tests.rs"
 
 [[include.rows]]
 pattern = "packages/permission-triage/src/journal/request_lock.rs"
@@ -723,6 +747,36 @@ pattern = "packages/request-core/src/publication.rs"
 
 [[include.rows]]
 pattern = "packages/request-core/src/review.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/mod.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/accounting.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/initial.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/indexes.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/key.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/mutation.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/object.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/open.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/read.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/schema.rs"
 
 [[include.rows]]
 pattern = "packages/request-core/src/transaction.rs"
@@ -1302,6 +1356,12 @@ pattern = "packages/superloop-cli-common/meson.build"
 
 [[include.rows]]
 pattern = "packages/superloop-cli-common/src/burn_match.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/bound_roots.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-cli-common/src/driver_arguments.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-cli-common/src/host_priority.rs"
@@ -2115,6 +2175,12 @@ pattern = "packages/superloop-lane/src/repair.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/requests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/requests/conversion_report.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/requests/conversion_record.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/requests/channel.rs"
@@ -3335,6 +3401,12 @@ pattern = "packages/superloop/src/command/judgement.rs"
 pattern = "packages/superloop/src/command/policy.rs"
 
 [[include.rows]]
+pattern = "packages/superloop/src/command/policy/objects.rs"
+
+[[include.rows]]
+pattern = "packages/superloop/src/command/policy/objects/tests.rs"
+
+[[include.rows]]
 pattern = "packages/superloop/src/command/protocol_tests.rs"
 
 [[include.rows]]
@@ -3610,6 +3682,9 @@ pattern = "packages/loop-home/src/door_entry/consumer.py"
 
 [[include.rows]]
 pattern = "packages/loop-home/tests/door_entry.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/tests/driver_host.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/door_frame.rs"

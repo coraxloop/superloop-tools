@@ -20,7 +20,7 @@ pub(super) fn resolve(arguments: &[OsString]) -> Result<PathBuf, String> {
         });
     }
     let runs = std::env::var_os("LANE_RUNS_ROOT").map(PathBuf::from);
-    if super::super::option_value(arguments, b'r').is_none()
+    if superloop_cli_common::driver_arguments::option_value(arguments, b'r').is_none()
         && runs.as_ref().is_none_or(|path| !path.is_absolute())
     {
         return Err("runs_root_required: LANE_RUNS_ROOT must be an absolute path".into());
@@ -39,18 +39,17 @@ fn registered_home(runs: Option<&Path>, arguments: &[OsString]) -> Result<PathBu
     let owner = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("claude-home-unregistered-loop")?;
-    let resume_root = super::super::resume_runs_root(arguments);
-    let selected =
-        super::super::selected_runs_root(runs, arguments).ok_or("claude-home-unregistered-loop")?;
+    let resume_root = superloop_cli_common::driver_arguments::resume_runs_root(arguments);
+    let selected = superloop_cli_common::driver_arguments::selected_runs_root(runs, arguments)
+        .ok_or("claude-home-unregistered-loop")?;
     let path = loop_home::registry_path(std::env::var_os("ENTER_LOOP_REGISTRY").as_deref(), &owner);
     let registry = loop_home::load_registry(&path)
         .map_err(|error| format!("claude-home-unregistered-loop: {}", error.message()))?;
-    let name =
-        super::super::matching_registered_loop(&registry, &owner, &selected).map_err(|error| {
-            match error {
-                super::super::RegistryMatchError::Missing => "claude-home-unregistered-loop",
-                super::super::RegistryMatchError::Ambiguous => "claude-home-ambiguous-loop",
-            }
+    let name = registry
+        .matching_runs_root(&owner, &selected)
+        .map_err(|error| match error {
+            loop_home::registry::RunsRootMatchError::Missing => "claude-home-unregistered-loop",
+            loop_home::registry::RunsRootMatchError::Ambiguous => "claude-home-ambiguous-loop",
         })?;
     if let Some(root) = runs.filter(|root| resume_root.is_some() && *root != selected) {
         return Err(format!(

@@ -5,7 +5,7 @@
 //!
 //! | Test | Area | Claim |
 //! |------|------|-------|
-//! | [`the_repository_owner_surface_reconciles_in_both_directions`] | owners | The declared partition attributes every live path exactly once to the 30 manifest owners and the crateless repository owner, with the declared shape exclusions and the imported generic owner added without a partition; its 45 crate-to-crate may-cite rows equal internal path dependencies, its eleven edges to the imported generic owner are declaration-authoritative and reach no partition of this tree, thirteen edges reach the crateless repository owner, and no imported owner receives a manifest edge. |
+//! | [`the_repository_owner_surface_reconciles_in_both_directions`] | owners | The declared partition attributes every live path exactly once to the 30 manifest owners and the crateless repository owner, with the declared shape exclusions and the imported generic owner added without a partition; its 47 crate-to-crate may-cite rows equal internal path dependencies, its eleven edges to the imported generic owner are declaration-authoritative and reach no partition of this tree, thirteen edges reach the crateless repository owner, and no imported owner receives a manifest edge. |
 
 //! Repository owner-partition and manifest-reach integration tests.
 
@@ -70,7 +70,11 @@ fn reconcile_partition(plan: &ExecutionPlan) -> BTreeMap<PathBuf, String> {
         .map(|(name, count)| (name.as_str(), *count))
         .collect();
     let mut expected_ignores = BTreeMap::from([("test-fixtures", 5)]);
-    if plan.root().join("Cargo.lock").exists() {
+    if corpus
+        .base()
+        .iter()
+        .any(|path| path.as_bytes() == b"Cargo.lock")
+    {
         expected_ignores.insert("consumer-lockfile", 1);
     }
     assert_eq!(fixed_ignores, expected_ignores);
@@ -206,7 +210,7 @@ fn manifest_reach(
 /// The declared partition attributes every live path exactly once to the
 /// 30 manifest owners and the crateless repository owner, with the declared shape
 /// exclusions and the imported generic owner added without a partition;
-/// its 45 crate-to-crate may-cite rows equal internal path dependencies,
+/// its 47 crate-to-crate may-cite rows equal internal path dependencies,
 /// its eleven edges to the imported
 /// generic owner are declaration-authoritative and reach no partition of this
 /// tree, thirteen edges reach the crateless repository owner, and no imported owner
@@ -304,6 +308,6 @@ fn the_repository_owner_surface_reconciles_in_both_directions() {
     assert_eq!(repository_reach, expected_repository_reach);
     assert_eq!(
         declared_reach.len(),
-        45 + imported_reach.len() + repository_reach.len()
+        47 + imported_reach.len() + repository_reach.len()
     );
 }

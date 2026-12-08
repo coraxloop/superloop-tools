@@ -46,7 +46,7 @@ pub(crate) fn send_private_descriptors(
         (*header).cmsg_level = libc::SOL_SOCKET;
         (*header).cmsg_type = libc::SCM_RIGHTS;
         (*header).cmsg_len = libc::CMSG_LEN(bytes as u32) as usize;
-        std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(header).cast(), fds.len());
+        std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(header), bytes);
         if libc::sendmsg(stream.as_raw_fd(), &message, libc::MSG_NOSIGNAL) != 1 {
             return Err(LaneError::operation(
                 "verified-prefix",
@@ -80,42 +80,53 @@ pub fn receive_private_descriptors(
         message.msg_iovlen = 1;
         message.msg_control = control.as_mut_ptr().cast();
         message.msg_controllen = std::mem::size_of_val(&control);
-        if libc::recvmsg(
+        let length = libc::recvmsg(
             socket.as_fd().as_raw_fd(),
             &mut message,
             libc::MSG_CMSG_CLOEXEC,
-        ) != 1
-            || byte[0] != 1
-            || message.msg_flags & libc::MSG_CTRUNC != 0
-        {
+        );
+        if length < 0 {
             return Err(LaneError::input(
                 "verified-prefix",
                 "private descriptor transfer is incomplete",
             ));
         }
-        let header = libc::CMSG_FIRSTHDR(&message);
-        if header.is_null()
-            || (*header).cmsg_level != libc::SOL_SOCKET
-            || (*header).cmsg_type != libc::SCM_RIGHTS
-            || (*header).cmsg_len
-                != libc::CMSG_LEN((count * std::mem::size_of::<RawFd>()) as u32) as usize
-        {
+        let mut fds = Vec::new();
+        let mut malformed = false;
+        let mut messages = 0;
+        // Own every delivered descriptor before testing the frame; a refusal then closes it.
+        let mut header = libc::CMSG_FIRSTHDR(&message);
+        while !header.is_null() {
+            let minimum = libc::CMSG_LEN(0) as usize;
+            if (*header).cmsg_level == libc::SOL_SOCKET
+                && (*header).cmsg_type == libc::SCM_RIGHTS
+                && (*header).cmsg_len >= minimum
+            {
+                messages += 1;
+                let bytes = (*header).cmsg_len - minimum;
+                malformed |= !bytes.is_multiple_of(std::mem::size_of::<RawFd>());
+                let values = std::slice::from_raw_parts(libc::CMSG_DATA(header), bytes);
+                for chunk in values.as_chunks::<{ std::mem::size_of::<RawFd>() }>().0 {
+                    fds.push(OwnedFd::from_raw_fd(RawFd::from_ne_bytes(*chunk)));
+                }
+            } else {
+                malformed = true;
+            }
+            header = libc::CMSG_NXTHDR(&message, header);
+        }
+        if length != 1 || byte[0] != 1 || message.msg_flags & libc::MSG_CTRUNC != 0 {
+            return Err(LaneError::input(
+                "verified-prefix",
+                "private descriptor transfer is incomplete",
+            ));
+        }
+        if malformed || messages != 1 || fds.len() != count {
             return Err(LaneError::input(
                 "verified-prefix",
                 "private descriptor transfer is invalid",
             ));
         }
-        // Control data is bytes; its address need not be aligned for RawFd.
-        let bytes = std::slice::from_raw_parts(
-            libc::CMSG_DATA(header),
-            count * std::mem::size_of::<RawFd>(),
-        );
-        Ok(bytes
-            .as_chunks::<{ std::mem::size_of::<RawFd>() }>()
-            .0
-            .iter()
-            .map(|chunk| OwnedFd::from_raw_fd(RawFd::from_ne_bytes(*chunk)))
-            .collect())
+        Ok(fds)
     }
 }
 
@@ -1624,10 +1635,34 @@ mod prefix_tests {
         verify_host_prefix_from,
     };
     use std::fs;
+    use std::io::Read as _;
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::FileExt as _;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     use std::process::Command;
+    use std::time::Duration;
+
+    /// ´test:unit:private-descriptor-overcount-refusal-closes-delivered-rights´
+    #[test]
+    fn private_descriptor_overcount_refusal_closes_delivered_rights() {
+        let (sender, receiver) = std::os::unix::net::UnixStream::pair().expect("transport");
+        let (mut probe, writer) = std::os::unix::net::UnixStream::pair().expect("probe");
+        super::send_private_descriptors(&sender, &[writer.as_raw_fd(), writer.as_raw_fd()])
+            .expect("over-count frame");
+        let error = super::receive_private_descriptors(&receiver, 1)
+            .expect_err("over-count rights must refuse");
+        assert!(
+            error
+                .detail
+                .contains("private descriptor transfer is invalid")
+        );
+        drop(writer);
+        probe
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("hang guard");
+        let mut byte = [0];
+        assert_eq!(probe.read(&mut byte).expect("delivered rights closed"), 0);
+    }
 
     /// ´test:unit:second-source-creation-failure-cleans-every-created-bare´
     #[test]

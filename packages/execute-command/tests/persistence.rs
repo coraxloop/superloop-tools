@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 
 use execute_command::record::{
-    Claim, ClaimReceipt, Completion, ConditionalCommit, Intent, Load, Loaded, Outcome,
-    OutcomeRecord, Persistence, PersistenceResult, Refusal, Resolution, Revision, Snapshot,
-    Transition, UncertainCommit,
+    Claim, ClaimReceipt, Completion, ConditionalCommit, DoorReplyEvidence, DoorReplyEvidenceError,
+    EffectPublication, FinalWriteObservation, Intent, Load, Loaded, Outcome, OutcomeRecord,
+    Persistence, PersistenceResult, Refusal, Resolution, Revision, Snapshot, Transition,
+    UncertainCommit, validate_door_reply_evidence,
 };
 use execute_command::request::{Binding, Judgement, Text, Verdict};
 use serde_json::json;
@@ -606,4 +607,61 @@ fn uncertainty_is_scoped_to_the_requested_record() {
             PersistenceResult::CommitUncertain(identity)
         );
     }
+}
+
+/// ´test:integration:door-final-write-vocabulary-is-closed´
+#[test]
+fn door_final_write_vocabulary_is_closed() {
+    for (wire, expected) in [
+        ("unknown", FinalWriteObservation::Unknown),
+        ("not-attempted", FinalWriteObservation::NotAttempted),
+        ("failed", FinalWriteObservation::Failed),
+        ("succeeded-locally", FinalWriteObservation::SucceededLocally),
+    ] {
+        assert_eq!(FinalWriteObservation::parse(wire), Ok(expected));
+        assert_eq!(expected.as_str(), wire);
+    }
+    for invalid in ["", "succeeded", "received", "failed-write"] {
+        assert_eq!(
+            FinalWriteObservation::parse(invalid),
+            Err(DoorReplyEvidenceError::InvalidObservation),
+        );
+    }
+}
+
+/// ´test:integration:door-reply-requires-the-checked-request-and-result´
+#[test]
+fn door_reply_requires_the_checked_request_and_result() {
+    let evidence = DoorReplyEvidence {
+        named_request_id: "request-1",
+        checked_request_id: "request-1",
+        effect: EffectPublication::Recorded,
+        result_recorded: true,
+        final_write: FinalWriteObservation::SucceededLocally,
+    };
+    assert_eq!(
+        validate_door_reply_evidence(evidence),
+        Ok(FinalWriteObservation::SucceededLocally),
+    );
+    assert_eq!(
+        validate_door_reply_evidence(DoorReplyEvidence {
+            checked_request_id: "request-2",
+            ..evidence
+        }),
+        Err(DoorReplyEvidenceError::RequestMismatch),
+    );
+    assert_eq!(
+        validate_door_reply_evidence(DoorReplyEvidence {
+            effect: EffectPublication::Pending,
+            ..evidence
+        }),
+        Err(DoorReplyEvidenceError::ResultNotRecorded),
+    );
+    assert_eq!(
+        validate_door_reply_evidence(DoorReplyEvidence {
+            result_recorded: false,
+            ..evidence
+        }),
+        Err(DoorReplyEvidenceError::ResultNotRecorded),
+    );
 }

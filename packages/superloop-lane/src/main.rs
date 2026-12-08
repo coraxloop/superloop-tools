@@ -1373,7 +1373,11 @@ mod tests {
             (*header).cmsg_type = libc::SCM_RIGHTS;
             (*header).cmsg_len =
                 libc::CMSG_LEN((fds.len() * std::mem::size_of::<libc::c_int>()) as u32) as usize;
-            std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(header).cast(), fds.len());
+            std::ptr::copy_nonoverlapping(
+                fds.as_ptr().cast::<u8>(),
+                libc::CMSG_DATA(header),
+                std::mem::size_of_val(&fds),
+            );
             assert_eq!(
                 libc::sendmsg(sender.as_raw_fd(), &message, libc::MSG_NOSIGNAL),
                 1

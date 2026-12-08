@@ -675,7 +675,11 @@ fn private_entry(fixture: &Fixture, expected: Option<&str>) -> Output {
         (*header).cmsg_level = libc::SOL_SOCKET;
         (*header).cmsg_type = libc::SCM_RIGHTS;
         (*header).cmsg_len = libc::CMSG_LEN(bytes) as usize;
-        std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(header).cast(), fds.len());
+        std::ptr::copy_nonoverlapping(
+            fds.as_ptr().cast::<u8>(),
+            libc::CMSG_DATA(header),
+            std::mem::size_of_val(&fds),
+        );
         assert_eq!(
             libc::sendmsg(sender.as_raw_fd(), &raw const message, libc::MSG_NOSIGNAL),
             1,

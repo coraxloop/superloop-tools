@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 
+pub mod bound_roots;
 pub mod burn_match;
+pub mod driver_arguments;
 pub mod host_priority;
 pub mod public_set;
 pub mod source_identity;

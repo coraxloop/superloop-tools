@@ -3263,6 +3263,56 @@ fn differing_plan_keys(recorded: &Value, current: &Value) -> String {
     }
 }
 
+fn is_saved_box_without_priority_marker(recorded: &Value, current: &Value, keys: &str) -> bool {
+    if keys != "box_gate, runtime_argv" {
+        return false;
+    }
+    let (Some(current_words), Some(recorded_words)) = (
+        current["runtime_argv"].as_array(),
+        recorded["runtime_argv"].as_array(),
+    ) else {
+        return false;
+    };
+    let marker = superloop_cli_common::host_priority::MARKER_ENV;
+    let positions = current_words
+        .windows(2)
+        .enumerate()
+        .filter_map(|(index, pair)| (pair[0] == "-e" && pair[1] == marker).then_some(index))
+        .collect::<Vec<_>>();
+    if positions.len() != 1 {
+        return false;
+    }
+    let mut previous_words = current_words.clone();
+    previous_words.drain(positions[0]..positions[0] + 2);
+    if &previous_words != recorded_words {
+        return false;
+    }
+    let Ok(bytes) = serde_json::to_vec(&recorded["runtime_argv"]) else {
+        return false;
+    };
+    let Ok(hash) = crate::build::sha256_bytes(&bytes, Path::new("/")) else {
+        return false;
+    };
+    let (Some(recorded_gate), Some(current_gate)) = (
+        recorded["box_gate"].as_object(),
+        current["box_gate"].as_object(),
+    ) else {
+        return false;
+    };
+    let Ok(current_bytes) = serde_json::to_vec(&current["runtime_argv"]) else {
+        return false;
+    };
+    let Ok(current_hash) = crate::build::sha256_bytes(&current_bytes, Path::new("/")) else {
+        return false;
+    };
+    if current_gate.get("runtime_argv_sha256") != Some(&Value::String(current_hash)) {
+        return false;
+    }
+    let mut expected_gate = current_gate.clone();
+    expected_gate.insert("runtime_argv_sha256".into(), Value::String(hash));
+    &expected_gate == recorded_gate
+}
+
 fn compare_pinned_plan(recorded: &Value, current: &Value) -> Result<(), LaneError> {
     let recorded_backend = crate::settings::BoxBackend::from_plan(recorded)?;
     let current_backend = crate::settings::BoxBackend::from_plan(current)?;
@@ -3274,7 +3324,9 @@ fn compare_pinned_plan(recorded: &Value, current: &Value) -> Result<(), LaneErro
     }
     if current != recorded {
         let differing = differing_plan_keys(recorded, current);
-        let route = if recorded["door"] == current["door"] {
+        let route = if is_saved_box_without_priority_marker(recorded, current, &differing) {
+            "this saved boxed plan lacks the current priority marker selector; settle and harvest this run, retire it, then start a fresh boxed run for further work; reconciliation of pinned inputs does not apply".into()
+        } else if recorded["door"] == current["door"] {
             "reconcile the named pinned inputs with the protected plan before repeating the ordinary resume dry run; do not rewrite the protected plan to bypass the mismatch".into()
         } else {
             let non_door = differing.split(", ").any(|key| key != "door");
@@ -11389,5 +11441,60 @@ mod tests {
                 expected
             );
         }
+    }
+
+    /// ´test:unit:saved-box-without-priority-marker-names-retirement-route´
+    #[test]
+    fn saved_box_without_priority_marker_names_retirement_route() {
+        let current: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/plan.json")).expect("plan");
+        let mut recorded = current.clone();
+        let words = recorded["runtime_argv"]
+            .as_array_mut()
+            .expect("runtime words");
+        let marker = superloop_cli_common::host_priority::MARKER_ENV;
+        let index = words
+            .windows(2)
+            .position(|pair| pair[0] == "-e" && pair[1] == marker)
+            .expect("priority selector");
+        words.drain(index..index + 2);
+        let bytes = serde_json::to_vec(&recorded["runtime_argv"]).expect("runtime bytes");
+        recorded["box_gate"]["runtime_argv_sha256"] = serde_json::json!(
+            crate::build::sha256_bytes(&bytes, std::path::Path::new("/"))
+                .expect("saved vector digest")
+        );
+        let error = super::compare_pinned_plan(&recorded, &current).expect_err("older boxed plan");
+        assert_eq!(error.kind, "plan-read");
+        assert_eq!(
+            error.detail,
+            "protected plan differs from the current pinned plan; differing keys: box_gate, runtime_argv; this saved boxed plan lacks the current priority marker selector; settle and harvest this run, retire it, then start a fresh boxed run for further work; reconciliation of pinned inputs does not apply"
+        );
+        recorded["box_gate"]["runtime_argv_sha256"] = serde_json::json!("0".repeat(64));
+        let error = super::compare_pinned_plan(&recorded, &current)
+            .expect_err("unmatched saved hash is ordinary drift");
+        assert!(error.detail.contains("reconcile the named pinned inputs"));
+    }
+
+    /// ´test:unit:other-box-vector-mismatch-keeps-reconciliation-route´
+    #[test]
+    fn other_box_vector_mismatch_keeps_reconciliation_route() {
+        let current: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/plan.json")).expect("plan");
+        let mut recorded = current.clone();
+        recorded["runtime_argv"][0] = serde_json::json!("--different-option");
+        let bytes = serde_json::to_vec(&recorded["runtime_argv"]).expect("runtime bytes");
+        recorded["box_gate"]["runtime_argv_sha256"] = serde_json::json!(
+            crate::build::sha256_bytes(&bytes, std::path::Path::new("/"))
+                .expect("changed vector digest")
+        );
+        let error = super::compare_pinned_plan(&recorded, &current).expect_err("other drift");
+        assert_eq!(error.kind, "plan-read");
+        assert!(
+            error
+                .detail
+                .contains("differing keys: box_gate, runtime_argv")
+        );
+        assert!(error.detail.contains("reconcile the named pinned inputs"));
+        assert!(!error.detail.contains("settle and harvest this run"));
     }
 }

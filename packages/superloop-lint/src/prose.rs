@@ -43,6 +43,9 @@
 //! | [`prose_warns_on_near_miss_spans`] | occurrence | cites (´claim:occurrence:a-span-one-repair-from-a-label-is-a-named-near-miss´) |
 //! | [`warns_on_an_undelimited_bracket_import`] | occurrence | A parenthesis directly wrapping bracketed import-shaped text with no span delimiters is warned on rather than left inert: the author wrote the exact bytes an imported citation means, minus the marks that would make it one, and no span reader would otherwise ever see it. The warning changes nothing about the text's status as text, and a correctly delimited import beside it still resolves as itself. |
 //! | [`plain_code_spans_are_text`] | prose | Ordinary technical writing stays ordinary: a command line and a file name in code font are text, yielding neither occurrences nor findings, so adopting the calculus does not change how documentation is written. |
+//! | [`collects_ordinary_code_words_without_collecting_a_mint`] | prose | An ordinary code span contributes words to a candidate head block, while the mint span remains an occurrence outside its text. |
+//! | [`collects_display_span_words_in_a_head_block`] | prose | A doubled-delimiter span displays text without making an occurrence; its interior is still part of the authored block name. |
+//! | [`omits_near_miss_and_import_shaped_spans_from_block_text`] | prose | Near misses and import-shaped spans stay outside a block's text even while an ordinary code span beside them contributes its words. |
 //! | [`records_the_blocks_a_head_can_stand_in`] | prose | The blocks a head can stand in are recorded with what a later pass needs of them: which kind of block each is, the text it carries, the bold run opening it if there is one, and an extent that answers which block a given occurrence stands inside. |
 //! | [`records_only_a_bold_run_that_opens_its_block`] | prose | Only a bold run that opens its block is recorded as one: emphasis in the middle of a sentence opens nothing, so a paragraph stressing a word partway through is not mistaken for an environment head. |
 
@@ -105,7 +108,7 @@ impl ProseBlock {
         self.end
     }
 
-    /// The block's authored text, with its spans left out.
+    /// The block's authored text, including ordinary and displayed code-span words.
     #[must_use]
     pub fn text(&self) -> &str {
         &self.text
@@ -326,8 +329,20 @@ impl<'a> Scanner<'a> {
 
     /// Read one inline code span.
     fn span(&mut self, interior: &str, start: usize, end: usize) {
+        // A bold run whose first word is in code font is emphasis on that
+        // identifier, even if later words could name an environment.
+        if let (Some(block), Some(from)) = (self.open_prose, self.strong_from) {
+            let before = &self.prose_blocks[block].text[from..];
+            if interior.chars().any(char::is_alphanumeric)
+                && !before.chars().any(char::is_alphanumeric)
+            {
+                self.strong_from = None;
+            }
+        }
+
         if delimiter_backticks(&self.source[start..end]) != 1 {
             // A double-backtick span displays a token without meaning it.
+            self.collect(interior);
             return;
         }
 
@@ -353,7 +368,10 @@ impl<'a> Scanner<'a> {
                     location,
                 })))
             }
-            Reading::Text => None,
+            Reading::Text => {
+                self.collect(interior);
+                None
+            }
         };
 
         if let Some(item) = item {
@@ -778,6 +796,54 @@ mod tests {
 
         assert_eq!(labels(&scan), Vec::<String>::new());
         assert_eq!(scan.findings(), []);
+    }
+
+    /// An ordinary code span contributes words to a candidate head block,
+    /// while the mint span remains an occurrence outside its text.
+    ///
+    /// ´claim:prose:ordinary-code-words-enter-block-text-but-mints-do-not´
+    /// ´test:unit:collects-ordinary-code-words-without-collecting-a-mint´
+    #[test]
+    fn collects_ordinary_code_words_without_collecting_a_mint() {
+        let scan = scan("## Run `cargo test` today · `sec:demo:run`\n");
+
+        assert_eq!(scan.blocks()[0].text(), "Run cargo test today · ");
+        assert_eq!(labels(&scan), ["sec:demo:run"]);
+    }
+
+    /// A doubled-delimiter span displays text without making an occurrence;
+    /// its interior is still part of the authored block name.
+    ///
+    /// ´claim:prose:display-span-words-enter-block-text-without-occurrences´
+    /// ´test:unit:collects-display-span-words-in-a-head-block´
+    #[test]
+    fn collects_display_span_words_in_a_head_block() {
+        let scan = scan("## Show ``sample text`` here · `sec:demo:show`\n");
+
+        assert_eq!(scan.blocks()[0].text(), "Show sample text here · ");
+        assert_eq!(labels(&scan), ["sec:demo:show"]);
+    }
+
+    /// Near misses and import-shaped spans stay outside a block's text even
+    /// while an ordinary code span beside them contributes its words.
+    ///
+    /// ´claim:prose:near-miss-and-import-spans-stay-out-of-block-text´
+    /// ´test:unit:omits-near-miss-and-import-shaped-spans-from-block-text´
+    #[test]
+    fn omits_near_miss_and_import_shaped_spans_from_block_text() {
+        let scan = scan(
+            "## Head `Sec:demo:near` and `[SPEC-def:parser:tokenizer]` then `plain` · `sec:demo:head`\n",
+        );
+
+        assert_eq!(scan.blocks()[0].text(), "Head  and  then plain · ");
+        assert_eq!(labels(&scan), ["sec:demo:head"]);
+        assert!(matches!(
+            scan.findings(),
+            [
+                Finding::NearMiss { .. },
+                Finding::NonParenthesizedImport { .. }
+            ]
+        ));
     }
 
     /// The blocks a head can stand in are recorded with what a later pass needs

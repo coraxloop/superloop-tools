@@ -15,7 +15,7 @@
 //! |------|------|-------|
 //! | [`a_refused_record_is_named_in_the_reversible_display`] | plan | A refused record is the path a reader most needs exactly: the reversible display preserves its bytes, while lossy text `docs/../opaque�.md` names a file the repository does not carry. |
 //! | [`materializes_both_universe_kinds_without_following_links`] | plan | The declared universe kind alone selects tracked or as-written enumeration, and the as-written walk treats a symbolic link as one entry rather than following it. |
-//! | [`a_tracked_exclusive_universe_holds_the_checkout_to_version_control`] | plan | A tracked-exclusive corpus keeps the tracked base, reports a missing tracked path and an untracked checkout path, and lets a declared ignore row remove an untracked path without tallying it or walking version control's own store. |
+//! | [`a_tracked_exclusive_universe_holds_the_checkout_to_version_control`] | plan | A tracked-exclusive corpus keeps the tracked base, reports a missing tracked path and an untracked checkout path, and lets a declared ignore row remove an untracked path without tallying it or walking version control's own store. An absent or untracked lock counts no ignore; a tracked lock counts one. |
 //! | [`a_missing_tracked_path_is_read_by_no_reader`] | plan | A missing tracked path remains participating and draws one corpus finding, but has no native path for a content reader to open and repeat the same repair as a traversal failure. |
 //! | [`distinguishes_an_ignored_path_from_one_that_was_absent`] | plan | Ignore is removed once while its membership remains inspectable, so an ignored path participates in no projection and is distinguishable from a path the base never held. |
 //! | [`admits_one_non_text_path_into_the_corpus`] | plan | A path is the bytes version control recorded, and the grammar decides those bytes. The corpus therefore retains a non-text path instead of turning the path away, with its native form for content readers wherever the platform has one. |
@@ -2430,7 +2430,8 @@ mod tests {
     /// A tracked-exclusive corpus keeps the tracked base, reports a missing
     /// tracked path and an untracked checkout path, and lets a declared ignore
     /// row remove an untracked path without tallying it or walking version
-    /// control's own store.
+    /// control's own store. An absent or untracked lock counts no ignore;
+    /// a tracked lock counts one.
     ///
     /// ´claim:plan:a-tracked-exclusive-universe-holds-the-checkout-to-version-control´
     /// ´test:unit:a-tracked-exclusive-universe-holds-the-checkout-to-version-control´
@@ -2448,7 +2449,10 @@ mod tests {
         fs::create_dir(root.path().join("notes")).expect("create notes directory");
         fs::write(root.path().join("notes/scratch.md"), "scratch").expect("write ignored source");
 
-        let ignore = [row("scratch", r#"%s"notes/scratch.md""#)];
+        let ignore = [
+            row("scratch", r#"%s"notes/scratch.md""#),
+            row("consumer-lockfile", r#"%s"Cargo.lock""#),
+        ];
         let corpus = CorpusPlan::compile(root.path(), UniverseKind::TrackedExclusive, &ignore);
 
         assert_eq!(corpus.base(), [path("gone.md"), path("kept.md")]);
@@ -2469,6 +2473,16 @@ mod tests {
         );
         assert!(corpus.ignored().is_empty());
         assert!(corpus.ignored_by().is_empty());
+
+        fs::write(root.path().join("Cargo.lock"), "private lock").expect("untracked lock");
+        let untracked = CorpusPlan::compile(root.path(), UniverseKind::TrackedExclusive, &ignore);
+        assert!(untracked.ignored_by().is_empty());
+        assert!(!untracked.base().contains(&path("Cargo.lock")));
+
+        crate::test_support::track_paths(root.path(), &[PathBuf::from("Cargo.lock")]);
+        let tracked = CorpusPlan::compile(root.path(), UniverseKind::TrackedExclusive, &ignore);
+        assert_eq!(tracked.ignored_by().get("consumer-lockfile"), Some(&1));
+        assert!(tracked.ignored().contains(&path("Cargo.lock")));
     }
 
     /// A missing tracked path remains participating and draws one corpus

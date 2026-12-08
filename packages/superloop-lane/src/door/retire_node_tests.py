@@ -50,7 +50,7 @@ with lock_path.open("w") as held:
     status, proof = probe(probe_name)
     assert status == 2 and proof["state"] == "present" and proof["lock"] == "held", proof
 lock_path.unlink()
-named = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", probe_name])
+named = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)", probe_name])
 try:
     status, proof = probe(probe_name)
     assert status == 2 and proof["state"] == "present", proof
@@ -322,7 +322,7 @@ assert result.poll(HANG_GUARD_SECONDS)
 evidence = result.recv()
 child.join(HANG_GUARD_SECONDS)
 assert child.exitcode == 0 and evidence["helper_exit"] == 0, evidence
-assert ready.poll(HANG_GUARD_SECONDS) and ready.recv() == "opened", "retry did not revalidate inode"
+assert ready.poll(0) and ready.recv() == "opened", "retry did not revalidate inode"
 assert all(not row["exists"] for row in evidence["after"])
 cases += 1
 

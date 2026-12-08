@@ -204,6 +204,61 @@ fn configured_backend_preserves_arguments_and_report_evidence() {
     assert!(report.contains(" settings_sha256="));
 }
 
+/// A separate host source is represented by an absolute path, while the
+/// preexisting single-source evidence remains valid.
+///
+/// # Panics
+/// Panics if a malformed host path is accepted or a valid path is not retained.
+/// ´test:integration:driver-settings-evidence-host-source-path-shape´
+#[test]
+fn driver_settings_evidence_host_source_path_shape() {
+    for (name, host_path, accepted) in [
+        (
+            "absolute",
+            serde_json::json!("/fixture/owner/host-workers.toml"),
+            true,
+        ),
+        ("relative", serde_json::json!("host-workers.toml"), false),
+        ("nonstring", serde_json::json!(12), false),
+    ] {
+        let harness = Harness::new(&format!("host-source-{name}"));
+        let mut command = harness.command();
+        let source = command
+            .get_envs()
+            .find(|(key, _)| *key == "LANE_SETTINGS_EVIDENCE")
+            .and_then(|(_, value)| value)
+            .expect("fixture evidence");
+        let mut evidence: serde_json::Value =
+            serde_json::from_str(source.to_str().expect("UTF-8 evidence")).expect("JSON evidence");
+        evidence["host_settings_path"] = host_path;
+        command
+            .env("LANE_SETTINGS_EVIDENCE", evidence.to_string())
+            .env("ORACLE_EXIT", "0");
+        let result = output(
+            &mut command,
+            &[
+                OsStr::new("-t60"),
+                OsStr::new("-nhost-source"),
+                OsStr::new("hello"),
+            ],
+        );
+        if accepted {
+            assert!(result.status.success(), "{result:?}");
+            let saved: serde_json::Value = serde_json::from_slice(
+                &fs::read(harness.run_dir("host-source").join("backend-settings.json"))
+                    .expect("saved evidence"),
+            )
+            .expect("JSON evidence");
+            assert_eq!(saved["settings"], evidence);
+        } else {
+            assert_eq!(result.status.code(), Some(2), "{result:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("host_settings_path"));
+            assert!(!harness.run_dir("host-source").exists());
+            assert_eq!(harness.read("argv"), b"");
+        }
+    }
+}
+
 /// # Panics
 /// Panics only if fixture setup or absolute root recording fails.
 /// ´test:integration:bound-roots-relative-workdir-is-absolute´

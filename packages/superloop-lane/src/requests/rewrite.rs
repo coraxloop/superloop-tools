@@ -136,6 +136,9 @@ impl Store {
         let limit = match reason.as_str() {
             Some("shape index capacity") => json!({"shapes":512}),
             Some("index byte capacity") => json!({"bytes":MAX_LEARNED_BYTES}),
+            Some("group history byte capacity") => {
+                json!({"history_bytes":MAX_LEARNED_HISTORY_BYTES})
+            }
             _ => Value::Null,
         };
         json!({"state":state,"reason":reason,"shapes":shapes,"limit":limit,
@@ -207,7 +210,11 @@ impl Store {
             && (index["schema"] == 1
                 || matches!(
                     index["reason"].as_str(),
-                    Some("shape index capacity" | "index byte capacity")
+                    Some(
+                        "shape index capacity"
+                            | "index byte capacity"
+                            | "group history byte capacity"
+                    )
                 ))
         {
             return Ok(self.learned_status());
@@ -226,14 +233,19 @@ impl Store {
     }
 
     /// Read the current index, or reconstruct it under the caller's store write lock.
-    /// A capacity limit or an earlier refused rebuild stays a named miss; only a
-    /// service start or the stopped-service rebuild scans custody for it again.
+    /// A capacity limit stays a named miss; the stopped-service rebuild is the
+    /// operation that scans custody again for it. Service start may reconstruct
+    /// an absent or damaged index, but does not rescan a capacity miss.
     pub(super) fn learned_for_write_locked(&self) -> Result<Value, LaneError> {
         if let Ok(index) = self.read_learned()
             && (index["schema"] == 1
                 || matches!(
                     index["reason"].as_str(),
-                    Some("shape index capacity" | "index byte capacity")
+                    Some(
+                        "shape index capacity"
+                            | "index byte capacity"
+                            | "group history byte capacity"
+                    )
                 )
                 || index["reason"]
                     .as_str()

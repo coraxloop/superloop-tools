@@ -59,7 +59,11 @@ pub(super) fn send_frame(socket: &UnixStream, descriptors: &[OwnedFd]) -> Result
             (*header).cmsg_level = libc::SOL_SOCKET;
             (*header).cmsg_type = libc::SCM_RIGHTS;
             (*header).cmsg_len = libc::CMSG_LEN(bytes) as usize;
-            std::ptr::copy_nonoverlapping(raw.as_ptr(), libc::CMSG_DATA(header).cast(), raw.len());
+            std::ptr::copy_nonoverlapping(
+                raw.as_ptr().cast::<u8>(),
+                libc::CMSG_DATA(header),
+                std::mem::size_of_val(raw.as_slice()),
+            );
         }
         if libc::sendmsg(socket.as_raw_fd(), &message, libc::MSG_NOSIGNAL) != 1 {
             return Err(refusal("sendmsg").because("sendmsg", std::io::Error::last_os_error()));

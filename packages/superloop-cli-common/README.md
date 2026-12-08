@@ -2,7 +2,11 @@
 
 `superloop-cli-common` is the shared scaffolding every command-line tool in this workspace is built on. It owns the ADR-010 command-line output contract: what may appear on stdout, what must appear on stderr, which exit classes exist, and what must never be printed at all.
 
-It is infrastructure, not policy about any particular subject. It contains no repository knowledge: a helper binary receives its subjects as explicit arguments (ADR-014) and uses this crate only to parse argv, emit machine-readable records, publish outputs, and exit correctly.
+It is the workspace’s common command vocabulary at tier 0, as described by ``rule:buildcontracts:tiers`` in ``docs/spec/build-contracts.md``: shared output and argument contracts, source identity, publication selection, burn matching and inherited host-priority adjustment. A helper binary receives its subjects as explicit arguments (ADR-014), and nothing here resolves a repository path from a compiled location.
+
+The `driver_arguments` module interprets explicit driver option words and candidate paths for both the durable driver and the owner-side host entry. It handles clustered short options and attached values, stops at the shared argument boundary, and chooses the effective runs root from a continuation directory or supplied root. It uses only standard-library operations: configuration, registry matching, filesystem discovery and custody remain with its callers. See ``docs/design/host-worker-launch.md``.
+
+The `bound_roots` module reads run records beneath a held directory descriptor and process state from `/proc`; callers supply the runs-root capability, and the module performs no root-path discovery.
 
 The source-identity module records the checked public commit and its tree independently of commit history. A private overlay needs an explicit public commit to qualify as its candidate; without one, it is unknown (or dirty with local changes). The source-identity module owns the existing installer release predicate and build-time validation of an explicit public commit against the closed private overlay. It does not inspect Git during command publication.
 

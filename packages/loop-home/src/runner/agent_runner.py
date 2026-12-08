@@ -60,6 +60,8 @@ class Cancelled(Exception):
 
 
 def cancel(_signum, _frame):
+    # A parent-death signal can follow the stop that first cancelled this run.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise Cancelled()
 
 
@@ -474,11 +476,11 @@ def main():
             RESULT["agent_runner_stderr_tail"] = "runner " + stage + ": " + EVIDENCE["runner_errno"]
             RESULT["agent_runner_first_line"] = RESULT["agent_runner_stderr_tail"]
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if process is not None:
             vendor_code = process.poll()
             EVIDENCE["usage"] = usage_record(
                 output, vendor_code, True, not stdout_eof or vendor_code is None)
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
         if process is not None:
             try:

@@ -100,9 +100,9 @@ use superloop_lint::{
     AssemblyWritePlan, BurnWritePlan, Configuration, Control, ControlWritePlan, DEFAULT_HUBS,
     DEFAULT_UNCITED, ExecutionPlan, ExportReport, FixWritePlan, Label, Operation, PlanError,
     ProjectionWritePlan, SnapshotMode, WriteGuardPlan, assemble_with_write_plan,
-    audit_meson_census, burn_with_write_plan, check_with_plan, configuration_with_mode,
-    coverage_with_plan, export_with_plan, fix_todo_with_write_plan, fix_with_write_plan,
-    format_paths, is_tree_dirty, lower_lists_with_plan, maintain_with_plan,
+    audit_meson_census, burn_with_write_plan, check_reader_readiness, check_with_plan,
+    configuration_with_mode, coverage_with_plan, export_with_plan, fix_todo_with_write_plan,
+    fix_with_write_plan, format_paths, is_tree_dirty, lower_lists_with_plan, maintain_with_plan,
     project_with_write_plan, report_with_plan, shape_with_plan, verify_write_guard, write_export,
 };
 
@@ -197,6 +197,9 @@ enum Command {
         output: cli::CheckOutputArgs,
     },
     /// Check every carrier source and report every finding.
+    #[command(
+        long_about = "Check every carrier source and report every finding. Selected Python test docstrings are read with python3 on PATH. The reader needs isolated mode and its AST protocol; see sec:indexlinter:python-test-reading in packages/superloop-lint/README.md."
+    )]
     Check {
         /// Repository root whose carrier is checked.
         #[arg(long, default_value = ".")]
@@ -314,6 +317,9 @@ enum Command {
         output: cli::CheckOutputArgs,
     },
     /// Sweep an inventory profile's labels at every standard place.
+    #[command(
+        long_about = "Sweep an inventory profile's labels at every standard place. The Python test sweep requires python3 on PATH and repairs only safe Python docstring shapes. Preview by default; --write still guards a dirty tree. See sec:indexlinter:python-test-reading in packages/superloop-lint/README.md."
+    )]
     Fix {
         /// Repository root whose assets are swept.
         #[arg(long, default_value = ".")]
@@ -507,11 +513,7 @@ fn run_corpus_command(args: Args, command_started: Instant) -> ExitCode {
     // Every corpus subcommand reads one declared configuration snapshot before
     // it does anything else, and a snapshot that is not one refuses the command
     // entire (´[TOOLS-rule:lintcontracts:snapshot]´).
-    let mode = if args.public_pack {
-        SnapshotMode::public_pack(args.burn_input.clone())
-    } else {
-        SnapshotMode::Normal
-    };
+    let mode = snapshot_mode(&args);
     let text = matches!(&args.command, Command::Check { text: true, .. });
     let declared = match read_configuration(&root, mode, text) {
         Ok(declared) => declared,
@@ -521,6 +523,10 @@ fn run_corpus_command(args: Args, command_started: Instant) -> ExitCode {
         Ok(plan) => plan,
         Err(code) => return code,
     };
+
+    if let Err(code) = reader_preflight(&plan, &args.command) {
+        return code;
+    }
 
     match args.command {
         Command::CitationSites { output, .. } => run_citation_sites(&plan, &output),
@@ -606,6 +612,50 @@ fn run_corpus_command(args: Args, command_started: Instant) -> ExitCode {
             paths,
             output,
         } => run_fmt(&paths, check, &output, args.base.debug),
+    }
+}
+
+fn reader_preflight(plan: &ExecutionPlan, command: &Command) -> Result<(), ExitCode> {
+    let reads_python = matches!(
+        command,
+        Command::Check { .. }
+            | Command::Export { .. }
+            | Command::CitationSites { .. }
+            | Command::Report { .. }
+            | Command::Coverage { .. }
+            | Command::Project { .. }
+            | Command::Fix {
+                profile: Profile::Test,
+                ..
+            }
+    );
+    let sources = if matches!(
+        command,
+        Command::Fix {
+            profile: Profile::Test,
+            ..
+        }
+    ) {
+        plan.profiles().sources_for(
+            "profile.tests-conform",
+            plan.activations(),
+            plan.labels().adoption(),
+        )
+    } else {
+        plan.profiles().sources().to_vec()
+    };
+    if reads_python && let Err(error) = check_reader_readiness(plan, &sources) {
+        tracing::error!(error = %error, "Python reader refused the command");
+        return Err(cli::CommandExit::Failure.exit_code());
+    }
+    Ok(())
+}
+
+fn snapshot_mode(args: &Args) -> SnapshotMode {
+    if args.public_pack {
+        SnapshotMode::public_pack(args.burn_input.clone())
+    } else {
+        SnapshotMode::Normal
     }
 }
 

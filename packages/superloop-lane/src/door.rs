@@ -10171,6 +10171,11 @@ mod tests {
                 "superloop-lane requests status alpha; rebuilding unchanged custody cannot reduce this limit",
             ),
             (
+                b"{\"unavailable\":true,\"reason\":\"group history byte capacity\"}".as_slice(),
+                "requests-learned-index: index capacity exhausted (group history byte capacity)",
+                "superloop-lane requests status alpha; rebuilding unchanged custody cannot reduce this limit",
+            ),
+            (
                 b"{\"unavailable\":true,\"reason\":\"index rebuild refused: requests-rewrite-refusal\"}".as_slice(),
                 "requests-learned-index: index rebuild refused: requests-rewrite-refusal",
                 "superloop-lane requests status alpha; correct the named custody or read failure before rebuilding",
