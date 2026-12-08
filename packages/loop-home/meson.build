@@ -6,6 +6,7 @@ pkg_loop_home_rust = files(
   'src/anchor/tests.rs',
   'src/ancestor_owners.py',
   'src/app.rs',
+  'src/cache_migration.rs',
   'src/custody.rs',
   'src/door_entry.rs',
   'src/door_entry/identity.rs',
@@ -205,4 +206,15 @@ dependency_ledger += ['''
 
 dependency_ledger += ['''
 {"kind":"call","site":"packages/loop-home/src/mail/service_runtime_tests.rs:std :: env :: current_exe () . expect (\"test image\")#1","caller":"loop-home","owner":"LOOPHOME","selector":"std :: env :: current_exe () . expect (\"test image\")","callee":"fixture:loop-home:self","lookup":"test-executable","binding":"current_exe","contract":"Pipe-controlled namespace-root helper repairs only its marked source while the service fixture uses its separate reserved identity; EOF ends and reaps the helper"}
+''']
+
+dependency_ledger += ['''
+{"kind":"call","site":"packages/loop-home/src/cache_migration.rs:lane_bin#1","caller":"loop-home","owner":"LOOPHOME","selector":"lane_bin","callee":"bin/superloop-lane","lookup":"configured-external","setting":"sibling lane executable","contract":"The owner-side command reads the existing live-driver record for this loop's declared runs root before namespace entry and any migration rename"}
+{"kind":"call","site":"packages/loop-home/src/cache_migration.rs:\"/usr/bin/setpriv\"#1","caller":"loop-home","owner":"LOOPHOME","selector":"\"/usr/bin/setpriv\"","callee":"external:/usr/bin/setpriv","lookup":"test-executable","contract":"Run the public migration route under the loop identity and verify its named host-owner refusal"}
+{"kind":"call","site":"packages/loop-home/src/cache_migration.rs:\"/usr/bin/setpriv\"#2","caller":"loop-home","owner":"LOOPHOME","selector":"\"/usr/bin/setpriv\"","callee":"external:/usr/bin/setpriv","lookup":"test-executable","contract":"Write directories and files through the loop identity under umask 0022 in both closed children"}
+{"kind":"call","site":"packages/loop-home/src/cache_migration.rs:\"/usr/bin/setpriv\"#3","caller":"loop-home","owner":"LOOPHOME","selector":"\"/usr/bin/setpriv\"","callee":"external:/usr/bin/setpriv","lookup":"test-executable","contract":"Prove migrated and freshly created private objects remain readable by the loop identity"}
+{"kind":"call","site":"packages/loop-home/src/cache_migration.rs:\"/usr/bin/setpriv\"#4","caller":"loop-home","owner":"LOOPHOME","selector":"\"/usr/bin/setpriv\"","callee":"external:/usr/bin/setpriv","lookup":"test-executable","contract":"Prove migrated and freshly created private objects refuse an unrelated identity"}
+{"kind":"call","site":"packages/loop-home/src/cache_migration.rs:\"/usr/bin/podman\"#1","caller":"loop-home","owner":"LOOPHOME","selector":"\"/usr/bin/podman\"","callee":"external:/usr/bin/podman","lookup":"test-executable","contract":"Run normal and busy migration fixtures under the existing rootless namespace route"}
+{"kind":"call","site":"packages/loop-home/src/cache_migration.rs:\"/usr/bin/podman\"#2","caller":"loop-home","owner":"LOOPHOME","selector":"\"/usr/bin/podman\"","callee":"external:/usr/bin/podman","lookup":"test-executable","contract":"Run a loop-identity process from the parent so the namespace receiver must detect it"}
+{"kind":"call","site":"packages/loop-home/src/cache_migration.rs:\"/usr/bin/podman\"#3","caller":"loop-home","owner":"LOOPHOME","selector":"\"/usr/bin/podman\"","callee":"external:/usr/bin/podman","lookup":"test-executable","contract":"Remove only the marked migration fixture after its namespace round completes"}
 ''']

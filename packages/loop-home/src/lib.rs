@@ -4,6 +4,7 @@ pub mod allocations;
 pub mod ancestor;
 pub mod anchor;
 pub mod app;
+pub mod cache_migration;
 pub mod custody;
 pub mod door_entry;
 pub mod door_frame;

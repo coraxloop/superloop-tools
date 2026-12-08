@@ -415,7 +415,9 @@ fn folders(
     Ok(())
 }
 
-pub(super) fn worker_quiet(proc_root: &Path, uid: u32) -> Result<()> {
+/// Count processes retaining a UID in any real, effective, saved or filesystem slot.
+pub(crate) fn count_uid_processes(proc_root: &Path, uid: u32) -> Result<usize> {
+    let mut count = 0;
     for entry in std::fs::read_dir(proc_root)? {
         let entry = entry?;
         if entry
@@ -435,15 +437,26 @@ pub(super) fn worker_quiet(proc_root: &Path, uid: u32) -> Result<()> {
             .lines()
             .find_map(|line| line.strip_prefix("Uid:"))
             .ok_or_else(invalid)?;
-        for value in uids.split_whitespace() {
-            if value.parse::<u32>().map_err(|_| invalid())? == uid {
-                return Err(MailError::Invalid(
-                    "unsafe-storage: worker processes must be drained before retirement",
-                ));
-            }
+        if uids
+            .split_whitespace()
+            .map(|value| value.parse::<u32>().map_err(|_| invalid()))
+            .collect::<Result<Vec<_>>>()?
+            .contains(&uid)
+        {
+            count += 1;
         }
     }
-    Ok(())
+    Ok(count)
+}
+
+pub(super) fn worker_quiet(proc_root: &Path, uid: u32) -> Result<()> {
+    if count_uid_processes(proc_root, uid)? > 0 {
+        Err(MailError::Invalid(
+            "unsafe-storage: worker processes must be drained before retirement",
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn take_custody(file: &File, service: u32) -> Result<()> {

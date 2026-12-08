@@ -1,7 +1,7 @@
 //! Descriptor-pinned creation and checking of the standard loop roots.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{CString, OsStr, OsString};
 use std::fmt::{self, Write as _};
 use std::fs::OpenOptions;
 use std::io::{self, Write as _};
@@ -102,6 +102,15 @@ pub enum EnsureClass {
     CreatedWhenParentPresent,
 }
 
+/// Access-control policy for a declared root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootAclPolicy {
+    /// Existing rows outside the cache layout retain their separate policy.
+    Existing,
+    /// Neither an access ACL nor a default ACL may be present.
+    Absent,
+}
+
 /// One row of the estate layout's loop roots table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StandardRoot {
@@ -111,6 +120,8 @@ pub struct StandardRoot {
     pub owner: RootOwner,
     /// Required mode, written as an octal permission value.
     pub mode: u32,
+    /// ACL policy checked on the held directory.
+    pub acl: RootAclPolicy,
     /// Creation and checking policy.
     pub ensure: EnsureClass,
 }
@@ -200,17 +211,30 @@ pub fn standard_roots(caller_home: &Path, name: &str) -> Vec<StandardRoot> {
             0o700,
             CreatedWhenParentPresent,
         ),
-        (cache_partition, Owner, 0o711, Created),
-        (loop_cache.clone(), Loop, 0o700, Created),
-        (loop_cache.join("tmp"), Loop, 0o700, Created),
+        (cache_partition.clone(), Owner, 0o711, Created),
+        (loop_cache.clone(), Owner, 0o711, Created),
+        (loop_cache.join("cache"), Loop, 0o700, Created),
+        (loop_cache.join("tmp"), Owner, 0o711, Created),
+        (loop_cache.join("tmp/files"), Loop, 0o700, Created),
+        (loop_cache.join("tmp/lanes"), Owner, 0o700, Created),
     ];
     rows.into_iter()
         .map(|(path, owner, mode, ensure)| {
-            let mode = crate::mail::acl::root_mode(&path, mode);
+            let acl = if path == cache_partition || path.starts_with(&loop_cache) {
+                RootAclPolicy::Absent
+            } else {
+                RootAclPolicy::Existing
+            };
+            let mode = if path.starts_with(&loop_cache) || path == cache_partition {
+                mode
+            } else {
+                crate::mail::acl::root_mode(&path, mode)
+            };
             StandardRoot {
                 path,
                 owner,
                 mode,
+                acl,
                 ensure,
             }
         })
@@ -338,15 +362,145 @@ fn beneath_inspect(
 }
 
 fn check(
+    fd: &OwnedFd,
     stat: StatInfo,
     row: &StandardRoot,
     owner: (u32, u32),
     loop_id: (u32, u32),
 ) -> Result<u32, EnsureFailure> {
+    check_acl(fd, row)?;
     match decision(Some(stat), row, owner, loop_id) {
         RootAction::Refuse(reason) => Err(refused(&row.path, reason)),
         _ => Ok(stat.mode & 0o7777),
     }
+}
+
+fn check_acl(fd: &OwnedFd, row: &StandardRoot) -> Result<(), EnsureFailure> {
+    if row.acl != RootAclPolicy::Absent {
+        return Ok(());
+    }
+    check_no_acl(fd, &row.path)
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn check_no_acl(fd: &OwnedFd, row_path: &Path) -> Result<(), EnsureFailure> {
+    let path = CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+        .map_err(|error| refused(row_path, error.to_string()))?;
+    for (name, attribute) in [
+        ("access", c"system.posix_acl_access"),
+        ("default", c"system.posix_acl_default"),
+    ] {
+        // SAFETY: the proc path resolves the held directory descriptor and both strings
+        // remain alive for the syscall; a null buffer requests only the attribute size.
+        let size =
+            unsafe { libc::getxattr(path.as_ptr(), attribute.as_ptr(), std::ptr::null_mut(), 0) };
+        if size >= 0 {
+            return Err(refused(row_path, format!("unexpected {name} ACL")));
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ENODATA) {
+            return Err(refused(
+                row_path,
+                format!("cannot read {name} ACL: {error}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn junction_names(row: &StandardRoot) -> Option<[&'static OsStr; 2]> {
+    if row.acl != RootAclPolicy::Absent {
+        return None;
+    }
+    let parent = row.path.parent()?;
+    if parent.ends_with(".cache/loops") {
+        Some([OsStr::new("cache"), OsStr::new("tmp")])
+    } else if row.path.file_name() == Some(OsStr::new("tmp"))
+        && parent
+            .parent()
+            .is_some_and(|path| path.ends_with(".cache/loops"))
+    {
+        Some([OsStr::new("files"), OsStr::new("lanes")])
+    } else {
+        None
+    }
+}
+
+fn junction_children(fd: &OwnedFd, row: &StandardRoot) -> Result<(), EnsureFailure> {
+    let allowed = junction_names(row).ok_or_else(|| refused(&row.path, "not a junction"))?;
+    scan_directory(fd, &row.path, |name| {
+        if !allowed.contains(&name) {
+            return Err(refused(
+                &row.path.join(name),
+                format!("unexpected junction child under {}", row.path.display()),
+            ));
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn is_junction(row: &StandardRoot) -> bool {
+    junction_names(row).is_some()
+}
+
+fn migration_stage(rows: &[StandardRoot]) -> Option<(PathBuf, &Path, String)> {
+    let loop_cache = rows.iter().find(|row| {
+        row.path
+            .parent()
+            .is_some_and(|parent| parent.ends_with(".cache/loops"))
+    })?;
+    let partition = loop_cache.path.parent()?;
+    let name = loop_cache.path.file_name()?.to_str()?.to_owned();
+    let stage = partition.join(format!(".cache-migrate-{name}"));
+    Some((stage, partition, name))
+}
+
+fn probe_migration_stage(
+    rows: &[StandardRoot],
+    opened: &BTreeMap<PathBuf, OwnedFd>,
+) -> Result<(), EnsureFailure> {
+    let Some((stage, partition, name)) = migration_stage(rows) else {
+        return Ok(());
+    };
+    let Some(parent) = opened.get(partition) else {
+        return Ok(());
+    };
+    let guidance = format!("run superloop migrate-cache {name} --dry-run");
+    match beneath(parent, &stage, false) {
+        Ok(_held) => Err(refused(
+            &stage,
+            format!("migration stage exists; {guidance}"),
+        )),
+        Err(Errno::ENOENT) => Ok(()),
+        Err(error) => Err(refused(
+            &stage,
+            format!(
+                "migration stage cannot be checked: {}; {guidance}",
+                open_reason(error)
+            ),
+        )),
+    }
+}
+
+/// Require a held standard root to be ready for a host writer.
+pub(crate) fn require_root(
+    fd: &OwnedFd,
+    row: &StandardRoot,
+    owner: (u32, u32),
+    loop_id: (u32, u32),
+) -> Result<(), EnsureFailure> {
+    let stat = stat_info(fd, &row.path)?;
+    check(fd, stat, row, owner, loop_id)?;
+    if stat.mode & 0o7777 != row.mode {
+        return Err(refused(
+            &row.path,
+            format!("mode {:04o}, expected {:04o}", stat.mode & 0o7777, row.mode),
+        ));
+    }
+    if is_junction(row) {
+        junction_children(fd, row)?;
+    }
+    Ok(())
 }
 
 fn decision(
@@ -375,6 +529,21 @@ fn decision(
         RootOwner::Shared(gid) => (loop_id.0, gid),
     };
     if stat.uid != expected.0 {
+        if is_junction(row) && stat.uid == loop_id.0 {
+            let name = if row
+                .path
+                .parent()
+                .is_some_and(|path| path.ends_with(".cache/loops"))
+            {
+                row.path.file_name()
+            } else {
+                row.path.parent().and_then(Path::file_name)
+            };
+            return RootAction::Refuse(format!(
+                "old loop-owned junction; run superloop migrate-cache {} --dry-run",
+                name.unwrap_or_default().to_string_lossy()
+            ));
+        }
         return RootAction::Refuse(format!(
             "owned by uid {}, expected uid {}",
             stat.uid, expected.0
@@ -408,6 +577,7 @@ fn config_decision(stat: StatInfo, path: &Path, owner: (u32, u32)) -> RootAction
         path: path.to_path_buf(),
         owner: RootOwner::Owner,
         mode: stat.mode & 0o7777,
+        acl: RootAclPolicy::Existing,
         ensure: EnsureClass::WhenPresent,
     };
     decision(Some(stat), &declaration, owner, owner)
@@ -448,10 +618,11 @@ fn created_row(
         Err(Errno::EEXIST) => false,
         Err(error) => return Err(refused(&row.path, error.to_string())),
     };
-    let readable = row
-        .path
-        .parent()
-        .is_some_and(|path| path.ends_with(".var/loops"));
+    let readable = is_junction(row)
+        || row
+            .path
+            .parent()
+            .is_some_and(|path| path.ends_with(".var/loops"));
     let fd = beneath(parent, &row.path, readable)
         .map_err(|error| refused(&row.path, open_reason(error)))?;
     if made {
@@ -481,14 +652,23 @@ fn created_row(
         )
         .map_err(|error| refused(&row.path, error.to_string()))?;
     } else {
-        check(stat_info(&fd, &row.path)?, row, owner, loop_id)?;
+        check(&fd, stat_info(&fd, &row.path)?, row, owner, loop_id)?;
+    }
+    check_acl(&fd, row)?;
+    if is_junction(row) {
+        junction_children(&fd, row)?;
     }
     Ok((fd, made))
 }
 
 #[allow(unsafe_code)]
-fn refuse_root_entries_inspect(fd: &OwnedFd, path: &Path) -> Result<(), EnsureFailure> {
+fn scan_directory(
+    fd: &OwnedFd,
+    path: &Path,
+    mut check: impl FnMut(&OsStr) -> Result<(), EnsureFailure>,
+) -> Result<(), EnsureFailure> {
     use std::os::fd::IntoRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
 
     // SAFETY: fdopendir owns the duplicate, closedir releases it, and readdir's
     // returned entry is used only before the next call or closedir.
@@ -513,13 +693,22 @@ fn refuse_root_entries_inspect(fd: &OwnedFd, path: &Path) -> Result<(), EnsureFa
                     Err(refused(path, error.to_string()))
                 };
             }
-            let name = std::ffi::CStr::from_ptr((*entry).d_name.as_ptr());
-            if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            let name = std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes();
+            if name != b"."
+                && name != b".."
+                && let Err(failure) = check(OsStr::from_bytes(name))
+            {
                 libc::closedir(directory);
-                return Err(refused(path, "holds entries without private/"));
+                return Err(failure);
             }
         }
     }
+}
+
+fn refuse_root_entries_inspect(fd: &OwnedFd, path: &Path) -> Result<(), EnsureFailure> {
+    scan_directory(fd, path, |_name| {
+        Err(refused(path, "holds entries without private/"))
+    })
 }
 
 fn refuse_root_entries(fd: &OwnedFd, path: &Path) -> Result<(), EnsureFailure> {
@@ -777,11 +966,24 @@ pub(crate) fn inspect_roots(
             }
             continue;
         };
-        let readable = parent_path.ends_with(".var/loops");
+        let readable = is_junction(row) || parent_path.ends_with(".var/loops");
         match beneath_inspect(parent, &row.path, readable) {
             Ok((fd, atime_may_have_changed)) => match stat_info(&fd, &row.path) {
                 Ok(stat) => {
-                    let action = decision(Some(stat), row, owner, loop_id);
+                    let mut action = decision(Some(stat), row, owner, loop_id);
+                    if !matches!(action, RootAction::Refuse(_)) {
+                        if let Err(failure) = check_acl(&fd, row) {
+                            action = RootAction::Refuse(failure.reason);
+                        } else if is_junction(row)
+                            && let Err(failure) = junction_children(&fd, row)
+                        {
+                            action = RootAction::Refuse(format!(
+                                "{}: {}",
+                                failure.path.display(),
+                                failure.reason
+                            ));
+                        }
+                    }
                     let mut observation =
                         RootObservation::from_stat(row.path.clone(), stat, action);
                     observation.atime_may_have_changed = atime_may_have_changed;
@@ -813,6 +1015,13 @@ pub(crate) fn inspect_roots(
             .find(|row| row.path == loop_row.path)
     {
         observation.action = RootAction::Refuse(failure.reason);
+    }
+    if let Err(failure) = probe_migration_stage(rows, &opened)
+        && let Some(partition) = failure.path.parent()
+        && let Some(observation) = observations.iter_mut().find(|row| row.path == partition)
+    {
+        observation.action =
+            RootAction::Refuse(format!("{}: {}", failure.path.display(), failure.reason));
     }
     RootInspection { observations }
 }
@@ -856,10 +1065,11 @@ pub fn ensure_roots<W: io::Write>(
             missing.push(index);
             continue;
         };
-        let readable = row
-            .path
-            .parent()
-            .is_some_and(|path| path.ends_with(".var/loops"));
+        let readable = is_junction(row)
+            || row
+                .path
+                .parent()
+                .is_some_and(|path| path.ends_with(".var/loops"));
         match beneath(parent, &row.path, readable) {
             Ok(fd) => {
                 opened.insert(row.path.clone(), fd);
@@ -868,6 +1078,7 @@ pub fn ensure_roots<W: io::Write>(
             Err(error) => return Err(refused(&row.path, open_reason(error))),
         }
     }
+    probe_migration_stage(rows, &opened)?;
     let mut original_modes = BTreeMap::new();
     for row in rows {
         if let Some(fd) = opened.get(&row.path) {
@@ -876,7 +1087,10 @@ pub fn ensure_roots<W: io::Write>(
             } else {
                 stat_info(fd, &row.path)?
             };
-            original_modes.insert(row.path.clone(), check(stat, row, owner, loop_id)?);
+            original_modes.insert(row.path.clone(), check(fd, stat, row, owner, loop_id)?);
+            if is_junction(row) {
+                junction_children(fd, row)?;
+            }
         }
     }
     if let RootAction::Refuse(reason) = config_decision(config_stat, &config, owner) {
@@ -931,7 +1145,7 @@ pub fn ensure_roots<W: io::Write>(
                 .map_err(|error| refused(&row.path, error.to_string()))?;
             counts.created += 1;
         } else {
-            let existing_mode = check(stat_info(&fd, &row.path)?, row, owner, loop_id)?;
+            let existing_mode = check(&fd, stat_info(&fd, &row.path)?, row, owner, loop_id)?;
             original_modes.insert(row.path.clone(), existing_mode);
         }
         opened.insert(row.path.clone(), fd);

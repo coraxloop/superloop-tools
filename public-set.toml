@@ -458,6 +458,9 @@ pattern = "packages/loop-home/src/ancestor.rs"
 pattern = "packages/loop-home/src/app.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/cache_migration.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/custody.rs"
 
 [[include.rows]]
