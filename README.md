@@ -28,7 +28,7 @@ A well-formed alteration can change an answer while passing schema validation. E
 
 Accidental-corruption detection does not by itself authenticate content against an actor who can replace both content and check, detect replay of an older valid state or absence of state, or guarantee detection beyond the check's stated strength. Existing authentication, freshness and required-state obligations retain their force. Existing tools and their statements are answerable to this principle, which does not by itself establish that they comply.
 
-Slice workers start with the contributing guide (`guide:contributing:superloop-tools`) and read the backlog with its priorities register.
+Slice workers start with the contributing guide (`guide:contributing:superloop-tools`) and read the backlog with its priorities register. Contributors changing the linter or its adopted Markdown writer follow the linter path ownership decision (`dec:contributing:linter-path-ownership`).
 
 ## Build · `sec:publictools:build`
 
