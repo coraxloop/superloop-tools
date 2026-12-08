@@ -5,10 +5,18 @@ use std::fs::{self, File};
 use std::io::Read as _;
 use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
 use serde_json::{Value, json};
+
+// Two decimal PIDs and their separators fit in far less than 4 KiB. This bound
+// limits memory and read time if a loop replaces a driver lock.
+const LOCK_MAX_BYTES: u64 = 4 * 1024;
+// A 1 MiB record accommodates many absolute roots while bounding JSON parsing
+// and memory use for every run in the directory inventory.
+const RECORD_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Counts measured by the same scan that supplies the clearance verdict.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -53,7 +61,7 @@ fn open_child(parent: &File, name: &Path, directory: bool) -> Result<Option<File
         | if directory {
             OFlag::O_DIRECTORY
         } else {
-            OFlag::empty()
+            OFlag::O_NONBLOCK
         };
     let how = OpenHow::new()
         .flags(flags)
@@ -65,13 +73,28 @@ fn open_child(parent: &File, name: &Path, directory: bool) -> Result<Option<File
     }
 }
 
-fn read_child(parent: &File, name: &str) -> Result<Option<Vec<u8>>, ()> {
+fn read_child(
+    parent: &File,
+    name: &str,
+    max_bytes: u64,
+) -> Result<Option<(Vec<u8>, SystemTime)>, ()> {
     let Some(mut file) = open_child(parent, Path::new(name), false).map_err(|_| ())? else {
         return Ok(None);
     };
+    let metadata = file.metadata().map_err(|_| ())?;
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return Err(());
+    }
+    let modified = metadata.modified().map_err(|_| ())?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|_| ())?;
-    Ok(Some(bytes))
+    file.by_ref()
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ())?;
+    if u64::try_from(bytes.len()).map_err(|_| ())? > max_bytes {
+        return Err(());
+    }
+    Ok(Some((bytes, modified)))
 }
 
 /// Decode a version-one bound-roots record without trusting its path claims.
@@ -103,24 +126,13 @@ fn run_evidence(run: &str, directory: &File) -> (Value, bool) {
     let mut invalid = false;
     let mut locks = Vec::new();
     for name in [".codex-lane.lock", ".claude-lane.lock"] {
-        match open_child(directory, Path::new(name), false) {
+        match read_child(directory, name, LOCK_MAX_BYTES) {
             Ok(None) => {}
             Err(_) => {
                 invalid = true;
             }
-            Ok(Some(mut file)) => {
-                let measured = file
-                    .metadata()
-                    .ok()
-                    .filter(std::fs::Metadata::is_file)
-                    .and_then(|metadata| metadata.modified().ok())
-                    .zip({
-                        let mut bytes = Vec::new();
-                        file.read_to_end(&mut bytes)
-                            .ok()
-                            .and_then(|_| parse_lock(&bytes))
-                    });
-                if let Some((modified, (pid, child))) = measured {
+            Ok(Some((bytes, modified))) => {
+                if let Some((pid, child)) = parse_lock(&bytes) {
                     let live = pid_live_from_proc(pid) || child.is_some_and(pid_live_from_proc);
                     locks.push(((live, modified, name), (name, pid, child, live)));
                 } else {
@@ -170,10 +182,15 @@ pub fn scan(root: &File, paths: &[PathBuf], loop_uid: Option<u32>) -> Result<Sca
     let mut failures = Vec::new();
     let mut counts = Counts::default();
     for name in directories {
-        let Some(directory) =
-            open_child(root, Path::new(&name), true).map_err(|_| "bound-roots-read")?
-        else {
-            return Err("bound-roots-read");
+        let directory = match open_child(root, Path::new(&name), true) {
+            Ok(Some(directory)) => directory,
+            Ok(None) => continue,
+            Err(_) => {
+                counts.runs_scanned += 1;
+                failures.push(json!({"kind": "bound-roots-lock", "run": name}));
+                failures.push(json!({"kind": "bound-roots-read", "run": name}));
+                continue;
+            }
         };
         counts.runs_scanned += 1;
         if loop_uid.is_some_and(|uid| {
@@ -188,8 +205,8 @@ pub fn scan(root: &File, paths: &[PathBuf], loop_uid: Option<u32>) -> Result<Sca
         if invalid_lock {
             failures.push(json!({"kind": "bound-roots-lock", "run": name}));
         }
-        let roots = match read_child(&directory, "bound-roots.json") {
-            Ok(Some(bytes)) => record_roots(&bytes),
+        let roots = match read_child(&directory, "bound-roots.json", RECORD_MAX_BYTES) {
+            Ok(Some((bytes, _modified))) => record_roots(&bytes),
             Ok(None) => {
                 if evidence["live"] == true {
                     unrecorded.push(evidence);

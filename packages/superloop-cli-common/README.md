@@ -6,6 +6,8 @@ It is the workspace’s common command vocabulary at tier 0, as described by ``r
 
 The `driver_arguments` module interprets explicit driver option words and candidate paths for both the durable driver and the owner-side host entry. It handles clustered short options and attached values, stops at the shared argument boundary, and chooses the effective runs root from a continuation directory or supplied root. It uses only standard-library operations: configuration, registry matching, filesystem discovery and custody remain with its callers. See ``docs/design/host-worker-launch.md``.
 
+The `bound_roots` module reads run records beneath a held directory descriptor and process state from `/proc`; callers supply the runs-root capability, and the module performs no root-path discovery.
+
 The source-identity module records the checked public commit and its tree independently of commit history. A private overlay needs an explicit public commit to qualify as its candidate; without one, it is unknown (or dirty with local changes). The source-identity module owns the existing installer release predicate and build-time validation of an explicit public commit against the closed private overlay. It does not inspect Git during command publication.
 
 ## The output contract · `sec:clicommon:the-output-contract`

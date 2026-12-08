@@ -337,6 +337,75 @@ mod tests {
         );
     }
 
+    /// An unreadable run retains both named per-run failures and other evidence.
+    ///
+    /// # Panics
+    /// Panics only if fixture setup or the refusal assertions fail.
+    #[test]
+    fn bound_roots_unopenable_run_names_both_failures() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = fixture();
+        run(root.path(), "sealed", None, None);
+        run(
+            root.path(),
+            "readable",
+            Some(json!({"schema":1,"roots":["/clone"]})),
+            None,
+        );
+        let sealed = root.path().join("sealed");
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).expect("sealed run");
+        let (report, status) = inspect(root.path());
+        assert_eq!(status, 1);
+        assert_eq!(report["kind"], "bound-roots-lock");
+        assert_eq!(
+            report["failures"],
+            json!([
+                {"kind":"bound-roots-lock","run":"sealed"},
+                {"kind":"bound-roots-read","run":"sealed"}
+            ])
+        );
+        assert_eq!(report["evidence"]["paths"][0]["runs"][0]["run"], "readable");
+    }
+
+    /// A FIFO lock and oversized records refuse promptly by run and evidence kind.
+    ///
+    /// # Panics
+    /// Panics only if fixture setup or the refusal assertions fail.
+    #[test]
+    fn bound_roots_nonregular_and_oversized_evidence_refuses() {
+        let root = fixture();
+        run(root.path(), "fifo", None, None);
+        nix::unistd::mkfifo(
+            &root.path().join("fifo/.codex-lane.lock"),
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .expect("FIFO lock");
+        run(root.path(), "large-lock", None, None);
+        fs::write(
+            root.path().join("large-lock/.codex-lane.lock"),
+            vec![b'0'; 4097],
+        )
+        .expect("oversized lock");
+        run(root.path(), "large-record", None, None);
+        fs::write(
+            root.path().join("large-record/bound-roots.json"),
+            vec![b'0'; 1_048_577],
+        )
+        .expect("oversized record");
+        let (report, status) = inspect(root.path());
+        assert_eq!(status, 1);
+        assert_eq!(report["kind"], "bound-roots-lock");
+        assert_eq!(
+            report["failures"],
+            json!([
+                {"kind":"bound-roots-lock","run":"fifo"},
+                {"kind":"bound-roots-lock","run":"large-lock"},
+                {"kind":"bound-roots-read","run":"large-record"}
+            ])
+        );
+    }
+
     /// Only an existing canonical spelling is admitted as a clearance path.
     ///
     /// # Panics
