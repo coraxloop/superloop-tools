@@ -1358,6 +1358,9 @@ pattern = "packages/superloop-cli-common/meson.build"
 pattern = "packages/superloop-cli-common/src/burn_match.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-cli-common/src/bound_roots.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-cli-common/src/driver_arguments.rs"
 
 [[include.rows]]

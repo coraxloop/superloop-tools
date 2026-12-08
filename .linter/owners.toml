@@ -169,6 +169,10 @@ owner = "LANELIFECYCLE"
 target = "ORCHESTRATION"
 
 [[may_cite]]
+owner = "LANELIFECYCLE"
+target = "SUPERLOOPCLICOMMON"
+
+[[may_cite]]
 owner = "SUPERLOOPGATESUBMIT"
 target = "ORCHESTRATION"
 

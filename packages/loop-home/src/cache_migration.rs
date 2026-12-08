@@ -2,12 +2,11 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, OpenHow, RenameFlags, ResolveFlag, open, openat2, renameat2};
@@ -15,7 +14,7 @@ use nix::sys::stat::{Mode, fchmod, fstat, mkdirat};
 
 use crate::ensure::{StandardRoot, check_no_acl, require_root, standard_roots};
 use crate::mail::worker_provision::count_uid_processes;
-use crate::planner::{CommandSpec, IoMode, host_priority_prefixed, portal_route};
+use crate::planner::{CommandSpec, IoMode, host_priority_prefixed};
 use crate::registry::validate_name;
 use crate::{Runner, load_registry, registry_path};
 
@@ -504,106 +503,48 @@ fn preview(seen: &Observed, home: &Path, name: &str, dry_run: bool) -> serde_jso
     })
 }
 
-fn lane_driver_evidence(
-    status: i32,
-    stdout: &[u8],
-    stderr: &[u8],
-    runs_root: &Path,
-) -> Result<usize, MigrationFailure> {
-    match status {
-        1 | 2 => {
-            return Err(refused(
-                runs_root,
-                format!(
-                    "lane-driver measurement refused: {}",
-                    String::from_utf8_lossy(stderr).trim_end()
-                ),
-            ));
-        }
-        0 | 3 => {}
-        _ => {
-            return Err(refused(
-                runs_root,
-                format!("lane-driver measurement exited {status}"),
-            ));
-        }
-    }
-    let evidence: serde_json::Value = serde_json::from_slice(stdout)
-        .map_err(|error| refused(runs_root, format!("invalid lane-driver evidence: {error}")))?;
-    match status {
-        0 if evidence["verdict"] == "clear" => Ok(0),
-        3 => evidence["refusal"]["runs"]
-            .as_array()
-            .map(Vec::len)
-            .ok_or_else(|| refused(runs_root, "lane-driver refusal omitted its run count")),
-        _ => Err(refused(
-            runs_root,
-            format!(
-                "lane-driver measurement refused: {}",
-                String::from_utf8_lossy(stderr)
-            ),
-        )),
-    }
-}
-
-fn lane_driver_count(lane_bin: &Path, runs_root: &Path) -> Result<usize, MigrationFailure> {
-    let output = Command::new(lane_bin)
-        .args([
-            OsStr::new("bound-roots"),
-            OsStr::new("--runs-root"),
-            runs_root.as_os_str(),
-            OsStr::new("/"),
-        ])
-        .output()
-        .map_err(|error| refused(lane_bin, format!("cannot measure lane drivers: {error}")))?;
-    lane_driver_evidence(
-        output.status.code().unwrap_or(-1),
-        &output.stdout,
-        &output.stderr,
-        runs_root,
+fn held_runs_root(path: &Path) -> Result<File, MigrationFailure> {
+    let root = open(
+        Path::new("/"),
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
     )
+    .map_err(|error| refused(Path::new("/"), error.to_string()))?;
+    let relative = path
+        .strip_prefix("/")
+        .map_err(|error| refused(path, error.to_string()))?;
+    let held = openat2(
+        &root,
+        relative,
+        OpenHow::new()
+            .flags(OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
+    )
+    .map_err(|error| refused(path, format!("runs-root open: {error}")))?;
+    owner_mode(&held, path, 0, 0o711)?;
+    Ok(File::from(held))
 }
 
-fn portal_lane_driver_count<R: Runner>(
-    runner: &mut R,
-    record: &crate::LoopRecord,
-    executable: &Path,
-    podman: &[String],
-    lane_bin: &Path,
-    runs_root: &Path,
-) -> Result<usize, MigrationFailure> {
-    let route = [
-        podman[0].clone(),
-        podman[1].clone(),
-        lane_bin.to_string_lossy().into_owned(),
-    ];
-    let argv = host_priority_prefixed(
-        record,
-        executable,
-        &route,
-        [
-            String::from("bound-roots"),
-            String::from("--runs-root"),
-            runs_root.to_string_lossy().into_owned(),
-            String::from("/"),
-        ],
-    );
-    let result = runner
-        .run(&CommandSpec::new(
-            "migration-driver-census",
-            argv,
-            IoMode::Capture,
-        ))
-        .map_err(|error| {
+fn quiescence(runs_root: &Path, uid: u32) -> Result<serde_json::Value, MigrationFailure> {
+    let held = held_runs_root(runs_root)?;
+    let scan = superloop_cli_common::bound_roots::scan(&held, &[PathBuf::from("/")], Some(uid))
+        .map_err(|kind| {
             refused(
                 runs_root,
-                format!("cannot measure lane drivers: {}", error.detail),
+                format!("lane-driver measurement refused: {kind}"),
             )
         })?;
-    lane_driver_evidence(result.status, &result.stdout, &result.stderr, runs_root)
-}
-
-fn loop_process_quiet(uid: u32) -> Result<(), MigrationFailure> {
+    if scan.status != 0 {
+        let refusal = if scan.status == 1 {
+            &scan.report["failures"]
+        } else {
+            &scan.report["refusal"]
+        };
+        return Err(refused(
+            runs_root,
+            format!("lane-driver measurement refused: {refusal}"),
+        ));
+    }
     let processes = count_uid_processes(Path::new("/proc"), uid).map_err(|error| {
         refused(
             Path::new("/proc"),
@@ -616,34 +557,25 @@ fn loop_process_quiet(uid: u32) -> Result<(), MigrationFailure> {
             format!("quiescence failed: loop-uid-processes={processes}"),
         ));
     }
-    Ok(())
-}
-
-fn host_driver_then<T>(
-    drivers: Result<usize, MigrationFailure>,
-    runs_root: &Path,
-    act: impl FnOnce() -> T,
-) -> Result<T, MigrationFailure> {
-    let drivers = drivers?;
-    if drivers > 0 {
-        return Err(refused(
-            runs_root,
-            format!("quiescence failed: lane-drivers={drivers}"),
-        ));
-    }
-    Ok(act())
+    Ok(serde_json::json!({
+        "runs_scanned": scan.counts.runs_scanned,
+        "loop_owned_runs_scanned": scan.counts.loop_owned_runs_scanned,
+        "lane_drivers": scan.counts.lane_drivers,
+        "loop_uid_processes": processes,
+    }))
 }
 
 fn migrate(
     home: &Path,
     name: &str,
     uid: u32,
+    runs_root: &Path,
     expected: Option<&str>,
 ) -> Result<serde_json::Value, MigrationFailure> {
     let first = observe(home, name, uid)?;
-    let report = preview(&first, home, name, expected.is_none());
+    let mut report = preview(&first, home, name, expected.is_none());
     let Some(expected) = expected else {
-        loop_process_quiet(uid)?;
+        report["quiescence"] = quiescence(runs_root, uid)?;
         return Ok(report);
     };
     if expected != first.digest {
@@ -652,17 +584,22 @@ fn migrate(
             "preview_sha256 differs; repeat --dry-run",
         ));
     }
-    loop_process_quiet(uid)?;
+    // Re-measure immediately before the first rename, after digest validation.
+    let measured = quiescence(runs_root, uid)?;
     let mut seen = first;
     for _step in 0..7 {
         if seen.phase == Phase::Complete {
-            return Ok(preview(&seen, home, name, false));
+            report = preview(&seen, home, name, false);
+            report["quiescence"] = measured;
+            return Ok(report);
         }
         apply_once(&seen, home, name)?;
         seen = observe(home, name, uid)?;
     }
     if seen.phase == Phase::Complete {
-        Ok(preview(&seen, home, name, false))
+        report = preview(&seen, home, name, false);
+        report["quiescence"] = measured;
+        Ok(report)
     } else {
         Err(refused(
             &seen.stage_path,
@@ -779,13 +716,6 @@ pub(crate) fn public_entry<R: Runner, W: io::Write, E: io::Write>(
             return 1;
         }
     };
-    let lane_bin = executable.with_file_name("superloop-lane");
-    if let Err(failure) =
-        crate::workers_settings::owner_executable(&lane_bin, nix::unistd::Uid::effective().as_raw())
-    {
-        let _written = writeln!(error, "migrate-cache refused: {failure}");
-        return 1;
-    }
     let podman = match crate::app::resolve_podman(
         std::env::var_os("ENTER_LOOP_PODMAN"),
         std::env::var_os("PATH").as_deref(),
@@ -803,6 +733,7 @@ pub(crate) fn public_entry<R: Runner, W: io::Write, E: io::Write>(
         record.uid.to_string(),
         record.name.clone(),
         home.to_string_lossy().into_owned(),
+        runs_root.to_string_lossy().into_owned(),
     ];
     match expected {
         None => args.push(String::from("--dry-run")),
@@ -816,18 +747,7 @@ pub(crate) fn public_entry<R: Runner, W: io::Write, E: io::Write>(
         host_priority_prefixed(&record, &executable, &podman, args),
         IoMode::Capture,
     );
-    let drivers = if portal_route(&podman) {
-        portal_lane_driver_count(runner, &record, &executable, &podman, &lane_bin, runs_root)
-    } else {
-        lane_driver_count(&lane_bin, runs_root)
-    };
-    let execution = match host_driver_then(drivers, runs_root, || runner.run(&plan)) {
-        Ok(execution) => execution,
-        Err(failure) => {
-            let _written = writeln!(error, "{failure}");
-            return 1;
-        }
-    };
+    let execution = runner.run(&plan);
     match execution {
         Ok(result) => {
             let _written = output.write_all(&result.stdout);
@@ -852,7 +772,7 @@ pub(crate) fn private_entry<W: io::Write, E: io::Write>(
     output: &mut W,
     error: &mut E,
 ) -> u8 {
-    let [uid, name, home, flag, tail @ ..] = arguments else {
+    let [uid, name, home, runs_root, flag, tail @ ..] = arguments else {
         let _written = writeln!(error, "{USAGE}");
         return 2;
     };
@@ -878,11 +798,12 @@ pub(crate) fn private_entry<W: io::Write, E: io::Write>(
         return 1;
     }
     let home = PathBuf::from(home);
-    if validate_name(name).is_err() || !home.is_absolute() {
+    let runs_root = PathBuf::from(runs_root);
+    if validate_name(name).is_err() || !home.is_absolute() || !runs_root.is_absolute() {
         let _written = writeln!(error, "{USAGE}");
         return 2;
     }
-    match migrate(&home, name, uid, expected) {
+    match migrate(&home, name, uid, &runs_root, expected) {
         Ok(report) => match writeln!(output, "{report}") {
             Ok(()) => 0,
             Err(failure) => {
@@ -902,12 +823,15 @@ pub(crate) mod tests {
     use super::*;
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{PermissionsExt as _, chown};
+    use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
     const CHILD: &str = "LOOP_CACHE_MIGRATION_FIXTURE";
     const BUSY_CHILD: &str = "LOOP_CACHE_MIGRATION_BUSY_FIXTURE";
     const PUBLIC_CHILD: &str = "LOOP_CACHE_MIGRATION_PUBLIC_FIXTURE";
+    const PREP_CHILD: &str = "LOOP_CACHE_MIGRATION_PREP_FIXTURE";
+    const LOCK_CHILD: &str = "LOOP_CACHE_MIGRATION_LOCK_FIXTURE";
     const LOOP_UID: u32 = 41001;
 
     struct NoRunner;
@@ -918,27 +842,6 @@ pub(crate) mod tests {
             _command: &CommandSpec,
         ) -> Result<crate::runner::CommandOutput, crate::runner::RunError> {
             panic!("a refused public migration must not launch a child")
-        }
-    }
-
-    struct PortalRunner;
-
-    impl Runner for PortalRunner {
-        fn run(
-            &mut self,
-            command: &CommandSpec,
-        ) -> Result<crate::runner::CommandOutput, crate::runner::RunError> {
-            assert_eq!(command.label, "migration-driver-census");
-            assert_eq!(command.argv[0], "/usr/bin/flatpak-spawn");
-            assert_eq!(command.argv[1], "--host");
-            assert!(command.argv.iter().any(|arg| arg == "_supervise-command"));
-            assert!(command.argv.iter().any(|arg| arg == "bound-roots"));
-            Ok(crate::runner::CommandOutput {
-                status: 3,
-                stdout: br#"{"verdict":"refused","refusal":{"runs":["live"]}}"#.to_vec(),
-                stderr: Vec::new(),
-                wall: std::time::Duration::ZERO,
-            })
         }
     }
 
@@ -1071,6 +974,35 @@ pub(crate) mod tests {
     #[allow(clippy::too_many_lines, unsafe_code)]
     fn inside(home: &Path) {
         let rows = fixture(home);
+        let runs_root = home.join(".var/loops/alpha/runs");
+        if std::env::var_os(PREP_CHILD).is_some() {
+            let owner_run = runs_root.join("owner-readable");
+            fs::create_dir(&owner_run).expect("owner-readable run");
+            fs::write(
+                owner_run.join("bound-roots.json"),
+                br#"{"schema":1,"roots":["/"]}"#,
+            )
+            .expect("owner run record");
+            let boxed_run = runs_root.join("boxed");
+            fs::create_dir(&boxed_run).expect("boxed run");
+            fs::write(
+                boxed_run.join("bound-roots.json"),
+                br#"{"schema":1,"roots":["/"]}"#,
+            )
+            .expect("boxed run record");
+            let lock = boxed_run.join(".codex-lane.lock");
+            fs::write(
+                &lock,
+                std::env::var_os(LOCK_CHILD)
+                    .expect("lock bytes")
+                    .as_encoded_bytes(),
+            )
+            .expect("boxed lock");
+            loop_owner(&lock);
+            loop_owner(&boxed_run);
+            mode(&boxed_run, 0o700);
+            return;
+        }
         let image = fs::File::open(std::env::current_exe().expect("test image path"))
             .expect("open test image before identity drop");
         // SAFETY: this test-owned image descriptor is deliberately inherited by the one child.
@@ -1133,6 +1065,7 @@ pub(crate) mod tests {
                         OsString::from(LOOP_UID.to_string()),
                         OsString::from("alpha"),
                         home.as_os_str().to_os_string(),
+                        runs_root.as_os_str().to_os_string(),
                         OsString::from("--dry-run"),
                     ],
                     &mut output,
@@ -1146,10 +1079,52 @@ pub(crate) mod tests {
             assert!(!stage.exists());
             return;
         }
+        let owner_run = runs_root.join("owner-readable");
+        fs::create_dir(&owner_run).expect("owner-readable run");
+        fs::write(
+            owner_run.join("bound-roots.json"),
+            br#"{"schema":1,"roots":["/"]}"#,
+        )
+        .expect("owner run record");
+        let boxed_run = runs_root.join("boxed");
+        fs::create_dir(&boxed_run).expect("boxed run");
+        fs::write(
+            boxed_run.join("bound-roots.json"),
+            br#"{"schema":1,"roots":["/"]}"#,
+        )
+        .expect("boxed run record");
+        let lock = boxed_run.join(".codex-lane.lock");
+        fs::write(&lock, format!("{}\n", std::process::id())).expect("live driver lock");
+        loop_owner(&lock);
+        loop_owner(&boxed_run);
+        mode(&boxed_run, 0o700);
+        let live = migrate(home, "alpha", LOOP_UID, &runs_root, None)
+            .expect_err("live boxed driver refuses before rename");
+        assert!(live.reason.contains("boxed"), "{live}");
+        assert!(!stage.exists());
+        fs::write(&lock, format!("{}\n", u32::MAX)).expect("dead driver lock");
+        let clear =
+            migrate(home, "alpha", LOOP_UID, &runs_root, None).expect("dead driver previews");
+        assert_eq!(clear["quiescence"]["runs_scanned"], 2);
+        assert_eq!(clear["quiescence"]["loop_owned_runs_scanned"], 1);
+        fs::write(&lock, format!("{}\n{}\n", u32::MAX, std::process::id()))
+            .expect("live child lock");
+        let child = migrate(home, "alpha", LOOP_UID, &runs_root, None)
+            .expect_err("live child under dead driver refuses");
+        assert!(child.reason.contains("boxed"), "{child}");
+        assert!(!stage.exists());
+        fs::write(&lock, b"invalid lock").expect("malformed lock");
+        let malformed = migrate(home, "alpha", LOOP_UID, &runs_root, None)
+            .expect_err("malformed evidence refuses");
+        assert!(malformed.reason.contains("bound-roots-lock"), "{malformed}");
+        assert!(malformed.reason.contains("boxed"), "{malformed}");
+        assert!(!stage.exists());
+        fs::write(&lock, format!("{}\n", u32::MAX)).expect("restore dead lock");
         let private_arguments = vec![
             OsString::from(LOOP_UID.to_string()),
             OsString::from("alpha"),
             home.as_os_str().to_os_string(),
+            runs_root.as_os_str().to_os_string(),
             OsString::from("--dry-run"),
         ];
         let mut private_output = Vec::new();
@@ -1164,12 +1139,12 @@ pub(crate) mod tests {
         );
         assert!(!stage.exists());
 
-        let first = migrate(home, "alpha", LOOP_UID, None).expect("preview");
+        let first = migrate(home, "alpha", LOOP_UID, &runs_root, None).expect("preview");
         assert_eq!(first["phase"], "move-old");
         assert_eq!(first["renames"].as_array().expect("renames").len(), 3);
         let preview_digest = first["preview_sha256"].as_str().expect("digest");
         fs::write(old.join("added"), b"new top-level entry").expect("drift");
-        assert!(migrate(home, "alpha", LOOP_UID, Some(preview_digest)).is_err());
+        assert!(migrate(home, "alpha", LOOP_UID, &runs_root, Some(preview_digest)).is_err());
         assert!(!stage.exists(), "stale preview made no rename");
         fs::remove_file(old.join("added")).expect("restore old tree");
 
@@ -1177,10 +1152,10 @@ pub(crate) mod tests {
         apply_once(&seen, home, "alpha").expect("move old root into named stage");
         assert!(stage.is_dir());
         assert_stage_blocks_entry(home, &rows, &stage);
-        let resumed = migrate(home, "alpha", LOOP_UID, None).expect("stage preview");
+        let resumed = migrate(home, "alpha", LOOP_UID, &runs_root, None).expect("stage preview");
         assert_eq!(resumed["phase"], "make-junction");
         assert_eq!(resumed["stage"], stage.to_string_lossy().as_ref());
-        let stage_refusal = migrate(home, "alpha", LOOP_UID, Some(preview_digest))
+        let stage_refusal = migrate(home, "alpha", LOOP_UID, &runs_root, Some(preview_digest))
             .expect_err("pre-stage digest cannot authorize a resumed stage");
         assert_eq!(stage_refusal.path, stage);
         assert!(
@@ -1188,7 +1163,8 @@ pub(crate) mod tests {
             "refused stage retains material"
         );
         let digest = resumed["preview_sha256"].as_str().expect("stage digest");
-        let done = migrate(home, "alpha", LOOP_UID, Some(digest)).expect("resume stage");
+        let done =
+            migrate(home, "alpha", LOOP_UID, &runs_root, Some(digest)).expect("resume stage");
         assert_eq!(done["phase"], "complete");
         assert!(!stage.exists());
         assert_eq!(
@@ -1326,6 +1302,7 @@ pub(crate) mod tests {
         let second_home = home.parent().expect("fixture parent").join("second-home");
         fs::create_dir(&second_home).expect("second home");
         let second_rows = fixture(&second_home);
+        let second_runs_root = second_home.join(".var/loops/alpha/runs");
         let second_stage = second_home.join(".cache/loops/.cache-migrate-alpha");
         let mut seen = observe(&second_home, "alpha", LOOP_UID).expect("second old layout");
         for _step in 0..5 {
@@ -1341,12 +1318,18 @@ pub(crate) mod tests {
             Phase::MoveCache
         );
         assert_stage_blocks_entry(&second_home, &second_rows, &second_stage);
-        let resumed =
-            migrate(&second_home, "alpha", LOOP_UID, None).expect("preview after files move");
+        let resumed = migrate(&second_home, "alpha", LOOP_UID, &second_runs_root, None)
+            .expect("preview after files move");
         let digest = resumed["preview_sha256"].as_str().expect("stage digest");
         assert_eq!(
-            migrate(&second_home, "alpha", LOOP_UID, Some(digest))
-                .expect("finish after files move")["phase"],
+            migrate(
+                &second_home,
+                "alpha",
+                LOOP_UID,
+                &second_runs_root,
+                Some(digest)
+            )
+            .expect("finish after files move")["phase"],
             "complete"
         );
         assert!(!second_stage.exists());
@@ -1379,7 +1362,7 @@ pub(crate) mod tests {
     }
 
     /// The namespace fixture runs inside the existing table-row test's selected image.
-    fn run_namespace_fixture(home: &Path, busy: bool) -> std::process::Output {
+    fn run_namespace_fixture(home: &Path, busy: bool, lock: Option<&str>) -> std::process::Output {
         let test_image = std::env::current_exe().expect("built test image");
         let mut command = Command::new("/usr/bin/podman");
         command
@@ -1394,6 +1377,9 @@ pub(crate) mod tests {
         if busy {
             command.env(BUSY_CHILD, "1");
         }
+        if let Some(lock) = lock {
+            command.env(PREP_CHILD, "1").env(LOCK_CHILD, lock);
+        }
         command.output().expect("namespace fixture")
     }
 
@@ -1407,14 +1393,25 @@ pub(crate) mod tests {
                 "--reuid=41001",
                 "--regid=41001",
                 "--clear-groups",
-                "/usr/bin/sleep",
-                "5",
+                "/bin/sh",
+                "-c",
+                "printf 'ready\\n'; read marker",
             ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .expect("live loop process from host");
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut ready = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(busy_process.stdout.take().expect("ready pipe")),
+            &mut ready,
+        )
+        .expect("ready handshake");
+        assert_eq!(ready, "ready\n");
         assert!(busy_process.try_wait().expect("process status").is_none());
-        let busy_run = run_namespace_fixture(&busy_home, true);
+        let busy_run = run_namespace_fixture(&busy_home, true, None);
+        std::io::Write::write_all(&mut busy_process.stdin.take().expect("release pipe"), b"\n")
+            .expect("release busy fixture");
         assert!(
             busy_process.wait().expect("reap loop process").success(),
             "live process fixture completed"
@@ -1425,62 +1422,72 @@ pub(crate) mod tests {
             String::from_utf8_lossy(&busy_run.stderr)
         );
         assert!(!busy_home.join(".cache/loops/.cache-migrate-alpha").exists());
-        let lane_probe = root.join("lane-probe");
-        let runs_root = root.join("runs");
-        superloop_test_support::publish_new(
-            &lane_probe,
-            b"#!/bin/sh\nprintf '%s\\n' '{\"verdict\":\"refused\",\"refusal\":{\"runs\":[\"live\"]}}'\nexit 3\n",
-            0o700,
+    }
+
+    fn exercise_public_scan(root: &Path) {
+        let binary = std::env::var_os("SUPERLOOP_TEST_BINARY")
+            .expect("build the workspace binary and bind SUPERLOOP_TEST_BINARY");
+        let registry = root.join("migration-registry.toml");
+        fs::write(
+            &registry,
+            "namespace = \"org.superloop-tools.loophome.registry\"\nversion = [1, 0, 0]\nloops = [{ name = \"alpha\", uid = 41001, launch = \"dev/alpha\" }]\n",
         )
-        .expect("live lane evidence fixture");
-        let refusal = host_driver_then(
-            lane_driver_count(&lane_probe, &runs_root),
-            &runs_root,
-            || panic!("receiver started with a live lane driver"),
-        )
-        .expect_err("live lane driver must refuse before receiver launch");
-        assert!(refusal.reason.contains("lane-drivers=1"));
-        let record = crate::LoopRecord {
-            name: String::from("alpha"),
-            uid: LOOP_UID,
-            home: root.to_path_buf(),
-            launch: root.to_path_buf(),
-            session: None,
-            door_floor: None,
-        };
-        let portal = [
-            String::from("/usr/bin/flatpak-spawn"),
-            String::from("--host"),
-        ];
-        let portal_count = portal_lane_driver_count(
-            &mut PortalRunner,
-            &record,
-            Path::new("/usr/bin/superloop"),
-            &portal,
-            &lane_probe,
-            &runs_root,
-        )
-        .expect("portal relay delivers lane driver evidence");
-        let portal_refusal = host_driver_then(Ok(portal_count), &runs_root, || {
-            panic!("receiver started with a live portal lane driver")
-        })
-        .expect_err("portal lane driver must refuse before receiver launch");
-        assert!(portal_refusal.reason.contains("lane-drivers=1"));
-        for status in [1, 2] {
-            superloop_test_support::modify_existing(
-                &lane_probe,
-                format!("#!/bin/sh\nprintf '%s\\n' 'not JSON'\nprintf '%s\\n' 'bound-roots denied for fixture' >&2\nexit {status}\n").as_bytes(),
-                0o700,
-            )
-            .expect("lane refusal fixture");
-            let refusal = host_driver_then(
-                lane_driver_count(&lane_probe, &runs_root),
-                &runs_root,
-                || panic!("receiver started after a lane-tool refusal"),
-            )
-            .expect_err("lane diagnostic precedes JSON parse and receiver launch");
-            assert!(refusal.reason.contains("bound-roots denied for fixture"));
-            assert!(!refusal.reason.contains("invalid lane-driver evidence"));
+        .expect("migration registry");
+        mode(&registry, 0o600);
+        let parent = std::process::id();
+        for (case, lock, expected_status, needle) in [
+            ("live-driver", format!("{parent}\n"), 1, "boxed"),
+            ("dead-driver", format!("{}\n", u32::MAX), 0, "quiescence"),
+            (
+                "live-child",
+                format!("{}\n{parent}\n", u32::MAX),
+                1,
+                "boxed",
+            ),
+            (
+                "malformed",
+                String::from("invalid lock"),
+                1,
+                "bound-roots-lock",
+            ),
+        ] {
+            let home = root.join(case);
+            fs::create_dir(&home).expect("public fixture home");
+            let prepared = run_namespace_fixture(&home, false, Some(&lock));
+            assert!(
+                prepared.status.success(),
+                "{}: {}",
+                case,
+                String::from_utf8_lossy(&prepared.stderr)
+            );
+            let result = Command::new(&binary)
+                .args(["migrate-cache", "alpha", "--dry-run"])
+                .env("HOME", &home)
+                .env("ENTER_LOOP_REGISTRY", &registry)
+                .output()
+                .expect("public migration preview");
+            assert_eq!(
+                result.status.code(),
+                Some(expected_status),
+                "{case}: stdout={} stderr={}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let report = if expected_status == 0 {
+                String::from_utf8_lossy(&result.stdout)
+            } else {
+                String::from_utf8_lossy(&result.stderr)
+            };
+            assert!(report.contains(needle), "{case}: {report}");
+            if expected_status == 0 {
+                let report: serde_json::Value =
+                    serde_json::from_slice(&result.stdout).expect("preview JSON");
+                assert_eq!(report["quiescence"]["runs_scanned"], 2);
+                assert_eq!(report["quiescence"]["loop_owned_runs_scanned"], 1);
+                assert_eq!(report["quiescence"]["lane_drivers"], 0);
+                assert_eq!(report["quiescence"]["loop_uid_processes"], 0);
+            }
+            assert!(!home.join(".cache/loops/.cache-migrate-alpha").exists());
         }
     }
 
@@ -1501,9 +1508,10 @@ pub(crate) mod tests {
         ));
         fs::create_dir(&root).expect("fixture root");
         exercise_parent_quiescence(&root);
+        exercise_public_scan(&root);
         let home = root.join("home");
         fs::create_dir(&home).expect("fixture home");
-        let run = run_namespace_fixture(&home, false);
+        let run = run_namespace_fixture(&home, false, None);
         assert!(
             run.status.success(),
             "{}",

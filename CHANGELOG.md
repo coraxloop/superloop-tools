@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Scan lane-driver evidence inside the namespace-root cache migration receiver, so loop-owned mode-0700 run directories remain measurable without executing a helper there. Compatibility: previews now work for loops with boxed or retained runs, and dry runs report runs scanned, loop-owned runs scanned, lane drivers and loop-UID processes (``tab:workercontracts:namespace-anchor-callers``).
+
 ## [0.17.0] - 2026-12-08
 
 ### Added
