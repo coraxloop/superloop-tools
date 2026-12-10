@@ -410,6 +410,7 @@ fn verify_accepts_green_public_pack_report_and_prints_complete_evidence() {
         CheckEvidence::Linter {
             declared: 2,
             occurrences: 0,
+            tolerated: 0,
             ref source_kind,
         } if source_kind == "external"
     ));
@@ -776,7 +777,7 @@ fn pack_only_activation_builds_and_verifies_with_narrow_provenance_ownership() {
                     .all(|check| check.outcome == CheckOutcome::Passed)
             );
             assert!(matches!(&verified.checks[7].evidence,
-                CheckEvidence::Linter { declared: 2, occurrences: 0, source_kind }
+                CheckEvidence::Linter { declared: 2, occurrences: 0, source_kind, .. }
                     if source_kind == "external"));
         } else {
             assert_eq!(
@@ -811,7 +812,7 @@ fn verify_round_trips_clean_packs_through_the_real_linter() {
     );
     assert!(matches!(
         &report.checks[7].evidence,
-        CheckEvidence::Linter { declared: 2, occurrences: 0, source_kind }
+        CheckEvidence::Linter { declared: 2, occurrences: 0, source_kind, .. }
             if source_kind == "external"
     ));
     let mut output = Vec::new();
@@ -820,7 +821,7 @@ fn verify_round_trips_clean_packs_through_the_real_linter() {
     assert!(
         String::from_utf8(output)
             .expect("report text")
-            .contains("clean=yes")
+            .contains("clean=yes failures=0 tolerated=0")
     );
 }
 
@@ -894,7 +895,7 @@ fn activation_requires_local_values_for_plain_checks_and_external_values_for_pac
     assert!(!staging.path().join("local").exists());
     assert!(matches!(
         &verified.checks[7].evidence,
-        CheckEvidence::Linter { declared: 2, occurrences: 0, source_kind }
+        CheckEvidence::Linter { declared: 2, occurrences: 0, source_kind, .. }
             if source_kind == "external"
     ));
 }
@@ -977,6 +978,7 @@ fn verdict_fixture() -> super::LinterObservation {
             findings: Vec::new(),
             clean: true,
             failures: 0,
+            tolerated: 0,
             public_pack: true,
             burn: super::LinterBurn {
                 owed: 0,

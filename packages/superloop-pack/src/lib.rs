@@ -612,6 +612,7 @@ pub enum CheckEvidence {
     Linter {
         declared: usize,
         occurrences: usize,
+        tolerated: usize,
         source_kind: String,
     },
 }
@@ -824,6 +825,8 @@ struct ArchiveMember {
 struct LinterReport {
     clean: bool,
     failures: usize,
+    #[serde(default)]
+    tolerated: usize,
     public_pack: bool,
     burn: LinterBurn,
     #[serde(default)]
@@ -834,6 +837,8 @@ struct LinterReport {
 struct LinterFinding {
     severity: String,
     code: String,
+    #[serde(default)]
+    tolerated: bool,
     family: Option<String>,
     path: Option<String>,
 }
@@ -1516,6 +1521,7 @@ fn validate_linter_verdict(
     Ok(CheckEvidence::Linter {
         declared: bound.iter().filter_map(|family| family.declared).sum(),
         occurrences: bound.iter().map(|family| family.occurrences).sum(),
+        tolerated: observation.report.tolerated,
         source_kind: String::from("external"),
     })
 }
@@ -1612,11 +1618,12 @@ fn write_check<W: io::Write>(output: &mut W, check: &CheckReport) -> io::Result<
         CheckEvidence::Linter {
             declared,
             occurrences,
+            tolerated,
             source_kind,
         } => {
             write!(
                 output,
-                " clean=yes failures=0 public_pack=yes burn_declared={declared} burn_occurrences={occurrences} source_kind={source_kind}"
+                " clean=yes failures=0 tolerated={tolerated} public_pack=yes burn_declared={declared} burn_occurrences={occurrences} source_kind={source_kind}"
             )?;
         }
     }

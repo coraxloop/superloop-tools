@@ -1436,7 +1436,7 @@ fn valid_replay_linter(
     let failures: Vec<_> = report
         .findings
         .iter()
-        .filter(|finding| finding.severity == "failure")
+        .filter(|finding| finding.severity == "failure" && !finding.tolerated)
         .collect();
     !paths.is_empty()
         && !bound.is_empty()
@@ -1702,6 +1702,19 @@ mod tests {
             valid_replay_linter(&observation, Path::new("/register.toml"), 1, &evidence)
         };
         assert!(accepts(report.clone()));
+        let mut with_tolerated = report.clone();
+        with_tolerated["tolerated"] = serde_json::json!(1);
+        with_tolerated["findings"]
+            .as_array_mut()
+            .expect("fixture findings")
+            .push(serde_json::json!({
+                "severity": "failure", "code": "malformed_label",
+                "family": "other family", "path": "public/other.txt",
+                "tolerated": true
+            }));
+        assert!(accepts(with_tolerated.clone()));
+        with_tolerated["findings"][1]["tolerated"] = serde_json::json!(false);
+        assert!(!accepts(with_tolerated));
         for (pointer, replacement) in [
             ("/findings/0/code", serde_json::json!("malformed_label")),
             ("/findings/0/path", serde_json::json!("public/new.txt")),

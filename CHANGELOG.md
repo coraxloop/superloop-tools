@@ -9,6 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - Make `check` admit fingerprint allowances written by `burn --append` for policies whose fingerprints audit observes, up to each row's `maximum`; keep every finding visible with tolerated ones marked, and count excess failures in the verdict (``claim:report:fingerprint-allowances-apply-per-pair-in-report-order``, ``claim:control:label-debt-round-trips-through-the-check-fingerprint``). Compatibility: repositories whose only failures are covered allowances may change from exit 3 to exit 0; no previously passing repository becomes failing. JSON adds a total `tolerated` count, `configuration.activations[].tolerated`, and `findings[].tolerated` on admitted findings; `warnings` no longer counts an advisory finding an allowance admits.
+- Let pack replay count only untolerated linter failures when checking its narrow pre-existing finding exception, and print the linter's tolerated count in verification evidence. Compatibility: older linter reports without the new fields still decode as zero tolerated; Rust callers matching every `CheckEvidence::Linter` field must account for its new `tolerated` field. The archive format is unchanged.
+- Seed the release pack consumer fixture from the workspace lock used by the build, then resolve its own dependency graph offline without selecting newer index versions. Compatibility: test only; the fixture publishes no resolution and source archives still omit the workspace lockfile.
 
 ## [0.18.1] - 2026-12-10
 
