@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - Add the licence-required change notice to the Markdown writer's modified source files. Compatibility: formatter behaviour, output and interface are unchanged; the published source of four files gains one comment line each.
+- Correct the Markdown writer's README to identify its modified upstream source and local changes, and remove upstream crate installation and release instructions. Compatibility: documentation only; no behaviour, output or interface changes.
 
 ## [0.17.0] - 2026-12-08
 

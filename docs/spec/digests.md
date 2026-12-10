@@ -343,7 +343,7 @@ This index locates every matching line in the tracked corpus outside this docume
 |Source and matching lines|Classification context|
 |-------------------------|----------------------|
 |``.linter/imports/orchestration.toml:113``|Prose/schema convention or imported label declaration: binding only with the named independent reference; otherwise handle, with current widths and follow-ups in the package’s definition rows. Imported policy changes require its owner.|
-|``CHANGELOG.md:15,29,44,47,49,56,95,135,141,151,155,173,187,195,197,209,211,219,231,257,267,279,283,353,373,383,389,399,433,439,451,463,533,581,585,605,617,637,765,789,801,867,905,915,987,989,991,1013,1017,1053,1151,1357,1359``|Change and work records repeat the named producer or reader contracts; these mentions introduce no independent digest authority or representation.|
+|``CHANGELOG.md:15,30,45,48,50,57,96,136,142,152,156,174,188,196,198,210,212,220,232,258,268,280,284,354,374,384,390,400,434,440,452,464,534,582,586,606,618,638,766,790,802,868,906,916,988,990,992,1014,1018,1054,1152,1358,1360``|Change and work records repeat the named producer or reader contracts; these mentions introduce no independent digest authority or representation.|
 |``CONTRIBUTING.md:21,89,91``|D174; the procedure for refreshing ledger scope identities inherits the reviewed ledger convention and introduces no digest authority.|
 |``CONTRIBUTING.md:21,89,91``|The release procedure repeats the door package’s built-artifact digest review; it introduces no digest authority.|
 |``CONTRIBUTING.md:21,89,91``|The release procedure compares this register’s locators with matching source lines; it introduces no digest authority.|
