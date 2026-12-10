@@ -347,7 +347,9 @@ impl Manifest {
                 }
             }
         }
-        check_scoped_destinations(&self.relocations, &mut selection);
+        if self.scope.is_some() {
+            check_scoped_destinations(&self.relocations, &mut selection);
+        }
         if self.public.readme != "README.md"
             && selection.included.iter().any(|path| path == "README.md")
         {
@@ -366,29 +368,46 @@ impl Manifest {
 }
 
 fn check_scoped_destinations(relocations: &[Relocation], selection: &mut Selection) {
+    let moves: std::collections::HashMap<_, _> = relocations
+        .iter()
+        .map(|row| (row.source.as_str(), row.destination.as_str()))
+        .collect();
     for relocation in relocations {
-        if !selection.included.contains(&relocation.source) {
+        if selection
+            .included
+            .binary_search(&relocation.source)
+            .is_err()
+        {
             selection.issues.push(format!(
                 "relocation source is not included: {}",
                 relocation.source
             ));
         }
     }
-    let destinations: Vec<_> = selection
-        .included
-        .iter()
-        .map(|source| {
-            relocations
-                .iter()
-                .find(|row| &row.source == source)
-                .map_or(source.as_str(), |row| row.destination.as_str())
-        })
-        .collect();
-    for (index, first) in destinations.iter().enumerate() {
-        for second in destinations.iter().skip(index + 1) {
-            if path_collides(first, second) {
+    let generated = [
+        "Cargo.toml",
+        "public-set.toml",
+        "docs/shared-library-provenance.toml",
+    ];
+    let mut destinations: std::collections::HashSet<&str> = generated.into_iter().collect();
+    for source in &selection.included {
+        let destination = moves
+            .get(source.as_str())
+            .copied()
+            .unwrap_or(source.as_str());
+        // The source manifest is intentionally replaced by the emitted snapshot.
+        if !destinations.insert(destination) && destination != "public-set.toml" {
+            selection.issues.push(format!(
+                "relocation destination collision: {destination} and {destination}"
+            ));
+        }
+    }
+    for destination in &destinations {
+        for (index, _) in destination.match_indices('/') {
+            let prefix = &destination[..index];
+            if destinations.contains(prefix) {
                 selection.issues.push(format!(
-                    "relocation destination collision: {first} and {second}"
+                    "relocation destination collision: {prefix} and {destination}"
                 ));
             }
         }
@@ -470,12 +489,6 @@ fn reserved_generated_path(path: &str) -> bool {
         path,
         "Cargo.toml" | "Cargo.lock" | "docs/shared-library-provenance.toml" | "public-set.toml"
     )
-}
-
-fn path_collides(first: &str, second: &str) -> bool {
-    first == second
-        || first.starts_with(&format!("{second}/"))
-        || second.starts_with(&format!("{first}/"))
 }
 
 fn safe_literal_path(path: &str) -> bool {

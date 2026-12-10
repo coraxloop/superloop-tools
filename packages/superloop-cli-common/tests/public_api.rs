@@ -449,6 +449,11 @@ fn scoped_public_set_refuses_reserved_and_public_paths() {
         ),
         (
             "destination = \"public-set.toml\"",
+            "destination = \"Cargo.toml\"",
+            "relocation",
+        ),
+        (
+            "destination = \"public-set.toml\"",
             "destination = \"Cargo.lock\"",
             "relocation",
         ),
@@ -599,5 +604,21 @@ fn scoped_public_set_refuses_file_directory_collisions() {
                 "{issues}"
             );
         }
+    }
+    for destination in ["docs", "Cargo.toml/child", "public-set.toml/child"] {
+        let changed = source.replacen(
+            "destination = \"public-set.toml\"",
+            &format!("destination = \"{destination}\""),
+            1,
+        );
+        let issues = Manifest::parse_scoped(&changed)
+            .expect("valid declaration")
+            .select(&scoped_public_set_paths())
+            .issues
+            .join("; ");
+        assert!(
+            issues.contains("relocation destination collision"),
+            "{destination}: {issues}"
+        );
     }
 }
