@@ -34,11 +34,33 @@ pub fn tracked_paths(root: &std::path::Path) -> Result<Vec<String>, String> {
 pub struct Manifest {
     namespace: String,
     version: [u64; 3],
+    #[serde(default)]
+    scope: Option<Scope>,
+    #[serde(default)]
+    relocations: Vec<Relocation>,
     include: Rows,
     exclude: Rows,
     #[serde(default)]
     reserved: Rows,
     pub public: Public,
+}
+
+/// Source paths to classify for a publication drawn from part of the tree.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scope {
+    /// Exact package roots below `packages/`.
+    pub packages: Vec<String>,
+    /// Exact paths to additional source files, relative to the source root.
+    pub inputs: Vec<String>,
+}
+
+/// An explicit move of one selected source file in the projected tree.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Relocation {
+    pub source: String,
+    pub destination: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -80,6 +102,18 @@ pub struct Selection {
 }
 
 impl Manifest {
+    /// The exact source scope, if this is a scoped publication.
+    #[must_use]
+    pub const fn scope(&self) -> Option<&Scope> {
+        self.scope.as_ref()
+    }
+
+    /// Declared source-to-destination moves of named inputs.
+    #[must_use]
+    pub fn relocations(&self) -> &[Relocation] {
+        &self.relocations
+    }
+
     /// The source-side exclusion selector classifying a path, if there is one.
     #[must_use]
     pub fn excluded_class(&self, path: &str) -> Option<&str> {
@@ -87,15 +121,41 @@ impl Manifest {
             (excluded && matches_path(&row.pattern, path)).then_some(row.pattern.as_str())
         })
     }
-    /// Decode a declaration without accepting unknown fields or unsafe paths.
+    /// Decode a whole-tree declaration without accepting a scoped projection.
     ///
     /// # Errors
-    /// Returns the parse or schema defect, including an invalid selector.
+    /// Returns the parse or schema defect, including an unexpected scope.
     pub fn parse(text: &str) -> Result<Self, String> {
+        let manifest = Self::decode(text)?;
+        if manifest.scope.is_some() {
+            return Err("scoped public-set requires the scoped reader".into());
+        }
+        Ok(manifest)
+    }
+
+    /// Decode a scoped declaration without accepting whole-tree manifests.
+    ///
+    /// # Errors
+    /// Returns the parse or schema defect, including a missing scope.
+    pub fn parse_scoped(text: &str) -> Result<Self, String> {
+        let manifest = Self::decode(text)?;
+        if manifest.scope.is_none() {
+            return Err("scoped public-set requires a scope".into());
+        }
+        Ok(manifest)
+    }
+
+    fn decode(text: &str) -> Result<Self, String> {
         let manifest: Self = toml::from_str(text).map_err(|error| error.to_string())?;
         if manifest.namespace != "org.superloop-tools.public-set" || manifest.version != [1, 0, 0] {
             return Err("public-set requires namespace org.superloop-tools.public-set and version [1, 0, 0]".into());
         }
+        if let Some(scope) = &manifest.scope {
+            scope.validate()?;
+        } else if !manifest.relocations.is_empty() {
+            return Err("public-set relocations require a scope".into());
+        }
+        validate_relocations(&manifest)?;
         if manifest.public.name.trim().is_empty()
             || manifest.public.name.chars().any(char::is_control)
         {
@@ -174,11 +234,32 @@ impl Manifest {
     pub fn select(&self, paths: &[String]) -> Selection {
         let rows: Vec<_> = self.rows().collect();
         let mut hits = vec![0_usize; rows.len()];
+        let scoped_paths: Vec<_> = paths
+            .iter()
+            .filter(|path| self.scope.as_ref().is_none_or(|scope| scope.contains(path)))
+            .collect();
         let mut selection = Selection {
-            tracked: paths.len(),
+            tracked: scoped_paths.len(),
             ..Selection::default()
         };
-        for path in paths {
+        if let Some(scope) = &self.scope {
+            for package in &scope.packages {
+                let manifest = format!("{package}/Cargo.toml");
+                if !scoped_paths.contains(&&manifest) {
+                    selection
+                        .issues
+                        .push(format!("missing scope package manifest: {manifest}"));
+                }
+            }
+            for input in &scope.inputs {
+                if !scoped_paths.contains(&input) {
+                    selection
+                        .issues
+                        .push(format!("missing scope input: {input}"));
+                }
+            }
+        }
+        for path in scoped_paths {
             if !safe_path(path) {
                 selection
                     .issues
@@ -211,6 +292,20 @@ impl Manifest {
             }
         }
         selection.included.sort();
+        for relocation in &self.relocations {
+            if !selection.included.contains(&relocation.source) {
+                selection.issues.push(format!(
+                    "relocation source is not included: {}",
+                    relocation.source
+                ));
+            }
+            if selection.included.contains(&relocation.destination) {
+                selection.issues.push(format!(
+                    "relocation destination is already included: {}",
+                    relocation.destination
+                ));
+            }
+        }
         if self.public.readme != "README.md"
             && selection.included.iter().any(|path| path == "README.md")
         {
@@ -226,6 +321,75 @@ impl Manifest {
         selection.issues.sort();
         selection
     }
+}
+
+impl Scope {
+    fn validate(&self) -> Result<(), String> {
+        if self.packages.is_empty() || self.inputs.is_empty() {
+            return Err("public-set scope requires package roots and named inputs".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for package in &self.packages {
+            if !safe_literal_path(package)
+                || package.split('/').count() != 2
+                || !package.starts_with("packages/")
+                || !seen.insert(package.as_str())
+            {
+                return Err(format!(
+                    "invalid or repeated public-set scope package: {package}"
+                ));
+            }
+        }
+        for input in &self.inputs {
+            if !safe_literal_path(input)
+                || self
+                    .packages
+                    .iter()
+                    .any(|package| input.starts_with(&format!("{package}/")))
+                || !seen.insert(input.as_str())
+            {
+                return Err(format!(
+                    "invalid or repeated public-set scope input: {input}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        self.inputs.iter().any(|input| input == path)
+            || self
+                .packages
+                .iter()
+                .any(|package| path.starts_with(&format!("{package}/")))
+    }
+}
+
+fn validate_relocations(manifest: &Manifest) -> Result<(), String> {
+    let mut sources = std::collections::BTreeSet::new();
+    let mut destinations = std::collections::BTreeSet::new();
+    for relocation in &manifest.relocations {
+        if !safe_literal_path(&relocation.source)
+            || !safe_literal_path(&relocation.destination)
+            || relocation.source == relocation.destination
+            || !manifest
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.inputs.contains(&relocation.source))
+            || !sources.insert(relocation.source.as_str())
+            || !destinations.insert(relocation.destination.as_str())
+        {
+            return Err(format!(
+                "invalid public-set relocation: {} -> {}",
+                relocation.source, relocation.destination
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn safe_literal_path(path: &str) -> bool {
+    safe_path(path) && !path.contains(['*', '?', '[', ']']) && !path.chars().any(char::is_control)
 }
 
 /// Whether a tracked path stays below the repository and outside Git metadata.
