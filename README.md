@@ -42,13 +42,15 @@ The workspace builds executable programs and shared libraries. The rehearsal-onl
 
 Private helpers, including `build-sync`, `gateway-service`, `gateway-runner`, `worker-run`, `account`, `vendor-proxy`, the permission helpers, the lane door helpers and the `superloop-claude-hook` adapter, install below the configured libexec directory in `superloop`. `superloop-run-report` is built for the workspace and is not installed. Server-kit scripts and units have an explicit opt-in installation (`rule:buildcontracts:server-kits`); a build alone does not deploy or activate them. Package documentation describes each program's commands and configuration.
 
-External users vendor the sources and merge changes as they prefer, maintaining their own lockfile. The public repository carries no ``Cargo.lock`` and pins dependencies at the compatibility major only, certifying no dependency chain. For a tools installation, operations resolves its own lock from the published signed release tag before Meson configures: Meson declares ``Cargo.lock`` as an input only when it exists at configuration, and the Cargo suite uses `--locked`. The maintainer's private lock and build inputs serve only the maintainer's checks and are never installation inputs.
+External users vendor the sources and merge changes as they prefer, maintaining their own lockfile. No public tree published from these tools carries ``Cargo.lock``. The workspace declares version requirements, including an exact `redb` pin, and certifies no resolved dependency chain. For a tools installation, operations resolves its own lock from the published signed release tag before Meson configures: Meson declares ``Cargo.lock`` as an input only when it exists at configuration, and the Cargo suite uses `--locked`. The maintainer's private lock and build inputs serve only the maintainer's checks and are never installation inputs.
 
 Design records in ``docs/design/`` preserve reasoning and open choices. A record that states the approved design of a build in formal statements binds that build and its acceptance; the lasting contract is stated in ``docs/spec/`` when the build is accepted. The scope-floor record explains directory and expansion limits (`rec:scopefloor:directory-and-expansion`).
 
 The node-mail design records best-effort local delivery, administration through one registration file, service-owned and sealed mailbox roots, the shared sending sequence with its persistence order and access evidence, and acceptance of its unit (`rec:publictools:node-mail-design`).
 
 The host-worker launch design connects the session to the current durable driver through owner-read settings, separate host and image backend vectors, and a coordinated caller migration; it is not an implemented command (`rec:publictools:host-worker-launch`).
+
+The shared-library publication record describes a generated source distribution and its acceptance; it is not an implemented distribution (`rec:publictools:shared-library-publication-design`).
 
 The container CPU design proposes an estate-owned weighted slice, leaves out a toolbox that also hosts a desktop application, and records the creation and migration prerequisites (`rec:containercpu:desktop-yield`).
 

@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Record the ratified shared-publication invariants and adopted support and publication-authority statements in a design for a future generated source distribution. Compatibility: documentation only; the shared repository, projection and consumer route are not yet available (``rec:publictools:shared-library-publication-design``).
 - Define shared-library eligibility by independent contract meaning, authority, dependency closure and testability, with eligible, ineligible and undetermined verdicts. Compatibility: documentation only; no package is added to a shared publication (``crit:buildcontracts:shared-library-eligibility``).
 
 ### Changed

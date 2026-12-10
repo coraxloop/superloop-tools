@@ -1368,6 +1368,7 @@ dependency_ledger += ['''
 {"kind":"installation","route":"native","source":"source:docs/design/host-worker-launch.md","destination":"@datadir@/superloop-tools/docs/design/host-worker-launch.md","owner":"TOOLS"}
 {"kind":"installation","route":"native","source":"source:docs/design/container-cpu-weight.md","destination":"@datadir@/superloop-tools/docs/design/container-cpu-weight.md","owner":"TOOLS"}
 {"kind":"installation","route":"native","source":"source:docs/design/request-store-serial.md","destination":"@datadir@/superloop-tools/docs/design/request-store-serial.md","owner":"TOOLS"}
+{"kind":"installation","route":"native","source":"source:docs/design/shared-library-publication.md","destination":"@datadir@/superloop-tools/docs/design/shared-library-publication.md","owner":"TOOLS"}
 {"kind":"installation","route":"native","source":"source:docs/spec/deployment.md","destination":"@datadir@/superloop-tools/docs/spec/deployment.md","owner":"TOOLS"}
 {"kind":"installation","route":"native","source":"source:docs/spec/digests.md","destination":"@datadir@/superloop-tools/docs/spec/digests.md","owner":"TOOLS"}
 {"kind":"installation","route":"native","source":"source:docs/spec/linter-conformance.md","destination":"@datadir@/superloop-tools/docs/spec/linter-conformance.md","owner":"TOOLS"}
