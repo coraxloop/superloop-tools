@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- Scan lane-driver evidence inside the namespace-root cache migration receiver, so loop-owned mode-0700 run directories remain measurable without executing a helper there. Compatibility: previews now work for loops with boxed or retained runs, and dry runs report runs scanned, loop-owned runs scanned, lane drivers and loop-UID processes (``tab:workercontracts:namespace-anchor-callers``).
+- Scan lane-driver evidence inside the namespace-root cache migration receiver, so loop-owned mode-0700 run directories remain measurable without executing a helper there. Compatibility: previews now work for loops with boxed or retained runs, and dry runs report runs scanned, loop-owned runs scanned, lane drivers and loop-UID processes (``tab:workercontracts:namespace-anchor-callers``). As the receiver reads loop-controlled files, `superloop-lane bound-roots` now gives named refusals for a FIFO lock, a lock over 4 KiB, a `bound-roots.json` over 1 MiB, or a symlinked lock or record; these prevent hangs, link traversal and reads without a size bound. Known regression in 0.17.0: a run directory that its owner can search but not list is refused, although 0.16.0 measured that run through its lock files by path (`prob:lanes:bound-roots-searches-unlisted-runs`).
 
 ### Added
 
