@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Make `check` admit fingerprint allowances written by `burn --append` for policies whose fingerprints audit observes, up to each row's `maximum`; keep every finding visible with tolerated ones marked, and count excess failures in the verdict (``claim:report:fingerprint-allowances-apply-per-pair-in-report-order``, ``claim:control:label-debt-round-trips-through-the-check-fingerprint``). Compatibility: repositories whose only failures are covered allowances may change from exit 3 to exit 0; no previously passing repository becomes failing. JSON adds a total `tolerated` count, `configuration.activations[].tolerated`, and `findings[].tolerated` on admitted findings; `warnings` no longer counts an advisory finding an allowance admits.
+
 ## [0.18.1] - 2026-12-10
 
 ### Fixed

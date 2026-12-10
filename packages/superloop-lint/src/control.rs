@@ -588,6 +588,14 @@ pub fn finding_fingerprint(finding: &Finding) -> Option<String> {
         .map(|structured| digest(&structured))
 }
 
+/// Whether maintenance observes fingerprint findings for this policy.
+pub fn recognizes_fingerprints(policy: &str) -> bool {
+    matches!(
+        catalogued(policy).map(|row| row.observer),
+        Some(Observer::LabelGraph)
+    )
+}
+
 fn observe_burn(
     root: &Path,
     route: &ControlObservationPlan<'_>,
@@ -997,7 +1005,7 @@ fn read_lists(root: &Path, context: &impl ListContext) -> Result<Declared, Strin
                             Rows::Allowances(allowances(
                                 &pair,
                                 rows,
-                                catalogued.observer == Observer::LabelGraph,
+                                recognizes_fingerprints(&program),
                                 found,
                                 &mut dropped,
                             )),
@@ -1542,6 +1550,11 @@ fn read_rows(
     Ok((selectors, complete))
 }
 
+/// How many observations stand beyond one admitted ceiling.
+pub const fn excess_over_ceiling(maximum: u64, observed: u64) -> u64 {
+    observed.saturating_sub(maximum)
+}
+
 /// Classify one identity against what the list declares and the tree holds.
 fn classify(target: &mut AuditTarget, identity: Identity, registered: u64, observed: u64) {
     let comparison = Comparison {
@@ -1550,7 +1563,7 @@ fn classify(target: &mut AuditTarget, identity: Identity, registered: u64, obser
         observed,
     };
 
-    if observed > registered {
+    if excess_over_ceiling(registered, observed) > 0 {
         target.growth.push(comparison);
     } else if observed == 0 {
         target.stale.push(comparison);

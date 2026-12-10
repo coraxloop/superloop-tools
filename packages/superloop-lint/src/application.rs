@@ -11,6 +11,7 @@
 //! | [`missing_cited_pairs_name_the_declared_root`] | report | Missing prerequisites retain the declared root and citing owner names. |
 //! | [`a_finding_in_a_file_named_with_a_percent_is_attributed_to_its_pair`] | report | A near miss in a file whose name contains a literal percent is counted against its pair and prints the percent in the reversible display. |
 //! | [`a_surface_reach_counts_the_paths_under_a_partial_opening`] | report | A declared surface opening inside a component counts every participating path under its containing directory, including a different file name, because reach locates the census rather than filtering it by admission. |
+//! | [`fingerprint_allowances_apply_per_pair_in_report_order`] | report | An allowance admits the first occurrences of its fingerprint up to its ceiling for one owner-policy pair; absent and excess occurrences block. A row at one pair admits nothing at another, and a row for a policy whose fingerprints maintenance does not observe admits nothing. |
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -157,7 +158,7 @@ pub fn check_with_plan(plan: &ExecutionPlan) -> CheckReport {
     // The pairs are counted here rather than where the configuration is
     // verified, because the verification runs before the passes it shares a
     // report with: what a pair produced is only known once every finding is in.
-    attribute_findings(plan, &analysis, &before, configuration.as_mut());
+    let tolerated = attribute_findings(plan, &analysis, &before, configuration.as_mut());
 
     let passes = Passes {
         profile,
@@ -178,7 +179,7 @@ pub fn check_with_plan(plan: &ExecutionPlan) -> CheckReport {
         configuration,
     };
 
-    let mut report = CheckReport::new(root, &analysis, passes, verdicts, before);
+    let mut report = CheckReport::new(root, &analysis, passes, verdicts, before, &tolerated);
     report.public_set = public_set;
     report.with_deferred(declared.deferred_policies())
 }
@@ -480,6 +481,7 @@ fn activation_counts(
                 .unwrap_or_default(),
             surface_paths: reached.get(pair.policy.as_str()).copied(),
             findings: 0,
+            tolerated: 0,
         })
         .collect();
 
@@ -682,7 +684,8 @@ impl<'a> EmittingPolicy<'a> {
     }
 }
 
-/// Count every finding against the pair that produced it.
+/// Count every finding against the pair that produced it and return the report
+/// positions admitted by fingerprint allowances.
 ///
 /// A finding belongs to a pair when the pair's policy is the programme that
 /// emitted it and the pair's owner is the owner whose share it stands in. What
@@ -690,34 +693,90 @@ impl<'a> EmittingPolicy<'a> {
 /// the entries and that tally together are the findings the report carries.
 ///
 /// The carrier's own findings travel beside the analysis's because the report
-/// joins the two, and a tally over one of them would report a pair as quiet
-/// about defects the run is going to print.
+/// joins the two in that order, and a tally over one of them would report a
+/// pair as quiet about defects the run is going to print. The returned
+/// positions index that joined order, which `CheckReport::new` repeats.
 fn attribute_findings(
     plan: &ExecutionPlan,
     analysis: &Analysis,
     raised: &[Finding],
-    counts: Option<&mut ConfigurationCounts>,
-) {
-    let Some(counts) = counts else {
-        return;
-    };
+    mut counts: Option<&mut ConfigurationCounts>,
+) -> BTreeSet<usize> {
+    let mut tolerated = BTreeSet::new();
+    let mut seen = BTreeMap::<(Pair, String), u64>::new();
 
     let partition = plan.topology().partition();
     let mut join = EmittingPolicy::new(plan.root());
 
-    for finding in raised.iter().chain(analysis.findings()) {
+    for (index, finding) in raised.iter().chain(analysis.findings()).enumerate() {
         let attributed = join.of(finding).zip(governing_owner(partition, finding));
-        let entry = attributed.and_then(|(policy, owner)| {
-            counts.activations.iter_mut().find(|entry| {
-                entry.family.is_none() && entry.policy == policy && entry.owner == owner
-            })
+        let pair = attributed.and_then(|(policy, owner)| {
+            plan.snapshot()
+                .policies()
+                .iter()
+                .find(|pair| pair.family.is_none() && pair.policy == policy && pair.owner == owner)
         });
+        let admitted = pair.is_some_and(|pair| {
+            fingerprint_is_tolerated(pair, finding, plan.snapshot().lists(), &mut seen)
+        });
+        if admitted {
+            tolerated.insert(index);
+        }
 
-        match entry {
-            Some(entry) => entry.findings += 1,
-            None => counts.unattributed_findings += 1,
+        if let Some(counts) = counts.as_mut() {
+            let entry = pair.and_then(|pair| {
+                counts.activations.iter_mut().find(|entry| {
+                    entry.family.is_none()
+                        && entry.policy == pair.policy
+                        && entry.owner == pair.owner
+                })
+            });
+
+            match entry {
+                Some(entry) => {
+                    entry.findings += 1;
+                    if admitted {
+                        entry.tolerated += 1;
+                    }
+                }
+                None => counts.unattributed_findings += 1,
+            }
         }
     }
+
+    tolerated
+}
+
+/// Apply one pair's fingerprint ceiling only when maintenance observes its policy.
+fn fingerprint_is_tolerated(
+    pair: &Pair,
+    finding: &Finding,
+    lists: &BTreeMap<Pair, Rows>,
+    seen: &mut BTreeMap<(Pair, String), u64>,
+) -> bool {
+    if !crate::control::recognizes_fingerprints(&pair.policy) {
+        return false;
+    }
+    let Some(Rows::Allowances(rows)) = lists.get(pair) else {
+        return false;
+    };
+    if rows.is_empty() {
+        return false;
+    }
+    let Some(fingerprint) = crate::control::finding_fingerprint(finding) else {
+        return false;
+    };
+    let Some(maximum) = rows
+        .iter()
+        .find(|row| row.fingerprint == fingerprint)
+        .map(|row| row.maximum)
+    else {
+        return false;
+    };
+
+    let occurrence = seen.entry((pair.clone(), fingerprint)).or_default();
+    *occurrence += 1;
+    crate::control::excess_over_ceiling(maximum, *occurrence) == 0
 }
 
 /// The owner whose share a finding stands in.
@@ -1549,12 +1608,14 @@ fn execution_plan(root: &Path, configuration: Configuration) -> ExecutionPlan {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
 
-    use super::check;
+    use super::{check, fingerprint_is_tolerated};
     use crate::declaration::AbnfPattern;
-    use crate::finding::Finding;
-    use crate::snapshot::{OwnerRow, Pair};
+    use crate::finding::{Finding, Location, MissingLabelReason};
+    use crate::label::Label;
+    use crate::snapshot::{Allowance, OwnerRow, Pair, Rows};
     use crate::test_support::{declare_surface, initialise_and_track};
 
     fn declared_package_fixture(extra: &[Pair], root_unique: bool) -> tempfile::TempDir {
@@ -1860,5 +1921,102 @@ mod tests {
         let activations = &json["configuration"]["activations"];
         assert_eq!(activations[0]["policy"], "legacy.section-references");
         assert_eq!(activations[0]["surface_paths"], 3);
+    }
+
+    /// An allowance admits the first occurrences of its fingerprint up to its
+    /// ceiling for one owner-policy pair; absent and excess occurrences block.
+    /// A row at one pair admits nothing at another, and a row for a policy
+    /// whose fingerprints maintenance does not observe admits nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the fixed finding cannot be serialized or the fixed label
+    /// cannot be parsed, which this test cannot arrange.
+    ///
+    /// ´claim:report:fingerprint-allowances-apply-per-pair-in-report-order´
+    /// ´test:unit:fingerprint-allowances-apply-per-pair-in-report-order´
+    #[test]
+    fn fingerprint_allowances_apply_per_pair_in_report_order() {
+        let finding = Finding::UnpairedBacktick {
+            location: Location::new("one.md", "An unpaired ` mark.\n", 0),
+        };
+        let fingerprint = crate::control::finding_fingerprint(&finding).expect("fingerprint");
+        let pair = Pair::singleton("PROJECTA", "labels.mints-well-formed");
+        let other = Pair::singleton("PROJECTB", "labels.mints-well-formed");
+        let other_policy = Pair::singleton("PROJECTA", "labels.mints-unique");
+        let rows = Rows::Allowances(vec![Allowance {
+            fingerprint,
+            maximum: 2,
+        }]);
+        let lists = BTreeMap::from([(pair.clone(), rows.clone())]);
+        let mut seen = BTreeMap::new();
+
+        assert!(!fingerprint_is_tolerated(
+            &pair,
+            &finding,
+            &BTreeMap::new(),
+            &mut seen
+        ));
+        let dispositions: Vec<_> = (0..4)
+            .map(|_| fingerprint_is_tolerated(&pair, &finding, &lists, &mut seen))
+            .collect();
+        assert_eq!(dispositions, [true, true, false, false]);
+        assert!(!fingerprint_is_tolerated(
+            &other, &finding, &lists, &mut seen
+        ));
+        assert!(!fingerprint_is_tolerated(
+            &other_policy,
+            &finding,
+            &lists,
+            &mut seen
+        ));
+
+        let each_pair_has_row = BTreeMap::from([
+            (pair.clone(), rows.clone()),
+            (other.clone(), rows.clone()),
+            (other_policy.clone(), rows),
+        ]);
+        assert!(fingerprint_is_tolerated(
+            &other,
+            &finding,
+            &each_pair_has_row,
+            &mut seen
+        ));
+        assert!(fingerprint_is_tolerated(
+            &other_policy,
+            &finding,
+            &each_pair_has_row,
+            &mut seen
+        ));
+
+        let profile_finding = Finding::MissingInventoryLabel {
+            label: Label::parse("test:integration:test-build-ok").expect("label"),
+            owner: "PROJECTA".to_owned(),
+            asset: "test_build_ok".to_owned(),
+            reason: MissingLabelReason::NoDocComment,
+            location: Location::new("ci/test_build.py", "def test_build_ok():\n", 0),
+        };
+        let profile_pair = Pair::singleton("PROJECTA", "profile.tests-conform");
+        let profile_lists = BTreeMap::from([(
+            profile_pair.clone(),
+            Rows::Allowances(vec![Allowance {
+                fingerprint: crate::control::finding_fingerprint(&profile_finding)
+                    .expect("fingerprint"),
+                maximum: 1,
+            }]),
+        )]);
+        assert!(!fingerprint_is_tolerated(
+            &profile_pair,
+            &profile_finding,
+            &profile_lists,
+            &mut seen
+        ));
+
+        let unmatched = Finding::UnpairedBacktick {
+            location: Location::new("other.md", "An unpaired ` mark.\n", 0),
+        };
+        assert!(!fingerprint_is_tolerated(
+            &pair, &unmatched, &lists, &mut seen
+        ));
     }
 }

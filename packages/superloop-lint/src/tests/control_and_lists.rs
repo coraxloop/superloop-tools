@@ -7,7 +7,8 @@
 //!
 //! | Test | Area | Claim |
 //! |------|------|-------|
-//! | [`label_debt_round_trips_through_its_finding_fingerprint`] | control | Label debt appends under the fingerprint emitted from the check finding, and the next observation matches that row as tolerated debt. |
+//! | [`label_debt_round_trips_through_its_finding_fingerprint`] | control | Label debt appends under the check finding's fingerprint. Check then admits that finding while audit observes its row as equal; after source repair, check is clean and audit calls the row stale. |
+//! | [`second_finding_allowance_aligns_report_positions`] | control | An allowance for the second of two findings marks that finding alone as tolerated, leaving the first failure and the verdict in place. |
 //! | [`a_rendered_list_loads_back_unchanged`] | control | A list the writer renders is a list the loader reads back unchanged, so a maintained declaration stays a declaration rather than becoming something only the writer can read. The rows come back in decoded byte-path order whatever order they were written in. |
 //! | [`a_kept_reason_round_trips_through_a_rendered_list`] | control | A kept reason is read as the row's own text and rendered after its ceiling with TOML escaping, so a rewritten list carries the same reason back into the decoded row. |
 //! | [`a_blank_kept_reason_refuses_the_snapshot`] | control | The ordinary loader refuses both empty and whitespace-only kept reasons instead of accepting a marked row whose reason says nothing. |
@@ -654,7 +655,9 @@ const AUDIT: &str = r#"{
       ]
     }"#;
 
-/// Label debt appends under the fingerprint emitted from the check finding, and the next observation matches that row as tolerated debt.
+/// Label debt appends under the check finding's fingerprint. Check then admits
+/// that finding while audit observes its row as equal; after source repair,
+/// check is clean and audit calls the row stale.
 ///
 /// ´claim:control:label-debt-round-trips-through-the-check-fingerprint´
 /// ´test:crate:label-debt-round-trips-through-its-finding-fingerprint´
@@ -662,6 +665,8 @@ const AUDIT: &str = r#"{
 fn label_debt_round_trips_through_its_finding_fingerprint() {
     let root = label_tree();
     let report = check(root.path());
+    assert_eq!(report.failures, 1);
+    assert_eq!(report.tolerated, 0);
     let [reported] = report.findings.as_slice() else {
         panic!(
             "expected exactly one label finding, found {:?}",
@@ -711,6 +716,23 @@ fn label_debt_round_trips_through_its_finding_fingerprint() {
         appended["targets"][0]["new_state"][0]["fingerprint"],
         fingerprint
     );
+    let covered = check(root.path());
+    assert!(covered.clean);
+    assert_eq!(covered.failures, 0);
+    assert_eq!(covered.tolerated, 1);
+    assert_eq!(covered.findings.len(), 1);
+    assert!(covered.findings[0].tolerated);
+    let covered_json = serde_json::to_value(&covered).expect("report JSON");
+    assert_eq!(covered_json["findings"][0]["tolerated"], true);
+    assert_eq!(covered_json["tolerated"], 1);
+    assert_eq!(
+        covered_json["configuration"]["activations"][0]["findings"],
+        1
+    );
+    assert_eq!(
+        covered_json["configuration"]["activations"][0]["tolerated"],
+        1
+    );
 
     let audit = format!(
         r#"{{
@@ -734,6 +756,70 @@ fn label_debt_round_trips_through_its_finding_fingerprint() {
     assert_eq!(
         observed["targets"][0]["equal"][0]["identity"]["fingerprint"],
         fingerprint
+    );
+
+    write(root.path(), "note.md", "A clean paragraph.\n");
+    let repaired = check(root.path());
+    assert!(repaired.clean);
+    assert_eq!(repaired.tolerated, 0);
+    assert!(repaired.findings.is_empty());
+    let (input, output) = request(root.path(), &audit);
+    let stale = completed(maintain(root.path(), Operation::Audit, &input, &output));
+    assert_eq!(stale["targets"][0]["stale"][0]["observed"], 0);
+    assert_eq!(stale["targets"][0]["stale"][0]["registered"], 1);
+}
+
+/// An allowance for the second of two findings marks that finding alone as
+/// tolerated, leaving the first failure and the verdict in place.
+///
+/// # Panics
+///
+/// Panics only if the fixed finding cannot be serialized, which this test
+/// cannot arrange.
+///
+/// ´claim:control:second-finding-allowance-aligns-report-positions´
+/// ´test:crate:second-finding-allowance-aligns-report-positions´
+#[test]
+fn second_finding_allowance_aligns_report_positions() {
+    let root = label_tree();
+    write(root.path(), "a.md", "Another unpaired ` delimiter.\n");
+    track_all(root.path());
+
+    let before = check(root.path());
+    assert_eq!(before.findings.len(), 2);
+    assert_eq!(
+        (before.failures, before.warnings, before.tolerated),
+        (2, 0, 0)
+    );
+    assert!(!before.clean);
+    let fingerprint = finding_fingerprint(&before.findings[1].finding).expect("fingerprint");
+
+    let append = format!(
+        r#"{{
+          "schema": 1,
+          "operation": "append",
+          "targets": [{{
+            "owner": "PROJECTA",
+            "policy": "labels.mints-well-formed",
+            "syntax": "fingerprint",
+            "rows": [{{ "fingerprint": "{fingerprint}", "maximum": 1 }}],
+            "authority": {{ "authorized_by": "the owner", "ruling": "a ruling", "reason": "a reason" }}
+          }}]
+        }}"#
+    );
+    let (input, output) = request(root.path(), &append);
+    let appended = completed(maintain(root.path(), Operation::Append, &input, &output));
+    assert_eq!(appended["applied"], true, "response: {appended:#}");
+
+    let after = check(root.path());
+    assert_eq!((after.failures, after.warnings, after.tolerated), (1, 0, 1));
+    assert!(!after.clean);
+    assert_eq!(after.findings.len(), 2);
+    assert!(!after.findings[0].tolerated);
+    assert!(after.findings[1].tolerated);
+    assert_eq!(
+        finding_fingerprint(&after.findings[1].finding),
+        Some(fingerprint)
     );
 }
 
