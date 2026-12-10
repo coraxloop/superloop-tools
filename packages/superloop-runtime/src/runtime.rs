@@ -123,7 +123,8 @@ fn ensure_started() -> Result<()> {
 }
 
 fn replace(mut command: Command) -> Result<()> {
-    Err(format!("runtime exec: {}", command.exec()))
+    let program = command.get_program().to_string_lossy().into_owned();
+    Err(format!("runtime exec {program}: {}", command.exec()))
 }
 
 fn worker_priority() -> (Option<String>, Option<i32>) {
@@ -274,12 +275,18 @@ pub fn run_toolbox(args: &[OsString]) -> Result<()> {
         None => home()?.join(".cache/tmp").into(),
     };
     let priority = worker_priority();
-    let mut command = Command::new(portal());
+    let mut command = if in_container() {
+        let mut command = Command::new(portal());
+        command.args(["--host", "toolbox"]);
+        command
+    } else {
+        Command::new("toolbox")
+    };
     command
         .env_remove("HOST_NICENESS_CHAIN")
         .env_remove("SUPERLOOP_NICE_TARGET");
     command
-        .args(["--host", "toolbox", "run", "-c"])
+        .args(["run", "-c"])
         .arg(toolbox)
         .arg("env")
         .arg(env_pair("CLAUDE_CONFIG_DIR", &config))

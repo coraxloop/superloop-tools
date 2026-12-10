@@ -1010,6 +1010,7 @@ printf 'runtime stderr\n' >&2
 exit 27
 RUNTIME
 chmod +x "$TEST_ROOT/runtime-bin/flatpak-spawn"
+cp "$TEST_ROOT/runtime-bin/flatpak-spawn" "$TEST_ROOT/runtime-bin/toolbox"
 assert_priority_middle() {
   local prefix_count=$1
   shift
@@ -1064,12 +1065,12 @@ set +e
 status=$?
 set -e
 [[ $status -eq 27 ]] || fail "Claude wrapper changed exit status"
-printf '%s\n' --host toolbox run -c 'fixture box' env "CLAUDE_CONFIG_DIR=$TEST_ROOT/lane home" \
+printf '%s\n' run -c 'fixture box' env "CLAUDE_CONFIG_DIR=$TEST_ROOT/lane home" \
   "TMPDIR=$TEST_ROOT/temp root" > "$TEST_ROOT/runtime.expected"
-head -n 8 "$TEST_ROOT/runtime.args" | cmp -s "$TEST_ROOT/runtime.expected" - || fail "Claude wrapper changed input argv"
+head -n 6 "$TEST_ROOT/runtime.args" | cmp -s "$TEST_ROOT/runtime.expected" - || fail "Claude wrapper changed input argv"
 mapfile -t claude_args < "$TEST_ROOT/runtime.args"
-[[ ${claude_args[8]-} == HOST_NICENESS_CHAIN=1:* ]] || fail "Claude wrapper omitted its chain marker"
-assert_priority_middle 8 claude one 'two words'
+[[ ${claude_args[6]-} == HOST_NICENESS_CHAIN=1:* ]] || fail "Claude wrapper omitted its chain marker"
+assert_priority_middle 6 claude one 'two words'
 expect_line "$TEST_ROOT/runtime.out" 'runtime stdout' "Claude stdout"
 expect_line "$TEST_ROOT/runtime.err" 'runtime stderr' "Claude stderr"
 pass "Claude wrapper preserves explicitly selected inputs, streams and status" "$start"

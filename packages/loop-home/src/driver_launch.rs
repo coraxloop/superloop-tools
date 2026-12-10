@@ -123,7 +123,7 @@ enum HostSettingsChoice {
 fn missing_host_settings(path: &Path, choice: HostSettingsChoice) -> LoopError {
     match choice {
         HostSettingsChoice::Default => LoopError::refusal(format!(
-            "owner host settings {} is missing; ask the owner to supply the host settings file",
+            "owner host settings {} is missing; ask operations to supply the host settings file",
             one_line_path(path)
         )),
         HostSettingsChoice::Explicit => LoopError::refusal(format!(
