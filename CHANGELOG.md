@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-10
+
 ### Added
 
 - Record the ratified shared-publication invariants and adopted support and publication-authority statements in a design for a future generated source distribution. Compatibility: documentation only; the shared repository, projection and consumer route are not yet available (``rec:publictools:shared-library-publication-design``).
@@ -1426,7 +1428,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/coraxloop/superloop-tools/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/coraxloop/superloop-tools/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/coraxloop/superloop-tools/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/coraxloop/superloop-tools/compare/v0.15.0...v0.15.1
