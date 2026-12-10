@@ -37,6 +37,30 @@ fn argv(value: &Value, name: &str) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
+fn host_portal_argument(words: &[String]) -> Option<usize> {
+    let mut index = 0;
+    if Path::new(words.first()?).file_name()? == "env" {
+        index += 1;
+        while words.get(index).is_some_and(|word| word.contains('=')) {
+            index += 1;
+        }
+    }
+    (Path::new(words.get(index)?).file_name()? == "flatpak-spawn"
+        && words.get(index + 1).is_some_and(|word| word == "--host"))
+    .then_some(index + 2)
+}
+
+fn priority_words(mut words: Vec<String>, target: i32, marker: Option<&str>) -> Vec<String> {
+    if let Some(index) = host_portal_argument(&words) {
+        let mut environment = vec![format!("--env=SUPERLOOP_NICE_TARGET={target}")];
+        if let Some(marker) = marker {
+            environment.push(format!("--env=HOST_NICENESS_CHAIN={marker}"));
+        }
+        words.splice(index..index, environment);
+    }
+    words
+}
+
 /// Resolve the configured backend without a search path or home-derived default.
 ///
 /// # Errors
@@ -44,9 +68,18 @@ fn argv(value: &Value, name: &str) -> Result<Vec<String>, String> {
 /// Names the missing or malformed selector before a driver allocates run state.
 pub fn command(backend: &str) -> Result<Command, String> {
     let configured = required("LANE_BACKEND_ARGV", "backend_argv")?;
-    let words = argv(&configured[backend], &format!("backend_argv.{backend}"))?;
+    let mut words = argv(&configured[backend], &format!("backend_argv.{backend}"))?;
+    let target = superloop_cli_common::host_priority::current_niceness().ok();
+    let marker = superloop_cli_common::host_priority::inherited_marker();
+    if let Some(target) = target {
+        words = priority_words(words, target, marker.as_deref());
+    }
     let mut command = Command::new(&words[0]);
     command.args(&words[1..]);
+    command.env_remove("SUPERLOOP_NICE_TARGET");
+    if let Some(target) = target {
+        command.env("SUPERLOOP_NICE_TARGET", target.to_string());
+    }
     Ok(command)
 }
 
@@ -113,4 +146,43 @@ pub(crate) fn annotate(report: &mut Vec<u8>, evidence: &Value) {
         )
         .as_bytes(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::priority_words;
+
+    /// ´claim:lanelifecycle:backend-priority-target-crosses-portal-with-marker´
+    /// ´test:unit:backend-priority-target-crosses-portal-with-marker´
+    #[test]
+    fn backend_priority_target_crosses_portal_with_marker() {
+        let direct = vec!["/usr/bin/superloop-runtime".into(), "exec".into()];
+        assert_eq!(
+            priority_words(direct.clone(), 10, Some("1:alpha:10")),
+            direct
+        );
+        let portal = vec![
+            "/usr/bin/env".into(),
+            "CLAUDE_TOOLBOX=agents".into(),
+            "/usr/bin/flatpak-spawn".into(),
+            "--host".into(),
+            "--env=CLAUDE_TOOLBOX=agents".into(),
+            "/usr/bin/superloop-runtime".into(),
+            "run-toolbox".into(),
+        ];
+        assert_eq!(
+            priority_words(portal, 10, Some("1:alpha:10")),
+            [
+                "/usr/bin/env",
+                "CLAUDE_TOOLBOX=agents",
+                "/usr/bin/flatpak-spawn",
+                "--host",
+                "--env=SUPERLOOP_NICE_TARGET=10",
+                "--env=HOST_NICENESS_CHAIN=1:alpha:10",
+                "--env=CLAUDE_TOOLBOX=agents",
+                "/usr/bin/superloop-runtime",
+                "run-toolbox",
+            ]
+        );
+    }
 }

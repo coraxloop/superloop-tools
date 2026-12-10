@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::{Command, Output};
 
@@ -10,6 +11,7 @@ import json,os,pathlib,sys
 root=pathlib.Path(os.environ['FIXTURE'])
 args=sys.argv[1:]
 with (root/'calls').open('a') as f: f.write(json.dumps(args)+'\n')
+with (root/'programs').open('a') as f: f.write(pathlib.Path(sys.argv[0]).name+'\n')
 state=root/'state'
 s=json.loads(state.read_text()) if state.exists() else {}
 def save(): state.write_text(json.dumps(s,sort_keys=True))
@@ -50,12 +52,17 @@ impl Fixture {
         fs::set_permissions(script, fs::Permissions::from_mode(0o755)).expect("engine mode");
         Self(directory)
     }
+    fn toolbox(&self) {
+        let script = self.0.path().join("toolbox");
+        fs::write(&script, ENGINE).expect("toolbox bytes");
+        fs::set_permissions(script, fs::Permissions::from_mode(0o755)).expect("toolbox mode");
+    }
     fn command(&self, verb: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_superloop-runtime"));
         command
             .arg(verb)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", format!("{}:/usr/bin:/bin", self.0.path().display()))
             .env("HOME", self.0.path())
             .env("FIXTURE", self.0.path())
             .env(
@@ -80,8 +87,19 @@ impl Fixture {
 fn success(output: &Output) {
     assert!(
         output.status.success(),
-        "status={} stderr={}",
+        "status={} stdout={} stderr={}",
         output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn assert_status(output: &Output, expected: i32) {
+    assert_eq!(
+        output.status.code(),
+        Some(expected),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -123,6 +141,178 @@ fn container_priority_is_set_before_worker_and_failure_continues() {
     assert_eq!(lines[1], "worker");
     assert!(lines[2].starts_with("renice --priority 10 -p "));
     assert_eq!(lines[3], "worker");
+}
+
+/// # Panics
+/// Panics only if the fixture or carried driver-priority assertions fail.
+/// ´test:integration:runtime-carries-driver-priority-into-both-agent-routes´
+#[test]
+fn runtime_carries_driver_priority_into_both_agent_routes() {
+    let fixture = Fixture::new();
+    fixture.toolbox();
+    fs::write(fixture.0.path().join("state"), r#"{"running":true}"#).expect("running container");
+    let current =
+        superloop_cli_common::host_priority::current_niceness().expect("runtime starting niceness");
+    if current == 19 {
+        drop(writeln!(
+            std::io::stderr().lock(),
+            "priority is 19; setpriority raise is not exercised"
+        ));
+    }
+    let target = (current + 3).min(19);
+    let marker = format!("1:alpha:{target}");
+    for (verb, settings) in [
+        ("exec", None),
+        ("run-toolbox", Some(("fixture box", "/lane home"))),
+    ] {
+        for with_marker in [false, true] {
+            let mut command = fixture.command(verb);
+            command.env("SUPERLOOP_NICE_TARGET", target.to_string());
+            if with_marker {
+                command.env("HOST_NICENESS_CHAIN", &marker);
+            }
+            if let Some((toolbox, home)) = settings {
+                command
+                    .env("CLAUDE_TOOLBOX", toolbox)
+                    .env("CLAUDE_CONFIG_DIR", home);
+            }
+            let output = command.output().expect("runtime route");
+            assert_status(&output, if verb == "exec" { 23 } else { 17 });
+            let calls = fixture.calls();
+            let entered = calls
+                .last()
+                .expect("entered command")
+                .as_array()
+                .expect("argv");
+            assert!(entered.contains(&json!(format!("SUPERLOOP_NICE_TARGET={target}"))));
+            if with_marker {
+                assert!(entered.contains(&json!(format!("HOST_NICENESS_CHAIN={marker}"))));
+            } else {
+                assert!(!entered.iter().any(|word| {
+                    word.as_str()
+                        .is_some_and(|word| word.starts_with("HOST_NICENESS_CHAIN="))
+                }));
+            }
+        }
+    }
+}
+
+/// # Panics
+/// Panics only if the fixture or portal target and marker assertions fail.
+/// ´test:integration:run-host-portal-carries-priority-before-agent-start´
+#[test]
+fn run_host_portal_carries_priority_before_agent_start() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.path().join("container"), b"").expect("container marker");
+    let current =
+        superloop_cli_common::host_priority::current_niceness().expect("runtime starting niceness");
+    if current == 19 {
+        drop(writeln!(
+            std::io::stderr().lock(),
+            "priority is 19; setpriority raise is not exercised"
+        ));
+    }
+    let target = (current + 3).min(19);
+    let marker = format!("1:alpha:{target}");
+    let output = fixture
+        .command("run-host")
+        .env("SUPERLOOP_NICE_TARGET", target.to_string())
+        .env("HOST_NICENESS_CHAIN", &marker)
+        .arg("--version")
+        .output()
+        .expect("portal route");
+    assert_status(&output, 17);
+    let calls = fixture.calls();
+    let entered = calls[1].as_array().expect("host portal command");
+    assert!(entered.contains(&json!(format!("--env=SUPERLOOP_NICE_TARGET={target}"))));
+    assert!(entered.contains(&json!(format!("--env=HOST_NICENESS_CHAIN={marker}"))));
+    assert!(entered.iter().any(|word| {
+        word.as_str()
+            .is_some_and(|word| word.contains("renice --priority"))
+    }));
+}
+
+/// # Panics
+/// Panics only if the fixture or either toolbox launch contract fails.
+/// ´test:integration:run-toolbox-selects-host-or-portal-executable´
+#[test]
+fn run_toolbox_selects_host_or_portal_executable() {
+    let current =
+        superloop_cli_common::host_priority::current_niceness().expect("runtime starting niceness");
+    let target = (current + 3).min(19);
+    let marker = format!("1:alpha:{target}");
+    let script = format!(
+        "{}exec \"$@\"\n",
+        superloop_cli_common::host_priority::CONTAINER_PRIORITY_SHELL
+    );
+    for inside in [true, false] {
+        let fixture = Fixture::new();
+        if inside {
+            fs::write(fixture.0.path().join("container"), b"").expect("container marker");
+        } else {
+            fixture.toolbox();
+        }
+        let output = fixture
+            .command("run-toolbox")
+            .env("CLAUDE_TOOLBOX", "fixture box")
+            .env("CLAUDE_CONFIG_DIR", "/lane home")
+            .env("TMPDIR", "/disk tmp")
+            .env("HOST_NICENESS_CHAIN", &marker)
+            .env("SUPERLOOP_NICE_TARGET", target.to_string())
+            .args(["--", "--version", "two words"])
+            .output()
+            .expect("toolbox launch");
+        assert_status(&output, 17);
+        let program = if inside { "engine" } else { "toolbox" };
+        assert_eq!(
+            fs::read_to_string(fixture.0.path().join("programs")).expect("started program"),
+            format!("{program}\n")
+        );
+        let mut expected = if inside {
+            vec!["--host", "toolbox", "run", "-c"]
+        } else {
+            vec!["run", "-c"]
+        }
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        expected.extend([
+            "fixture box".to_owned(),
+            "env".to_owned(),
+            "CLAUDE_CONFIG_DIR=/lane home".to_owned(),
+            "TMPDIR=/disk tmp".to_owned(),
+            format!("HOST_NICENESS_CHAIN={marker}"),
+            format!("SUPERLOOP_NICE_TARGET={target}"),
+            "/bin/bash".to_owned(),
+            "-c".to_owned(),
+            script.clone(),
+            "--".to_owned(),
+            "claude".to_owned(),
+            "--version".to_owned(),
+            "two words".to_owned(),
+        ]);
+        assert_eq!(fixture.calls(), vec![json!(expected)]);
+    }
+}
+
+/// # Panics
+/// Panics only if the missing-toolbox refusal omits the selected program.
+/// ´test:integration:run-toolbox-missing-host-program-is-named´
+#[test]
+fn run_toolbox_missing_host_program_is_named() {
+    let fixture = Fixture::new();
+    let empty_path = fixture.0.path().join("empty-path");
+    fs::create_dir(&empty_path).expect("empty search path");
+    let output = fixture
+        .command("run-toolbox")
+        .env("PATH", empty_path)
+        .env("CLAUDE_TOOLBOX", "fixture box")
+        .env("CLAUDE_CONFIG_DIR", "/lane home")
+        .output()
+        .expect("runtime refusal");
+    assert_status(&output, 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("runtime exec toolbox:"));
+    assert_eq!(fixture.calls(), [] as [Value; 0]);
 }
 
 /// # Panics
@@ -172,7 +362,7 @@ fn host_agent_keeps_arguments_streams_and_exit_status() {
         .args(["--", "--version", "two words"])
         .output()
         .expect("host");
-    assert_eq!(output.status.code(), Some(19));
+    assert_status(&output, 19);
     assert_eq!(output.stdout, b"--version\ntwo words\n");
     assert_eq!(output.stderr, b"agent error\n");
     assert_eq!(fixture.calls(), [] as [Value; 0]);
@@ -192,7 +382,7 @@ fn host_escape_and_toolbox_forward_only_declared_environment() {
         .arg("--version")
         .output()
         .expect("escape");
-    assert_eq!(output.status.code(), Some(17));
+    assert_status(&output, 17);
     assert_eq!(output.stdout, b"portal stdout\n");
     assert_eq!(output.stderr, b"portal stderr\n");
     let calls = fixture.calls();
@@ -205,7 +395,12 @@ fn host_escape_and_toolbox_forward_only_declared_environment() {
     );
     let count = calls.len();
     let refused = fixture.command("run-toolbox").output().expect("refusal");
-    assert!(!refused.status.success());
+    assert!(
+        !refused.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
     assert!(String::from_utf8_lossy(&refused.stderr).contains("CLAUDE_TOOLBOX"));
     assert_eq!(fixture.calls().len(), count);
     let output = fixture
@@ -216,7 +411,7 @@ fn host_escape_and_toolbox_forward_only_declared_environment() {
         .args(["--version", "two words"])
         .output()
         .expect("toolbox");
-    assert_eq!(output.status.code(), Some(17));
+    assert_status(&output, 17);
     let toolbox = fixture.calls();
     let toolbox = toolbox
         .last()
@@ -267,7 +462,7 @@ fn container_exec_starts_once_and_preserves_agent_contract() {
         .args(["--", "--version", "two words"])
         .output()
         .expect("exec");
-    assert_eq!(output.status.code(), Some(23));
+    assert_status(&output, 23);
     assert_eq!(output.stdout, b"agent stdout\n");
     assert_eq!(output.stderr, b"agent stderr\n");
     let calls = fixture.calls();
@@ -352,7 +547,12 @@ fn create_repeats_without_mutation_and_refuses_foreign_shape() {
         .env("SUPERLOOP_RUNTIME_IMAGE", "different:image")
         .output()
         .expect("foreign shape");
-    assert!(!changed.status.success());
+    assert!(
+        !changed.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&changed.stdout),
+        String::from_utf8_lossy(&changed.stderr)
+    );
     assert!(String::from_utf8_lossy(&changed.stderr).contains("differs"));
     assert_eq!(fs::read(state).expect("state"), bytes);
 }
@@ -477,7 +677,7 @@ fn stopped_container_start_refusal_is_distinct_from_agent_failure() {
         .env("FIXTURE_START_REFUSE", "1")
         .output()
         .expect("refusal");
-    assert_eq!(output.status.code(), Some(125));
+    assert_status(&output, 125);
     let text = String::from_utf8_lossy(&output.stderr);
     assert!(text.contains("runtime-start-refused"));
     assert!(text.contains("superloop-runtime create"));
@@ -496,7 +696,7 @@ fn never_created_container_has_the_runtime_start_refusal() {
         .env("FIXTURE_NEVER_CREATED", "1")
         .output()
         .expect("missing container refusal");
-    assert_eq!(output.status.code(), Some(125));
+    assert_status(&output, 125);
     let text = String::from_utf8_lossy(&output.stderr);
     assert!(text.contains("runtime-start-refused"));
     assert!(text.contains("superloop-runtime create"));

@@ -42,7 +42,7 @@ The workspace builds executable programs and shared libraries. The rehearsal-onl
 
 Private helpers, including `build-sync`, `gateway-service`, `gateway-runner`, `worker-run`, `account`, `vendor-proxy`, the permission helpers, the lane door helpers and the `superloop-claude-hook` adapter, install below the configured libexec directory in `superloop`. `superloop-run-report` is built for the workspace and is not installed. Server-kit scripts and units have an explicit opt-in installation (`rule:buildcontracts:server-kits`); a build alone does not deploy or activate them. Package documentation describes each program's commands and configuration.
 
-External users vendor the sources and merge changes as they prefer, maintaining their own lockfile. The public repository therefore carries no ``Cargo.lock`` and pins dependencies at the compatibility major only, certifying no dependency chain.
+External users vendor the sources and merge changes as they prefer, maintaining their own lockfile. No public tree published from these tools carries ``Cargo.lock``. The workspace declares version requirements, including an exact `redb` pin, and certifies no resolved dependency chain. For a tools installation, operations resolves its own lock from the published signed release tag before Meson configures: Meson declares ``Cargo.lock`` as an input only when it exists at configuration, and the Cargo suite uses `--locked`. The maintainer's private lock and build inputs serve only the maintainer's checks and are never installation inputs.
 
 Design records in ``docs/design/`` preserve reasoning and open choices. A record that states the approved design of a build in formal statements binds that build and its acceptance; the lasting contract is stated in ``docs/spec/`` when the build is accepted. The scope-floor record explains directory and expansion limits (`rec:scopefloor:directory-and-expansion`).
 
@@ -50,19 +50,23 @@ The node-mail design records best-effort local delivery, administration through 
 
 The host-worker launch design connects the session to the current durable driver through owner-read settings, separate host and image backend vectors, and a coordinated caller migration; it is not an implemented command (`rec:publictools:host-worker-launch`).
 
+The shared-library publication record describes a generated source distribution and its acceptance; it is not an implemented distribution (`rec:publictools:shared-library-publication-design`).
+
+The container CPU design proposes an estate-owned weighted slice, leaves out a toolbox that also hosts a desktop application, and records the creation and migration prerequisites (`rec:containercpu:desktop-yield`).
+
 The lasting contracts live in ``docs/spec/``; the contributing guide describes the build and verification workflow (`sec:contributing:verification`).
 
 The serial request-store record (`rec:requeststore:serial-design`) is the approved design of addressed records, indexes and serialized commits, and the independently buildable helper interface. Its redb design names atomic publication, indexed summaries, bounded read scopes, explicit maintenance and conversion; its engine evidence is a rerun of all nine probe cases whose manifests name one worker and one controller binary, and it is not an implemented service or evidence of measured whole-request speed. The concurrent concept (`proposal:requeststore:concurrent-custody`) remains a superseded proposal, not the implementation direction.
 
 ## Versioning · `sec:publictools:versioning`
 
-This is version 0.17.0; before 1.0 backwards compatibility is explicitly excluded, every release may change any interface, file format or command, and compatibility code (a reader that accepts an older form, a shim, a deprecated alias) is a defect to be reported, not a courtesy.
+This is version 0.18.0; before 1.0 backwards compatibility is explicitly excluded, every release may change any interface, file format or command, and compatibility code (a reader that accepts an older form, a shim, a deprecated alias) is a defect to be reported, not a courtesy.
 
 Choose the release number by (`alg:contributing:release`).
 
 ## Public releases · `sec:publictools:public-releases`
 
-A public release is a selected source tree with independent Git history. The first release has one root commit; each later release adds one commit over the previous public release. The publication manifest declares the included sources and explains exclusions. A cut requires an explicit publishing identity and both committed licence files.
+A public release is a selected source tree with independent Git history. The first release has one root commit; each later release adds one commit over the previous public release. The publication manifest declares the included sources and explains exclusions. A cut requires an explicit publishing identity and both committed licence files. For the tools, the signed release tag is published on the public forge's `main` before installation (`rule:deployment:tag-before-install`). Operations and anyone else building that tag use the same public source; its lock handling is (`sec:publictools:build`).
 
 ## Acknowledgements · `sec:publictools:acknowledgements`
 

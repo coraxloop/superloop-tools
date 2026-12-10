@@ -6,11 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-10
+
+### Added
+
+- Record the ratified shared-publication invariants and adopted support and publication-authority statements in a design for a future generated source distribution. Compatibility: documentation only; the shared repository, projection and consumer route are not yet available (``rec:publictools:shared-library-publication-design``).
+- Define shared-library eligibility by independent contract meaning, authority, dependency closure and testability, with eligible, ineligible and undetermined verdicts. Compatibility: documentation only; no package is added to a shared publication (``crit:buildcontracts:shared-library-eligibility``).
+
+### Changed
+
+- Put the signed tools release on the public forge before installation and use its tag on `main` as the installation source; the tag-before-install rule now requires signature verification (``alg:contributing:release``, ``rule:deployment:tag-before-install``). Compatibility: operations now starts installation from the published tag, verifies its signature, resolves its own dependency lock before Meson configuration, and records the tag, resolved lock and artifact digest together; a private merge and the maintainer's lock are no longer installation inputs.
+- Use a host lane driver's carried absolute niceness as the runtime target instead of a runtime addition, so a missing driver marker does not trigger a second addition; `run-host` now requests the target before an agent starts through the portal (``dec:workercontracts:host-process-niceness``). Compatibility: configured backend vectors and stored records are unchanged; install host driver and runtime together for this behavior; a `run-host` started without a carried target or marker now makes the runtime's addition, in place and through the portal.
+- State that the tagged `superloop-lint` copy is built only when `release_tag` is `v` followed by Meson's project version. Compatibility: no behaviour, selection or naming change (``docs/backlog.md:4306``).
+- Direct the status-2 refusal for a missing host settings file in `superloop driver-host` to operations instead of the owner (``sec:loophome:driver-launch``). Compatibility: callers matching the old diagnostic text update it; the file's grammar, ownership and location are unchanged.
+
+### Fixed
+
+- Start `run-toolbox` directly through `toolbox run` when the runtime is on the host, while retaining the portal route from a container. Compatibility: the selected toolbox, declared forwarded environment words, priority words and agent arguments retain their recorded forms; a native host caller no longer requires `flatpak-spawn`; a Claude host step remains to be proven after installation.
+- Add the licence-required change notice to the Markdown writer's modified source files. Compatibility: formatter behaviour, output and interface are unchanged; the published source of four files gains one comment line each.
+- Correct the Markdown writer's README to identify its modified upstream source and local changes, and remove upstream crate installation and release instructions. Compatibility: documentation only; no behaviour, output or interface changes.
+- Pair each Claude rate-limit window's utilization with its own reset when recording pool state and deciding a dispatch refusal. Compatibility: new `lane-pool.json` records include per-window readings; for seven-day events, its flat `utilization` and the value in `rate-limit.txt` are now the seven-day reading. The dispatch diagnostic can name a window other than the event's named window when that window has the latest qualifying reset. Older flat records remain readable as one window; a flat record that names a window other than `five_hour` is bounded to five hours after observation because it may hold a mixed pair, while an unnamed flat record retains its own reset. The threshold and override keep their existing behavior (``sec:claudelane:rate-limits``).
+
 ## [0.17.0] - 2026-12-08
 
 ### Fixed
 
-- Scan lane-driver evidence inside the namespace-root cache migration receiver, so loop-owned mode-0700 run directories remain measurable without executing a helper there. Compatibility: previews now work for loops with boxed or retained runs, and dry runs report runs scanned, loop-owned runs scanned, lane drivers and loop-UID processes (``tab:workercontracts:namespace-anchor-callers``).
+- Scan lane-driver evidence inside the namespace-root cache migration receiver, so loop-owned mode-0700 run directories remain measurable without executing a helper there. Compatibility: previews now work for loops with boxed or retained runs, and dry runs report runs scanned, loop-owned runs scanned, lane drivers and loop-UID processes (``tab:workercontracts:namespace-anchor-callers``). As the receiver reads loop-controlled files, `superloop-lane bound-roots` now gives named refusals for a FIFO lock, a lock over 4 KiB, a `bound-roots.json` over 1 MiB, or a symlinked lock or record; these prevent hangs, link traversal and reads without a size bound. Known regression in 0.17.0: a run directory that its owner can search but not list is refused, although 0.16.0 measured that run through its lock files by path (`prob:lanes:bound-roots-searches-unlisted-runs`).
 
 ### Added
 
@@ -1407,7 +1428,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/coraxloop/superloop-tools/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/coraxloop/superloop-tools/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/coraxloop/superloop-tools/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/coraxloop/superloop-tools/compare/v0.15.0...v0.15.1

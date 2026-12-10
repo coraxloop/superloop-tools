@@ -86,6 +86,33 @@ pub fn current_niceness() -> io::Result<i32> {
     current_priority()
 }
 
+/// Raise this process's niceness to at least a driver's absolute target.
+///
+/// # Errors
+/// Returns the kernel's error if priority cannot be read or set, or invalid
+/// input when the target is outside the kernel range.
+pub fn adopt_niceness(target: i32) -> io::Result<()> {
+    adopt_with(target, current_priority()?, set_priority)
+}
+
+fn adopt_with(
+    target: i32,
+    current: i32,
+    set: impl FnOnce(i32) -> io::Result<()>,
+) -> io::Result<()> {
+    if !(-20..=19).contains(&target) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "niceness target outside -20..=19",
+        ));
+    }
+    if target <= current {
+        Ok(())
+    } else {
+        set(target)
+    }
+}
+
 fn report_failure(delta: i32, error: &io::Error, report: &mut dyn io::Write) {
     drop(writeln!(
         report,
@@ -214,12 +241,35 @@ fn apply_inner(
 #[cfg(test)]
 mod tests {
     use super::{
-        ChainRole, apply_with, canonical_marker, current_priority, increment, marker, set_priority,
+        ChainRole, adopt_with, apply_with, canonical_marker, current_priority, increment, marker,
+        set_priority,
     };
     use std::cell::{Cell, RefCell};
     use std::io;
     use std::io::Write as _;
     use std::process::Command;
+
+    /// The entered agent takes the driver's absolute value whether its engine
+    /// inherited that value or a helper reset the engine client to zero.
+    /// ´test:unit:agent-adopts-driver-niceness-across-helper-hop´
+    #[test]
+    fn agent_adopts_driver_niceness_across_helper_hop() {
+        for entered_at in [10, 0] {
+            let agent = Cell::new(entered_at);
+            adopt_with(10, agent.get(), |target| {
+                agent.set(target);
+                Ok(())
+            })
+            .expect("adopt driver priority");
+            assert_eq!(agent.get(), 10);
+        }
+        let prefixed = Cell::new(13);
+        adopt_with(10, prefixed.get(), |_| {
+            panic!("a carried target must not lower a prior niceness")
+        })
+        .expect("keep prior niceness");
+        assert_eq!(prefixed.get(), 13);
+    }
 
     /// Add once per chain, add again for another loop, and stop at the ceiling.
     /// ´claim:clicommon:host-niceness-adds-once´

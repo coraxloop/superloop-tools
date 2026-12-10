@@ -83,7 +83,7 @@ readme = (public / 'README.md').read_text()
 for label in ('guide:publictools:superloop-tools', 'sec:publictools:build',
               'sec:publictools:public-releases', 'sec:publictools:acknowledgements',
               'sec:publictools:licensing'):
-    assert readme.count(label) == 1, 'one README mint per label: ' + label
+    assert readme.count(' · `' + label + '`') == 1, 'one README mint per label: ' + label
 run([args.linter, 'check', '--root', '.'], public)
 run(['cargo', 'build', '--workspace', '--bins', '--tests', '--target-dir', public / 'target'], public)
 run(['git', '-c', 'tag.gpgsign=false', 'tag', '-f', 'cut-acceptance'], public)

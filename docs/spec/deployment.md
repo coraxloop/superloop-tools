@@ -62,7 +62,7 @@ This is a narrow release-build exception to routine server placement and to the 
 
 **Rule (Tag before install)** · `rule:deployment:tag-before-install`
 
-The milestone tag shall exist and resolve to the reviewed commit before Meson configuration, compilation, test execution for installation, or target mutation begins. The installer records the resolved tag and commit before the first of those actions and re-resolves them before live mutation. Both resolutions must agree.
+For a tools installation, the milestone tag shall be a signed release tag reachable from the public forge's `main`. Every milestone tag shall exist and resolve to the reviewed commit before Meson configuration, compilation, test execution for installation, or target mutation begins. The installer records the resolved tag and commit before the first of those actions and re-resolves them before live mutation. For a tools installation, operations verifies the tag's signature with the publishing key required by (`alg:contributing:release`) before the first of those actions. Both resolutions must agree.
 
 No later tag, branch name, working-tree cleanliness claim, or byte comparison may retroactively admit an earlier build. If the tag is missing, moves, or no longer matches the reviewed source, all derived build output is rejected and the release starts again from the corrected tag. This enforces tag-first milestone cadence (`[ORCHESTRATION-dec:decisions:release-cadence]`).
 

@@ -413,7 +413,7 @@ fn driver_host_refusals_start_no_child() {
     fs::remove_file(&fixture.host).expect("missing owner file");
     fixture.refused(
         fixture.command("codex", &[OsString::from("-nstep")]),
-        "ask the owner to supply",
+        "ask operations to supply",
     );
 
     let fixture = Fixture::new();

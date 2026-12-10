@@ -1,4 +1,4 @@
-//! Built-command deployment releases and refusal atomicity.
+//! Built-command releases and refusal atomicity.
 
 use std::fs;
 use std::io::Write as _;
@@ -223,7 +223,7 @@ fn verify_release(version: &str, date: Option<&str>, epoch: i64, zone: &str) {
     )));
 }
 
-/// Patch releases preserve the deployed tree and explicit metadata.
+/// Patch releases preserve the checked tree and explicit metadata.
 ///
 /// # Panics
 /// Panics only if the fixture or release contract fails.
@@ -473,7 +473,7 @@ fn main_not_ancestor() {
     refusal(root, "0.1.1", &[], "main-not-ancestor");
 }
 
-/// A deployment pin becomes stale when an import advances development.
+/// A check pin becomes stale when an import advances development.
 ///
 /// # Panics
 /// Panics only if the fixture or refusal contract fails.
@@ -561,7 +561,7 @@ fn tag_message_verbatim() {
     assert_eq!(size, text.len() + 2);
 }
 
-/// Apply requires both deployment pins, while previews can discover them.
+/// Apply requires both check pins, while previews can discover them.
 ///
 /// # Panics
 /// Panics only if the fixture or refusal contract fails.

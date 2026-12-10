@@ -1,11 +1,11 @@
-//! Local deployment release with an expected-old three-ref transaction.
+//! Local release with an expected-old three-ref transaction.
 
 use std::io::{self, BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// Inputs pinned by the deployment coordinator; transport remains outside this command.
+/// Inputs pinned by the release check; transport remains outside this command.
 #[derive(Clone, Copy, Debug)]
 pub struct ReleaseRequest<'a> {
     pub repository: &'a Path,
@@ -261,7 +261,7 @@ pub fn release(request: ReleaseRequest<'_>) -> Result<ReleaseReport, ReleaseErro
     {
         return Err(refuse(
             "unpinned",
-            "apply requires both --expected-main and --expected-development from before deployment",
+            "apply requires both --expected-main and --expected-development from the release check",
         ));
     }
     let root = request.repository;

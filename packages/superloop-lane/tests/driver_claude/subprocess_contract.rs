@@ -856,7 +856,7 @@ fn a_rejected_dispatch_reports_rate_limited_with_its_reset_time() {
     );
     let pool = fs::read_to_string(harness.config().join(POOL_FILE)).expect("read pool state");
     assert!(pool.starts_with(&format!(
-        r#"{{"status":"rejected","rate_limit_type":"five_hour","utilization":1,"resets_at":{STUB_RESET_EPOCH},"observed_at":"#
+        r#"{{"status":"rejected","rate_limit_type":"five_hour","utilization":1,"resets_at":{STUB_RESET_EPOCH},"windows":[{{"name":"five_hour","status":"rejected","utilization":1,"resets_at":{STUB_RESET_EPOCH}}},{{"name":"seven_day","status":"allowed","utilization":0.28,"resets_at":1790301600}}],"observed_at":"#
     )));
     assert!(pool.ends_with(&format!(
         "\"run_dir\":\"{}\"}}\n",

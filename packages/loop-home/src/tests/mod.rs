@@ -3792,7 +3792,7 @@ fn host_settings_missing_unknown_and_custody_refuse() {
     )
     .expect_err("missing host file");
     assert_eq!(missing.status(), 2);
-    assert!(missing.to_string().contains("ask the owner"));
+    assert!(missing.to_string().contains("ask operations"));
     assert!(missing.to_string().contains("host-workers.toml"));
     fs::write(&path, "backend_argv.other = [\"/fixture/other\"]\n").expect("unknown key");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("restore mode");

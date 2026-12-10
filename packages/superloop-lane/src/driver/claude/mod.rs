@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 pub use lane_lifecycle::Backend;
 pub use lane_lifecycle::{
     BudgetMonitor, ClockSample, Config, DEFAULT_POOL_THRESHOLD, LaneResult, MonitorDecision,
-    RUNAWAY_MULTIPLIER, RateLimitRejection, RateLimitState, STALL_WINDOW_SECONDS,
+    RUNAWAY_MULTIPLIER, RateLimitRejection, RateLimitState, RateLimitWindow, STALL_WINDOW_SECONDS,
     SUSPEND_GAP_THRESHOLD_SECONDS, SuspendDetector, TerminalResult, UsageError, Verdict,
     fallback_report, fallback_result, internal_diagnostic, publication_diagnostic, publish,
     read_prompt, runtime_diagnostic, usage_diagnostic,
@@ -289,23 +289,67 @@ impl Backend for ClaudeBackend {
 /// `rate_limit_info` is a nested object, so its members are read through that
 /// object's own span rather than from the line as a whole: a reader that
 /// searched the whole line would answer from whichever object happened to
-/// carry the key. Utilization is the `five_hour` window's when the event
-/// carries the window table, and the status's own reading otherwise.
+/// carry the key. Each window table entry keeps its own utilization and reset;
+/// top-level fields supply the named window only when its entry is absent.
 fn decode_rate_limit_line(line: &[u8]) -> Option<RateLimitState> {
     if top_level_string_value(line, "type").as_deref() != Some("rate_limit_event") {
         return None;
     }
     let info = object_value(line, "rate_limit_info")?;
-    let utilization = object_value(info, "unifiedWindows")
-        .and_then(|windows| object_value(windows, "five_hour"))
-        .and_then(|window| top_level_f64_value(window, "utilization"))
+    let status = top_level_string_value(info, "status")?;
+    let named = top_level_string_value(info, "rateLimitType");
+    let table = object_value(info, "unifiedWindows");
+    let mut windows = Vec::new();
+    for name in ["five_hour", "seven_day"] {
+        if let Some(window) = table.and_then(|table| object_value(table, name)) {
+            let is_named = named.as_deref() == Some(name);
+            windows.push(RateLimitWindow::new(
+                name.to_owned(),
+                top_level_string_value(window, "status").unwrap_or_else(|| {
+                    if is_named {
+                        status.clone()
+                    } else {
+                        String::from("allowed")
+                    }
+                }),
+                top_level_f64_value(window, "utilization").or_else(|| {
+                    if is_named {
+                        top_level_f64_value(info, "utilization")
+                    } else {
+                        None
+                    }
+                }),
+                top_level_u64_value(window, "resetsAt").or_else(|| {
+                    if is_named {
+                        top_level_u64_value(info, "resetsAt")
+                    } else {
+                        None
+                    }
+                }),
+            ));
+        }
+    }
+    let named_window = named
+        .as_deref()
+        .and_then(|name| windows.iter().find(|window| window.name() == name));
+    let utilization = named_window
+        .and_then(RateLimitWindow::utilization)
         .or_else(|| top_level_f64_value(info, "utilization"));
-    Some(RateLimitState::new(
-        top_level_string_value(info, "status")?,
-        top_level_string_value(info, "rateLimitType"),
-        utilization,
-        top_level_u64_value(info, "resetsAt"),
-    ))
+    let resets_at = named_window
+        .and_then(RateLimitWindow::resets_at)
+        .or_else(|| top_level_u64_value(info, "resetsAt"));
+    if let Some(name) = named.as_deref()
+        && named_window.is_none()
+        && table.is_some()
+    {
+        windows.push(RateLimitWindow::new(
+            name.to_owned(),
+            status.clone(),
+            utilization,
+            resets_at,
+        ));
+    }
+    Some(RateLimitState::new(status, named, utilization, resets_at).with_windows(windows))
 }
 
 /// Parse a Claude lane invocation and validate any durable resume boundary.
@@ -352,6 +396,91 @@ mod tests {
 
     /// The same event when the window is merely close to its limit.
     const WARNING_EVENT: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","surpassedThreshold":0.9,"resetsAt":1789820400,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.97,"resetsAt":1789820400},"seven_day":{"utilization":0.28,"resetsAt":1790301600}}},"uuid":"33333333-3333-4333-8333-333333333333","session_id":"22222222-2222-4222-8222-222222222222"}"#;
+
+    /// Recorded Claude CLI event, 2026-12-10; unrelated fields omitted.
+    const RECORDED_SEVEN_DAY_BOTH: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1796932800,"rateLimitType":"seven_day","utilization":0.85,"unifiedWindows":{"five_hour":{"utilization":0.9,"resetsAt":1796904000,"status":"allowed"},"seven_day":{"utilization":0.85,"resetsAt":1796932800,"status":"allowed_warning"}}}}"#;
+
+    /// Recorded Claude CLI event, 2026-12-10; unrelated fields omitted.
+    const RECORDED_FIVE_HOUR_BOTH: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1796904000,"rateLimitType":"five_hour","utilization":0.9,"unifiedWindows":{"five_hour":{"utilization":0.9,"resetsAt":1796904000,"status":"allowed_warning"},"seven_day":{"utilization":0.85,"resetsAt":1796932800,"status":"allowed_warning"}}}}"#;
+
+    /// Recorded Claude CLI event, 2026-12-10; unrelated fields omitted.
+    const RECORDED_SEVEN_DAY_ONLY: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797465600,"rateLimitType":"seven_day","unifiedWindows":{"seven_day":{"utilization":0.01,"resetsAt":1797465600,"status":"allowed"}}}}"#;
+
+    /// ´test:unit:recorded-seven-day-event-keeps-both-window-pairs´
+    #[test]
+    fn recorded_seven_day_event_keeps_both_window_pairs() {
+        let state =
+            super::decode_rate_limit_line(RECORDED_SEVEN_DAY_BOTH.as_bytes()).expect("state");
+        assert_eq!(state.rate_limit_type(), Some("seven_day"));
+        assert_eq!(state.utilization(), Some(0.85));
+        assert_eq!(state.resets_at(), Some(1_796_932_800));
+        assert_eq!(state.windows().len(), 2);
+        assert_eq!(state.windows()[0].name(), "five_hour");
+        assert_eq!(state.windows()[0].utilization(), Some(0.9));
+        assert_eq!(state.windows()[0].resets_at(), Some(1_796_904_000));
+        assert_eq!(state.windows()[1].name(), "seven_day");
+        assert_eq!(state.windows()[1].utilization(), Some(0.85));
+        assert_eq!(state.windows()[1].resets_at(), Some(1_796_932_800));
+        assert!(
+            state
+                .refusing_window(1_796_903_900, 1_796_904_800, 0.88)
+                .is_none()
+        );
+        assert_eq!(
+            state
+                .refusing_window(1_796_903_900, 1_796_904_800, 0.84)
+                .expect("seven-day refusal")
+                .0
+                .name(),
+            "seven_day"
+        );
+    }
+
+    /// ´test:unit:recorded-five-hour-event-keeps-both-window-pairs´
+    #[test]
+    fn recorded_five_hour_event_keeps_both_window_pairs() {
+        let state =
+            super::decode_rate_limit_line(RECORDED_FIVE_HOUR_BOTH.as_bytes()).expect("state");
+        assert_eq!(state.rate_limit_type(), Some("five_hour"));
+        assert_eq!(state.utilization(), Some(0.9));
+        assert_eq!(state.resets_at(), Some(1_796_904_000));
+        assert_eq!(state.windows()[0].utilization(), Some(0.9));
+        assert_eq!(state.windows()[0].resets_at(), Some(1_796_904_000));
+        assert_eq!(state.windows()[1].utilization(), Some(0.85));
+        assert_eq!(state.windows()[1].resets_at(), Some(1_796_932_800));
+        assert!(
+            state
+                .refusing_window(1_796_903_900, 1_796_904_800, 0.95)
+                .is_none()
+        );
+        assert_eq!(
+            state
+                .refusing_window(1_796_903_900, 1_796_904_800, 0.84)
+                .expect("seven-day refusal")
+                .0
+                .name(),
+            "seven_day"
+        );
+    }
+
+    /// ´test:unit:recorded-seven-day-only-event-uses-its-window-table´
+    #[test]
+    fn recorded_seven_day_only_event_uses_its_window_table() {
+        let state =
+            super::decode_rate_limit_line(RECORDED_SEVEN_DAY_ONLY.as_bytes()).expect("state");
+        assert_eq!(state.rate_limit_type(), Some("seven_day"));
+        assert_eq!(state.utilization(), Some(0.01));
+        assert_eq!(state.resets_at(), Some(1_797_465_600));
+        assert_eq!(state.windows().len(), 1);
+        assert_eq!(state.windows()[0].name(), "seven_day");
+        assert_eq!(state.windows()[0].utilization(), Some(0.01));
+        assert_eq!(state.windows()[0].resets_at(), Some(1_797_465_600));
+        assert!(
+            state
+                .refusing_window(1_796_904_800, 1_796_905_000, 0.95)
+                .is_none()
+        );
+    }
 
     /// ´claim:claudelane:thread-identity-comes-only-from-the-first-system-init-line´
     /// ´test:unit:captured-init-line-yields-session-id´
