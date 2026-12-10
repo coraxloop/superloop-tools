@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Add the licence-required change notice to the Markdown writer's modified source files. Compatibility: formatter behaviour, output and interface are unchanged; the published source of four files gains one comment line each.
 - Correct the Markdown writer's README to identify its modified upstream source and local changes, and remove upstream crate installation and release instructions. Compatibility: documentation only; no behaviour, output or interface changes.
+- Pair each Claude rate-limit window's utilization with its own reset when recording pool state and deciding a dispatch refusal. Compatibility: new `lane-pool.json` records include per-window readings; for seven-day events, its flat `utilization` and the value in `rate-limit.txt` are now the seven-day reading. The dispatch diagnostic can name a window other than the event's named window when that window has the latest qualifying reset. Older flat records remain readable as one window; a flat record that names a window other than `five_hour` is bounded to five hours after observation because it may hold a mixed pair, while an unnamed flat record retains its own reset. The threshold and override keep their existing behavior (``sec:claudelane:rate-limits``).
 
 ## [0.17.0] - 2026-12-08
 

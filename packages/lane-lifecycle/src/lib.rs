@@ -372,6 +372,58 @@ pub struct RateLimitState {
     rate_limit_type: Option<String>,
     utilization: Option<f64>,
     resets_at: Option<u64>,
+    windows: Vec<RateLimitWindow>,
+}
+
+/// One rate-limit window's own reading and reset.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RateLimitWindow {
+    name: String,
+    status: String,
+    utilization: Option<f64>,
+    resets_at: Option<u64>,
+}
+
+impl RateLimitWindow {
+    /// Construct a window from its own event fields.
+    #[must_use]
+    pub const fn new(
+        name: String,
+        status: String,
+        utilization: Option<f64>,
+        resets_at: Option<u64>,
+    ) -> Self {
+        Self {
+            name,
+            status,
+            utilization,
+            resets_at,
+        }
+    }
+
+    /// Name of this window.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Status of this window.
+    #[must_use]
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+
+    /// Fraction consumed in this window.
+    #[must_use]
+    pub const fn utilization(&self) -> Option<f64> {
+        self.utilization
+    }
+
+    /// Epoch second at which this window resets.
+    #[must_use]
+    pub const fn resets_at(&self) -> Option<u64> {
+        self.resets_at
+    }
 }
 
 impl RateLimitState {
@@ -388,7 +440,66 @@ impl RateLimitState {
             rate_limit_type,
             utilization,
             resets_at,
+            windows: Vec::new(),
         }
+    }
+
+    /// Attach the readings in the event's window table.
+    #[must_use]
+    pub fn with_windows(mut self, windows: Vec<RateLimitWindow>) -> Self {
+        self.windows = windows;
+        self
+    }
+
+    /// Window readings, when the event carried a table.
+    #[must_use]
+    pub fn windows(&self) -> &[RateLimitWindow] {
+        &self.windows
+    }
+
+    /// Select the refusing window with the latest reset.
+    /// Older flat records are treated as one window. A legacy record naming
+    /// another window cannot hold a dispatch beyond five hours from
+    /// observation, because its utilization may have come from `five_hour`.
+    #[must_use]
+    pub fn refusing_window(
+        &self,
+        observed_at: u64,
+        now: u64,
+        threshold: f64,
+    ) -> Option<(RateLimitWindow, u64)> {
+        let legacy = RateLimitWindow::new(
+            self.window().to_owned(),
+            self.status.clone(),
+            self.utilization,
+            self.resets_at,
+        );
+        let windows = if self.windows.is_empty() {
+            std::slice::from_ref(&legacy)
+        } else {
+            &self.windows
+        };
+        let cap_legacy = self.windows.is_empty()
+            && self
+                .rate_limit_type()
+                .is_some_and(|name| name != "five_hour");
+        windows
+            .iter()
+            .filter_map(|window| {
+                let mut reset = window.resets_at?;
+                if cap_legacy {
+                    reset = reset.min(observed_at.saturating_add(18_000));
+                }
+                (observed_at < reset
+                    && now < reset
+                    && (window.status == "rejected"
+                        || window
+                            .utilization
+                            .is_some_and(|use_fraction| use_fraction >= threshold)))
+                .then_some((window, reset))
+            })
+            .max_by_key(|(_, reset)| *reset)
+            .map(|(window, reset)| (window.clone(), reset))
     }
 
     /// Status word the event carried.
@@ -4793,6 +4904,31 @@ fn pool_bytes(state: &RateLimitState, observed_at: u64, run_text: &str) -> Vec<u
     if let Some(resets_at) = state.resets_at() {
         write!(&mut record, ",\"resets_at\":{resets_at}").expect("writing to a String cannot fail");
     }
+    if !state.windows().is_empty() {
+        record.push_str(",\"windows\":[");
+        for (index, window) in state.windows().iter().enumerate() {
+            if index != 0 {
+                record.push(',');
+            }
+            write!(
+                &mut record,
+                "{{\"name\":\"{}\",\"status\":\"{}\"",
+                json_escaped(window.name()),
+                json_escaped(window.status())
+            )
+            .expect("writing to a String cannot fail");
+            if let Some(utilization) = window.utilization() {
+                write!(&mut record, ",\"utilization\":{utilization}")
+                    .expect("writing to a String cannot fail");
+            }
+            if let Some(resets_at) = window.resets_at() {
+                write!(&mut record, ",\"resets_at\":{resets_at}")
+                    .expect("writing to a String cannot fail");
+            }
+            record.push('}');
+        }
+        record.push(']');
+    }
     writeln!(
         &mut record,
         ",\"observed_at\":{observed_at},\"run_dir\":\"{}\"}}",
@@ -4830,42 +4966,57 @@ fn pool_refusal(backend: &dyn Backend, config: &Config) -> Option<Vec<u8>> {
         return None;
     }
     let reading = read_pool_reading(&backend.config_dir()?.join(POOL_FILE))?;
-    let resets_at = reading.state.resets_at()?;
     let now = epoch_seconds()?;
-    // A reading taken at or after its own reset, or a window that has since
-    // reset, is spent evidence and refuses nothing.
-    if reading.observed_at >= resets_at || now >= resets_at {
-        return None;
-    }
-    let refusing = reading.state.rejected()
-        || reading
+    let (window, resets_at) =
+        reading
             .state
-            .utilization()
-            .is_some_and(|utilization| utilization >= config.pool_threshold());
-    refusing.then(|| dispatch_rate_limited_diagnostic(backend.name(), &reading, resets_at))
+            .refusing_window(reading.observed_at, now, config.pool_threshold())?;
+    Some(dispatch_rate_limited_diagnostic(
+        backend.name(),
+        reading.observed_at,
+        &window,
+        resets_at,
+    ))
 }
 
 fn read_pool_reading(path: &Path) -> Option<PoolReading> {
     let bytes = fs::read(path).ok()?;
+    let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    let windows = match value.get("windows") {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                Some(RateLimitWindow::new(
+                    item.get("name")?.as_str()?.to_owned(),
+                    item.get("status")?.as_str()?.to_owned(),
+                    item.get("utilization").and_then(serde_json::Value::as_f64),
+                    item.get("resets_at").and_then(serde_json::Value::as_u64),
+                ))
+            })
+            .collect::<Option<Vec<_>>>()?,
+        None => Vec::new(),
+        Some(_) => return None,
+    };
     Some(PoolReading {
         state: RateLimitState::new(
             top_level_string_value(&bytes, "status")?,
             top_level_string_value(&bytes, "rate_limit_type"),
             top_level_f64_value(&bytes, "utilization"),
             top_level_u64_value(&bytes, "resets_at"),
-        ),
+        )
+        .with_windows(windows),
         observed_at: top_level_u64_value(&bytes, "observed_at")?,
     })
 }
 
 fn dispatch_rate_limited_diagnostic(
     backend_name: &str,
-    reading: &PoolReading,
+    observed_at: u64,
+    window: &RateLimitWindow,
     resets_at: u64,
 ) -> Vec<u8> {
-    let state = &reading.state;
-    let observed = state.utilization().map_or_else(
-        || state.status().to_owned(),
+    let observed = window.utilization().map_or_else(
+        || window.status().to_owned(),
         |utilization| {
             let mut text = String::new();
             write!(&mut text, "{utilization}").expect("writing to a String cannot fail");
@@ -4876,8 +5027,8 @@ fn dispatch_rate_limited_diagnostic(
     writeln!(
         &mut diagnostic,
         "{backend_name}: dispatch_rate_limited: the pool read {observed} at {}; {} resets at {} ({resets_at}); pass --ignore-pool to dispatch anyway",
-        iso8601_utc(reading.observed_at),
-        state.window(),
+        iso8601_utc(observed_at),
+        window.name(),
         iso8601_utc(resets_at)
     )
     .expect("writing to a String cannot fail");
@@ -6333,6 +6484,157 @@ mod tests {
             Some(refused)
         );
         assert_eq!(RateLimitRejection::from_state(allowed), None);
+    }
+
+    /// ´claim:lifecycle:pool-record-keeps-window-pairs-and-reads-older-flat-state´
+    /// ´test:unit:pool-record-reads-each-window-and-older-flat-records´
+    #[test]
+    fn pool_record_reads_each_window_and_older_flat_records() {
+        let fixture = FreshRunFixture::new("pool-windows");
+        let path = fixture.0.join("lane-pool.json");
+        let state = RateLimitState::new(
+            String::from("allowed_warning"),
+            Some(String::from("seven_day")),
+            Some(0.85),
+            Some(1_796_932_800),
+        )
+        .with_windows(vec![
+            super::RateLimitWindow::new(
+                String::from("five_hour"),
+                String::from("allowed"),
+                Some(0.9),
+                Some(1_796_904_000),
+            ),
+            super::RateLimitWindow::new(
+                String::from("seven_day"),
+                String::from("allowed_warning"),
+                Some(0.85),
+                Some(1_796_932_800),
+            ),
+        ]);
+        fs::write(&path, super::pool_bytes(&state, 1_796_903_900, "run"))
+            .expect("write pool record");
+        let reading = super::read_pool_reading(&path).expect("read pool record");
+        assert_eq!(reading.state, state);
+        assert!(
+            reading
+                .state
+                .refusing_window(reading.observed_at, 1_796_904_800, 0.88)
+                .is_none()
+        );
+        let (window, resets_at) = reading
+            .state
+            .refusing_window(reading.observed_at, 1_796_904_800, 0.84)
+            .expect("seven-day refusal");
+        assert_eq!(window.name(), "seven_day");
+        assert_eq!(resets_at, 1_796_932_800);
+        let diagnostic = super::dispatch_rate_limited_diagnostic(
+            "claude-lane",
+            reading.observed_at,
+            &window,
+            resets_at,
+        );
+        assert!(String::from_utf8_lossy(&diagnostic).contains("pool read 0.85"));
+        assert!(String::from_utf8_lossy(&diagnostic).contains("seven_day resets at"));
+
+        fs::write(&path, b"{\"status\":\"allowed_warning\",\"rate_limit_type\":\"five_hour\",\"utilization\":0.97,\"resets_at\":1796907500,\"observed_at\":1796903900,\"run_dir\":\"prior\"}\n")
+            .expect("write older record");
+        let older = super::read_pool_reading(&path).expect("read older record");
+        assert_eq!(older.state.windows(), []);
+        assert_eq!(
+            older
+                .state
+                .refusing_window(older.observed_at, 1_796_904_800, 0.95)
+                .expect("older record still refuses")
+                .0
+                .name(),
+            "five_hour"
+        );
+    }
+
+    /// ´claim:lifecycle:pool-refusal-names-the-last-qualifying-reset´
+    /// ´test:unit:pool-refusal-names-the-last-qualifying-reset´
+    #[test]
+    fn pool_refusal_names_the_last_qualifying_reset() {
+        let state = RateLimitState::new(
+            String::from("allowed_warning"),
+            Some(String::from("five_hour")),
+            Some(0.98),
+            Some(1_796_910_000),
+        )
+        .with_windows(vec![
+            super::RateLimitWindow::new(
+                String::from("five_hour"),
+                String::from("allowed_warning"),
+                Some(0.98),
+                Some(1_796_910_000),
+            ),
+            super::RateLimitWindow::new(
+                String::from("seven_day"),
+                String::from("allowed_warning"),
+                Some(0.97),
+                Some(1_796_932_800),
+            ),
+        ]);
+        let (window, reset) = state
+            .refusing_window(1_796_903_900, 1_796_904_800, 0.95)
+            .expect("both windows qualify");
+        assert_eq!(window.name(), "seven_day");
+        assert_eq!(reset, 1_796_932_800);
+        let diagnostic =
+            super::dispatch_rate_limited_diagnostic("claude-lane", 1_796_903_900, &window, reset);
+        assert!(String::from_utf8_lossy(&diagnostic).contains("pool read 0.97"));
+        assert!(String::from_utf8_lossy(&diagnostic).contains("seven_day resets at"));
+    }
+
+    /// ´claim:lifecycle:older-mixed-pool-record-expires-after-five-hours´
+    /// ´test:unit:older-mixed-pool-record-expires-after-five-hours´
+    #[test]
+    fn older_mixed_pool_record_expires_after_five_hours() {
+        let fixture = FreshRunFixture::new("legacy-mixed-pool");
+        let path = fixture.0.join("lane-pool.json");
+        fs::write(&path, b"{\"status\":\"allowed_warning\",\"rate_limit_type\":\"seven_day\",\"utilization\":0.97,\"resets_at\":1796932800,\"observed_at\":1796903900,\"run_dir\":\"prior\"}\n")
+            .expect("write older mixed record");
+        let older = super::read_pool_reading(&path).expect("read older mixed record");
+        let (window, reset) = older
+            .state
+            .refusing_window(older.observed_at, 1_796_921_899, 0.95)
+            .expect("before five-hour bound");
+        assert_eq!(window.name(), "seven_day");
+        assert_eq!(reset, 1_796_921_900);
+        assert!(
+            older
+                .state
+                .refusing_window(older.observed_at, reset, 0.95)
+                .is_none()
+        );
+    }
+
+    /// ´claim:lifecycle:unnamed-flat-pool-record-keeps-its-reset´
+    /// ´test:unit:unnamed-flat-pool-record-keeps-its-reset´
+    #[test]
+    fn unnamed_flat_pool_record_keeps_its_reset() {
+        let fixture = FreshRunFixture::new("unnamed-flat-pool");
+        let path = fixture.0.join("lane-pool.json");
+        fs::write(
+            &path,
+            b"{\"status\":\"rejected\",\"observed_at\":1,\"resets_at\":4102444800}",
+        )
+        .expect("write unnamed flat record");
+        let reading = super::read_pool_reading(&path).expect("read unnamed flat record");
+        assert_eq!(reading.state.rate_limit_type(), None);
+        let (window, reset) = reading
+            .state
+            .refusing_window(reading.observed_at, 1_796_910_000, 0.95)
+            .expect("unnamed record still refuses");
+        assert_eq!(window.name(), "the window");
+        assert_eq!(reset, 4_102_444_800);
+        assert!(
+            reading
+                .state
+                .refusing_window(reading.observed_at, reset, 0.95)
+                .is_none()
+        );
     }
 
     /// ´claim:lifecycle:fresh-run-root-must-be-absolute-and-resume-keeps-its-directory´
