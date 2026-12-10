@@ -1,7 +1,7 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
-use std::io::{self, IsTerminal as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -127,14 +127,34 @@ fn replace(mut command: Command) -> Result<()> {
 }
 
 fn worker_priority() -> (Option<String>, Option<i32>) {
-    // SAFETY: execution reaches this point before starting threads or children.
-    #[allow(unsafe_code)]
-    unsafe {
-        superloop_cli_common::host_priority::apply(
-            None,
-            superloop_cli_common::host_priority::ChainRole::Descendant,
-            &mut std::io::stderr().lock(),
-        );
+    let raw = env::var_os("SUPERLOOP_NICE_TARGET");
+    let carried = raw
+        .as_ref()
+        .and_then(|value| value.to_str()?.parse::<i32>().ok())
+        .filter(|target| (-20..=19).contains(target));
+    if raw.is_some() && carried.is_none() {
+        drop(writeln!(
+            io::stderr().lock(),
+            "host priority: invalid carried niceness target; using inherited chain"
+        ));
+    }
+    if let Some(target) = carried {
+        if let Err(error) = superloop_cli_common::host_priority::adopt_niceness(target) {
+            drop(writeln!(
+                io::stderr().lock(),
+                "host priority: could not adopt driver niceness {target}: {error}; continuing"
+            ));
+        }
+    } else {
+        // SAFETY: execution reaches this point before starting threads or children.
+        #[allow(unsafe_code)]
+        unsafe {
+            superloop_cli_common::host_priority::apply(
+                None,
+                superloop_cli_common::host_priority::ChainRole::Descendant,
+                &mut std::io::stderr().lock(),
+            );
+        }
     }
     (
         superloop_cli_common::host_priority::inherited_marker(),
@@ -200,6 +220,7 @@ fn env_pair(name: &str, value: &OsStr) -> OsString {
 
 pub fn run_host(args: &[OsString]) -> Result<()> {
     let real = agent()?;
+    let priority = worker_priority();
     if in_container() {
         let probe = Command::new(portal())
             .args(["--host", "true"])
@@ -209,6 +230,9 @@ pub fn run_host(args: &[OsString]) -> Result<()> {
             .status();
         if probe.is_ok_and(|status| status.success()) {
             let mut command = Command::new(portal());
+            command
+                .env_remove("HOST_NICENESS_CHAIN")
+                .env_remove("SUPERLOOP_NICE_TARGET");
             command.args(["--host", "--watch-bus"]);
             let mut directory = OsString::from("--directory=");
             directory.push(env::current_dir().map_err(|error| error.to_string())?);
@@ -220,7 +244,20 @@ pub fn run_host(args: &[OsString]) -> Result<()> {
                     command.arg(pair);
                 }
             }
-            command.arg(real).args(args);
+            if let Some(marker) = priority.0 {
+                command.arg(format!("--env=HOST_NICENESS_CHAIN={marker}"));
+            }
+            if let Some(target) = priority.1 {
+                command.arg(format!("--env=SUPERLOOP_NICE_TARGET={target}"));
+            }
+            let script = format!(
+                "{}exec \"$@\"\n",
+                superloop_cli_common::host_priority::CONTAINER_PRIORITY_SHELL
+            );
+            command
+                .args(["/bin/bash", "-c", &script, "--"])
+                .arg(real)
+                .args(args);
             return replace(command);
         }
     }

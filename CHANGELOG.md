@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - Put the signed tools release on the public forge before installation and use its tag on `main` as the installation source; the tag-before-install rule now requires signature verification (``alg:contributing:release``, ``rule:deployment:tag-before-install``). Compatibility: operations now starts installation from the published tag, verifies its signature, resolves its own dependency lock before Meson configuration, and records the tag, resolved lock and artifact digest together; a private merge and the maintainer's lock are no longer installation inputs.
+- Use a host lane driver's carried absolute niceness as the runtime target instead of a runtime addition, so a missing driver marker does not trigger a second addition; `run-host` now requests the target before an agent starts through the portal (``dec:workercontracts:host-process-niceness``). Compatibility: configured backend vectors and stored records are unchanged; install host driver and runtime together for this behavior; a `run-host` started without a carried target or marker now makes the runtime's addition, in place and through the portal.
 
 ### Fixed
 

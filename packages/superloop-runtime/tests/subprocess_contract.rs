@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::{Command, Output};
 
@@ -123,6 +124,97 @@ fn container_priority_is_set_before_worker_and_failure_continues() {
     assert_eq!(lines[1], "worker");
     assert!(lines[2].starts_with("renice --priority 10 -p "));
     assert_eq!(lines[3], "worker");
+}
+
+/// # Panics
+/// Panics only if the fixture or carried driver-priority assertions fail.
+/// ´test:integration:runtime-carries-driver-priority-into-both-agent-routes´
+#[test]
+fn runtime_carries_driver_priority_into_both_agent_routes() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.path().join("state"), r#"{"running":true}"#).expect("running container");
+    let current =
+        superloop_cli_common::host_priority::current_niceness().expect("runtime starting niceness");
+    if current == 19 {
+        drop(writeln!(
+            std::io::stderr().lock(),
+            "priority is 19; setpriority raise is not exercised"
+        ));
+    }
+    let target = (current + 3).min(19);
+    let marker = format!("1:alpha:{target}");
+    for (verb, settings) in [
+        ("exec", None),
+        ("run-toolbox", Some(("fixture box", "/lane home"))),
+    ] {
+        for with_marker in [false, true] {
+            let mut command = fixture.command(verb);
+            command.env("SUPERLOOP_NICE_TARGET", target.to_string());
+            if with_marker {
+                command.env("HOST_NICENESS_CHAIN", &marker);
+            }
+            if let Some((toolbox, home)) = settings {
+                command
+                    .env("CLAUDE_TOOLBOX", toolbox)
+                    .env("CLAUDE_CONFIG_DIR", home);
+            }
+            let output = command.output().expect("runtime route");
+            assert_eq!(
+                output.status.code(),
+                Some(if verb == "exec" { 23 } else { 17 })
+            );
+            let calls = fixture.calls();
+            let entered = calls
+                .last()
+                .expect("entered command")
+                .as_array()
+                .expect("argv");
+            assert!(entered.contains(&json!(format!("SUPERLOOP_NICE_TARGET={target}"))));
+            if with_marker {
+                assert!(entered.contains(&json!(format!("HOST_NICENESS_CHAIN={marker}"))));
+            } else {
+                assert!(!entered.iter().any(|word| {
+                    word.as_str()
+                        .is_some_and(|word| word.starts_with("HOST_NICENESS_CHAIN="))
+                }));
+            }
+        }
+    }
+}
+
+/// # Panics
+/// Panics only if the fixture or portal target and marker assertions fail.
+/// ´test:integration:run-host-portal-carries-priority-before-agent-start´
+#[test]
+fn run_host_portal_carries_priority_before_agent_start() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.path().join("container"), b"").expect("container marker");
+    let current =
+        superloop_cli_common::host_priority::current_niceness().expect("runtime starting niceness");
+    if current == 19 {
+        drop(writeln!(
+            std::io::stderr().lock(),
+            "priority is 19; setpriority raise is not exercised"
+        ));
+    }
+    let target = (current + 3).min(19);
+    let marker = format!("1:alpha:{target}");
+    let output = fixture
+        .command("run-host")
+        .env("SUPERLOOP_NICE_TARGET", target.to_string())
+        .env("HOST_NICENESS_CHAIN", &marker)
+        .arg("--version")
+        .output()
+        .expect("portal route");
+    assert_eq!(output.status.code(), Some(17));
+    let calls = fixture.calls();
+    let entered = calls[1].as_array().expect("host portal command");
+    assert!(entered.contains(&json!(format!("--env=SUPERLOOP_NICE_TARGET={target}"))));
+    assert!(entered.contains(&json!(format!("--env=HOST_NICENESS_CHAIN={marker}"))));
+    assert!(entered.iter().any(|word| {
+        word.as_str()
+            .is_some_and(|word| word.contains("renice --priority"))
+    }));
 }
 
 /// # Panics
