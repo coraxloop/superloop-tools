@@ -119,17 +119,30 @@ fn cut_command(
     date: Option<&str>,
     public_tag: Option<&str>,
 ) -> Command {
+    cut_command_for_manifest(
+        source,
+        out,
+        previous,
+        with_author,
+        date,
+        public_tag,
+        "public-set.toml",
+    )
+}
+
+fn cut_command_for_manifest(
+    source: &Path,
+    out: &Path,
+    previous: Option<&Path>,
+    with_author: bool,
+    date: Option<&str>,
+    public_tag: Option<&str>,
+    manifest: &str,
+) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_superloop-pack"));
     command
         .current_dir(source)
-        .args([
-            "cut",
-            "--tag",
-            "source-v1",
-            "--manifest",
-            "public-set.toml",
-            "--out",
-        ])
+        .args(["cut", "--tag", "source-v1", "--manifest", manifest, "--out"])
         .arg(out);
     if with_author {
         command.args(["--author", "Fixture Author <fixture@example.com>"]);
@@ -144,6 +157,493 @@ fn cut_command(
         command.args(["--public-tag", tag]);
     }
     command
+}
+
+const SHARED_MANIFEST: &str = r#"namespace = "org.superloop-tools.public-set"
+version = [1, 0, 0]
+[scope]
+packages = ["packages/alpha", "packages/beta"]
+inputs = ["public-set.shared.toml", "docs/shared.md", "LICENSE-CODE", "LICENSE-DOCS"]
+[[relocations]]
+source = "public-set.shared.toml"
+destination = "public-set.toml"
+[[relocations]]
+source = "docs/shared.md"
+destination = "README.md"
+[[include.rows]]
+pattern = "packages/alpha/Cargo.toml"
+[[include.rows]]
+pattern = "packages/alpha/src/"
+[[include.rows]]
+pattern = "packages/alpha/build.rs"
+[[include.rows]]
+pattern = "packages/alpha/README.md"
+[[include.rows]]
+pattern = "packages/beta/Cargo.toml"
+[[include.rows]]
+pattern = "packages/beta/src/"
+[[include.rows]]
+pattern = "public-set.shared.toml"
+[[include.rows]]
+pattern = "docs/shared.md"
+[[include.rows]]
+pattern = "LICENSE-CODE"
+[[include.rows]]
+pattern = "LICENSE-DOCS"
+[[exclude.rows]]
+pattern = "packages/alpha/meson.build"
+reason = "Cargo publication excludes Meson"
+[[exclude.rows]]
+pattern = "packages/beta/meson.build"
+reason = "Cargo publication excludes Meson"
+[public]
+name = "shared-fixture"
+readme = "docs/shared.md"
+licence_code = "LICENSE-CODE"
+licence_docs = "LICENSE-DOCS"
+"#;
+
+const SHARED_ROOT_CARGO: &str = r#"[workspace]
+members = ["packages/alpha", "packages/beta", "packages/unrelated"]
+resolver = "3"
+
+[workspace.package]
+# This comment and the following values must be copied verbatim.
+version = "0.18.0"
+edition = "2024"
+publish = false
+license-file = "LICENSE-CODE"
+
+[workspace.dependencies]
+tracing = "0.1"
+tempfile = { version = "3" }
+beta_workspace = { path = "packages/beta", package = "beta" }
+unused = { path = "packages/unrelated" }
+
+[workspace.lints.rust]
+warnings = "deny"
+
+[profile.release]
+opt-level = 3
+"#;
+
+const SHARED_ALPHA_CARGO: &str = r#"[package]
+name = "alpha"
+version.workspace = true
+readme = "README.md"
+build = "build.rs"
+
+[[bin]]
+name = "alpha"
+path = "src/main.rs"
+
+[dependencies]
+tracing = { workspace = true }
+beta_alias = { package = "beta", path = "../beta", optional = true }
+
+[build-dependencies]
+tracing = { workspace = true }
+
+[dev-dependencies]
+beta_dev = { package = "beta", path = "../beta" }
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile = { workspace = true }
+beta_workspace = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+beta_win = { package = "beta", path = "../beta" }
+
+[target.'cfg(unix)'.build-dependencies]
+beta_build = { package = "beta", path = "../beta", optional = true }
+"#;
+
+const SHARED_BETA_CARGO: &str = r#"[package]
+name = "beta"
+version.workspace = true
+
+[dependencies]
+tracing.workspace = true
+"#;
+
+fn shared_fixture() -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("shared fixture");
+    let source = root.path().join("source");
+    for directory in [
+        "docs",
+        "packages/alpha/src",
+        "packages/beta/src",
+        "packages/unrelated",
+    ] {
+        fs::create_dir_all(source.join(directory)).expect("fixture directory");
+    }
+    for (path, content) in [
+        ("public-set.shared.toml", SHARED_MANIFEST),
+        ("Cargo.toml", SHARED_ROOT_CARGO),
+        ("packages/alpha/Cargo.toml", SHARED_ALPHA_CARGO),
+        ("packages/alpha/README.md", "Alpha contract\n"),
+        ("packages/alpha/build.rs", "fn main() {}\n"),
+        ("packages/alpha/src/lib.rs", "pub fn alpha() {}\n"),
+        ("packages/alpha/src/main.rs", "fn main() {}\n"),
+        ("packages/alpha/meson.build", "private meson\n"),
+        ("packages/beta/Cargo.toml", SHARED_BETA_CARGO),
+        ("packages/beta/src/lib.rs", "pub fn beta() {}\n"),
+        ("packages/beta/meson.build", "private meson\n"),
+        (
+            "packages/unrelated/Cargo.toml",
+            "[package]\nname = \"unrelated\"\nversion = \"0.1.0\"\n",
+        ),
+        ("docs/shared.md", "# Shared fixture\n"),
+        ("LICENSE-CODE", "fixture code licence\n"),
+        ("LICENSE-DOCS", "fixture docs licence\n"),
+        ("Cargo.lock", "private lock input\n"),
+    ] {
+        fs::write(source.join(path), content).expect("fixture content");
+    }
+    fs::set_permissions(
+        source.join("packages/alpha/build.rs"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("executable build script");
+    symlink("lib.rs", source.join("packages/alpha/src/link.rs")).expect("package link");
+    git(&source, &["init", "-q", "--initial-branch=main"]);
+    git(&source, &["config", "user.name", "Source Fixture"]);
+    git(&source, &["config", "user.email", "source@example.com"]);
+    git(&source, &["config", "tag.gpgsign", "false"]);
+    git(&source, &["add", "."]);
+    git(
+        &source,
+        &[
+            "commit",
+            "-q",
+            "--no-gpg-sign",
+            "-m",
+            "Shared source fixture",
+        ],
+    );
+    git(&source, &["tag", "source-v1"]);
+    root
+}
+
+fn shared_cut(source: &Path, out: &Path, previous: Option<&Path>) -> Output {
+    cut_command_for_manifest(
+        source,
+        out,
+        previous,
+        true,
+        None,
+        None,
+        "public-set.shared.toml",
+    )
+    .output()
+    .expect("shared cut")
+}
+
+fn shared_retag(source: &Path, path: &str, from: &str, to: &str) {
+    let file = source.join(path);
+    let content = fs::read_to_string(&file).expect("source text");
+    assert!(content.contains(from), "fixture mutation must match {from}");
+    fs::write(&file, content.replacen(from, to, 1)).expect("fixture mutation");
+    git(source, &["add", path]);
+    git(source, &["commit", "-qm", "Mutated shared source"]);
+    git(source, &["tag", "-f", "source-v1"]);
+}
+
+/// A scoped cut keeps selected package blobs, generates only the root Cargo manifest,
+/// and yields the same tree for identical source inputs.
+///
+/// # Panics
+/// Panics only if the fixture or cut violates its projection contract.
+/// ´test:integration:shared-cut-preserves-package-entries-and-repeatable-tree´
+#[test]
+fn shared_cut_preserves_package_entries_and_repeatable_tree() {
+    let root = shared_fixture();
+    let source = root.path().join("source");
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    for out in [&first, &second] {
+        let output = shared_cut(&source, out, None);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    assert_eq!(
+        git(&first, &["rev-parse", "HEAD^{tree}"]),
+        git(&second, &["rev-parse", "HEAD^{tree}"])
+    );
+    for path in [
+        "packages/alpha/Cargo.toml",
+        "packages/alpha/README.md",
+        "packages/alpha/build.rs",
+        "packages/alpha/src/lib.rs",
+        "packages/alpha/src/link.rs",
+        "packages/alpha/src/main.rs",
+        "packages/beta/Cargo.toml",
+        "packages/beta/src/lib.rs",
+    ] {
+        assert_eq!(
+            fs::read(source.join(path)).expect("source bytes"),
+            fs::read(first.join(path)).expect("projected bytes"),
+            "{path}"
+        );
+        assert_eq!(
+            git(&source, &["ls-tree", "HEAD", "--", path]),
+            git(&first, &["ls-tree", "HEAD", "--", path]),
+            "{path} mode and blob"
+        );
+    }
+    for path in [
+        "packages/alpha/meson.build",
+        "packages/beta/meson.build",
+        "packages/unrelated/Cargo.toml",
+        "Cargo.lock",
+        "docs/shared.md",
+        "public-set.shared.toml",
+    ] {
+        assert!(!first.join(path).exists(), "{path} must be absent");
+    }
+    assert_eq!(
+        fs::read(first.join("README.md")).expect("readme"),
+        b"# Shared fixture\n"
+    );
+    assert_eq!(
+        fs::read_link(first.join("packages/alpha/src/link.rs")).expect("projected link"),
+        Path::new("lib.rs")
+    );
+    let cargo = fs::read_to_string(first.join("Cargo.toml")).expect("generated Cargo");
+    assert!(cargo.contains("[workspace.package]\n# This comment and the following values must be copied verbatim.\nversion = \"0.18.0\"\nedition = \"2024\"\npublish = false\nlicense-file = \"LICENSE-CODE\"\n"));
+    assert!(cargo.contains("[workspace.lints.rust]\nwarnings = \"deny\"\n"));
+    assert!(!cargo.contains("[profile.release]"));
+    assert!(!cargo.contains("repository ="));
+    let parsed: toml::Value = toml::from_str(&cargo).expect("valid projected Cargo");
+    assert_eq!(parsed["workspace"]["resolver"].as_str(), Some("3"));
+    assert_eq!(
+        parsed["workspace"]["members"]
+            .as_array()
+            .expect("members")
+            .len(),
+        2
+    );
+    let dependencies = parsed["workspace"]["dependencies"]
+        .as_table()
+        .expect("retained dependencies");
+    assert_eq!(dependencies.len(), 3);
+    assert!(cargo.contains("beta_workspace = { path = \"packages/beta\", package = \"beta\" }\n"));
+    assert!(cargo.contains("tempfile = { version = \"3\" }\n"));
+    for name in ["tracing", "tempfile", "beta_workspace"] {
+        assert!(dependencies.contains_key(name), "missing {name}");
+    }
+    assert_eq!(
+        dependencies["beta_workspace"]["path"].as_str(),
+        Some("packages/beta")
+    );
+    let published = fs::read_to_string(first.join("public-set.toml")).expect("manifest snapshot");
+    assert!(!published.contains("[scope]"));
+    assert!(!published.contains("[[relocations]]"));
+    assert!(published.contains("readme = \"README.md\""));
+    let public = superloop_cli_common::public_set::Manifest::parse(&published)
+        .expect("emitted whole-tree manifest");
+    let emitted_paths: Vec<_> = git(&first, &["ls-tree", "-r", "--name-only", "HEAD"])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(public.select(&emitted_paths).issues, Vec::<String>::new());
+}
+
+fn assert_shared_refusal(path: &str, from: &str, to: &str, field: &str, subject: &str) {
+    let root = shared_fixture();
+    let source = root.path().join("source");
+    let out = root.path().join("published");
+    let initial = shared_cut(&source, &out, None);
+    assert!(
+        initial.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initial.stdout)
+    );
+    let before_head = git(&out, &["rev-parse", "HEAD"]);
+    let before_refs = git(&out, &["show-ref", "--heads"]);
+    shared_retag(&source, path, from, to);
+    let refused = shared_cut(&source, &out, Some(&out));
+    let output = String::from_utf8_lossy(&refused.stdout);
+    assert_eq!(refused.status.code(), Some(3), "{output}");
+    assert!(output.contains(path), "manifest path missing: {output}");
+    assert!(output.contains(field), "field missing: {output}");
+    assert!(
+        output.contains(subject),
+        "dependency or path missing: {output}"
+    );
+    assert_eq!(git(&out, &["rev-parse", "HEAD"]), before_head);
+    assert_eq!(git(&out, &["show-ref", "--heads"]), before_refs);
+    assert_eq!(git(&out, &["status", "--porcelain"]), "");
+}
+
+/// Local and inherited dependencies in ordinary, development, build and target tables
+/// cannot refer outside the projected tree, and refusal preserves the published ref.
+///
+/// # Panics
+/// Panics only if a fixture mutation fails or a cut accepts a broken closure.
+/// ´test:integration:shared-cut-refuses-dependency-paths-without-moving-refs´
+#[test]
+fn shared_cut_refuses_dependency_paths_without_moving_refs() {
+    for (path, from, to, field, subject) in [
+        (
+            "packages/alpha/Cargo.toml",
+            "path = \"../beta\", optional = true",
+            "path = \"../unrelated\", optional = true",
+            "dependencies.beta_alias.path",
+            "../unrelated",
+        ),
+        (
+            "packages/alpha/Cargo.toml",
+            "path = \"../beta\", optional = true",
+            "path = \"../../../outside\", optional = true",
+            "dependencies.beta_alias.path",
+            "../../../outside",
+        ),
+        (
+            "packages/alpha/Cargo.toml",
+            "path = \"../beta\", optional = true",
+            "path = \"../missing\", optional = true",
+            "dependencies.beta_alias.path",
+            "../missing",
+        ),
+        (
+            "packages/alpha/Cargo.toml",
+            "beta_win = { package = \"beta\", path = \"../beta\" }",
+            "beta_win = { package = \"beta\", path = \"../missing\" }",
+            "target.cfg(windows).dependencies.beta_win.path",
+            "../missing",
+        ),
+        (
+            "packages/alpha/Cargo.toml",
+            "beta_build = { package = \"beta\", path = \"../beta\", optional = true }",
+            "beta_build = { package = \"beta\", path = \"../missing\", optional = true }",
+            "target.cfg(unix).build-dependencies.beta_build.path",
+            "../missing",
+        ),
+        (
+            "packages/alpha/Cargo.toml",
+            "beta_dev = { package = \"beta\", path = \"../beta\" }",
+            "beta_dev = { package = \"beta\", path = \"../missing\" }",
+            "dev-dependencies.beta_dev.path",
+            "../missing",
+        ),
+        (
+            "Cargo.toml",
+            "path = \"packages/beta\"",
+            "path = \"packages/unrelated\"",
+            "workspace.dependencies.beta_workspace.path",
+            "packages/unrelated",
+        ),
+        (
+            "Cargo.toml",
+            "tracing = \"0.1\"",
+            "other = \"0.1\"",
+            "workspace.dependencies.tracing",
+            "tracing",
+        ),
+        (
+            "Cargo.toml",
+            "tempfile = { version = \"3\" }",
+            "other = { version = \"3\" }",
+            "workspace.dependencies.tempfile",
+            "tempfile",
+        ),
+    ] {
+        assert_shared_refusal(path, from, to, field, subject);
+    }
+}
+
+/// Declared file references and unsupported resolution forms refuse before publication.
+///
+/// # Panics
+/// Panics only if a fixture mutation fails or a cut accepts invalid declarations.
+/// ´test:integration:shared-cut-refuses-missing-files-and-unsupported-resolution´
+#[test]
+fn shared_cut_refuses_missing_files_and_unsupported_resolution() {
+    for (path, from, to, field, subject) in [
+        (
+            "packages/alpha/Cargo.toml",
+            "readme = \"README.md\"",
+            "readme = \"missing.md\"",
+            "package.readme",
+            "missing.md",
+        ),
+        (
+            "packages/alpha/Cargo.toml",
+            "build = \"build.rs\"",
+            "build = \"missing.rs\"",
+            "package.build",
+            "missing.rs",
+        ),
+        (
+            "packages/alpha/Cargo.toml",
+            "path = \"src/main.rs\"",
+            "path = \"src/missing.rs\"",
+            "bin.path",
+            "src/missing.rs",
+        ),
+        (
+            "Cargo.toml",
+            "license-file = \"LICENSE-CODE\"",
+            "license-file = \"missing.txt\"",
+            "workspace.package.license-file",
+            "missing.txt",
+        ),
+        (
+            "Cargo.toml",
+            "version = \"0.18.0\"",
+            "release = \"0.18.0\"",
+            "package.version",
+            "version",
+        ),
+        (
+            "Cargo.toml",
+            "opt-level = 3",
+            "opt-level = 3\n[patch.crates-io]\nalpha = { path = \"packages/alpha\" }",
+            "patch",
+            "Cargo.toml",
+        ),
+        (
+            "Cargo.toml",
+            "opt-level = 3",
+            "opt-level = 3\n[replace]\n\"alpha:0.18.0\" = { path = \"packages/alpha\" }",
+            "replace",
+            "Cargo.toml",
+        ),
+        (
+            "packages/alpha/Cargo.toml",
+            "optional = true }",
+            "artifact = true }",
+            "dependencies.beta_alias.artifact",
+            "beta_alias",
+        ),
+        (
+            "packages/alpha/Cargo.toml",
+            "optional = true }",
+            "optional = \"yes\" }",
+            "dependencies.beta_alias.optional",
+            "beta_alias",
+        ),
+        (
+            "packages/alpha/Cargo.toml",
+            "version.workspace = true",
+            "version.workspace = false",
+            "package.version.workspace",
+            "version",
+        ),
+        (
+            "public-set.shared.toml",
+            "\"LICENSE-DOCS\"]",
+            "\"MISSING-DOCS\"]",
+            "scope.inputs",
+            "MISSING-DOCS",
+        ),
+    ] {
+        assert_shared_refusal(path, from, to, field, subject);
+    }
 }
 
 /// Batched projection preserves binary bytes, unusual paths, symlinks and executable modes.
