@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Pin the runtime container marker in the release harness and check both native and portal toolbox arguments, so the test passes in a container build toolbox. Compatibility: test only; installed behavior, interfaces and data formats are unchanged.
+
 ## [0.18.0] - 2026-12-10
 
 ### Added
