@@ -126,7 +126,7 @@ fn cut_command(
         with_author,
         date,
         public_tag,
-        "public-set.toml",
+        ("public-set.toml", "source-v1"),
     )
 }
 
@@ -137,12 +137,13 @@ fn cut_command_for_manifest(
     with_author: bool,
     date: Option<&str>,
     public_tag: Option<&str>,
-    manifest: &str,
+    manifest_and_tag: (&str, &str),
 ) -> Command {
+    let (manifest, tag) = manifest_and_tag;
     let mut command = Command::new(env!("CARGO_BIN_EXE_superloop-pack"));
     command
         .current_dir(source)
-        .args(["cut", "--tag", "source-v1", "--manifest", manifest, "--out"])
+        .args(["cut", "--tag", tag, "--manifest", manifest, "--out"])
         .arg(out);
     if with_author {
         command.args(["--author", "Fixture Author <fixture@example.com>"]);
@@ -333,7 +334,7 @@ fn shared_fixture() -> tempfile::TempDir {
             "Shared source fixture",
         ],
     );
-    git(&source, &["tag", "source-v1"]);
+    git(&source, &["tag", "v0.18.0"]);
     root
 }
 
@@ -345,7 +346,7 @@ fn shared_cut(source: &Path, out: &Path, previous: Option<&Path>) -> Output {
         true,
         None,
         None,
-        "public-set.shared.toml",
+        ("public-set.shared.toml", "v0.18.0"),
     )
     .output()
     .expect("shared cut")
@@ -358,7 +359,7 @@ fn shared_retag(source: &Path, path: &str, from: &str, to: &str) {
     fs::write(&file, content.replacen(from, to, 1)).expect("fixture mutation");
     git(source, &["add", path]);
     git(source, &["commit", "-qm", "Mutated shared source"]);
-    git(source, &["tag", "-f", "source-v1"]);
+    git(source, &["tag", "-f", "v0.18.0"]);
 }
 
 /// A scoped cut keeps selected package blobs, generates only the root Cargo manifest,
@@ -385,6 +386,7 @@ fn shared_cut_preserves_package_entries_and_repeatable_tree() {
         git(&first, &["rev-parse", "HEAD^{tree}"]),
         git(&second, &["rev-parse", "HEAD^{tree}"])
     );
+    assert_shared_provenance(&source, &first, &second);
     for path in [
         "packages/alpha/Cargo.toml",
         "packages/alpha/README.md",
@@ -419,6 +421,37 @@ fn shared_cut_preserves_package_entries_and_repeatable_tree() {
         fs::read(first.join("README.md")).expect("readme"),
         b"# Shared fixture\n"
     );
+    assert_shared_cargo(&first);
+    let published = fs::read_to_string(first.join("public-set.toml")).expect("manifest snapshot");
+    assert!(!published.contains("[scope]"));
+    assert!(!published.contains("[[relocations]]"));
+    assert!(published.contains("readme = \"README.md\""));
+    let public = superloop_cli_common::public_set::Manifest::parse(&published)
+        .expect("emitted whole-tree manifest");
+    let emitted_paths: Vec<_> = git(&first, &["ls-tree", "-r", "--name-only", "HEAD"])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(public.select(&emitted_paths).issues, Vec::<String>::new());
+    let linter = std::env::var_os("PUBLIC_PACK_TEST_LINTER").expect("registered linter executable");
+    let lint = Command::new(linter)
+        .args(["check", "--root"])
+        .arg(&first)
+        .output()
+        .expect("emitted tree linter check");
+    assert!(
+        lint.status.success(),
+        "emitted tree linter: {} {}",
+        String::from_utf8_lossy(&lint.stdout),
+        String::from_utf8_lossy(&lint.stderr)
+    );
+}
+
+/// Verify that the generated root retains only the selected Cargo workspace contract.
+///
+/// # Panics
+/// Panics only if the generated root differs from the fixture's workspace.
+fn assert_shared_cargo(first: &Path) {
     let cargo = fs::read_to_string(first.join("Cargo.toml")).expect("generated Cargo");
     assert!(cargo.contains("[workspace.package]\n# This comment and the following values must be copied verbatim.\nversion = \"0.18.0\"\nedition = \"2024\"\npublish = false\nlicense-file = \"LICENSE-CODE\"\n"));
     assert!(cargo.contains("[workspace.lints.rust]\nwarnings = \"deny\"\n"));
@@ -446,28 +479,26 @@ fn shared_cut_preserves_package_entries_and_repeatable_tree() {
         dependencies["beta_workspace"]["path"].as_str(),
         Some("packages/beta")
     );
-    let published = fs::read_to_string(first.join("public-set.toml")).expect("manifest snapshot");
-    assert!(!published.contains("[scope]"));
-    assert!(!published.contains("[[relocations]]"));
-    assert!(published.contains("readme = \"README.md\""));
-    let public = superloop_cli_common::public_set::Manifest::parse(&published)
-        .expect("emitted whole-tree manifest");
-    let emitted_paths: Vec<_> = git(&first, &["ls-tree", "-r", "--name-only", "HEAD"])
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(public.select(&emitted_paths).issues, Vec::<String>::new());
-    let linter = std::env::var_os("PUBLIC_PACK_TEST_LINTER").expect("registered linter executable");
-    let lint = Command::new(linter)
-        .args(["check", "--root"])
-        .arg(&first)
-        .output()
-        .expect("emitted tree linter check");
-    assert!(
-        lint.status.success(),
-        "emitted tree linter: {} {}",
-        String::from_utf8_lossy(&lint.stdout),
-        String::from_utf8_lossy(&lint.stderr)
+}
+
+/// Compare the complete generated member against Git source identities and a repeat cut.
+///
+/// # Panics
+/// Panics only if the generated member differs from the fixture's source objects.
+fn assert_shared_provenance(source: &Path, first: &Path, second: &Path) {
+    let provenance = fs::read_to_string(first.join("docs/shared-library-provenance.toml"))
+        .expect("generated provenance");
+    let expected = format!(
+        "tools_tag = \"v0.18.0\"\nsource_commit = \"{}\"\nsource_tree = \"{}\"\nsource_manifest_path = \"public-set.shared.toml\"\nsource_manifest_blob = \"{}\"\nprojection_definition = \"superloop-pack/shared-projection/1\"\n",
+        git(source, &["rev-parse", "HEAD"]),
+        git(source, &["rev-parse", "HEAD^{tree}"]),
+        git(source, &["rev-parse", "HEAD:public-set.shared.toml"]),
+    );
+    assert_eq!(provenance, expected);
+    assert_eq!(
+        provenance.as_bytes(),
+        fs::read(second.join("docs/shared-library-provenance.toml"))
+            .expect("repeat provenance bytes")
     );
 }
 
@@ -688,7 +719,7 @@ fn shared_cut_refuses_symlink_inputs_without_moving_refs() {
         symlink("missing", source.join(path)).expect("source symlink");
         git(&source, &["add", path]);
         git(&source, &["commit", "-qm", "Linked shared source"]);
-        git(&source, &["tag", "-f", "source-v1"]);
+        git(&source, &["tag", "-f", "v0.18.0"]);
         let refused = shared_cut(&source, &out, Some(&out));
         let output = String::from_utf8_lossy(&refused.stdout);
         assert_eq!(refused.status.code(), Some(3), "{output}");
@@ -697,6 +728,59 @@ fn shared_cut_refuses_symlink_inputs_without_moving_refs() {
         assert_eq!(git(&out, &["rev-parse", "HEAD"]), before_head);
         assert_eq!(git(&out, &["show-ref", "--heads"]), before_refs);
     }
+}
+
+/// Scoped cuts require a release-form tag matching the source workspace version.
+///
+/// # Panics
+/// Panics only if a mismatched release tag publishes or moves a destination ref.
+/// ´test:integration:shared-cut-refuses-nonrelease-or-mismatched-tags´
+#[test]
+fn shared_cut_refuses_nonrelease_or_mismatched_tags() {
+    let root = shared_fixture();
+    let source = root.path().join("source");
+    git(&source, &["tag", "source-v1"]);
+    let out = root.path().join("published");
+    let nonrelease = cut_command_for_manifest(
+        &source,
+        &out,
+        None,
+        true,
+        None,
+        None,
+        ("public-set.shared.toml", "source-v1"),
+    )
+    .output()
+    .expect("nonrelease cut");
+    let output = String::from_utf8_lossy(&nonrelease.stdout);
+    assert_eq!(nonrelease.status.code(), Some(3), "{output}");
+    assert!(
+        output.contains("vX.Y.Z matching workspace.package.version"),
+        "{output}"
+    );
+    assert!(!out.exists());
+
+    let initial = shared_cut(&source, &out, None);
+    assert!(
+        initial.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initial.stdout)
+    );
+    let before_head = git(&out, &["rev-parse", "HEAD"]);
+    shared_retag(
+        &source,
+        "Cargo.toml",
+        "version = \"0.18.0\"",
+        "version = \"0.19.0\"",
+    );
+    let mismatch = shared_cut(&source, &out, Some(&out));
+    let output = String::from_utf8_lossy(&mismatch.stdout);
+    assert_eq!(mismatch.status.code(), Some(3), "{output}");
+    assert!(
+        output.contains("vX.Y.Z matching workspace.package.version"),
+        "{output}"
+    );
+    assert_eq!(git(&out, &["rev-parse", "HEAD"]), before_head);
 }
 
 /// Batched projection preserves binary bytes, unusual paths, symlinks and executable modes.
@@ -1213,6 +1297,7 @@ fn cuts_reproduce_the_public_tree_and_append_only_public_history() {
         git(&first, &["ls-tree", "-r", "--name-only", "HEAD"]),
         "CHANGELOG.md\nLICENSE-CODE\nLICENSE-DOCS\nREADME.md\npublic-set.toml\npublic/link\npublic/tool"
     );
+    assert!(!first.join("docs/shared-library-provenance.toml").exists());
     for path in ["LICENSE-CODE", "LICENSE-DOCS", "public/link", "public/tool"] {
         assert_eq!(
             git(&first, &["ls-tree", "HEAD", "--", path]),

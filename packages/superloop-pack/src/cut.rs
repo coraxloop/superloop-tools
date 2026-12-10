@@ -20,6 +20,18 @@ use nix::unistd::Pid;
 use crate::{resolve_tag, run_git, validate_checkout, validate_repository, write_terminal_report};
 use superloop_cli_common::public_set::{Manifest, safe_path};
 
+const SHARED_PROJECTION_DEFINITION: &str = "superloop-pack/shared-projection/1";
+
+#[derive(Serialize)]
+struct SharedProvenance<'a> {
+    tools_tag: &'a str,
+    source_commit: &'a str,
+    source_tree: &'a str,
+    source_manifest_path: &'a str,
+    source_manifest_blob: &'a str,
+    projection_definition: &'a str,
+}
+
 /// Inputs to one unsigned public commit.
 #[derive(Clone, Copy, Debug)]
 pub struct CutRequest<'a> {
@@ -857,9 +869,17 @@ fn project_shared_tree(
         )
     })?;
     let generated = shared_cargo_manifest(root_text, manifest, &projected)?;
+    validate_shared_tag(manifest_path, request.tag, root_text)?;
     projected.insert(
         "Cargo.toml".into(),
         ("100644".into(), generated.into_bytes()),
+    );
+    projected.insert(
+        "docs/shared-library-provenance.toml".into(),
+        (
+            "100644".into(),
+            shared_provenance_bytes(request, commit, manifest_path, &entries)?,
+        ),
     );
     let source_manifest = projected
         .get("public-set.toml")
@@ -869,6 +889,63 @@ fn project_shared_tree(
     let snapshot = public_manifest(&source_manifest, projected.keys())?;
     projected.insert("public-set.toml".into(), ("100644".into(), snapshot));
     Ok(projected)
+}
+
+fn shared_provenance_bytes(
+    request: &CutRequest<'_>,
+    commit: &str,
+    manifest_path: &str,
+    entries: &BTreeMap<String, (String, String)>,
+) -> Result<Vec<u8>, CutError> {
+    let source_tree = line(
+        request.repository_root,
+        &["rev-parse", &format!("{commit}^{{tree}}")],
+    )?;
+    let source_manifest_blob = entries
+        .get(manifest_path)
+        .ok_or_else(|| refuse("source manifest has no Git entry"))?
+        .1
+        .as_str();
+    let provenance = SharedProvenance {
+        tools_tag: request.tag,
+        source_commit: commit,
+        source_tree: &source_tree,
+        source_manifest_path: manifest_path,
+        source_manifest_blob,
+        projection_definition: SHARED_PROJECTION_DEFINITION,
+    };
+    toml::to_string(&provenance)
+        .map(String::into_bytes)
+        .map_err(|error| CutError(format!("shared provenance serialization failed: {error}")))
+}
+
+fn validate_shared_tag(manifest_path: &str, tag: &str, root_text: &str) -> Result<(), CutError> {
+    let root: toml::Value = toml::from_str(root_text).map_err(|error| {
+        CutError(format!(
+            "manifest Cargo.toml field workspace.package.version path Cargo.toml: invalid source root: {error}"
+        ))
+    })?;
+    let version = root
+        .get("workspace")
+        .and_then(|workspace| workspace.get("package"))
+        .and_then(|package| package.get("version"))
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| {
+            refuse("manifest Cargo.toml field workspace.package.version path Cargo.toml: missing version")
+        })?;
+    let parts: Vec<_> = version.split('.').collect();
+    let canonical = parts.len() == 3
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+                && (part.len() == 1 || !part.starts_with('0'))
+        });
+    if !canonical || tag != format!("v{version}") {
+        return Err(CutError(format!(
+            "manifest {manifest_path} field tools_tag path Cargo.toml: scoped source tag {tag} must be vX.Y.Z matching workspace.package.version {version}"
+        )));
+    }
+    Ok(())
 }
 
 fn check_shared_inputs(
