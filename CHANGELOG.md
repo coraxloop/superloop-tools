@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-10
+
+### Fixed
+
+- Pin the runtime container marker in the release harness and check both native and portal toolbox arguments, so the test passes in a container build toolbox. Compatibility: test only; installed behavior, interfaces and data formats are unchanged.
+
 ## [0.18.0] - 2026-12-10
 
 ### Added
@@ -1428,7 +1434,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.18.1...HEAD
+[0.18.1]: https://github.com/coraxloop/superloop-tools/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/coraxloop/superloop-tools/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/coraxloop/superloop-tools/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/coraxloop/superloop-tools/compare/v0.15.1...v0.16.0

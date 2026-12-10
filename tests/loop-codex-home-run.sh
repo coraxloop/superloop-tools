@@ -1043,7 +1043,8 @@ PRIORITY
 }
 runtime_env=(env -u CLAUDE_TOOLBOX -u GH_CONFIG_DIR -u HOST_NICENESS_CHAIN
   "PATH=$TEST_ROOT/runtime-bin:/usr/bin:/bin" "HOME=$FAKE_HOME"
-  "RUNTIME_ARGS=$TEST_ROOT/runtime.args" "CLAUDE_CONFIG_DIR=$TEST_ROOT/lane home")
+  "RUNTIME_ARGS=$TEST_ROOT/runtime.args" "CLAUDE_CONFIG_DIR=$TEST_ROOT/lane home"
+  "SUPERLOOP_RUNTIME_CONTAINER_MARKER=$TEST_ROOT/absent-container-marker")
 for wrapper in runtime loop-gh; do
   rm -f "$TEST_ROOT/runtime.args"
   if [[ $wrapper == runtime ]]; then
@@ -1074,6 +1075,23 @@ assert_priority_middle 6 claude one 'two words'
 expect_line "$TEST_ROOT/runtime.out" 'runtime stdout' "Claude stdout"
 expect_line "$TEST_ROOT/runtime.err" 'runtime stderr' "Claude stderr"
 pass "Claude wrapper preserves explicitly selected inputs, streams and status" "$start"
+
+start=$(date +%s%N)
+: > "$TEST_ROOT/container-marker"
+set +e
+"${runtime_env[@]}" "SUPERLOOP_RUNTIME_CONTAINER_MARKER=$TEST_ROOT/container-marker" \
+  "CLAUDE_TOOLBOX=fixture box" "TMPDIR=$TEST_ROOT/temp root" \
+  "${RUNTIME_TEST_BINARY:?Meson must bind the runtime binary}" run-toolbox one 'two words' > "$TEST_ROOT/runtime.out" 2> "$TEST_ROOT/runtime.err"
+status=$?
+set -e
+[[ $status -eq 27 ]] || fail "container Claude wrapper changed exit status"
+printf '%s\n' --host toolbox run -c 'fixture box' env "CLAUDE_CONFIG_DIR=$TEST_ROOT/lane home" \
+  "TMPDIR=$TEST_ROOT/temp root" > "$TEST_ROOT/runtime.expected"
+head -n 8 "$TEST_ROOT/runtime.args" | cmp -s "$TEST_ROOT/runtime.expected" - || fail "container Claude wrapper changed portal argv"
+assert_priority_middle 8 claude one 'two words'
+expect_line "$TEST_ROOT/runtime.out" 'runtime stdout' "container Claude stdout"
+expect_line "$TEST_ROOT/runtime.err" 'runtime stderr' "container Claude stderr"
+pass "container Claude wrapper uses the host portal" "$start"
 
 start=$(date +%s%N)
 set +e
