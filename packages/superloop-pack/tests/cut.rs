@@ -489,7 +489,7 @@ fn assert_shared_provenance(source: &Path, first: &Path, second: &Path) {
     let provenance = fs::read_to_string(first.join("docs/shared-library-provenance.toml"))
         .expect("generated provenance");
     let expected = format!(
-        "# This records the source of this tree; it is not a signature. Verify that the signed tools tag tools_tag resolves to source_commit.\ntools_tag = \"v0.18.0\"\nsource_commit = \"{}\"\nsource_tree = \"{}\"\nsource_manifest_path = \"public-set.shared.toml\"\nsource_manifest_blob = \"{}\"\nprojection_definition = \"superloop-pack/shared-projection/1\"\n",
+        "# This records the source of this tree; it is not a signature. Verify that the signed tools tag named by `tools_tag` resolves to `source_commit`.\ntools_tag = \"v0.18.0\"\nsource_commit = \"{}\"\nsource_tree = \"{}\"\nsource_manifest_path = \"public-set.shared.toml\"\nsource_manifest_blob = \"{}\"\nprojection_definition = \"superloop-pack/shared-projection/1\"\n",
         git(source, &["rev-parse", "HEAD"]),
         git(source, &["rev-parse", "HEAD^{tree}"]),
         git(source, &["rev-parse", "HEAD:public-set.shared.toml"]),

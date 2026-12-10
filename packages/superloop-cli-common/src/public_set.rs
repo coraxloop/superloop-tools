@@ -389,23 +389,26 @@ fn check_scoped_destinations(relocations: &[Relocation], selection: &mut Selecti
         "public-set.toml",
         "docs/shared-library-provenance.toml",
     ];
-    let mut destinations: std::collections::HashSet<&str> = generated.into_iter().collect();
+    let mut destinations: std::collections::HashMap<&str, &str> =
+        generated.into_iter().map(|path| (path, path)).collect();
     for source in &selection.included {
         let destination = moves
             .get(source.as_str())
             .copied()
             .unwrap_or(source.as_str());
         // The source manifest is intentionally replaced by the emitted snapshot.
-        if !destinations.insert(destination) && destination != "public-set.toml" {
+        if let Some(previous) = destinations.insert(destination, source.as_str())
+            && !(destination == "public-set.toml" && previous == "public-set.toml")
+        {
             selection.issues.push(format!(
-                "relocation destination collision: {destination} and {destination}"
+                "relocation destination collision: {previous} and {source} at {destination}"
             ));
         }
     }
-    for destination in &destinations {
+    for destination in destinations.keys() {
         for (index, _) in destination.match_indices('/') {
             let prefix = &destination[..index];
-            if destinations.contains(prefix) {
+            if destinations.contains_key(prefix) {
                 selection.issues.push(format!(
                     "relocation destination collision: {prefix} and {destination}"
                 ));

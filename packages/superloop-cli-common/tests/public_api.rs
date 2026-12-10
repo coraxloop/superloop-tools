@@ -621,4 +621,18 @@ fn scoped_public_set_refuses_file_directory_collisions() {
             "{destination}: {issues}"
         );
     }
+    let exact = source.replacen(
+        "destination = \"public-set.toml\"",
+        "destination = \"LICENSE-CODE\"",
+        1,
+    );
+    let issues = Manifest::parse_scoped(&exact)
+        .expect("valid declaration")
+        .select(&scoped_public_set_paths())
+        .issues
+        .join("; ");
+    assert!(
+        issues.contains("relocation destination collision: LICENSE-CODE and public-set.shared.toml at LICENSE-CODE"),
+        "{issues}"
+    );
 }

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Let `superloop-pack cut` project a scoped shared library from a `public-set` selection, with selected package members, a generated root Cargo manifest and a provenance member (``inv:buildcontracts:shared-source-projection``, ``inv:buildcontracts:shared-dependency-closure``). Compatibility: unscoped cuts and published source are unchanged; scoped cuts refuse symlinks, Cargo manifests outside selected members, path dependencies on unselected packages, and `--public-tag`.
+
 ### Fixed
 
 - Make `check` admit fingerprint allowances written by `burn --append` for policies whose fingerprints audit observes, up to each row's `maximum`; keep every finding visible with tolerated ones marked, and count excess failures in the verdict (``claim:report:fingerprint-allowances-apply-per-pair-in-report-order``, ``claim:control:label-debt-round-trips-through-the-check-fingerprint``). Compatibility: repositories whose only failures are covered allowances may change from exit 3 to exit 0; no previously passing repository becomes failing. JSON adds a total `tolerated` count, `configuration.activations[].tolerated`, and `findings[].tolerated` on admitted findings; `warnings` no longer counts an advisory finding an allowance admits.

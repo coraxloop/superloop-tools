@@ -25,10 +25,10 @@ const SHARED_PROJECTION_DEFINITION: &str = "superloop-pack/shared-projection/1";
 #[derive(Serialize)]
 struct SharedProvenance<'a> {
     tools_tag: &'a str,
-    source_commit: &'a str,
-    source_tree: &'a str,
+    source_commit: &'a str, // Full Git object digest.
+    source_tree: &'a str,   // Full Git object digest.
     source_manifest_path: &'a str,
-    source_manifest_blob: &'a str,
+    source_manifest_blob: &'a str, // Full Git object digest.
     projection_definition: &'a str,
 }
 
@@ -60,14 +60,14 @@ pub struct CutRequest<'a> {
 pub struct CutReport {
     pub files: usize,
     pub bytes: u64,
-    pub commit: String,
+    pub commit: String, // Full Git object digest.
     pub date: String,
     pub public_tag: Option<String>,
     pub message_override: bool,
     pub tag_message_override: bool,
-    pub tree: String,
+    pub tree: String, // Full Git object digest.
     pub tag: String,
-    pub source_commit: String,
+    pub source_commit: String, // Full Git object digest.
 }
 
 /// A cut refusal; failed publication never claims a successful commit.
@@ -928,7 +928,7 @@ fn shared_provenance_bytes(
     let fields = toml::to_string(&provenance)
         .map_err(|error| CutError(format!("shared provenance serialization failed: {error}")))?;
     let mut member = String::from(
-        "# This records the source of this tree; it is not a signature. Verify that the signed tools tag tools_tag resolves to source_commit.\n",
+        "# This records the source of this tree; it is not a signature. Verify that the signed tools tag named by `tools_tag` resolves to `source_commit`.\n",
     );
     member.push_str(&fields);
     Ok(member.into_bytes())
