@@ -117,6 +117,13 @@ impl Manifest {
     /// The source-side exclusion selector classifying a path, if there is one.
     #[must_use]
     pub fn excluded_class(&self, path: &str) -> Option<&str> {
+        if self
+            .scope
+            .as_ref()
+            .is_some_and(|scope| !scope.contains(path))
+        {
+            return None;
+        }
         self.rows().find_map(|(row, excluded, _)| {
             (excluded && matches_path(&row.pattern, path)).then_some(row.pattern.as_str())
         })
@@ -212,6 +219,31 @@ impl Manifest {
         {
             return Err("public.unpublished requires a safe relative file path distinct from publication inputs".into());
         }
+        if let Some(scope) = &manifest.scope {
+            if manifest.public.readme != "README.md" {
+                return Err(format!(
+                    "public-set public.readme must be README.md in a scope; relocate a named scope input to README.md, not {}",
+                    manifest.public.readme
+                ));
+            }
+            for (field, path) in [
+                ("public.licence_code", &manifest.public.licence_code),
+                ("public.licence_docs", &manifest.public.licence_docs),
+            ] {
+                if !scope.inputs.contains(path) {
+                    return Err(format!(
+                        "public-set {field} path {path} must be a named scope input"
+                    ));
+                }
+            }
+            if !manifest
+                .relocations
+                .iter()
+                .any(|row| row.destination == "README.md" && scope.inputs.contains(&row.source))
+            {
+                return Err("public-set public.readme README.md must be supplied by a relocation from a named scope input".into());
+            }
+        }
         Ok(manifest)
     }
 
@@ -273,6 +305,19 @@ impl Manifest {
                     matched.push(*excluded);
                 }
             }
+            if self
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.inputs.contains(path))
+            {
+                if !matched.is_empty() {
+                    selection.issues.push(format!(
+                        "scope input {path} is named already; matching include/exclude row is redundant"
+                    ));
+                }
+                selection.included.push(path.clone());
+                continue;
+            }
             match matched.as_slice() {
                 [false] => selection.included.push(path.clone()),
                 [true] => selection.excluded += 1,
@@ -292,20 +337,17 @@ impl Manifest {
             }
         }
         selection.included.sort();
-        for relocation in &self.relocations {
-            if !selection.included.contains(&relocation.source) {
-                selection.issues.push(format!(
-                    "relocation source is not included: {}",
-                    relocation.source
-                ));
-            }
-            if selection.included.contains(&relocation.destination) {
-                selection.issues.push(format!(
-                    "relocation destination is already included: {}",
-                    relocation.destination
-                ));
+        if let Some(scope) = &self.scope {
+            for package in &scope.packages {
+                let path = format!("{package}/Cargo.toml");
+                if !selection.included.contains(&path) {
+                    selection
+                        .issues
+                        .push(format!("scope package manifest is not included: {path}"));
+                }
             }
         }
+        check_scoped_destinations(&self.relocations, &mut selection);
         if self.public.readme != "README.md"
             && selection.included.iter().any(|path| path == "README.md")
         {
@@ -320,6 +362,36 @@ impl Manifest {
         }
         selection.issues.sort();
         selection
+    }
+}
+
+fn check_scoped_destinations(relocations: &[Relocation], selection: &mut Selection) {
+    for relocation in relocations {
+        if !selection.included.contains(&relocation.source) {
+            selection.issues.push(format!(
+                "relocation source is not included: {}",
+                relocation.source
+            ));
+        }
+    }
+    let destinations: Vec<_> = selection
+        .included
+        .iter()
+        .map(|source| {
+            relocations
+                .iter()
+                .find(|row| &row.source == source)
+                .map_or(source.as_str(), |row| row.destination.as_str())
+        })
+        .collect();
+    for (index, first) in destinations.iter().enumerate() {
+        for second in destinations.iter().skip(index + 1) {
+            if path_collides(first, second) {
+                selection.issues.push(format!(
+                    "relocation destination collision: {first} and {second}"
+                ));
+            }
+        }
     }
 }
 
@@ -342,6 +414,8 @@ impl Scope {
         }
         for input in &self.inputs {
             if !safe_literal_path(input)
+                || input.starts_with("packages/")
+                || reserved_generated_path(input)
                 || self
                     .packages
                     .iter()
@@ -371,6 +445,9 @@ fn validate_relocations(manifest: &Manifest) -> Result<(), String> {
     for relocation in &manifest.relocations {
         if !safe_literal_path(&relocation.source)
             || !safe_literal_path(&relocation.destination)
+            || relocation.destination.starts_with("packages/")
+            || (reserved_generated_path(&relocation.destination)
+                && relocation.destination != "public-set.toml")
             || relocation.source == relocation.destination
             || !manifest
                 .scope
@@ -386,6 +463,19 @@ fn validate_relocations(manifest: &Manifest) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn reserved_generated_path(path: &str) -> bool {
+    matches!(
+        path,
+        "Cargo.toml" | "Cargo.lock" | "docs/shared-library-provenance.toml" | "public-set.toml"
+    )
+}
+
+fn path_collides(first: &str, second: &str) -> bool {
+    first == second
+        || first.starts_with(&format!("{second}/"))
+        || second.starts_with(&format!("{first}/"))
 }
 
 fn safe_literal_path(path: &str) -> bool {

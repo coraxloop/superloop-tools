@@ -160,24 +160,19 @@ inputs = ["docs/shared.md", "LICENSE-CODE", "LICENSE-DOCS", "public-set.shared.t
 [[relocations]]
 source = "docs/shared.md"
 destination = "README.md"
+[[relocations]]
+source = "public-set.shared.toml"
+destination = "public-set.toml"
 [[include.rows]]
 pattern = "packages/sample/Cargo.toml"
 [[include.rows]]
 pattern = "packages/sample/src/"
-[[include.rows]]
-pattern = "docs/shared.md"
-[[include.rows]]
-pattern = "LICENSE-CODE"
-[[include.rows]]
-pattern = "LICENSE-DOCS"
-[[include.rows]]
-pattern = "public-set.shared.toml"
 [[exclude.rows]]
 pattern = "packages/sample/meson.build"
 reason = "the published workspace uses Cargo"
 [public]
 name = "sample-shared"
-readme = "docs/shared.md"
+readme = "README.md"
 licence_code = "LICENSE-CODE"
 licence_docs = "LICENSE-DOCS"
 "#
@@ -241,10 +236,6 @@ fn scoped_public_set_refuses_incomplete_or_ambiguous_selection() {
         issues.contains("missing scope input: LICENSE-DOCS"),
         "{issues}"
     );
-    assert!(
-        issues.contains("dead manifest row: LICENSE-DOCS"),
-        "{issues}"
-    );
 
     let ambiguous = scoped_public_set_fixture().replace(
         "pattern = \"packages/sample/src/\"",
@@ -278,28 +269,46 @@ fn scoped_public_set_refuses_unsafe_paths_and_relocation_collisions() {
     use superloop_cli_common::public_set::Manifest;
 
     let source = scoped_public_set_fixture();
-    for (from, to) in [
-        ("packages/sample", "packages/../sample"),
-        ("packages/sample", "packages/*"),
+    for (from, to, cause) in [
+        (
+            "packages = [\"packages/sample\"]",
+            "packages = [\"packages/../sample\"]",
+            "scope package",
+        ),
+        (
+            "packages = [\"packages/sample\"]",
+            "packages = [\"packages/*\"]",
+            "scope package",
+        ),
         (
             "packages = [\"packages/sample\"]",
             "packages = [\"packages/sample\", \"packages/sample\"]",
+            "scope package",
         ),
-        ("docs/shared.md", "docs/../shared.md"),
-        ("docs/shared.md", "docs/*.md"),
+        (
+            "inputs = [\"docs/shared.md\",",
+            "inputs = [\"docs/../shared.md\",",
+            "scope input",
+        ),
+        (
+            "inputs = [\"docs/shared.md\",",
+            "inputs = [\"docs/*.md\",",
+            "scope input",
+        ),
         (
             "destination = \"README.md\"",
             "destination = \"../README.md\"",
+            "relocation",
         ),
         (
             "destination = \"README.md\"",
             "destination = \"docs/shared.md\"",
+            "relocation",
         ),
     ] {
-        assert!(
-            Manifest::parse_scoped(&source.replace(from, to)).is_err(),
-            "{to}"
-        );
+        let error = Manifest::parse_scoped(&source.replacen(from, to, 1))
+            .expect_err("invalid scoped declaration");
+        assert!(error.contains(cause), "{to}: {error}");
     }
     let mut paths = scoped_public_set_paths();
     paths.push("README.md".to_owned());
@@ -311,10 +320,6 @@ fn scoped_public_set_refuses_unsafe_paths_and_relocation_collisions() {
         "\"public-set.shared.toml\"]",
         "\"public-set.shared.toml\", \"README.md\"]",
     );
-    let colliding = colliding.replace(
-        "pattern = \"public-set.shared.toml\"",
-        "pattern = \"public-set.shared.toml\"\n[[include.rows]]\npattern = \"README.md\"",
-    );
     let selection = Manifest::parse_scoped(&colliding)
         .expect("colliding declaration parses")
         .select(&paths);
@@ -322,14 +327,14 @@ fn scoped_public_set_refuses_unsafe_paths_and_relocation_collisions() {
         selection
             .issues
             .iter()
-            .any(|issue| issue.contains("relocation destination is already included: README.md")),
+            .any(|issue| issue.contains("relocation destination collision: README.md")),
         "{:?}",
         selection.issues
     );
 
     let excluded_source = source.replace(
-        "[[include.rows]]\npattern = \"docs/shared.md\"",
-        "[[exclude.rows]]\npattern = \"docs/shared.md\"\nreason = \"fixture exclusion\"",
+        "pattern = \"packages/sample/src/\"",
+        "pattern = \"packages/sample/src/\"\n[[include.rows]]\npattern = \"docs/shared.md\"",
     );
     let issues = Manifest::parse_scoped(&excluded_source)
         .expect("excluded source parses")
@@ -338,7 +343,261 @@ fn scoped_public_set_refuses_unsafe_paths_and_relocation_collisions() {
     assert!(
         issues
             .iter()
-            .any(|issue| issue.contains("relocation source is not included: docs/shared.md")),
+            .any(|issue| issue.contains("scope input docs/shared.md is named already")),
         "{issues:?}"
     );
+}
+
+/// Scoped declaration errors identify the field that cannot enter a publication.
+///
+/// # Panics
+/// Panics only if an invalid fixture mutation is accepted or misdiagnosed.
+/// ´test:integration:scoped-public-set-refuses-invalid-scope-and-relocations´
+#[test]
+fn scoped_public_set_refuses_invalid_scope_and_relocations() {
+    use superloop_cli_common::public_set::Manifest;
+
+    let source = scoped_public_set_fixture();
+    for (from, to, cause) in [
+        (
+            "packages = [\"packages/sample\"]",
+            "packages = []",
+            "scope requires",
+        ),
+        (
+            "inputs = [\"docs/shared.md\", \"LICENSE-CODE\", \"LICENSE-DOCS\", \"public-set.shared.toml\"]",
+            "inputs = []",
+            "scope requires",
+        ),
+        (
+            "packages = [\"packages/sample\"]",
+            "packages = [\"other/sample\"]",
+            "scope package",
+        ),
+        (
+            "packages = [\"packages/sample\"]",
+            "packages = [\"packages/a/sample\"]",
+            "scope package",
+        ),
+        (
+            "inputs = [\"docs/shared.md\",",
+            "inputs = [\"packages/other/file\",",
+            "scope input",
+        ),
+        (
+            "inputs = [\"docs/shared.md\",",
+            "inputs = [\"packages/sample/src/lib.rs\",",
+            "scope input",
+        ),
+        (
+            "inputs = [\"docs/shared.md\",",
+            "inputs = [\"docs/shared.md\", \"docs/shared.md\",",
+            "scope input",
+        ),
+        (
+            "inputs = [\"docs/shared.md\",",
+            "inputs = [\"packages/sample\",",
+            "scope input",
+        ),
+        (
+            "source = \"docs/shared.md\"",
+            "source = \"docs/not-an-input.md\"",
+            "relocation",
+        ),
+        (
+            "destination = \"README.md\"",
+            "destination = \"packages/sample/NOTICE\"",
+            "relocation",
+        ),
+    ] {
+        let error = Manifest::parse_scoped(&source.replacen(from, to, 1))
+            .expect_err("invalid scoped declaration");
+        assert!(error.contains(cause), "{from} -> {to}: {error}");
+    }
+}
+
+/// Reserved generated paths, public paths, and relocation uniqueness are checked at decode.
+///
+/// # Panics
+/// Panics only if a forbidden declaration is accepted or misdiagnosed.
+/// ´test:integration:scoped-public-set-refuses-reserved-and-public-paths´
+#[test]
+fn scoped_public_set_refuses_reserved_and_public_paths() {
+    use superloop_cli_common::public_set::Manifest;
+
+    let source = scoped_public_set_fixture();
+    for (from, to, cause) in [
+        (
+            "inputs = [\"docs/shared.md\",",
+            "inputs = [\"Cargo.toml\",",
+            "scope input",
+        ),
+        (
+            "inputs = [\"docs/shared.md\",",
+            "inputs = [\"Cargo.lock\",",
+            "scope input",
+        ),
+        (
+            "inputs = [\"docs/shared.md\",",
+            "inputs = [\"docs/shared-library-provenance.toml\",",
+            "scope input",
+        ),
+        (
+            "inputs = [\"docs/shared.md\",",
+            "inputs = [\"public-set.toml\",",
+            "scope input",
+        ),
+        (
+            "destination = \"public-set.toml\"",
+            "destination = \"Cargo.lock\"",
+            "relocation",
+        ),
+        (
+            "destination = \"public-set.toml\"",
+            "destination = \"docs/shared-library-provenance.toml\"",
+            "relocation",
+        ),
+        (
+            "readme = \"README.md\"",
+            "readme = \"docs/shared.md\"",
+            "public.readme must be README.md",
+        ),
+        (
+            "licence_code = \"LICENSE-CODE\"",
+            "licence_code = \"OTHER-CODE\"",
+            "public.licence_code",
+        ),
+        (
+            "licence_docs = \"LICENSE-DOCS\"",
+            "licence_docs = \"OTHER-DOCS\"",
+            "public.licence_docs",
+        ),
+    ] {
+        let error = Manifest::parse_scoped(&source.replacen(from, to, 1))
+            .expect_err("invalid scoped declaration");
+        assert!(error.contains(cause), "{from} -> {to}: {error}");
+    }
+    let no_scope = source.replace("[scope]\npackages = [\"packages/sample\"]\ninputs = [\"docs/shared.md\", \"LICENSE-CODE\", \"LICENSE-DOCS\", \"public-set.shared.toml\"]\n", "");
+    let error = Manifest::parse(&no_scope).expect_err("relocation without scope");
+    assert!(error.contains("relocations require a scope"), "{error}");
+    let duplicate = source.replace(
+        "destination = \"README.md\"",
+        "destination = \"README.md\"\n[[relocations]]\nsource = \"LICENSE-CODE\"\ndestination = \"README.md\"",
+    );
+    let error = Manifest::parse_scoped(&duplicate).expect_err("repeated destination");
+    assert!(error.contains("relocation"), "{error}");
+    let duplicate = source.replace(
+        "destination = \"README.md\"",
+        "destination = \"README.md\"\n[[relocations]]\nsource = \"docs/shared.md\"\ndestination = \"ANOTHER.md\"",
+    );
+    let error = Manifest::parse_scoped(&duplicate).expect_err("repeated source");
+    assert!(error.contains("relocation"), "{error}");
+}
+
+/// Scoped rows cannot claim named inputs, omit member manifests, or classify outsiders.
+///
+/// # Panics
+/// Panics only if the scoped selector breaks its selection contract.
+/// ´test:integration:scoped-public-set-refuses-redundant-rows-and-missing-member-manifests´
+#[test]
+fn scoped_public_set_refuses_redundant_rows_and_missing_member_manifests() {
+    use superloop_cli_common::public_set::Manifest;
+
+    let source = scoped_public_set_fixture();
+    let redundant = source.replace(
+        "pattern = \"packages/sample/src/\"",
+        "pattern = \"packages/sample/src/\"\n[[include.rows]]\npattern = \"LICENSE-CODE\"",
+    );
+    let issues = Manifest::parse_scoped(&redundant)
+        .expect("valid declaration")
+        .select(&scoped_public_set_paths())
+        .issues
+        .join("; ");
+    assert!(
+        issues.contains("scope input LICENSE-CODE is named already"),
+        "{issues}"
+    );
+
+    let excluded = source.replace(
+        "[[include.rows]]\npattern = \"packages/sample/Cargo.toml\"",
+        "[[exclude.rows]]\npattern = \"packages/sample/Cargo.toml\"\nreason = \"fixture\"",
+    );
+    let issues = Manifest::parse_scoped(&excluded)
+        .expect("valid declaration")
+        .select(&scoped_public_set_paths())
+        .issues
+        .join("; ");
+    assert!(
+        issues.contains("scope package manifest is not included: packages/sample/Cargo.toml"),
+        "{issues}"
+    );
+
+    let outside = source.replace(
+        "pattern = \"packages/sample/src/\"",
+        "pattern = \"packages/sample/src/\"\n[[exclude.rows]]\npattern = \"tools/unrelated.rs\"\nreason = \"fixture\"",
+    );
+    let manifest = Manifest::parse_scoped(&outside).expect("valid declaration");
+    let issues = manifest
+        .select(&scoped_public_set_paths())
+        .issues
+        .join("; ");
+    assert!(
+        issues.contains("dead manifest row: tools/unrelated.rs"),
+        "{issues}"
+    );
+    assert_eq!(manifest.excluded_class("tools/unrelated.rs"), None);
+}
+
+/// A relocation cannot turn a file into a directory or a directory into a file.
+///
+/// # Panics
+/// Panics only if the selector misses a destination collision.
+/// ´test:integration:scoped-public-set-refuses-file-directory-collisions´
+#[test]
+fn scoped_public_set_refuses_file_directory_collisions() {
+    use superloop_cli_common::public_set::Manifest;
+
+    let source = scoped_public_set_fixture();
+    for (from, to, added) in [
+        (
+            "destination = \"public-set.toml\"",
+            "destination = \"LICENSE-CODE/child\"",
+            None,
+        ),
+        (
+            "destination = \"public-set.toml\"",
+            "destination = \"LICENSE\"",
+            Some("LICENSE/child"),
+        ),
+    ] {
+        let changed = source.replacen(from, to, 1);
+        let mut paths = scoped_public_set_paths();
+        if let Some(path) = added {
+            let changed = changed.replacen(
+                "inputs = [\"docs/shared.md\",",
+                &format!("inputs = [\"{path}\", \"docs/shared.md\","),
+                1,
+            );
+            paths.push(path.to_owned());
+            let issues = Manifest::parse_scoped(&changed)
+                .expect("valid declaration")
+                .select(&paths)
+                .issues
+                .join("; ");
+            assert!(
+                issues.contains("relocation destination collision"),
+                "{issues}"
+            );
+        } else {
+            let issues = Manifest::parse_scoped(&changed)
+                .expect("valid declaration")
+                .select(&paths)
+                .issues
+                .join("; ");
+            assert!(
+                issues.contains("relocation destination collision"),
+                "{issues}"
+            );
+        }
+    }
 }

@@ -163,7 +163,7 @@ const SHARED_MANIFEST: &str = r#"namespace = "org.superloop-tools.public-set"
 version = [1, 0, 0]
 [scope]
 packages = ["packages/alpha", "packages/beta"]
-inputs = ["public-set.shared.toml", "docs/shared.md", "LICENSE-CODE", "LICENSE-DOCS"]
+inputs = ["public-set.shared.toml", "docs/shared.md", "LICENSE-CODE", "LICENSE-DOCS", ".linter/owners.toml", ".linter/environments.toml", ".linter/policies.toml", ".linter/lists.toml", ".linter/shape.toml"]
 [[relocations]]
 source = "public-set.shared.toml"
 destination = "public-set.toml"
@@ -182,14 +182,6 @@ pattern = "packages/alpha/README.md"
 pattern = "packages/beta/Cargo.toml"
 [[include.rows]]
 pattern = "packages/beta/src/"
-[[include.rows]]
-pattern = "public-set.shared.toml"
-[[include.rows]]
-pattern = "docs/shared.md"
-[[include.rows]]
-pattern = "LICENSE-CODE"
-[[include.rows]]
-pattern = "LICENSE-DOCS"
 [[exclude.rows]]
 pattern = "packages/alpha/meson.build"
 reason = "Cargo publication excludes Meson"
@@ -198,7 +190,7 @@ pattern = "packages/beta/meson.build"
 reason = "Cargo publication excludes Meson"
 [public]
 name = "shared-fixture"
-readme = "docs/shared.md"
+readme = "README.md"
 licence_code = "LICENSE-CODE"
 licence_docs = "LICENSE-DOCS"
 "#;
@@ -271,6 +263,7 @@ fn shared_fixture() -> tempfile::TempDir {
     let source = root.path().join("source");
     for directory in [
         "docs",
+        ".linter",
         "packages/alpha/src",
         "packages/beta/src",
         "packages/unrelated",
@@ -297,6 +290,26 @@ fn shared_fixture() -> tempfile::TempDir {
         ("LICENSE-CODE", "fixture code licence\n"),
         ("LICENSE-DOCS", "fixture docs licence\n"),
         ("Cargo.lock", "private lock input\n"),
+        (
+            ".linter/owners.toml",
+            "namespace = \"org.example.linter.owners\"\nversion = [1, 0, 0]\nowners = [\"PROJECTA\"]\npartitions = [{ name = \"fictional-root\", owner = \"PROJECTA\", pattern = \"*VCHAR\" }]\nmay_cite = []\nroot_owner = \"PROJECTA\"\n",
+        ),
+        (
+            ".linter/environments.toml",
+            "namespace = \"org.example.linter.environments\"\nversion = [1, 0, 0]\nenvironments = []\n",
+        ),
+        (
+            ".linter/policies.toml",
+            "namespace = \"org.example.linter.policies\"\nversion = [1, 0, 0]\npolicies = [{ owner = \"PROJECTA\", policy = \"labels.mints-well-formed\" }]\n",
+        ),
+        (
+            ".linter/lists.toml",
+            "namespace = \"class.linter.lists\"\nversion = [1, 0, 0]\n[PROJECTA.\"labels.mints-well-formed\"]\nallowances = []\n",
+        ),
+        (
+            ".linter/shape.toml",
+            "namespace = \"org.example.linter.shape\"\nversion = [1, 0, 0]\nuniverse = \"git-tracked\"\nignore = []\n",
+        ),
     ] {
         fs::write(source.join(path), content).expect("fixture content");
     }
@@ -305,7 +318,6 @@ fn shared_fixture() -> tempfile::TempDir {
         fs::Permissions::from_mode(0o755),
     )
     .expect("executable build script");
-    symlink("lib.rs", source.join("packages/alpha/src/link.rs")).expect("package link");
     git(&source, &["init", "-q", "--initial-branch=main"]);
     git(&source, &["config", "user.name", "Source Fixture"]);
     git(&source, &["config", "user.email", "source@example.com"]);
@@ -378,7 +390,6 @@ fn shared_cut_preserves_package_entries_and_repeatable_tree() {
         "packages/alpha/README.md",
         "packages/alpha/build.rs",
         "packages/alpha/src/lib.rs",
-        "packages/alpha/src/link.rs",
         "packages/alpha/src/main.rs",
         "packages/beta/Cargo.toml",
         "packages/beta/src/lib.rs",
@@ -407,10 +418,6 @@ fn shared_cut_preserves_package_entries_and_repeatable_tree() {
     assert_eq!(
         fs::read(first.join("README.md")).expect("readme"),
         b"# Shared fixture\n"
-    );
-    assert_eq!(
-        fs::read_link(first.join("packages/alpha/src/link.rs")).expect("projected link"),
-        Path::new("lib.rs")
     );
     let cargo = fs::read_to_string(first.join("Cargo.toml")).expect("generated Cargo");
     assert!(cargo.contains("[workspace.package]\n# This comment and the following values must be copied verbatim.\nversion = \"0.18.0\"\nedition = \"2024\"\npublish = false\nlicense-file = \"LICENSE-CODE\"\n"));
@@ -450,6 +457,18 @@ fn shared_cut_preserves_package_entries_and_repeatable_tree() {
         .map(str::to_owned)
         .collect();
     assert_eq!(public.select(&emitted_paths).issues, Vec::<String>::new());
+    let linter = std::env::var_os("PUBLIC_PACK_TEST_LINTER").expect("registered linter executable");
+    let lint = Command::new(linter)
+        .args(["check", "--root"])
+        .arg(&first)
+        .output()
+        .expect("emitted tree linter check");
+    assert!(
+        lint.status.success(),
+        "emitted tree linter: {} {}",
+        String::from_utf8_lossy(&lint.stdout),
+        String::from_utf8_lossy(&lint.stderr)
+    );
 }
 
 fn assert_shared_refusal(path: &str, from: &str, to: &str, field: &str, subject: &str) {
@@ -636,13 +655,47 @@ fn shared_cut_refuses_missing_files_and_unsupported_resolution() {
         ),
         (
             "public-set.shared.toml",
-            "\"LICENSE-DOCS\"]",
-            "\"MISSING-DOCS\"]",
-            "scope.inputs",
-            "MISSING-DOCS",
+            "\"LICENSE-DOCS\", \".linter/owners.toml\"",
+            "\"MISSING-DOCS\", \".linter/owners.toml\"",
+            "public.licence_docs",
+            "LICENSE-DOCS",
         ),
     ] {
         assert_shared_refusal(path, from, to, field, subject);
+    }
+}
+
+/// Scoped cuts reject links in both package roots and named inputs before changing refs.
+///
+/// # Panics
+/// Panics only if a source fixture cannot be prepared or a link is published.
+/// ´test:integration:shared-cut-refuses-symlink-inputs-without-moving-refs´
+#[test]
+fn shared_cut_refuses_symlink_inputs_without_moving_refs() {
+    for path in ["docs/shared.md", "packages/alpha/src/lib.rs"] {
+        let root = shared_fixture();
+        let source = root.path().join("source");
+        let out = root.path().join("published");
+        let initial = shared_cut(&source, &out, None);
+        assert!(
+            initial.status.success(),
+            "{}",
+            String::from_utf8_lossy(&initial.stdout)
+        );
+        let before_head = git(&out, &["rev-parse", "HEAD"]);
+        let before_refs = git(&out, &["show-ref", "--heads"]);
+        fs::remove_file(source.join(path)).expect("remove regular fixture input");
+        symlink("missing", source.join(path)).expect("source symlink");
+        git(&source, &["add", path]);
+        git(&source, &["commit", "-qm", "Linked shared source"]);
+        git(&source, &["tag", "-f", "source-v1"]);
+        let refused = shared_cut(&source, &out, Some(&out));
+        let output = String::from_utf8_lossy(&refused.stdout);
+        assert_eq!(refused.status.code(), Some(3), "{output}");
+        assert!(output.contains(path), "{output}");
+        assert!(output.contains("symlink input"), "{output}");
+        assert_eq!(git(&out, &["rev-parse", "HEAD"]), before_head);
+        assert_eq!(git(&out, &["show-ref", "--heads"]), before_refs);
     }
 }
 

@@ -619,18 +619,13 @@ pub fn select_source(
             )));
         }
     }
-    if !selection.included.contains(&manifest.public.readme) {
-        if scoped {
-            return Err(CutError(format!(
-                "manifest {manifest_path} field public.readme path {}: absent from selected publication",
-                manifest.public.readme
-            )));
-        }
+    if !scoped && !selection.included.contains(&manifest.public.readme) {
         return Err(refuse("public README source is absent from the public set"));
     }
-    if manifest.public.readme == manifest.public.licence_code
-        || manifest.public.readme == manifest.public.licence_docs
-        || manifest.public.readme == manifest_path
+    if !scoped
+        && (manifest.public.readme == manifest.public.licence_code
+            || manifest.public.readme == manifest.public.licence_docs
+            || manifest.public.readme == manifest_path)
     {
         return Err(refuse(
             "public README source must differ from manifest and licence paths",
@@ -813,7 +808,12 @@ fn project_shared_tree(
                 "manifest {manifest_path} field include path {source}: missing Git entry"
             ))
         })?;
-        if !matches!(mode.as_str(), "100644" | "100755" | "120000") {
+        if mode == "120000" {
+            return Err(CutError(format!(
+                "manifest {manifest_path} field scope path {source}: symlink input is unsupported"
+            )));
+        }
+        if !matches!(mode.as_str(), "100644" | "100755") {
             return Err(CutError(format!(
                 "manifest {manifest_path} field include path {source}: unsupported Git mode {mode}"
             )));
@@ -879,7 +879,11 @@ fn check_shared_inputs(
     for (field, source, destination) in [
         (
             "public.readme",
-            manifest.public.readme.as_str(),
+            manifest
+                .relocations()
+                .iter()
+                .find(|row| row.destination == "README.md")
+                .map_or("", |row| row.source.as_str()),
             "README.md",
         ),
         ("manifest", manifest_path, "public-set.toml"),

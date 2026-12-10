@@ -740,7 +740,7 @@ This index locates every matching line in the tracked corpus outside this docume
 |``packages/superloop-node-status/meson.build:50,54``|D227; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
 |``packages/superloop-pack/README.md:28,44,52,81,92,93,98,109,110,181``|D129, D199; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
 |``packages/superloop-pack/meson.build:67,71``|D228; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
-|``packages/superloop-pack/src/cut.rs:1661,2513,2531``|D257, D258, D259; identity consumers, diagnostics and fixtures retain the declared source and artifact purposes.|
+|``packages/superloop-pack/src/cut.rs:1665,2517,2535``|D257, D258, D259; identity consumers, diagnostics and fixtures retain the declared source and artifact purposes.|
 |``packages/superloop-pack/src/lib.rs:15,51,52,71,167,180,181,188,189,208,209,221,491,494,497,504,506,507,510,511,512,513,514,517,643,909,943,950,984,1409,1410,1426,1541,1582``|D125, D126, D166; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
 |``packages/superloop-pack/src/release.rs:621``|The signed-commit reader recognizes Git's SHA-256 signature header; this format marker is not a digest binding.|
 |``packages/superloop-pack/src/replay.rs:129,154,155,157,158,271,337,608,621,1001,1040,1043,1046,1059,1098,1099,1117,1118,1120,1121,1400``|D127, D128, D130, D169; repeated producers, comparisons, diagnostics and fixtures inherit the purpose of the named member, not the hash function.|
