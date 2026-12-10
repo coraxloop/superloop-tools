@@ -265,6 +265,7 @@ pub fn cut(request: CutRequest<'_>) -> Result<CutReport, CutError> {
     validate_checkout(request.repository_root, &identity.commit)
         .map_err(|_| refuse("clean checkout of tag required"))?;
     let (manifest, selection) = select_source(&request, &identity)?;
+    check_scoped_tagging(&request, &manifest)?;
     let out = destination(&request)?;
     if let Some(tag) = request.public_tag
         && request.previous.is_some()
@@ -342,6 +343,16 @@ pub fn cut(request: CutRequest<'_>) -> Result<CutReport, CutError> {
         tag: request.tag.to_owned(),
         source_commit: identity.commit,
     })
+}
+
+fn check_scoped_tagging(request: &CutRequest<'_>, manifest: &Manifest) -> Result<(), CutError> {
+    if manifest.scope().is_some() && request.public_tag.is_some() {
+        return Err(CutError(format!(
+            "manifest {} field public_tag: scoped cut cannot create an unsigned public tag",
+            request.manifest.display()
+        )));
+    }
+    Ok(())
 }
 
 fn publish_commit(
@@ -914,9 +925,13 @@ fn shared_provenance_bytes(
         source_manifest_blob,
         projection_definition: SHARED_PROJECTION_DEFINITION,
     };
-    toml::to_string(&provenance)
-        .map(String::into_bytes)
-        .map_err(|error| CutError(format!("shared provenance serialization failed: {error}")))
+    let fields = toml::to_string(&provenance)
+        .map_err(|error| CutError(format!("shared provenance serialization failed: {error}")))?;
+    let mut member = String::from(
+        "# This records the source of this tree; it is not a signature. Verify that the signed tools tag tools_tag resolves to source_commit.\n",
+    );
+    member.push_str(&fields);
+    Ok(member.into_bytes())
 }
 
 fn validate_shared_tag(manifest_path: &str, tag: &str, root_text: &str) -> Result<(), CutError> {
@@ -1042,9 +1057,11 @@ fn shared_cargo_manifest(
             workspace_package,
             workspace.get("lints").is_some(),
             projected,
+            &members,
             &mut inherited,
         )?;
     }
+    check_projected_manifests(&members, projected)?;
     for field in ["readme", "license-file"] {
         if let Some(value) = workspace_package.and_then(|table| table.get(field)) {
             let path = value.as_str().ok_or_else(|| {
@@ -1072,10 +1089,10 @@ fn shared_cargo_manifest(
         check_dependency(
             "Cargo.toml",
             &field,
-            &name,
             declaration,
             "",
             projected,
+            &members,
             None,
         )?;
         retained.insert(name, declaration);
@@ -1087,6 +1104,21 @@ fn shared_cargo_manifest(
         ))
     })?;
     Ok(generated)
+}
+
+fn check_projected_manifests(members: &[String], projected: &Projection) -> Result<(), CutError> {
+    let member_manifests: BTreeSet<_> = members
+        .iter()
+        .map(|member| format!("{member}/Cargo.toml"))
+        .collect();
+    for path in projected.keys() {
+        if path.rsplit('/').next() == Some("Cargo.toml") && !member_manifests.contains(path) {
+            return Err(CutError(format!(
+                "manifest {path} field workspace.members path {path}: projected manifest is outside selected members"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn checked_source_workspace(
@@ -1227,6 +1259,7 @@ fn check_member_manifest(
     workspace_package: Option<&toml::map::Map<String, toml::Value>>,
     has_workspace_lints: bool,
     projected: &Projection,
+    members: &[String],
     inherited: &mut BTreeSet<String>,
 ) -> Result<(), CutError> {
     for field in ["patch", "replace", "workspace", "profile"] {
@@ -1277,7 +1310,7 @@ fn check_member_manifest(
         )));
     }
     check_member_files(path, value, package, workspace_package, base, projected)?;
-    check_dependency_group(path, value, "", base, projected, inherited)?;
+    check_dependency_group(path, value, "", base, projected, members, inherited)?;
     if let Some(targets) = value.get("target") {
         let targets = targets.as_table().ok_or_else(|| {
             CutError(format!(
@@ -1291,6 +1324,7 @@ fn check_member_manifest(
                 &format!("target.{target}."),
                 base,
                 projected,
+                members,
                 inherited,
             )?;
         }
@@ -1370,6 +1404,7 @@ fn check_dependency_group(
     prefix: &str,
     base: &str,
     projected: &Projection,
+    members: &[String],
     inherited: &mut BTreeSet<String>,
 ) -> Result<(), CutError> {
     for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
@@ -1382,10 +1417,10 @@ fn check_dependency_group(
                 check_dependency(
                     manifest,
                     &field,
-                    name,
                     declaration,
                     base,
                     projected,
+                    members,
                     Some(&mut *inherited),
                 )?;
             }
@@ -1397,12 +1432,13 @@ fn check_dependency_group(
 fn check_dependency(
     manifest: &str,
     field: &str,
-    name: &str,
     declaration: &toml::Value,
     base: &str,
     projected: &Projection,
+    members: &[String],
     inherited: Option<&mut BTreeSet<String>>,
 ) -> Result<(), CutError> {
+    let name = field.rsplit('.').next().unwrap_or(field);
     if declaration.as_str().is_some() {
         return Ok(());
     }
@@ -1438,9 +1474,10 @@ fn check_dependency(
         })?;
         let directory = resolved_local_path(manifest, &format!("{field}.path"), base, local)?;
         let target = format!("{directory}/Cargo.toml");
-        if !projected
-            .get(&target)
-            .is_some_and(|(mode, _)| mode == "100644" || mode == "100755")
+        if !members.iter().any(|member| member == &directory)
+            || !projected
+                .get(&target)
+                .is_some_and(|(mode, _)| mode == "100644" || mode == "100755")
         {
             let reason = if directory.starts_with("packages/") {
                 "unselected in-tree package"

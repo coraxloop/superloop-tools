@@ -489,7 +489,7 @@ fn assert_shared_provenance(source: &Path, first: &Path, second: &Path) {
     let provenance = fs::read_to_string(first.join("docs/shared-library-provenance.toml"))
         .expect("generated provenance");
     let expected = format!(
-        "tools_tag = \"v0.18.0\"\nsource_commit = \"{}\"\nsource_tree = \"{}\"\nsource_manifest_path = \"public-set.shared.toml\"\nsource_manifest_blob = \"{}\"\nprojection_definition = \"superloop-pack/shared-projection/1\"\n",
+        "# This records the source of this tree; it is not a signature. Verify that the signed tools tag tools_tag resolves to source_commit.\ntools_tag = \"v0.18.0\"\nsource_commit = \"{}\"\nsource_tree = \"{}\"\nsource_manifest_path = \"public-set.shared.toml\"\nsource_manifest_blob = \"{}\"\nprojection_definition = \"superloop-pack/shared-projection/1\"\n",
         git(source, &["rev-parse", "HEAD"]),
         git(source, &["rev-parse", "HEAD^{tree}"]),
         git(source, &["rev-parse", "HEAD:public-set.shared.toml"]),
@@ -500,6 +500,114 @@ fn assert_shared_provenance(source: &Path, first: &Path, second: &Path) {
         fs::read(second.join("docs/shared-library-provenance.toml"))
             .expect("repeat provenance bytes")
     );
+}
+
+/// A scoped projection cannot publish an extra Cargo workspace manifest.
+///
+/// # Panics
+/// Panics only if the fixture or cut accepts a manifest outside selected members.
+/// ´test:integration:shared-cut-refuses-extra-manifests´
+#[test]
+fn shared_cut_refuses_extra_manifests() {
+    for (path, manifest_change, dependency, expected_field) in [
+        (
+            "packages/alpha/fixture/Cargo.toml",
+            "[[include.rows]]\npattern = \"packages/alpha/fixture/\"\n",
+            false,
+            "workspace.members",
+        ),
+        (
+            "fixtures/Cargo.toml",
+            "inputs = [\"fixtures/Cargo.toml\", ",
+            false,
+            "workspace.members",
+        ),
+        (
+            "packages/alpha/fixture/Cargo.toml",
+            "[[include.rows]]\npattern = \"packages/alpha/fixture/\"\n",
+            true,
+            "dependencies.beta_alias.path",
+        ),
+    ] {
+        let root = shared_fixture();
+        let source = root.path().join("source");
+        let out = root.path().join("published");
+        let initial = shared_cut(&source, &out, None);
+        assert!(
+            initial.status.success(),
+            "{}",
+            String::from_utf8_lossy(&initial.stdout)
+        );
+        let before = git(&out, &["rev-parse", "HEAD"]);
+        fs::create_dir_all(source.join(path).parent().expect("manifest parent"))
+            .expect("fixture crate directory");
+        fs::write(
+            source.join(path),
+            "[package]\nname = \"fixture\"\nversion = \"0.18.0\"\n",
+        )
+        .expect("fixture manifest");
+        let manifest_path = source.join("public-set.shared.toml");
+        let declaration = fs::read_to_string(&manifest_path).expect("source manifest");
+        let changed = if path.starts_with("packages/") {
+            declaration.replacen(
+                "[[exclude.rows]]",
+                &format!("{manifest_change}[[exclude.rows]]"),
+                1,
+            )
+        } else {
+            declaration.replacen("inputs = [", manifest_change, 1)
+        };
+        fs::write(&manifest_path, changed).expect("changed manifest");
+        if dependency {
+            let alpha_path = source.join("packages/alpha/Cargo.toml");
+            let alpha = fs::read_to_string(&alpha_path).expect("alpha manifest");
+            fs::write(
+                &alpha_path,
+                alpha.replacen(
+                    "path = \"../beta\", optional = true",
+                    "path = \"fixture\", optional = true",
+                    1,
+                ),
+            )
+            .expect("changed dependency");
+        }
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-qm", "Extra manifest fixture"]);
+        git(&source, &["tag", "-f", "v0.18.0"]);
+        let refused = shared_cut(&source, &out, Some(&out));
+        let output = String::from_utf8_lossy(&refused.stdout);
+        assert_eq!(refused.status.code(), Some(3), "{path}: {output}");
+        assert!(output.contains(path), "{path}: {output}");
+        assert!(output.contains(expected_field), "{path}: {output}");
+        assert_eq!(git(&out, &["rev-parse", "HEAD"]), before);
+    }
+}
+
+/// A scoped declaration must put its own manifest, not another input, at the snapshot path.
+///
+/// # Panics
+/// Panics only if invalid manifest relocation changes a published ref.
+/// ´test:integration:shared-cut-refuses-wrong-manifest-relocation´
+#[test]
+fn shared_cut_refuses_wrong_manifest_relocation() {
+    for (from, to) in [
+        (
+            "source = \"public-set.shared.toml\"",
+            "source = \".linter/owners.toml\"",
+        ),
+        (
+            "destination = \"public-set.toml\"",
+            "destination = \"docs/manifest.toml\"",
+        ),
+    ] {
+        assert_shared_refusal(
+            "public-set.shared.toml",
+            from,
+            to,
+            "manifest",
+            "public-set.toml",
+        );
+    }
 }
 
 fn assert_shared_refusal(path: &str, from: &str, to: &str, field: &str, subject: &str) {
@@ -781,6 +889,44 @@ fn shared_cut_refuses_nonrelease_or_mismatched_tags() {
         "{output}"
     );
     assert_eq!(git(&out, &["rev-parse", "HEAD"]), before_head);
+}
+
+/// Scoped cuts cannot mint an unsigned public tag, including on an existing destination.
+///
+/// # Panics
+/// Panics only if a scoped public tag changes a destination ref.
+/// ´test:integration:shared-cut-refuses-unsigned-public-tag´
+#[test]
+fn shared_cut_refuses_unsigned_public_tag() {
+    let root = shared_fixture();
+    let source = root.path().join("source");
+    let out = root.path().join("published");
+    let initial = shared_cut(&source, &out, None);
+    assert!(
+        initial.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initial.stdout)
+    );
+    let before_head = git(&out, &["rev-parse", "HEAD"]);
+    let before_refs = git(&out, &["show-ref", "--heads"]);
+    let refused = cut_command_for_manifest(
+        &source,
+        &out,
+        Some(&out),
+        true,
+        None,
+        Some("v0.18.0"),
+        ("public-set.shared.toml", "v0.18.0"),
+    )
+    .output()
+    .expect("tagged scoped cut");
+    let output = String::from_utf8_lossy(&refused.stdout);
+    assert_eq!(refused.status.code(), Some(3), "{output}");
+    assert!(output.contains("public_tag"), "{output}");
+    assert!(output.contains("unsigned public tag"), "{output}");
+    assert_eq!(git(&out, &["rev-parse", "HEAD"]), before_head);
+    assert_eq!(git(&out, &["show-ref", "--heads"]), before_refs);
+    assert_eq!(git(&out, &["tag", "--list"]), "");
 }
 
 /// Batched projection preserves binary bytes, unusual paths, symlinks and executable modes.
