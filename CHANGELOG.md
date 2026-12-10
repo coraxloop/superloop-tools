@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Define shared-library eligibility by independent contract meaning, authority, dependency closure and testability, with eligible, ineligible and undetermined verdicts. Compatibility: documentation only; no package is added to a shared publication (``crit:buildcontracts:shared-library-eligibility``).
+
 ## [0.17.0] - 2026-12-08
 
 ### Fixed
