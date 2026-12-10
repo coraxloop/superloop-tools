@@ -1366,6 +1366,7 @@ dependency_ledger += ['''
 {"kind":"installation","route":"native","source":"source:docs/design/scope-floor-location-and-expansion.md","destination":"@datadir@/superloop-tools/docs/design/scope-floor-location-and-expansion.md","owner":"TOOLS"}
 {"kind":"installation","route":"native","source":"source:docs/design/node-mail.md","destination":"@datadir@/superloop-tools/docs/design/node-mail.md","owner":"TOOLS"}
 {"kind":"installation","route":"native","source":"source:docs/design/host-worker-launch.md","destination":"@datadir@/superloop-tools/docs/design/host-worker-launch.md","owner":"TOOLS"}
+{"kind":"installation","route":"native","source":"source:docs/design/container-cpu-weight.md","destination":"@datadir@/superloop-tools/docs/design/container-cpu-weight.md","owner":"TOOLS"}
 {"kind":"installation","route":"native","source":"source:docs/design/request-store-serial.md","destination":"@datadir@/superloop-tools/docs/design/request-store-serial.md","owner":"TOOLS"}
 {"kind":"installation","route":"native","source":"source:docs/spec/deployment.md","destination":"@datadir@/superloop-tools/docs/spec/deployment.md","owner":"TOOLS"}
 {"kind":"installation","route":"native","source":"source:docs/spec/digests.md","destination":"@datadir@/superloop-tools/docs/spec/digests.md","owner":"TOOLS"}
