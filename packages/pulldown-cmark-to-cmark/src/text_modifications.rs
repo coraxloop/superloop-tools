@@ -1,3 +1,4 @@
+// Modified from upstream pulldown-cmark-to-cmark for the superloop-tools Markdown formatter; see the package README for the changes.
 use pulldown_cmark::LinkType;
 use std::fmt::{self, Write};
 

@@ -1,3 +1,4 @@
+// Modified from upstream pulldown-cmark-to-cmark for the superloop-tools Markdown formatter; see the package README for the changes.
 use super::{Borrow, Error, Event, Options, Range, Renderer, TagEnd};
 use pulldown_cmark::{CowStr, Options as ParserOptions};
 use std::fmt;

@@ -14,6 +14,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Put the signed tools release on the public forge before installation and use its tag on `main` as the installation source; the tag-before-install rule now requires signature verification (``alg:contributing:release``, ``rule:deployment:tag-before-install``). Compatibility: operations now starts installation from the published tag, verifies its signature, resolves its own dependency lock before Meson configuration, and records the tag, resolved lock and artifact digest together; a private merge and the maintainer's lock are no longer installation inputs.
 
+### Fixed
+
+- Add the licence-required change notice to the Markdown writer's modified source files. Compatibility: formatter behaviour, output and interface are unchanged; the published source of four files gains one comment line each.
+
 ## [0.17.0] - 2026-12-08
 
 ### Fixed

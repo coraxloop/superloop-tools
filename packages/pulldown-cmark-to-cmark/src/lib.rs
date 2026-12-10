@@ -1,3 +1,4 @@
+// Modified from upstream pulldown-cmark-to-cmark for the superloop-tools Markdown formatter; see the package README for the changes.
 //! Convert `pulldown-cmark` `Event`s back to the string they were parsed from.
 //!
 //! This crate provides functions to serialize markdown events back into markdown text format.
