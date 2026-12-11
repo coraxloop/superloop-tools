@@ -1,0 +1,11 @@
+namespace = "class.linter.lists"
+version = [1, 0, 0]
+
+[TOOLS."labels.mints-well-formed"]
+allowances = []
+
+[SUPERLOOPEXECWRAP."labels.mints-well-formed"]
+allowances = []
+
+[SUPERLOOPTESTSUPPORT."labels.mints-well-formed"]
+allowances = []

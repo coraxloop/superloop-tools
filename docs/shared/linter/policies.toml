@@ -1,0 +1,7 @@
+namespace = "org.superloop-tools.linter.policies"
+version = [1, 0, 0]
+policies = [
+  { owner = "TOOLS", policy = "labels.mints-well-formed" },
+  { owner = "SUPERLOOPEXECWRAP", policy = "labels.mints-well-formed" },
+  { owner = "SUPERLOOPTESTSUPPORT", policy = "labels.mints-well-formed" },
+]

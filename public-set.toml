@@ -86,6 +86,24 @@ pattern = "docs/design/scope-floor-location-and-expansion.md"
 [[include.rows]]
 pattern = "docs/meson.build"
 
+[[include.rows]]
+pattern = "docs/shared/README.md"
+
+[[include.rows]]
+pattern = "docs/shared/CHANGELOG.md"
+
+[[include.rows]]
+pattern = "docs/shared/linter/owners.toml"
+
+[[include.rows]]
+pattern = "docs/shared/linter/policies.toml"
+
+[[include.rows]]
+pattern = "docs/shared/linter/lists.toml"
+
+[[include.rows]]
+pattern = "docs/shared/linter/shape.toml"
+
 # The pack adds this member after archiving the source tree.
 [[include.rows]]
 pattern = "docs/public-pack-provenance.toml"
@@ -3453,6 +3471,9 @@ pattern = "packages/superloop/tests/support/mod.rs"
 
 [[include.rows]]
 pattern = "public-set.toml"
+
+[[include.rows]]
+pattern = "public-set.shared.toml"
 
 [[include.rows]]
 pattern = "rust-toolchain.toml"

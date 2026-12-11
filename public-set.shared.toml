@@ -1,0 +1,69 @@
+namespace = "org.superloop-tools.public-set"
+version = [1, 0, 0]
+
+[scope]
+packages = ["packages/superloop-execwrap", "packages/superloop-test-support"]
+inputs = ["public-set.shared.toml", "docs/shared/README.md", "docs/shared/CHANGELOG.md", "LICENSE-CODE", "LICENSE-DOCS", "rust-toolchain.toml", ".gitignore", ".linter/environments.toml", "docs/shared/linter/owners.toml", "docs/shared/linter/policies.toml", "docs/shared/linter/lists.toml", "docs/shared/linter/shape.toml"]
+
+[[relocations]]
+source = "public-set.shared.toml"
+destination = "public-set.toml"
+
+[[relocations]]
+source = "docs/shared/README.md"
+destination = "README.md"
+
+[[relocations]]
+source = "docs/shared/CHANGELOG.md"
+destination = "CHANGELOG.md"
+
+[[relocations]]
+source = "docs/shared/linter/owners.toml"
+destination = ".linter/owners.toml"
+
+[[relocations]]
+source = "docs/shared/linter/policies.toml"
+destination = ".linter/policies.toml"
+
+[[relocations]]
+source = "docs/shared/linter/lists.toml"
+destination = ".linter/lists.toml"
+
+[[relocations]]
+source = "docs/shared/linter/shape.toml"
+destination = ".linter/shape.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-execwrap/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-execwrap/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-execwrap/src/"
+
+[[include.rows]]
+pattern = "packages/superloop-execwrap/tests/"
+
+[[exclude.rows]]
+pattern = "packages/superloop-execwrap/meson.build"
+reason = "Meson belongs to the tools build"
+
+[[include.rows]]
+pattern = "packages/superloop-test-support/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-test-support/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-test-support/src/"
+
+[[exclude.rows]]
+pattern = "packages/superloop-test-support/meson.build"
+reason = "Meson belongs to the tools build"
+
+[public]
+name = "superloop-tools-shared"
+readme = "README.md"
+licence_code = "LICENSE-CODE"
+licence_docs = "LICENSE-DOCS"
