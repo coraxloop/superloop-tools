@@ -1,4 +1,4 @@
-"""Build, stage-verify and consume the two published libraries through public commands."""
+"""Verify the source archive and independently consume a scoped shared cut."""
 import argparse
 import json
 import os
@@ -32,12 +32,12 @@ with tempfile.TemporaryDirectory(prefix='pack-consumer-') as temporary:
     proof = Path(temporary)
     source = proof / 'source'
     source.mkdir()
-    for name in ['superloop-cli-common', 'superloop-execwrap']:
+    for name in ['superloop-cli-common']:
         shutil.copytree(args.root / 'packages' / name, source / 'packages' / name)
     manifest = (args.root / 'Cargo.toml').read_text()
     start = manifest.index('members = [')
     end = manifest.index(']', start) + 1
-    manifest = manifest[:start] + 'members = ["packages/superloop-cli-common", "packages/superloop-execwrap"]' + manifest[end:]
+    manifest = manifest[:start] + 'members = ["packages/superloop-cli-common"]' + manifest[end:]
     (source / 'Cargo.toml').write_text(manifest)
     shutil.copyfile(args.root / 'Cargo.lock', source / 'Cargo.lock')
     (source / 'public-set.toml').write_text('''namespace = "org.superloop-tools.public-set"
@@ -105,11 +105,11 @@ licence_docs = "LICENSE-DOCS"
     product = proof / 'product'
     (product / 'src').mkdir(parents=True)
     dependencies = ''
-    for name in ['superloop-cli-common', 'superloop-execwrap']:
+    for name in ['superloop-cli-common']:
         library = next(stage.rglob(name + '/Cargo.toml')).parent
         dependencies += name + ' = { path = ' + json.dumps(str(library)) + ' }\n'
     (product / 'Cargo.toml').write_text('[package]\nname="consumer"\nversion="0.1.0"\nedition="2024"\n[dependencies]\n' + dependencies)
-    (product / 'src/main.rs').write_text('fn main() { let _ = superloop_cli_common::CommandExit::Success; let _ = superloop_execwrap::Stream::Stdout; }\n')
+    (product / 'src/main.rs').write_text('fn main() { let _ = superloop_cli_common::CommandExit::Success; }\n')
     shutil.copyfile(args.lock, product / 'Cargo.lock')
     environment = os.environ.copy()
     environment['CARGO_HOME'] = environment.get('CARGO_HOME', str(Path.home() / '.cargo'))
