@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-11
+
 ### Added
 
 - Let `superloop-pack release --bootstrap` create a signed first release from a pinned `development` commit while `main` is absent, creating both branches and the tag in one expected-absence transaction. Compatibility: later two-parent releases keep their command and ref behavior; first-release callers must explicitly select `--bootstrap` and pin `--expected-development`, and a present `main` or tag refuses instead of being replaced.
@@ -1464,7 +1466,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.19.1...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/coraxloop/superloop-tools/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/coraxloop/superloop-tools/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/coraxloop/superloop-tools/compare/v0.18.1...v0.19.0
 [0.18.1]: https://github.com/coraxloop/superloop-tools/compare/v0.18.0...v0.18.1
