@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Let `superloop-pack release --bootstrap` create a signed first release from a pinned `development` commit while `main` is absent, creating both branches and the tag in one expected-absence transaction. Compatibility: later two-parent releases keep their command and ref behavior; first-release callers must explicitly select `--bootstrap` and pin `--expected-development`, and a present `main` or tag refuses instead of being replaced.
+
 ## [0.19.1] - 2026-12-11
 
 ### Fixed

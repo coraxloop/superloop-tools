@@ -114,6 +114,8 @@ struct ReleaseArgs {
     #[arg(long)]
     expected_main: Option<String>,
     #[arg(long)]
+    bootstrap: bool,
+    #[arg(long)]
     expected_development: Option<String>,
     #[arg(long, conflicts_with = "check")]
     dry_run: bool,
@@ -132,6 +134,7 @@ impl ReleaseArgs {
             tag_message: self.tag_message.as_deref(),
             changelog: &self.changelog,
             expected_main: self.expected_main.as_deref(),
+            bootstrap: self.bootstrap,
             expected_development: self.expected_development.as_deref(),
             dry_run: self.dry_run,
             check: self.check,
