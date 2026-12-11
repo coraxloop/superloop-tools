@@ -20,10 +20,21 @@ parser.add_argument('--linter', required=True)
 parser.add_argument('--cargo', required=True)
 parser.add_argument('--lock', required=True, type=Path)
 parser.add_argument('--shared-manifest', required=True)
+parser.add_argument('--battery', required=True, choices=('archive', 'shared'))
 args = parser.parse_args()
 args.pack = str(Path(args.pack).resolve())
 args.linter = str(Path(args.linter).resolve())
 args.rustc = str(Path(args.cargo).absolute().with_name('rustc'))
+
+# Every Git command in this fixture, including Git started by pack, inherits
+# these settings. Detached automatic maintenance can remove a loose source
+# object while a later --no-hardlinks clone is copying it.
+git_config_count = int(os.environ.get('GIT_CONFIG_COUNT', '0'))
+for key, value in (('gc.auto', '0'), ('maintenance.auto', 'false')):
+    os.environ[f'GIT_CONFIG_KEY_{git_config_count}'] = key
+    os.environ[f'GIT_CONFIG_VALUE_{git_config_count}'] = value
+    git_config_count += 1
+os.environ['GIT_CONFIG_COUNT'] = str(git_config_count)
 
 
 def run(argv, cwd, env=None):
@@ -245,13 +256,32 @@ def shared_refusals(proof, source, tag, published):
         assert run(['git', 'show-ref', '--heads'], published) == original_refs
 
 
-def record_toolchain(name, cwd, environment):
+def version_pattern(program, channel):
+    suffix = (r'-nightly' if channel == 'nightly' else
+              r'(?:-[A-Za-z0-9.]+)?' if channel == 'installed' else '')
+    pattern = program + r' \d+\.\d+\.\d+' + suffix + r' \([^)]*\)'
+    if channel == 'installed':
+        pattern += r'(?: \([^)]*\))*'
+    return pattern
+
+
+def test_version_patterns():
+    assert re.fullmatch(version_pattern('rustc', 'installed'),
+                        'rustc 1.98.1 (48a229cea 2026-09-01) (Fedora 1.98.1-1.fc45)')
+    assert re.fullmatch(version_pattern('rustc', 'installed'),
+                        'rustc 1.102.0-nightly (e25a27c33 2026-12-10)')
+    assert not re.fullmatch(version_pattern('rustc', 'stable'),
+                            'rustc 1.100.1-beta.1 (abcdef 2026-11-25)')
+    assert not re.fullmatch(version_pattern('rustc', 'stable'),
+                            'rustc 1.100.1-nightly (abcdef 2026-11-25)')
+
+
+def record_toolchain(name, cwd, environment, channel=None):
     rustc = run([args.rustc, '--version'], cwd, environment).strip()
     cargo = run([args.cargo, '--version'], cwd, environment).strip()
-    channel = 'nightly' if name == 'nightly' else 'stable'
-    suffix = r'-nightly' if channel == 'nightly' else ''
-    assert re.fullmatch(r'rustc \d+\.\d+\.\d+' + suffix + r' \([^)]*\)', rustc), (name, rustc)
-    assert re.fullmatch(r'cargo \d+\.\d+\.\d+' + suffix + r' \([^)]*\)', cargo), (name, cargo)
+    channel = channel or ('nightly' if name == 'nightly' else 'stable')
+    assert re.fullmatch(version_pattern('rustc', channel), rustc), (name, rustc)
+    assert re.fullmatch(version_pattern('cargo', channel), cargo), (name, cargo)
     print(json.dumps({'toolchain_leg': name, 'channel': channel,
                       'rustc': rustc, 'cargo': cargo}), flush=True)
 
@@ -302,6 +332,7 @@ def git_consumer(proof, published, name, dependency_kind, rust_source):
 
 
 def shared_acceptance(proof):
+    test_version_patterns()
     with battery('shared-cut-and-fidelity'):
         source, tag = shared_source(proof)
         first, second = proof / 'shared-first', proof / 'shared-second'
@@ -330,93 +361,98 @@ def shared_acceptance(proof):
                      'std::fs::remove_file(path).unwrap(); } }\n')
 
 
-with tempfile.TemporaryDirectory(prefix='pack-consumer-') as temporary:
-    proof = Path(temporary)
-    archive_before = sample('archive', 'start')
-    source = proof / 'source'
-    source.mkdir()
-    for name in ['superloop-cli-common']:
-        shutil.copytree(args.root / 'packages' / name, source / 'packages' / name)
-    manifest = (args.root / 'Cargo.toml').read_text()
-    start = manifest.index('members = [')
-    end = manifest.index(']', start) + 1
-    manifest = manifest[:start] + 'members = ["packages/superloop-cli-common"]' + manifest[end:]
-    (source / 'Cargo.toml').write_text(manifest)
-    shutil.copyfile(args.root / 'Cargo.lock', source / 'Cargo.lock')
-    (source / 'public-set.toml').write_text('''namespace = "org.superloop-tools.public-set"
-version = [1, 0, 0]
-[include]
-rows = [{ pattern = "Cargo.*" }, { pattern = "packages/" }, { pattern = "public-set.toml" }]
-[exclude]
-rows = [{ pattern = ".linter/", reason = "Fixture policy declarations." }]
-[reserved]
-rows = [{ pattern = "docs/public-pack-provenance.toml", reason = "Generated archive provenance." }]
-[public]
-name = "fixture-repository"
-readme = "README.md"
-licence_code = "LICENSE-CODE"
-licence_docs = "LICENSE-DOCS"
-''')
-    declaration = source / '.linter'
-    declaration.mkdir()
-    bodies = {
-        'owners': 'root_owner = "PROJECTA"\nowners = ["PROJECTA"]\npartitions = [{ name = "fixture", owner = "PROJECTA", pattern = "*VCHAR" }]\nmay_cite = []\n',
-        'environments': 'environments = []\n',
-        'policies': 'policies = [{ owner = "PROJECTA", policy = "public-pack.values-absent" }, { owner = "PROJECTA", policy = "labels.mints-well-formed" }]\n',
-        'lists': '[PROJECTA."public-pack.values-absent"]\npath_counts = []\n[PROJECTA."labels.mints-well-formed"]\nallowances = []\n',
-        'shape': 'universe = "git-tracked"\nignore = []\n',
-        'policy-public-pack-values': '[owners.PROJECTA]\nsurface = "*VCHAR"\nvalues = "local/burn-register.toml"\nexclude = \'%s"local" [ "/" *VCHAR ]\'\n',
-    }
-    for name, body in bodies.items():
-        namespace = ('class.linter.policy.public-pack.values-absent' if name.startswith('policy-')
-                     else ('class.linter.' if name == 'lists' else 'org.example.linter.') + name)
-        (declaration / (name + '.toml')).write_text('namespace = ' + json.dumps(namespace) + '\nversion = [1, 0, 0]\n' + body)
-    burn = proof / 'burn.toml'
-    burn.write_text('values = [{ value = "fixture-private-absent-value", match = "substring" }]\n')
-    run(['git', 'init', '-q'], source)
-    run(['git', 'add', '-A'], source)
-    run(['git', '-c', 'commit.gpgsign=false', '-c', 'user.name=Fixture', '-c',
-         'user.email=fixture@example.invalid', 'commit', '-qm', 'consumer source'], source)
-    run(['git', '-c', 'tag.gpgsign=false', 'tag', 'fixture-release'], source)
-    run([args.linter, "check", "--root", str(source), "--public-pack", "--burn-input", str(burn)], source)
-    archive = proof / 'source.zip'
-    run([args.pack, 'build', '--tag', 'fixture-release', '--out', str(archive),
-         '--burn-register', str(burn), '--linter-version', 'fixture'], source)
-    stage = proof / 'stage'
-    stage.mkdir()
-    missing_tools = proof / 'missing-tools'
-    missing_tools.mkdir()
-    environment = dict(os.environ, PATH=str(missing_tools))
-    before = time.monotonic()
-    refused = subprocess.run(
-        [args.pack, 'stage-verify', '--pack', str(archive), '--burn-register', str(burn),
-         '--linter', args.linter, '--staging', str(stage)],
-        cwd=source, env=environment, capture_output=True, text=True)
-    print(json.dumps({'probe': 'missing-unzip', 'status': refused.returncode,
-                      'wall': time.monotonic() - before}), flush=True)
-    print(refused.stdout, end='', flush=True)
-    assert refused.returncode == 5, refused.stdout + refused.stderr
-    assert 'reason=unzip_unavailable' in refused.stdout, refused.stdout
-    assert 'check name=archive_members outcome=passed' in refused.stdout, refused.stdout
-    assert 'check name=extraction outcome=refused' in refused.stdout, refused.stdout
-    assert 'check name=manifest outcome=skipped' in refused.stdout, refused.stdout
-    assert not list(stage.iterdir()), 'missing unzip must leave staging empty'
-    run([args.pack, 'stage-verify', '--pack', str(archive), '--burn-register', str(burn),
-         '--linter', args.linter, '--staging', str(stage)], source)
-    assert (stage / 'public-set.toml').is_file()
-    assert (stage / 'docs/public-pack-provenance.toml').is_file()
-    product = proof / 'product'
-    (product / 'src').mkdir(parents=True)
-    dependencies = ''
-    for name in ['superloop-cli-common']:
-        library = next(stage.rglob(name + '/Cargo.toml')).parent
-        dependencies += name + ' = { path = ' + json.dumps(str(library)) + ' }\n'
-    (product / 'Cargo.toml').write_text('[package]\nname="consumer"\nversion="0.1.0"\nedition="2024"\n[dependencies]\n' + dependencies)
-    (product / 'src/main.rs').write_text('fn main() { let _ = superloop_cli_common::CommandExit::Success; }\n')
-    shutil.copyfile(args.lock, product / 'Cargo.lock')
-    environment = os.environ.copy()
-    environment['CARGO_HOME'] = environment.get('CARGO_HOME', str(Path.home() / '.cargo'))
-    environment.pop('HOME', None)
-    run([args.cargo, 'build', '--offline'], product, environment)
-    report_battery('archive', archive_before)
-    shared_acceptance(proof)
+if args.battery == 'archive':
+    with tempfile.TemporaryDirectory(prefix='pack-consumer-') as temporary:
+        proof = Path(temporary)
+        archive_before = sample('archive', 'start')
+        source = proof / 'source'
+        source.mkdir()
+        for name in ['superloop-cli-common']:
+            shutil.copytree(args.root / 'packages' / name, source / 'packages' / name)
+        manifest = (args.root / 'Cargo.toml').read_text()
+        start = manifest.index('members = [')
+        end = manifest.index(']', start) + 1
+        manifest = manifest[:start] + 'members = ["packages/superloop-cli-common"]' + manifest[end:]
+        (source / 'Cargo.toml').write_text(manifest)
+        shutil.copyfile(args.root / 'Cargo.lock', source / 'Cargo.lock')
+        (source / 'public-set.toml').write_text('''namespace = "org.superloop-tools.public-set"
+    version = [1, 0, 0]
+    [include]
+    rows = [{ pattern = "Cargo.*" }, { pattern = "packages/" }, { pattern = "public-set.toml" }]
+    [exclude]
+    rows = [{ pattern = ".linter/", reason = "Fixture policy declarations." }]
+    [reserved]
+    rows = [{ pattern = "docs/public-pack-provenance.toml", reason = "Generated archive provenance." }]
+    [public]
+    name = "fixture-repository"
+    readme = "README.md"
+    licence_code = "LICENSE-CODE"
+    licence_docs = "LICENSE-DOCS"
+    ''')
+        declaration = source / '.linter'
+        declaration.mkdir()
+        bodies = {
+            'owners': 'root_owner = "PROJECTA"\nowners = ["PROJECTA"]\npartitions = [{ name = "fixture", owner = "PROJECTA", pattern = "*VCHAR" }]\nmay_cite = []\n',
+            'environments': 'environments = []\n',
+            'policies': 'policies = [{ owner = "PROJECTA", policy = "public-pack.values-absent" }, { owner = "PROJECTA", policy = "labels.mints-well-formed" }]\n',
+            'lists': '[PROJECTA."public-pack.values-absent"]\npath_counts = []\n[PROJECTA."labels.mints-well-formed"]\nallowances = []\n',
+            'shape': 'universe = "git-tracked"\nignore = []\n',
+            'policy-public-pack-values': '[owners.PROJECTA]\nsurface = "*VCHAR"\nvalues = "local/burn-register.toml"\nexclude = \'%s"local" [ "/" *VCHAR ]\'\n',
+        }
+        for name, body in bodies.items():
+            namespace = ('class.linter.policy.public-pack.values-absent' if name.startswith('policy-')
+                         else ('class.linter.' if name == 'lists' else 'org.example.linter.') + name)
+            (declaration / (name + '.toml')).write_text('namespace = ' + json.dumps(namespace) + '\nversion = [1, 0, 0]\n' + body)
+        burn = proof / 'burn.toml'
+        burn.write_text('values = [{ value = "fixture-private-absent-value", match = "substring" }]\n')
+        run(['git', 'init', '-q'], source)
+        run(['git', 'add', '-A'], source)
+        run(['git', '-c', 'commit.gpgsign=false', '-c', 'user.name=Fixture', '-c',
+             'user.email=fixture@example.invalid', 'commit', '-qm', 'consumer source'], source)
+        run(['git', '-c', 'tag.gpgsign=false', 'tag', 'fixture-release'], source)
+        run([args.linter, "check", "--root", str(source), "--public-pack", "--burn-input", str(burn)], source)
+        archive = proof / 'source.zip'
+        run([args.pack, 'build', '--tag', 'fixture-release', '--out', str(archive),
+             '--burn-register', str(burn), '--linter-version', 'fixture'], source)
+        stage = proof / 'stage'
+        stage.mkdir()
+        missing_tools = proof / 'missing-tools'
+        missing_tools.mkdir()
+        environment = dict(os.environ, PATH=str(missing_tools))
+        before = time.monotonic()
+        refused = subprocess.run(
+            [args.pack, 'stage-verify', '--pack', str(archive), '--burn-register', str(burn),
+             '--linter', args.linter, '--staging', str(stage)],
+            cwd=source, env=environment, capture_output=True, text=True)
+        print(json.dumps({'probe': 'missing-unzip', 'status': refused.returncode,
+                          'wall': time.monotonic() - before}), flush=True)
+        print(refused.stdout, end='', flush=True)
+        assert refused.returncode == 5, refused.stdout + refused.stderr
+        assert 'reason=unzip_unavailable' in refused.stdout, refused.stdout
+        assert 'check name=archive_members outcome=passed' in refused.stdout, refused.stdout
+        assert 'check name=extraction outcome=refused' in refused.stdout, refused.stdout
+        assert 'check name=manifest outcome=skipped' in refused.stdout, refused.stdout
+        assert not list(stage.iterdir()), 'missing unzip must leave staging empty'
+        run([args.pack, 'stage-verify', '--pack', str(archive), '--burn-register', str(burn),
+             '--linter', args.linter, '--staging', str(stage)], source)
+        assert (stage / 'public-set.toml').is_file()
+        assert (stage / 'docs/public-pack-provenance.toml').is_file()
+        product = proof / 'product'
+        (product / 'src').mkdir(parents=True)
+        dependencies = ''
+        for name in ['superloop-cli-common']:
+            library = next(stage.rglob(name + '/Cargo.toml')).parent
+            dependencies += name + ' = { path = ' + json.dumps(str(library)) + ' }\n'
+        (product / 'Cargo.toml').write_text('[package]\nname="consumer"\nversion="0.1.0"\nedition="2024"\n[dependencies]\n' + dependencies)
+        (product / 'src/main.rs').write_text('fn main() { let _ = superloop_cli_common::CommandExit::Success; }\n')
+        shutil.copyfile(args.lock, product / 'Cargo.lock')
+        environment = os.environ.copy()
+        environment['CARGO_HOME'] = environment.get('CARGO_HOME', str(Path.home() / '.cargo'))
+        environment.pop('HOME', None)
+        record_toolchain('installation', product, environment, channel='installed')
+        run([args.cargo, 'build', '--offline'], product, environment)
+        report_battery('archive', archive_before)
+
+if args.battery == 'shared':
+    with tempfile.TemporaryDirectory(prefix='pack-shared-consumer-') as temporary:
+        shared_acceptance(Path(temporary))

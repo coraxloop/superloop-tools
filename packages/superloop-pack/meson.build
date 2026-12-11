@@ -44,7 +44,7 @@ dependency_ledger += ['''
 ''']
 
 dependency_ledger += ['''
-{"kind":"program","identity":"bin/superloop-pack","output":"packages/superloop-pack/superloop-pack","package":"superloop-pack","version_authority":"packages/superloop-pack/Cargo.toml","form":"rust","installation_class":"bin","cargo_binary":"superloop-pack","callers":["release-suite","superloop-pack"]}
+{"kind":"program","identity":"bin/superloop-pack","output":"packages/superloop-pack/superloop-pack","package":"superloop-pack","version_authority":"packages/superloop-pack/Cargo.toml","form":"rust","installation_class":"bin","cargo_binary":"superloop-pack","callers":["release-suite","shared-release-suite","superloop-pack"]}
 ''']
 
 dependency_ledger += ['''
