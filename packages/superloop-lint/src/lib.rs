@@ -174,7 +174,7 @@ pub use census::{
 };
 pub use claim::{
     CLAIM_KIND, ClaimAnalysis, ClaimDefect, ClaimForm, ClaimLine, CoveredClaim, Standing,
-    TABLE_DELIMITER, TABLE_HEADER, analyze_claims, closed_waves, line_holds_claim, read_claim,
+    TABLE_DELIMITER, TABLE_HEADER, analyze_claims, closed_waves, read_claim,
 };
 pub use code::{
     CodeCitation, CodeMint, CodeSurface, code_syntax, scan_code_citations,
@@ -254,7 +254,7 @@ pub use plan::{
 };
 pub use profile::{
     Area, CoveredAsset, ProfileAnalysis, TEST_KIND, analyze_profile, classify, cover, derive,
-    transform_name, validate,
+    line_holds_claim, transform_name, validate,
 };
 pub use program::{LiteralDefect, LiteralSet, MarkNumbered, PrefixBound, PrefixNumbers, Sighting};
 pub use prose::{BlockKind, ProseBlock, ProseScan, scan_markdown};

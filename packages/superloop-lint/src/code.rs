@@ -103,7 +103,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 use crate::census::{CENSUSED_DIRECTORIES, collect_rust_sources};
-use crate::claim::{CLAIM_KIND, CoveredClaim, line_holds_claim};
+use crate::claim::{CLAIM_KIND, CoveredClaim};
 use crate::comment::{LEADERS, comment_regions};
 use crate::constant::{CONST_KIND, CoveredConstant};
 use crate::finding::{Finding, Location};
@@ -116,7 +116,7 @@ use crate::occurrence::{
 #[cfg(test)]
 use crate::plan::CorpusPlan;
 use crate::plan::ProfileSource;
-use crate::profile::{ACUTE, CodeSpan, CoveredAsset, TEST_KIND, code_spans};
+use crate::profile::{ACUTE, CodeSpan, CoveredAsset, TEST_KIND, code_spans, line_holds_claim};
 use crate::todo::{CoveredNotice, TODO_KIND};
 #[cfg(test)]
 use crate::workspace::Package;

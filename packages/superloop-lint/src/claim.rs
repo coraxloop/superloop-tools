@@ -251,26 +251,6 @@ fn claim_occurrences(doc: &DocComment) -> Vec<(usize, Label, bool)> {
         .collect()
 }
 
-/// Whether a documentation line's sole occurrence is claim-kind, either form.
-///
-/// The one recognizer every consumer of the standard place shares
-/// (´[TOOLS-rule:lintcontracts:burn-families]´): the code lint deciding which
-/// lines a profile owns, and the fix mode deciding where the paragraph break
-/// belongs, both ask this rather than each judging a claim line for itself. A
-/// writer carrying a private copy of this judgment is exactly how the fix mode
-/// once drifted from the reader beside it, and one predicate is what keeps the
-/// two from drifting again.
-#[must_use]
-pub fn line_holds_claim(line: &str) -> bool {
-    let spans = code_spans(line);
-
-    let [span] = spans.as_slice() else {
-        return false;
-    };
-
-    Label::parse(span.interior).is_some_and(|label| label.kind() == CLAIM_KIND)
-}
-
 /// Whether a line is exactly the claim occurrence and nothing else.
 fn is_sole_occurrence(line: &str, label: &Label, parenthesized: bool) -> bool {
     let acute = crate::profile::ACUTE;

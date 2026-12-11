@@ -182,6 +182,10 @@ target = "SUPERLOOPCLICOMMON"
 
 [[may_cite]]
 owner = "SUPERLOOPLINT"
+target = "SUPERLOOPTESTSUPPORT"
+
+[[may_cite]]
+owner = "SUPERLOOPLINT"
 target = "ORCHESTRATION"
 
 [[may_cite]]

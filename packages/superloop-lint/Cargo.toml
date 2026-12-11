@@ -33,6 +33,7 @@ tracing = { workspace = true }
 superloop-cli-common = { workspace = true }
 
 [dev-dependencies]
+superloop-test-support = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

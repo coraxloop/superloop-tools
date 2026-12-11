@@ -52,6 +52,7 @@
 //!
 //! | Test | Area | Claim |
 //! |------|------|-------|
+//! | [`shared_standard_place_predicates_distinguish_line_shapes`] | profile | Standard-place predicates distinguish a sole attestation from prose, claim lines, and test-kind lines. |
 //! | [`classifies_the_three_areas`] | profile | A test's area is decided by where its file sits in the package: an ordinary source is a unit test, the package's crate-test directory holds crate tests, and its integration directory holds integration tests. A label's area therefore says which surface the test exercises. |
 //! | [`classifies_a_module_file_under_the_crate_tests_directory`] | profile | cites (´claim:profile:a-tests-area-is-decided-by-where-its-file-sits´) |
 //! | [`classifies_a_nested_module_by_its_file_not_its_nesting`] | profile | Nesting inside a file changes nothing: a test written in a module within a crate-test source is a crate test, because the area follows the file and not the module path above the function. |
@@ -414,6 +415,33 @@ pub fn misplaced_labels_in_lines(lines: &[String]) -> Vec<Label> {
         .collect()
 }
 
+/// Whether a line is one nonempty acute-delimited span and nothing else.
+pub fn is_sole_attestation(line: &str) -> bool {
+    sole_code_span(line).is_some_and(|interior| !interior.is_empty())
+}
+
+/// Whether a documentation line's sole occurrence is claim-kind, either form.
+///
+/// The standard place owns this shared judgment so readers and writers cannot
+/// drift in their treatment of claim lines (´[TOOLS-rule:lintcontracts:burn-families]´).
+#[must_use]
+pub fn line_holds_claim(line: &str) -> bool {
+    let spans = code_spans(line);
+    let [span] = spans.as_slice() else {
+        return false;
+    };
+    Label::parse(span.interior).is_some_and(|label| label.kind() == crate::claim::CLAIM_KIND)
+}
+
+/// Whether a line is a sole attestation of the test kind.
+pub fn is_sole_test_attestation(line: &str) -> bool {
+    if !is_sole_attestation(line) {
+        return false;
+    }
+    let accent = ACUTE.len_utf8();
+    Label::parse(&line[accent..line.len() - accent]).is_some_and(|label| label.kind() == TEST_KIND)
+}
+
 /// Report every group of assets of one owner that share a bare identifier.
 fn collisions(
     assets: &[CoveredAsset],
@@ -543,6 +571,47 @@ mod tests {
     use super::{
         Area, ProfileAnalysis, TEST_KIND, classify, cover, derive, transform_name, validate,
     };
+
+    /// Standard-place predicates distinguish a sole attestation from prose,
+    /// claim lines, and test-kind lines.
+    ///
+    /// # Panics
+    /// Panics only if a shared predicate disagrees with its characterized shape.
+    ///
+    /// ´claim:profile:shared-standard-place-predicates-distinguish-line-shapes´
+    /// ´test:unit:shared-standard-place-predicates-distinguish-line-shapes´
+    #[test]
+    fn shared_standard_place_predicates_distinguish_line_shapes() {
+        use super::{is_sole_attestation, is_sole_test_attestation, line_holds_claim};
+
+        for (line, sole, test, claim) in [
+            ("´´", false, false, false),
+            ("ordinary prose", false, false, false),
+            ("´test:unit:example´", true, true, false),
+            ("´claim:profile:example´", true, false, true),
+            ("´claim:profile:example´ and words", false, false, true),
+            ("(´test:unit:example´)", false, false, false),
+        ] {
+            assert_eq!(is_sole_attestation(line), sole, "{line}");
+            assert_eq!(is_sole_test_attestation(line), test, "{line}");
+            assert_eq!(line_holds_claim(line), claim, "{line}");
+        }
+        assert_eq!(
+            super::misplaced_labels_in_lines(&[
+                "(´test:unit:earlier´)".to_owned(),
+                "´test:unit:example´".to_owned(),
+            ]),
+            Vec::new()
+        );
+        assert_eq!(
+            super::misplaced_labels_in_lines(&[
+                "´test:unit:earlier´".to_owned(),
+                "´test:unit:example´".to_owned(),
+            ])
+            .len(),
+            1
+        );
+    }
     use crate::census::{Census, scan_source};
     use crate::finding::{Finding, MissingLabelReason};
     use crate::workspace::Package;
