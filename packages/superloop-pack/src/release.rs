@@ -16,6 +16,7 @@ pub struct ReleaseRequest<'a> {
     pub tag_message: Option<&'a str>,
     pub changelog: &'a Path,
     pub expected_main: Option<&'a str>,
+    pub bootstrap: bool,
     pub expected_development: Option<&'a str>,
     pub dry_run: bool,
     pub check: bool,
@@ -24,7 +25,7 @@ pub struct ReleaseRequest<'a> {
 /// Preview or final object identities and the complete transport allowlist.
 #[derive(Debug)]
 pub struct ReleaseReport {
-    pub main: String,
+    pub main: Option<String>,
     pub development: String,
     pub commit: String,
     pub tree: String,
@@ -243,9 +244,15 @@ fn check_expected(
     actual: &str,
     expected: Option<&str>,
     code: &'static str,
+    bootstrap: bool,
 ) -> Result<(), ReleaseError> {
     if expected.is_some_and(|value| value != actual) {
-        return Err(refuse(code, "expected tip changed"));
+        let detail = if bootstrap {
+            "development moved; release changed no refs; take D from the new initial cut and rerun release --bootstrap --check --expected-development D"
+        } else {
+            "expected tip changed; release changed no refs; run release --check for new pins"
+        };
+        return Err(refuse(code, detail));
     }
     Ok(())
 }
@@ -255,17 +262,10 @@ fn check_expected(
 /// # Errors
 /// Returns a named refusal for invalid inputs, stale refs, or failed object/ref IO.
 pub fn release(request: ReleaseRequest<'_>) -> Result<ReleaseReport, ReleaseError> {
-    if !request.check
-        && !request.dry_run
-        && (request.expected_main.is_none() || request.expected_development.is_none())
-    {
-        return Err(refuse(
-            "unpinned",
-            "apply requires both --expected-main and --expected-development from the release check",
-        ));
-    }
+    validate_bootstrap_pins(request)?;
     let root = request.repository;
     let (main, development, tag) = validate_refs(request)?;
+    validate_apply_pins(request)?;
     let tag_ref = format!("refs/tags/{tag}");
     let manifest: toml::Value = toml::from_str(&blob(root, &development, request.manifest)?)
         .map_err(|error| refuse("manifest", error.to_string()))?;
@@ -296,10 +296,17 @@ pub fn release(request: ReleaseRequest<'_>) -> Result<ReleaseReport, ReleaseErro
     };
     let ident = identity(root, request.author, &date)?;
     let tree = line(root, &["rev-parse", &format!("{development}^{{tree}}")])?;
-    let subject = format!("chore(release): merge development into main for {tag}\n");
-    let commit_bytes = format!(
-        "tree {tree}\nparent {main}\nparent {development}\nauthor {ident}\ncommitter {ident}\n\n{subject}"
+    let subject = if request.bootstrap {
+        format!("chore(release): bootstrap main from development for {tag}\n")
+    } else {
+        format!("chore(release): merge development into main for {tag}\n")
+    };
+    let parents = main.as_ref().map_or_else(
+        || format!("parent {development}\n"),
+        |main| format!("parent {main}\nparent {development}\n"),
     );
+    let commit_bytes =
+        format!("tree {tree}\n{parents}author {ident}\ncommitter {ident}\n\n{subject}");
     let commit = hash(root, "commit", commit_bytes.as_bytes())?;
     let tag_bytes = format!("object {commit}\ntype commit\ntag {tag}\ntagger {ident}\n\n{message}");
     let tag_object = hash(root, "tag", tag_bytes.as_bytes())?;
@@ -311,6 +318,12 @@ pub fn release(request: ReleaseRequest<'_>) -> Result<ReleaseReport, ReleaseErro
         (false, true) => "tag",
         (true, true) => "commit,tag",
     };
+    if request.bootstrap && signing != "commit,tag" {
+        return Err(refuse(
+            "bootstrap-signing",
+            "bootstrap requires commit.gpgsign=true and tag.gpgsign=true; configure user.signingkey, then rerun release --bootstrap --check for the same development tip",
+        ));
+    }
     let mut report = ReleaseReport {
         main,
         development,
@@ -348,7 +361,39 @@ pub fn release(request: ReleaseRequest<'_>) -> Result<ReleaseReport, ReleaseErro
     Ok(report)
 }
 
-fn validate_refs(request: ReleaseRequest<'_>) -> Result<(String, String, String), ReleaseError> {
+fn validate_bootstrap_pins(request: ReleaseRequest<'_>) -> Result<(), ReleaseError> {
+    if request.bootstrap && request.expected_main.is_some() {
+        return Err(refuse(
+            "bootstrap-main-pin",
+            "--bootstrap requires main to be absent; omit --expected-main and pin --expected-development",
+        ));
+    }
+    if request.bootstrap && request.expected_development.is_none() {
+        return Err(refuse(
+            "bootstrap-unpinned",
+            "--bootstrap requires --expected-development from the initial cut, including for --check",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_apply_pins(request: ReleaseRequest<'_>) -> Result<(), ReleaseError> {
+    if !request.check
+        && !request.dry_run
+        && (request.expected_development.is_none()
+            || (!request.bootstrap && request.expected_main.is_none()))
+    {
+        return Err(refuse(
+            "unpinned",
+            "apply requires --expected-development and, without --bootstrap, --expected-main from the release check",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_refs(
+    request: ReleaseRequest<'_>,
+) -> Result<(Option<String>, String, String), ReleaseError> {
     let root = request.repository;
     crate::validate_repository(root).map_err(|error| refuse("repository", error.to_string()))?;
     let status = run(
@@ -358,14 +403,30 @@ fn validate_refs(request: ReleaseRequest<'_>) -> Result<(String, String, String)
     if !status.is_empty() {
         return Err(refuse("dirty-tree", "working tree must be clean"));
     }
-    let main = line(
-        root,
-        &[
-            "rev-parse",
-            "--verify",
-            &format!("{}^{{commit}}", "refs/heads/main"),
-        ],
-    )?;
+    let main_ref = "refs/heads/main";
+    let main_status = command(root)
+        .args(["show-ref", "--verify", "--quiet", main_ref])
+        .status()?;
+    let main = match main_status.code() {
+        Some(0) if request.bootstrap => {
+            return Err(refuse(
+                "main-present",
+                "main already exists; omit --bootstrap and run normal release --check for new pins",
+            ));
+        }
+        Some(0) => Some(line(
+            root,
+            &["rev-parse", "--verify", "refs/heads/main^{commit}"],
+        )?),
+        Some(1) if request.bootstrap => None,
+        Some(1) => {
+            return Err(refuse(
+                "main-absent",
+                "main is absent; use --bootstrap with --expected-development for the first release",
+            ));
+        }
+        _ => return Err(refuse("main-ref", "cannot determine whether main exists")),
+    };
     let development = line(
         root,
         &[
@@ -374,26 +435,31 @@ fn validate_refs(request: ReleaseRequest<'_>) -> Result<(String, String, String)
             &format!("{}^{{commit}}", "refs/heads/development"),
         ],
     )?;
-    check_expected(&main, request.expected_main, "stale-main")?;
+    if let Some(main) = &main {
+        check_expected(main, request.expected_main, "stale-main", false)?;
+    }
     check_expected(
         &development,
         request.expected_development,
         "stale-development",
+        request.bootstrap,
     )?;
-    if main == development {
+    if main.as_deref() == Some(development.as_str()) {
         return Err(refuse(
             "nothing-to-release",
             "nothing to release: development equals main",
         ));
     }
-    let ancestor = command(root)
-        .args(["merge-base", "--is-ancestor", &main, &development])
-        .status()?;
-    if !ancestor.success() {
-        return Err(refuse(
-            "main-not-ancestor",
-            "main must be an ancestor of development",
-        ));
+    if let Some(main) = &main {
+        let ancestor = command(root)
+            .args(["merge-base", "--is-ancestor", main, &development])
+            .status()?;
+        if !ancestor.success() {
+            return Err(refuse(
+                "main-not-ancestor",
+                "main must be an ancestor of development",
+            ));
+        }
     }
     let parts: Vec<_> = request.version.split('.').collect();
     if parts.len() != 3
@@ -411,7 +477,12 @@ fn validate_refs(request: ReleaseRequest<'_>) -> Result<(String, String, String)
         .args(["show-ref", "--verify", "--quiet", &tag_ref])
         .status()?;
     if existing.success() {
-        return Err(refuse("existing-tag", &tag));
+        return Err(refuse(
+            "existing-tag",
+            format!(
+                "{tag} already exists; reconcile that tag, never replace it or choose another version"
+            ),
+        ));
     }
     if existing.code() != Some(1) {
         return Err(refuse("tag", "cannot check tag absence"));
@@ -493,7 +564,13 @@ fn apply(
 
 fn object_error(error: ReleaseError, signing: bool) -> ReleaseError {
     if signing {
-        refuse("signing", error.detail)
+        refuse(
+            "signing",
+            format!(
+                "{}; fix the signer and rerun apply with the same pins",
+                error.detail
+            ),
+        )
     } else {
         error
     }
@@ -541,16 +618,11 @@ fn write_objects(
         git
     };
     let mut commit = git();
-    commit.args([
-        "-c",
-        "commit.gpgsign=false",
-        "commit-tree",
-        &report.tree,
-        "-p",
-        &report.main,
-        "-p",
-        &report.development,
-    ]);
+    commit.args(["-c", "commit.gpgsign=false", "commit-tree", &report.tree]);
+    if let Some(main) = &report.main {
+        commit.args(["-p", main]);
+    }
+    commit.args(["-p", &report.development]);
     if report.signing.contains("commit") {
         commit.arg(format!(
             "-S{}",
@@ -582,8 +654,7 @@ fn write_objects(
             tag,
             &report.commit,
         ]);
-        run(&mut signer, Some(message.as_bytes()))
-            .map_err(|error| refuse("signing", error.detail))?;
+        run(&mut signer, Some(message.as_bytes())).map_err(|error| object_error(error, true))?;
         let output = run(
             git()
                 .arg("--git-dir")
@@ -698,24 +769,30 @@ fn commit_refs(
                 .take()
                 .ok_or_else(|| refuse("transaction", "missing stdout"))?,
         );
+        let main_update = report.main.as_ref().map_or_else(
+            || format!("create refs/heads/main {}", report.commit),
+            |main| format!("update refs/heads/main {} {main}", report.commit),
+        );
         writeln!(
             input,
-            "start\nupdate refs/heads/main {} {}\nupdate refs/heads/development {} {}\ncreate {} {}\nprepare",
-            report.commit,
-            report.main,
-            report.commit,
-            report.development,
-            report.refspecs[2],
-            report.tag_object
+            "start\n{main_update}\nupdate refs/heads/development {} {}\ncreate {} {}\nprepare",
+            report.commit, report.development, report.refspecs[2], report.tag_object
         )?;
         input.flush()?;
         for expected in ["start: ok\n", "prepare: ok\n"] {
             let mut response = String::new();
             output.read_line(&mut response)?;
             if response != expected {
+                let next = if report.main.is_none() {
+                    "inspect main; if present, omit --bootstrap and run release --check; if absent, take D from the new initial cut and rerun release --bootstrap --check --expected-development D"
+                } else {
+                    "run release --check"
+                };
                 return Err(refuse(
                     "stale-refs",
-                    "main, development or tag changed before ref locks were acquired",
+                    format!(
+                        "main, development or tag changed before ref locks were acquired; release changed no refs; {next} for new pins"
+                    ),
                 ));
             }
         }
@@ -757,7 +834,7 @@ pub fn write_release_report<W: io::Write>(
                 output,
                 "release state={} M={} D={} R={} tree={} tag_object={} title={} body_bytes={} version_source={} signing={} signing_key={}",
                 report.state,
-                report.main,
+                report.main.as_deref().unwrap_or("absent"),
                 report.development,
                 report.commit,
                 report.tree,
@@ -812,7 +889,7 @@ mod signing_shape_tests {
             format!("object {commit}\n{tag_body}").as_bytes(),
         );
         ReleaseReport {
-            main: String::new(),
+            main: None,
             development: String::new(),
             commit,
             tree: String::new(),

@@ -68,6 +68,36 @@ fn fixture(version: &str) -> tempfile::TempDir {
     directory
 }
 
+fn bootstrap_fixture(version: &str) -> tempfile::TempDir {
+    let directory = tempfile::tempdir().expect("bootstrap fixture");
+    let root = directory.path();
+    git(root, &["init", "-q", "-b", "development"]);
+    git(root, &["config", "user.name", "Fixture"]);
+    git(root, &["config", "user.email", "fixture@example.com"]);
+    git(root, &["config", "tag.gpgsign", "false"]);
+    git(root, &["config", "commit.gpgsign", "false"]);
+    let home = root.join(".git/gnupg");
+    fs::create_dir(&home).expect("GPG home");
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("GPG home mode");
+    fs::write(
+        root.join("Cargo.toml"),
+        format!("[workspace.package]\nversion = '{version}'\n"),
+    )
+    .expect("cargo");
+    fs::write(
+        root.join("public-set.toml"),
+        "[public]\nname = 'fixture-shared'\n",
+    )
+    .expect("manifest");
+    fs::write(
+        root.join("CHANGELOG.md"),
+        format!("# Changelog\n\n## [Unreleased]\n\n## [{version}] - 2026-11-01\n\n### Added\n\n- First shared release.\n"),
+    )
+    .expect("notes");
+    commit(root, "initial cut");
+    directory
+}
+
 fn release(root: &Path, version: &str, extra: &[&str]) -> Output {
     let main = git(root, &["rev-parse", "main"]);
     let development = git(root, &["rev-parse", "development"]);
@@ -252,6 +282,270 @@ fn patch_release() {
 #[test]
 fn minor_release() {
     verify_release("0.2.0", None, 946_764_000, "+0200");
+}
+
+/// A first release signs one-parent R, publishes three refs atomically, and reads them back remotely.
+///
+/// # Panics
+/// Panics only if the isolated fixture, signer, release or local transport differs from its contract.
+/// ´test:integration:bootstrap-release-and-local-remote-readback´
+#[test]
+fn bootstrap_release_and_local_remote_readback() {
+    let fixture = bootstrap_fixture("0.1.1");
+    let root = fixture.path();
+    let _home = SigningHome(root.join(".git/gnupg"));
+    let key = signing_key(root);
+    git(root, &["config", "commit.gpgsign", "true"]);
+    git(root, &["config", "tag.gpgsign", "true"]);
+    let development = git(root, &["rev-parse", "development"]);
+    let development_ref = "development";
+    let tree = git(root, &["rev-parse", &format!("{development_ref}^{{tree}}")]);
+    let before = snapshot(root);
+    for mode in ["--check", "--dry-run"] {
+        let report = success(release_unpinned(
+            root,
+            "0.1.1",
+            &["--bootstrap", "--expected-development", &development, mode],
+        ));
+        assert!(report.contains("M=absent"), "{report}");
+        assert!(report.contains("signing=commit,tag"), "{report}");
+        assert_eq!(snapshot(root), before, "preview wrote objects or refs");
+    }
+    let report = success(release_unpinned(
+        root,
+        "0.1.1",
+        &["--bootstrap", "--expected-development", &development],
+    ));
+    let released = git(root, &["rev-parse", "main"]);
+    assert!(report.contains(&format!("R={released}")), "{report}");
+    assert!(
+        report.contains(&format!("signing_key=\"{key}\"")),
+        "{report}"
+    );
+    assert_eq!(
+        git(root, &["show", "-s", "--format=%P", "main"]),
+        development
+    );
+    let main_ref = "main";
+    assert_eq!(
+        git(root, &["rev-parse", &format!("{main_ref}^{{tree}}")]),
+        tree
+    );
+    assert_eq!(git(root, &["rev-parse", "development"]), released);
+    assert_eq!(git(root, &["rev-parse", "v0.1.1^{commit}"]), released);
+    git(root, &["verify-commit", "main"]);
+    git(root, &["verify-tag", "v0.1.1"]);
+
+    let transport = tempfile::tempdir().expect("transport fixture");
+    let remote = transport.path().join("remote.git");
+    let remote_path = remote.to_str().expect("remote path");
+    git(root, &["init", "--bare", "-q", remote_path]);
+    git(
+        root,
+        &[
+            "push",
+            "--atomic",
+            remote_path,
+            "refs/heads/main",
+            "refs/heads/development",
+            "refs/tags/v0.1.1",
+        ],
+    );
+    let readback = transport.path().join("readback");
+    let readback_path = readback.to_str().expect("readback path");
+    git(
+        root,
+        &["clone", "-q", "--no-checkout", remote_path, readback_path],
+    );
+    assert_eq!(git(&readback, &["rev-parse", "origin/main"]), released);
+    assert_eq!(
+        git(&readback, &["rev-parse", "origin/development"]),
+        released
+    );
+    assert_eq!(git(&readback, &["rev-parse", "v0.1.1^{commit}"]), released);
+    let remote_main_ref = "origin/main";
+    assert_eq!(
+        git(
+            &readback,
+            &["rev-parse", &format!("{remote_main_ref}^{{tree}}")]
+        ),
+        tree
+    );
+    for args in [["verify-commit", "origin/main"], ["verify-tag", "v0.1.1"]] {
+        let verified = Command::new("git")
+            .args(args)
+            .current_dir(&readback)
+            .env("GNUPGHOME", root.join(".git/gnupg"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("verify remote signature");
+        assert!(
+            verified.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&verified.stderr)
+        );
+    }
+}
+
+/// Bootstrap checks and applies refuse without both signing switches.
+///
+/// # Panics
+/// Panics only if a refusal writes objects or refs or omits signer setup guidance.
+/// ´test:integration:bootstrap-signing-required´
+#[test]
+fn bootstrap_signing_required() {
+    for (commit_signing, tag_signing) in [(false, false), (true, false), (false, true)] {
+        let fixture = bootstrap_fixture("0.1.1");
+        let root = fixture.path();
+        let development = git(root, &["rev-parse", "development"]);
+        git(
+            root,
+            &["config", "commit.gpgsign", &commit_signing.to_string()],
+        );
+        git(root, &["config", "tag.gpgsign", &tag_signing.to_string()]);
+        for mode in [Some("--check"), Some("--dry-run"), None] {
+            let mut args = vec!["--bootstrap", "--expected-development", &development];
+            if let Some(mode) = mode {
+                args.push(mode);
+            }
+            let report = assert_refusal(root, "reason=bootstrap-signing", || {
+                release_unpinned(root, "0.1.1", &args)
+            });
+            for setting in ["commit.gpgsign", "tag.gpgsign", "user.signingkey"] {
+                assert!(report.contains(setting), "{report}");
+            }
+        }
+    }
+}
+
+/// Bootstrap requires an explicit absent-main choice and a current D pin.
+///
+/// # Panics
+/// Panics only if a refusal writes objects or refs or fails to name the corrective action.
+/// ´test:integration:bootstrap-pin-and-absence-refusals´
+#[test]
+fn bootstrap_pin_and_absence_refusals() {
+    let fixture = bootstrap_fixture("0.1.1");
+    let root = fixture.path();
+    let development = git(root, &["rev-parse", "development"]);
+    let no_mode = assert_refusal(root, "main-absent", || {
+        release_unpinned(root, "0.1.1", &["--expected-development", &development])
+    });
+    assert!(no_mode.contains("--bootstrap"), "{no_mode}");
+    for mode in ["--check", "--dry-run"] {
+        let report = assert_refusal(root, "bootstrap-unpinned", || {
+            release_unpinned(root, "0.1.1", &["--bootstrap", mode])
+        });
+        assert!(report.contains("--expected-development"), "{report}");
+    }
+    assert_refusal(root, "bootstrap-unpinned", || {
+        release_unpinned(root, "0.1.1", &["--bootstrap"])
+    });
+    assert_refusal(root, "bootstrap-main-pin", || {
+        release_unpinned(
+            root,
+            "0.1.1",
+            &[
+                "--bootstrap",
+                "--expected-main",
+                &development,
+                "--expected-development",
+                &development,
+            ],
+        )
+    });
+    let stale = "0000000000000000000000000000000000000000";
+    let stale_pin = assert_refusal(root, "stale-development", || {
+        release_unpinned(
+            root,
+            "0.1.1",
+            &["--bootstrap", "--expected-development", stale],
+        )
+    });
+    assert!(
+        stale_pin.contains("take D from the new initial cut"),
+        "{stale_pin}"
+    );
+    assert!(
+        stale_pin.contains("release --bootstrap --check --expected-development D"),
+        "{stale_pin}"
+    );
+
+    let _home = SigningHome(root.join(".git/gnupg"));
+    signing_key(root);
+    git(root, &["config", "commit.gpgsign", "true"]);
+    git(root, &["config", "tag.gpgsign", "true"]);
+    // This lock path exercises Git's files ref backend; reftable has no loose-ref lock.
+    let lock = root.join(".git/refs/heads/main.lock");
+    fs::write(&lock, "concurrent creator").expect("main lock");
+    let stale_refs = assert_refusal(root, "stale-refs", || {
+        release_unpinned(
+            root,
+            "0.1.1",
+            &["--bootstrap", "--expected-development", &development],
+        )
+    });
+    assert!(
+        stale_refs.contains("omit --bootstrap and run release --check"),
+        "{stale_refs}"
+    );
+    assert!(
+        stale_refs.contains("take D from the new initial cut"),
+        "{stale_refs}"
+    );
+    assert!(
+        stale_refs.contains("release --bootstrap --check --expected-development D"),
+        "{stale_refs}"
+    );
+    fs::remove_file(lock).expect("remove lock");
+}
+
+/// A new main or tag and a contested main ref refuse without a pack-owned ref change.
+///
+/// # Panics
+/// Panics only if fixture IO or the expected-absence transaction changes refs or objects.
+/// ´test:integration:bootstrap-main-and-tag-races´
+#[test]
+fn bootstrap_main_and_tag_races() {
+    let fixture = bootstrap_fixture("0.1.1");
+    let root = fixture.path();
+    let _home = SigningHome(root.join(".git/gnupg"));
+    signing_key(root);
+    git(root, &["config", "commit.gpgsign", "true"]);
+    git(root, &["config", "tag.gpgsign", "true"]);
+    let development = git(root, &["rev-parse", "development"]);
+    success(release_unpinned(
+        root,
+        "0.1.1",
+        &[
+            "--bootstrap",
+            "--expected-development",
+            &development,
+            "--check",
+        ],
+    ));
+    git(root, &["branch", "main", &development]);
+    let report = assert_refusal(root, "main-present", || {
+        release_unpinned(
+            root,
+            "0.1.1",
+            &["--bootstrap", "--expected-development", &development],
+        )
+    });
+    assert!(report.contains("omit --bootstrap"), "{report}");
+
+    let fixture = bootstrap_fixture("0.1.1");
+    let root = fixture.path();
+    let development = git(root, &["rev-parse", "development"]);
+    git(root, &["tag", "v0.1.1", "development"]);
+    assert_refusal(root, "existing-tag", || {
+        release_unpinned(
+            root,
+            "0.1.1",
+            &["--bootstrap", "--expected-development", &development],
+        )
+    });
 }
 
 /// Documents releases read the declared version from committed development.
@@ -442,7 +736,9 @@ fn version_mismatch() {
 fn existing_tag() {
     let fixture = fixture("0.1.1");
     git(fixture.path(), &["tag", "v0.1.1", "main"]);
-    refusal(fixture.path(), "0.1.1", &[], "existing-tag");
+    let report = refusal(fixture.path(), "0.1.1", &[], "existing-tag");
+    assert!(report.contains("reconcile that tag"), "{report}");
+    assert!(report.contains("never replace it"), "{report}");
 }
 
 /// Untracked and tracked work must be clean before release.
@@ -487,13 +783,15 @@ fn stale_development() {
     let before = snapshot(root);
     success(release(root, "0.1.1", &["--check"]));
     assert_eq!(snapshot(root), before);
+    // This lock path exercises Git's files ref backend; reftable has no loose-ref lock.
     let lock = root.join(".git/refs/heads/development.lock");
     fs::write(&lock, "concurrent importer").expect("import lock");
-    refusal(root, "0.1.1", &[], "stale-refs");
+    let contested = refusal(root, "0.1.1", &[], "stale-refs");
+    assert!(contested.contains("release --check"), "{contested}");
     fs::remove_file(lock).expect("unlock");
     fs::write(root.join("import"), "new development").expect("import");
     commit(root, "new import");
-    refusal(
+    let stale = refusal(
         root,
         "0.1.1",
         &[
@@ -504,6 +802,7 @@ fn stale_development() {
         ],
         "stale-development",
     );
+    assert!(stale.contains("release --check"), "{stale}");
 }
 
 /// Dry run computes the same objects as apply without storing any objects.
@@ -626,12 +925,13 @@ fn stale_main() {
         root,
         &["update-ref", "refs/heads/main", "development~1", &main],
     );
-    refusal(
+    let stale = refusal(
         root,
         "0.1.1",
         &["--expected-main", &main],
         "reason=stale-main",
     );
+    assert!(stale.contains("release --check"), "{stale}");
 }
 
 struct SigningHome(PathBuf);
@@ -782,28 +1082,70 @@ fn release_signing() {
 fn release_signing_failure() {
     for switch in ["commit.gpgsign", "tag.gpgsign"] {
         for status in ["0", "1"] {
-            let fixture = fixture("0.1.1");
-            let root = fixture.path();
-            git(root, &["config", switch, "true"]);
-            git(root, &["config", "user.signingkey", "fixture-only"]);
-            let signer = root.join(".git/failing-signer");
-            fs::write(
-                &signer,
-                format!("#!/bin/sh\necho fixture-signer-failed >&2\nexit {status}\n"),
-            )
-            .expect("failing signer");
-            fs::set_permissions(&signer, fs::Permissions::from_mode(0o700)).expect("signer mode");
-            git(
-                root,
-                &[
-                    "config",
-                    "gpg.program",
-                    signer.to_str().expect("signer path"),
-                ],
-            );
-            success(release(root, "0.1.1", &["--check"]));
-            let report = refusal(root, "0.1.1", &[], "reason=signing");
-            assert!(report.contains("fixture-signer-failed"));
+            let modes: &[bool] = if switch == "commit.gpgsign" {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            for &bootstrap in modes {
+                let fixture = if bootstrap {
+                    bootstrap_fixture("0.1.1")
+                } else {
+                    fixture("0.1.1")
+                };
+                let root = fixture.path();
+                git(root, &["config", switch, "true"]);
+                if bootstrap {
+                    let other = if switch == "commit.gpgsign" {
+                        "tag.gpgsign"
+                    } else {
+                        "commit.gpgsign"
+                    };
+                    git(root, &["config", other, "true"]);
+                }
+                git(root, &["config", "user.signingkey", "fixture-only"]);
+                let signer = root.join(".git/failing-signer");
+                fs::write(
+                    &signer,
+                    format!("#!/bin/sh\necho fixture-signer-failed >&2\nexit {status}\n"),
+                )
+                .expect("failing signer");
+                fs::set_permissions(&signer, fs::Permissions::from_mode(0o700))
+                    .expect("signer mode");
+                git(
+                    root,
+                    &[
+                        "config",
+                        "gpg.program",
+                        signer.to_str().expect("signer path"),
+                    ],
+                );
+                let report = if bootstrap {
+                    let development = git(root, &["rev-parse", "development"]);
+                    success(release_unpinned(
+                        root,
+                        "0.1.1",
+                        &[
+                            "--bootstrap",
+                            "--expected-development",
+                            &development,
+                            "--check",
+                        ],
+                    ));
+                    assert_refusal(root, "reason=signing", || {
+                        release_unpinned(
+                            root,
+                            "0.1.1",
+                            &["--bootstrap", "--expected-development", &development],
+                        )
+                    })
+                } else {
+                    success(release(root, "0.1.1", &["--check"]));
+                    refusal(root, "0.1.1", &[], "reason=signing")
+                };
+                assert!(report.contains("fixture-signer-failed"));
+                assert!(report.contains("fix the signer and rerun apply with the same pins"));
+            }
         }
     }
 }

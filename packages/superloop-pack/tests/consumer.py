@@ -10,6 +10,7 @@ import resource
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import time
 import tomllib
 
@@ -270,6 +271,12 @@ def test_version_patterns():
                         'rustc 1.98.1 (48a229cea 2026-09-01) (Fedora 1.98.1-1.fc45)')
     assert re.fullmatch(version_pattern('rustc', 'installed'),
                         'rustc 1.102.0-nightly (e25a27c33 2026-12-10)')
+    assert re.fullmatch(version_pattern('cargo', 'installed'),
+                        'cargo 1.98.1 (e25a27c33 2026-09-01) (Fedora 1.98.1-1.fc45)')
+    assert not re.fullmatch(version_pattern('rustc', 'nightly'),
+                            'rustc 1.100.1 (abcdef 2026-11-25)')
+    assert not re.fullmatch(version_pattern('cargo', 'nightly'),
+                            'cargo 1.100.1 (abcdef 2026-11-25)')
     assert not re.fullmatch(version_pattern('rustc', 'stable'),
                             'rustc 1.100.1-beta.1 (abcdef 2026-11-25)')
     assert not re.fullmatch(version_pattern('rustc', 'stable'),
@@ -332,7 +339,6 @@ def git_consumer(proof, published, name, dependency_kind, rust_source):
 
 
 def shared_acceptance(proof):
-    test_version_patterns()
     with battery('shared-cut-and-fidelity'):
         source, tag = shared_source(proof)
         first, second = proof / 'shared-first', proof / 'shared-second'
@@ -361,6 +367,8 @@ def shared_acceptance(proof):
                      'std::fs::remove_file(path).unwrap(); } }\n')
 
 
+test_version_patterns()
+
 if args.battery == 'archive':
     with tempfile.TemporaryDirectory(prefix='pack-consumer-') as temporary:
         proof = Path(temporary)
@@ -375,20 +383,21 @@ if args.battery == 'archive':
         manifest = manifest[:start] + 'members = ["packages/superloop-cli-common"]' + manifest[end:]
         (source / 'Cargo.toml').write_text(manifest)
         shutil.copyfile(args.root / 'Cargo.lock', source / 'Cargo.lock')
-        (source / 'public-set.toml').write_text('''namespace = "org.superloop-tools.public-set"
-    version = [1, 0, 0]
-    [include]
-    rows = [{ pattern = "Cargo.*" }, { pattern = "packages/" }, { pattern = "public-set.toml" }]
-    [exclude]
-    rows = [{ pattern = ".linter/", reason = "Fixture policy declarations." }]
-    [reserved]
-    rows = [{ pattern = "docs/public-pack-provenance.toml", reason = "Generated archive provenance." }]
-    [public]
-    name = "fixture-repository"
-    readme = "README.md"
-    licence_code = "LICENSE-CODE"
-    licence_docs = "LICENSE-DOCS"
-    ''')
+        (source / 'public-set.toml').write_text(textwrap.dedent('''\
+            namespace = "org.superloop-tools.public-set"
+            version = [1, 0, 0]
+            [include]
+            rows = [{ pattern = "Cargo.*" }, { pattern = "packages/" }, { pattern = "public-set.toml" }]
+            [exclude]
+            rows = [{ pattern = ".linter/", reason = "Fixture policy declarations." }]
+            [reserved]
+            rows = [{ pattern = "docs/public-pack-provenance.toml", reason = "Generated archive provenance." }]
+            [public]
+            name = "fixture-repository"
+            readme = "README.md"
+            licence_code = "LICENSE-CODE"
+            licence_docs = "LICENSE-DOCS"
+            '''))
         declaration = source / '.linter'
         declaration.mkdir()
         bodies = {

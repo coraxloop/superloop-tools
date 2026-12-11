@@ -40,7 +40,7 @@ cargo build
 
 The workspace builds executable programs and shared libraries. The rehearsal-only `credential-fixture` and its build record are available in the build tree and are not installed by Meson. Meson builds and installs the public commands `superloop`, `superloop-mail`, `superloop-lane`, `superloop-runtime`, `superloop-lint`, `superloop-pack`, `superloop-install`, `superloop-gate-submit`, `superloop-capture-admit`, `superloop-credential-custody`, `superloop-chat-export`, `superloop-claude-desktop`, `superloop-correspondence`, `superloop-node-status` and `superloop-steward` into the configured binary directory. ``meson.build`` declares their version identities and installation destinations; the build contract records those identities (`tab:buildcontracts:executable-identities`).
 
-Private helpers, including `build-sync`, `gateway-service`, `gateway-runner`, `worker-run`, `account`, `vendor-proxy`, the permission helpers, the lane door helpers and the `superloop-claude-hook` adapter, install below the configured libexec directory in `superloop`. `superloop-run-report` is built for the workspace and is not installed. Server-kit scripts and units have an explicit opt-in installation (`rule:buildcontracts:server-kits`); a build alone does not deploy or activate them. Package documentation describes each program's commands and configuration.
+Private helpers, including `build-sync`, `gateway-service`, `gateway-runner`, `worker-run`, `account`, `vendor-proxy`, the permission helpers, the lane door helpers and the `superloop-claude-hook` adapter, install below the configured libexec directory in `superloop`. Meson builds `superloop-run-report` for the workspace but does not install it; operations builds it from the signed tools tag and installs the remote runner with provenance on each compute node for `superloop-gate-submit`. Server-kit scripts and units have an explicit opt-in installation (`rule:buildcontracts:server-kits`); a build alone does not deploy or activate them. Package documentation describes each program's commands and configuration.
 
 External users vendor the sources and merge changes as they prefer, maintaining their own lockfile. No public tree published from these tools carries ``Cargo.lock``. The workspace declares version requirements, including an exact `redb` pin, and certifies no resolved dependency chain. For a tools installation, operations resolves its own lock from the published signed release tag before Meson configures: Meson declares ``Cargo.lock`` as an input only when it exists at configuration, and the Cargo suite uses `--locked`. The maintainer's private lock and build inputs serve only the maintainer's checks and are never installation inputs.
 
@@ -60,7 +60,7 @@ The serial request-store record (`rec:requeststore:serial-design`) is the approv
 
 ## Versioning · `sec:publictools:versioning`
 
-This is version 0.19.1; before 1.0 backwards compatibility is explicitly excluded, every release may change any interface, file format or command, and compatibility code (a reader that accepts an older form, a shim, a deprecated alias) is a defect to be reported, not a courtesy.
+This is version 0.20.0; before 1.0 backwards compatibility is explicitly excluded, every release may change any interface, file format or command, and compatibility code (a reader that accepts an older form, a shim, a deprecated alias) is a defect to be reported, not a courtesy.
 
 Choose the release number by (`alg:contributing:release`).
 
@@ -78,7 +78,7 @@ The shared distribution states support only for platforms and toolchains that it
 
 **Rule (Shared publication authority)** · `rule:publictools:shared-publication-authority`
 
-Only a person holding the shared repository's forge account creates that repository and pushes to it; each push only fast-forwards `main` and `development` and never moves or deletes a published tag, and preparation by tools or agents confers no push.
+The shared repository lives under the loop's forge account, which also publishes the tools; that account can technically push content. The loop may create the empty repository through its own sign-in because that publishes no content. Each content push is a person's act because it publishes content permanently: the person runs it, or the loop runs that one push on the person's explicit word. The first push atomically creates `main`, `development` and the release tag; later pushes only fast-forward the branches, and no push moves or deletes a published tag. The pack prepares objects and never pushes, no unattended automation pushes, and the loop reads public refs and signatures back afterward. This rule and the loop's conduct confine content pushes; the forge cannot protect the repository from its own account.
 
 ## Acknowledgements · `sec:publictools:acknowledgements`
 

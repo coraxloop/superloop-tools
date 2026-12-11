@@ -31,6 +31,8 @@ The server profile has four required fields. No operational default exists for a
 |`LANE_VERIFY_REMOTE`|`shared` when absent or empty|passed to Git as supplied|`shared`|
 |`LANE_VERIFY_TARGET_DIR`|derived from the canonical server checkout path when absent or empty|an explicit value must be Unicode and use the same grammar as `LANE_VERIFY_CLONE`|derived|
 
+Meson builds `superloop-run-report` but does not install it. Operations builds it from the signed tools tag and installs that remote runner with provenance on each compute node; `LANE_VERIFY_REMOTE_RUNNER` names the installed command and its arguments.
+
 The complete fictional example profile is:
 
 ```sh

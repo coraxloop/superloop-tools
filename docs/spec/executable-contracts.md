@@ -40,7 +40,7 @@ Each correspondence binds its named interface to the ledger's installed, build-o
 |`rulebook-install`, `public-pack`|`superloop-install`, `superloop-pack`|search path|
 |`linter`, deployed `orchestration-linter`|`superloop-lint`; also `superloop-lint-vX.Y.Z` only when `release_tag` is `v` followed by Meson's project version|search path|
 |`build-sync`|`build-sync`|private directory|
-|`run-report`|`superloop-run-report`|build tree only; not installed|
+|`run-report`|`superloop-run-report`|not installed by Meson; operations builds it from the signed tools tag and installs the remote runner with provenance on each compute node|
 |`chat-export`, `node-load`|`superloop-chat-export`, `superloop-node-status`|search path|
 |`ccd-groups-sync`, `ccd-session-merge`|`superloop-claude-desktop sync-groups\|merge-sessions`|search path|
 |the `execwrap` binary|not shipped|none|
