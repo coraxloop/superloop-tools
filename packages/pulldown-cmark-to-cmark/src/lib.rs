@@ -470,9 +470,163 @@ where
 
 #[cfg(test)]
 mod tests {
-    use pulldown_cmark::{Event, Options as ParseOptions, Parser};
+    use pulldown_cmark::{
+        Event, Options as ParseOptions, Parser, Tag, TagEnd, utils::TextMergeStream,
+    };
 
-    use super::{Options as SerializeOptions, cmark_with_source_range_and_options};
+    use super::{
+        Error, Options as SerializeOptions, State, cmark_with_options,
+        cmark_with_source_range_and_options,
+    };
+
+    /// ´test:unit:deferred-footnote-math-blocks-round-trip´
+    #[test]
+    fn deferred_footnote_math_blocks_round_trip() {
+        let source = r"[^a]
+| Combo 2     | $\.\|\$   |
+
+This is not an inline math environment: $}{$
+{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{
+But this still isn't, because the braces are still counted: $}{$
+[^a]: Lorem $a$
+";
+        let flags = ParseOptions::ENABLE_MATH
+            | ParseOptions::ENABLE_FOOTNOTES
+            | ParseOptions::ENABLE_TABLES;
+        let events: Vec<_> = Parser::new_ext(source, flags).collect();
+        let expected: Vec<_> = TextMergeStream::new(events.iter().cloned()).collect();
+        let mut one_shot = String::new();
+        cmark_with_options(&events, &mut one_shot, flags, SerializeOptions::default()).unwrap();
+        let actual: Vec<_> = TextMergeStream::new(Parser::new_ext(&one_shot, flags)).collect();
+        assert_eq!(actual, expected);
+
+        let mut streamed = String::new();
+        let mut state = State::new(flags, SerializeOptions::default());
+        for event in &events {
+            state.process([event], &mut streamed).unwrap();
+        }
+        state.finish(&mut streamed).unwrap();
+        assert_eq!(streamed, one_shot);
+    }
+
+    /// ´test:unit:nested-footnote-definition-remains-validation-context´
+    #[test]
+    fn nested_footnote_definition_remains_validation_context() {
+        let source = "*Important*: see the note.[^a]\n\n> [^a]: The note.\n";
+        let flags = ParseOptions::ENABLE_FOOTNOTES;
+        let events: Vec<_> = Parser::new_ext(source, flags).collect();
+        let expected: Vec<_> = TextMergeStream::new(events.iter().cloned()).collect();
+        let mut one_shot = String::new();
+        cmark_with_options(&events, &mut one_shot, flags, SerializeOptions::default()).unwrap();
+        let actual: Vec<_> = TextMergeStream::new(Parser::new_ext(&one_shot, flags)).collect();
+        assert_eq!(actual, expected);
+
+        let mut streamed = String::new();
+        let mut state = State::new(flags, SerializeOptions::default());
+        for event in &events {
+            state.process([event], &mut streamed).unwrap();
+        }
+        state.finish(&mut streamed).unwrap();
+        assert_eq!(streamed, one_shot);
+    }
+
+    /// ´test:unit:deferred-footnote-math-before-reference-dependent-list´
+    #[test]
+    fn deferred_footnote_math_before_reference_dependent_list() {
+        let source = r"[^a]
+| Combo 2     | $\.\|\$   |
+
+This is not an inline math environment: $}{$
+{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{
+But this still isn't, because the braces are still counted: $}{$
+[^a]: Lorem $a$
+
+* outer
+  * [x]: /url
+
+next
+";
+        let flags = ParseOptions::ENABLE_MATH
+            | ParseOptions::ENABLE_FOOTNOTES
+            | ParseOptions::ENABLE_TABLES;
+        let events: Vec<_> = Parser::new_ext(source, flags).collect();
+        let expected: Vec<_> = TextMergeStream::new(events.iter().cloned()).collect();
+        let mut output = String::new();
+        let buffered: Vec<_> = events
+            .iter()
+            .cloned()
+            .map(|event| crate::state::BufferedEvent {
+                event: event.into_static(),
+                source: None,
+            })
+            .collect();
+        assert!(crate::render::needs_list_placeholder(&buffered));
+        cmark_with_options(&events, &mut output, flags, SerializeOptions::default()).unwrap();
+        let actual: Vec<_> = TextMergeStream::new(Parser::new_ext(&output, flags)).collect();
+        assert_eq!(actual, expected);
+    }
+
+    /// ´test:unit:deferred-footnote-run-refuses-impossible-emphasis´
+    #[test]
+    fn deferred_footnote_run_refuses_impossible_emphasis() {
+        let flags = ParseOptions::ENABLE_FOOTNOTES;
+        let events = [
+            Event::Start(Tag::Paragraph),
+            Event::FootnoteReference("a".into()),
+            Event::End(TagEnd::Paragraph),
+            Event::Start(Tag::Paragraph),
+            Event::Start(Tag::Emphasis),
+            Event::End(TagEnd::Emphasis),
+            Event::End(TagEnd::Paragraph),
+            Event::Start(Tag::FootnoteDefinition("a".into())),
+            Event::Start(Tag::Paragraph),
+            Event::Text("note".into()),
+            Event::End(TagEnd::Paragraph),
+            Event::End(TagEnd::FootnoteDefinition),
+        ];
+        let mut state = State::new(flags, SerializeOptions::default());
+        let mut output = String::new();
+        state.process(&events, &mut output).unwrap();
+        assert_eq!(output, "");
+        assert!(matches!(
+            state.finish(&mut output),
+            Err(Error::Unrepresentable {
+                first_event: Some(ref first_event)
+            }) if first_event == "start of Emphasis"
+        ));
+        assert_eq!(output, "");
+    }
+
+    /// ´test:unit:following-block-refusal-keeps-pending-source-start´
+    #[test]
+    fn following_block_refusal_keeps_pending_source_start() {
+        let source = "first\n\nsecond";
+        let mut state = State::new(ParseOptions::empty(), SerializeOptions::default());
+        let mut output = String::new();
+        state
+            .process_with_source_range(
+                [
+                    (Event::Start(Tag::Paragraph), Some(0..5)),
+                    (Event::Start(Tag::Emphasis), Some(0..5)),
+                    (Event::End(TagEnd::Emphasis), Some(0..5)),
+                    (Event::End(TagEnd::Paragraph), Some(0..5)),
+                ],
+                source,
+                &mut output,
+            )
+            .unwrap();
+        assert_eq!(state.pending_source_start(), Some(0));
+
+        let error = state.process_with_source_range(
+            [(Event::Start(Tag::Paragraph), Some(7..13))],
+            source,
+            &mut output,
+        );
+        assert!(matches!(error, Err(Error::Unrepresentable { .. })));
+        assert_eq!(state.pending_source_start(), Some(0));
+        assert_eq!(output, "");
+        assert!(matches!(state.finish(&mut output), Err(Error::Failed)));
+    }
 
     /// Only an exact code event may supply its authored delimiter spelling.
     ///

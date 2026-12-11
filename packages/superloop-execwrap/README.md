@@ -130,3 +130,5 @@ Per-stream failures during the run do not abort it. A failed log write, read err
 ## Consumers · `sec:execwrap:consumers`
 
 `superloop-run-report` calls the library to launch, relay and wait for its child. Library tests exercise real child processes, capture bytes, signal outcomes, refusal before file creation and data-loss reporting without a command wrapper.
+
+The Linux integration suite requires a working `/dev/full` device to prove that a successful child can still lose captured output. Its data-loss test fails with that prerequisite named when the device is absent. The library uses Unix process APIs; this suite verifies Linux, and does not establish support for other Unix platforms.

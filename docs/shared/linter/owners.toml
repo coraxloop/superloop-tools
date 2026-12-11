@@ -1,0 +1,30 @@
+namespace = "org.superloop-tools.linter.owners"
+version = [1, 0, 0]
+owners = ["TOOLS", "SUPERLOOPEXECWRAP", "SUPERLOOPTESTSUPPORT"]
+root_owner = "TOOLS"
+may_cite = []
+
+[[partitions]]
+name = "root-files"
+owner = "TOOLS"
+pattern = '( %s".gitignore" / %s"Cargo.toml" / %s"CHANGELOG.md" / %s"README.md" / %s"LICENSE-CODE" / %s"LICENSE-DOCS" / %s"public-set.toml" / %s"rust-toolchain.toml" )'
+
+[[partitions]]
+name = "declarations"
+owner = "TOOLS"
+pattern = '%s".linter" [ "/" *VCHAR ]'
+
+[[partitions]]
+name = "provenance"
+owner = "TOOLS"
+pattern = '%s"docs" [ "/" *VCHAR ]'
+
+[[partitions]]
+name = "execwrap-package"
+owner = "SUPERLOOPEXECWRAP"
+pattern = '%s"packages/superloop-execwrap" [ "/" *VCHAR ]'
+
+[[partitions]]
+name = "test-support-package"
+owner = "SUPERLOOPTESTSUPPORT"
+pattern = '%s"packages/superloop-test-support" [ "/" *VCHAR ]'

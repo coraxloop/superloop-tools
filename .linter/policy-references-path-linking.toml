@@ -16,6 +16,8 @@ exclude = [
   { name = "documents-licence-text", pattern = '%s"LICENSE-DOCS"' },
   # Publication selectors are data, not document citations.
   { name = "public-set-manifest", pattern = '%s"public-set.toml"' },
+  # The shared Git ignore input has no region reader; its paths are ignore patterns.
+  { name = "shared-gitignore", pattern = '%s"docs/shared/gitignore"' },
   # Generated resolution rows carry addresses and selector data, not authored prose.
   { name = "unpublished-label-register", pattern = '%s"docs/public/unpublished-labels.toml"' },
   # This Meson build definition has no region reader; its file lists are the census, not references.

@@ -1,0 +1,4 @@
+namespace = "org.superloop-tools.linter.shape"
+version = [1, 0, 0]
+universe = "tracked-exclusive"
+ignore = []

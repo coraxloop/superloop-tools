@@ -18,7 +18,7 @@
 //!
 //! | Test | Area | Claim |
 //! |------|------|-------|
-//! | [`counts_failures_and_warnings_separately`] | report | Failures and warnings are counted apart from one another, and only a failure spoils the verdict: a corpus carrying one of each reports one of each and is not clean, on account of the failure alone. |
+//! | [`counts_failures_and_warnings_separately`] | report | Failures and warnings are counted apart from one another, and only a failure spoils the verdict: a corpus carrying one of each reports one of each and is not clean, on account of the failure alone. A finding admitted at a later report position leaves both counts and is counted as tolerated. |
 //! | [`serializes_findings_with_their_code`] | report | Every finding serialises with a stable machine-readable code beside its severity and the label it concerns, so a consumer can select the findings it cares about without parsing the human sentence. |
 //! | [`counts_every_activations_governed_paths`] | report | Every activated pair is listed with the number of tracked paths the declared partition attributes to its owner, so an activation that governs nothing is told apart from one that measured a share and found nothing in it. |
 //! | [`counts_what_each_activations_surface_reaches`] | report | An activation whose policy declares a surface of its own is listed with what that surface reaches over the participating corpus, and an activation whose policy declares none carries no second count, because for it the surface is the share the row already states. |
@@ -33,6 +33,7 @@
 //! | [`a_copied_surface_that_attributes_nothing_names_its_cause`] | report | A surface whose activations stand and whose partition attributes no path to any of their owners raises the same warning under the other cause, which is the state a declaration copied from another repository is in until its rows are rewritten. |
 //! | [`an_activation_governing_nothing_beside_others_names_the_pair`] | report | A pair that governs nothing where other pairs govern a share is named on its own, because the whole-check warning cannot see it and the run would otherwise report what it found and say nothing about the activation that reached no file. |
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde::Serialize;
@@ -70,8 +71,11 @@ use crate::universe::IgnoreRow;
 /// One finding, as it appears in the report.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReportedFinding {
-    /// Whether the finding blocks the check.
+    /// The finding's intrinsic severity; tolerance determines whether it blocks.
     pub severity: Severity,
+    /// Whether a fingerprint allowance admits this finding.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tolerated: bool,
     /// A human-readable rendering, carried inside the JSON record.
     pub message: String,
     /// The finding itself, tagged by its code.
@@ -83,6 +87,7 @@ impl From<Finding> for ReportedFinding {
     fn from(finding: Finding) -> Self {
         Self {
             severity: finding.severity(),
+            tolerated: false,
             message: finding.to_string(),
             finding,
         }
@@ -111,8 +116,10 @@ pub struct CheckReport {
     pub heads_validated: usize,
     /// How many findings block the check.
     pub failures: usize,
-    /// How many findings merely advise.
+    /// How many untolerated findings merely advise.
     pub warnings: usize,
+    /// How many findings a fingerprint allowance admits.
+    pub tolerated: usize,
     /// Whether the carrier is in good standing.
     pub clean: bool,
     /// Activated rows checked by the repository's own programme, outside this verdict.
@@ -244,6 +251,7 @@ impl CheckReport {
         passes: Passes,
         verdicts: Verdicts,
         carrier_findings: Vec<Finding>,
+        tolerated_positions: &BTreeSet<usize>,
     ) -> Self {
         let Verdicts {
             public_pack,
@@ -268,11 +276,24 @@ impl CheckReport {
             .into_iter()
             .chain(analysis.findings().iter().cloned())
             .map(ReportedFinding::from)
+            .enumerate()
+            .map(|(index, mut reported)| {
+                reported.tolerated = tolerated_positions.contains(&index);
+                reported
+            })
             .collect();
 
         let failures = findings
             .iter()
-            .filter(|reported| reported.severity == Severity::Failure)
+            .filter(|reported| reported.severity == Severity::Failure && !reported.tolerated)
+            .count();
+        let warnings = findings
+            .iter()
+            .filter(|reported| reported.severity == Severity::Warning && !reported.tolerated)
+            .count();
+        let tolerated = findings
+            .iter()
+            .filter(|reported| reported.tolerated)
             .count();
 
         Self {
@@ -285,7 +306,8 @@ impl CheckReport {
             citations_resolved_unpublished: analysis.citations_resolved_unpublished(),
             heads_validated: analysis.heads_validated(),
             failures,
-            warnings: findings.len() - failures,
+            warnings,
+            tolerated,
             clean: failures == 0,
             deferred: 0,
             deferred_policies: Vec::new(),
@@ -454,6 +476,8 @@ pub struct ActivationCounts {
     pub surface_paths: Option<usize>,
     /// How many of the run's findings this binary ties to the pair.
     pub findings: usize,
+    /// How many of those findings a fingerprint allowance admits.
+    pub tolerated: usize,
 }
 
 /// Harvest the cross-owner citations a dependency validation instantiates from.
@@ -951,6 +975,13 @@ mod tests {
     }
 
     fn report_for(sources: &[Source]) -> CheckReport {
+        report_for_with_tolerance(sources, &std::collections::BTreeSet::new())
+    }
+
+    fn report_for_with_tolerance(
+        sources: &[Source],
+        tolerated_positions: &std::collections::BTreeSet<usize>,
+    ) -> CheckReport {
         let analysis = analyze(
             &index_adoption(
                 &[],
@@ -972,12 +1003,15 @@ mod tests {
             Passes::default(),
             Verdicts::default(),
             Vec::new(),
+            tolerated_positions,
         )
     }
 
     /// Failures and warnings are counted apart from one another, and only a
     /// failure spoils the verdict: a corpus carrying one of each reports one of
-    /// each and is not clean, on account of the failure alone.
+    /// each and is not clean, on account of the failure alone. A finding
+    /// admitted at a later report position leaves both counts and is counted
+    /// as tolerated.
     ///
     /// ´claim:report:failures-and-warnings-are-counted-apart´
     /// ´test:unit:counts-failures-and-warnings-separately´
@@ -992,6 +1026,14 @@ mod tests {
         assert_eq!(report.failures, 1);
         assert_eq!(report.warnings, 1);
         assert!(!report.clean);
+
+        let admitted_second =
+            report_for_with_tolerance(&sources, &std::collections::BTreeSet::from([1]));
+        assert_eq!(admitted_second.findings.len(), 2);
+        assert!(!admitted_second.findings[0].tolerated);
+        assert!(admitted_second.findings[1].tolerated);
+        assert_eq!(admitted_second.failures + admitted_second.warnings, 1);
+        assert_eq!(admitted_second.tolerated, 1);
     }
 
     /// Every finding serialises with a stable machine-readable code beside its
@@ -1012,6 +1054,8 @@ mod tests {
         );
         assert_eq!(json["findings"][0]["code"], "unresolved_citation");
         assert_eq!(json["findings"][0]["severity"], "failure");
+        assert!(json["findings"][0].get("tolerated").is_none());
+        assert_eq!(json["tolerated"], 0);
         assert_eq!(json["findings"][0]["label"], "sec:demo:missing");
     }
 
@@ -1090,8 +1134,8 @@ mod tests {
         assert_eq!(
             json["configuration"]["activations"],
             serde_json::json!([
-                { "owner": "ORCHARD", "policy": MINTS, "paths": 1, "findings": 0 },
-                { "owner": "QUINCE", "policy": MINTS, "paths": 0, "findings": 0 },
+                { "owner": "ORCHARD", "policy": MINTS, "paths": 1, "findings": 0, "tolerated": 0 },
+                { "owner": "QUINCE", "policy": MINTS, "paths": 0, "findings": 0, "tolerated": 0 },
             ]),
             "an activation that governs nothing is listed beside one that governs a share"
         );
@@ -1188,13 +1232,14 @@ mod tests {
         assert_eq!(
             json["configuration"]["activations"],
             serde_json::json!([
-                { "owner": "ORCHARD", "policy": MINTS, "paths": 2, "findings": 0 },
+                { "owner": "ORCHARD", "policy": MINTS, "paths": 2, "findings": 0, "tolerated": 0 },
                 {
                     "owner": "ORCHARD",
                     "policy": TODOS,
                     "paths": 2,
                     "surface_paths": 1,
                     "findings": 0,
+                    "tolerated": 0,
                 },
             ]),
             "the surface reaches one of the two paths the corpus carries, and the \
@@ -1401,8 +1446,8 @@ mod tests {
         let unattributed = json["configuration"]["unattributed_findings"]
             .as_u64()
             .expect("the tally of findings no pair produced");
-        let raised =
-            u64::try_from(report.failures + report.warnings).expect("a representable total");
+        let raised = u64::try_from(report.failures + report.warnings + report.tolerated)
+            .expect("a representable total");
 
         assert_eq!(
             counted + unattributed,
@@ -1498,7 +1543,7 @@ mod tests {
         assert_eq!(
             json["configuration"]["activations"],
             serde_json::json!([
-                { "owner": "PROJECTA", "policy": MINTS, "paths": 0, "findings": 0 },
+                { "owner": "PROJECTA", "policy": MINTS, "paths": 0, "findings": 0, "tolerated": 0 },
             ]),
             "a copied surface naming the archive's own paths reaches nothing here"
         );

@@ -1,8 +1,9 @@
 //! Fresh-history publication from a fixed, clean source tag.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
@@ -18,6 +19,18 @@ use nix::unistd::Pid;
 
 use crate::{resolve_tag, run_git, validate_checkout, validate_repository, write_terminal_report};
 use superloop_cli_common::public_set::{Manifest, safe_path};
+
+const SHARED_PROJECTION_DEFINITION: &str = "superloop-pack/shared-projection/1";
+
+#[derive(Serialize)]
+struct SharedProvenance<'a> {
+    tools_tag: &'a str,
+    source_commit: &'a str, // Full Git object digest.
+    source_tree: &'a str,   // Full Git object digest.
+    source_manifest_path: &'a str,
+    source_manifest_blob: &'a str, // Full Git object digest.
+    projection_definition: &'a str,
+}
 
 /// Inputs to one unsigned public commit.
 #[derive(Clone, Copy, Debug)]
@@ -47,14 +60,14 @@ pub struct CutRequest<'a> {
 pub struct CutReport {
     pub files: usize,
     pub bytes: u64,
-    pub commit: String,
+    pub commit: String, // Full Git object digest.
     pub date: String,
     pub public_tag: Option<String>,
     pub message_override: bool,
     pub tag_message_override: bool,
-    pub tree: String,
+    pub tree: String, // Full Git object digest.
     pub tag: String,
-    pub source_commit: String,
+    pub source_commit: String, // Full Git object digest.
 }
 
 /// A cut refusal; failed publication never claims a successful commit.
@@ -252,6 +265,7 @@ pub fn cut(request: CutRequest<'_>) -> Result<CutReport, CutError> {
     validate_checkout(request.repository_root, &identity.commit)
         .map_err(|_| refuse("clean checkout of tag required"))?;
     let (manifest, selection) = select_source(&request, &identity)?;
+    check_scoped_tagging(&request, &manifest)?;
     let out = destination(&request)?;
     if let Some(tag) = request.public_tag
         && request.previous.is_some()
@@ -329,6 +343,16 @@ pub fn cut(request: CutRequest<'_>) -> Result<CutReport, CutError> {
         tag: request.tag.to_owned(),
         source_commit: identity.commit,
     })
+}
+
+fn check_scoped_tagging(request: &CutRequest<'_>, manifest: &Manifest) -> Result<(), CutError> {
+    if manifest.scope().is_some() && request.public_tag.is_some() {
+        return Err(CutError(format!(
+            "manifest {} field public_tag: scoped cut cannot create an unsigned public tag",
+            request.manifest.display()
+        )));
+    }
+    Ok(())
 }
 
 fn publish_commit(
@@ -565,12 +589,37 @@ pub fn select_source(
         request.repository_root,
         &["show", &format!("{}:{manifest_path}", identity.commit)],
     )?;
-    let manifest = Manifest::parse(
-        std::str::from_utf8(&manifest_bytes).map_err(|_| refuse("manifest must be UTF-8"))?,
-    )
-    .map_err(CutError)?;
+    let text =
+        std::str::from_utf8(&manifest_bytes).map_err(|_| refuse("manifest must be UTF-8"))?;
+    let manifest_value: toml::Value = toml::from_str(text)
+        .map_err(|error| CutError(format!("manifest {manifest_path}: {error}")))?;
+    let scoped = manifest_value.get("scope").is_some();
+    let manifest = if scoped {
+        Manifest::parse_scoped(text)
+    } else {
+        Manifest::parse(text)
+    }
+    .map_err(|error| {
+        if scoped {
+            CutError(format!(
+                "manifest {manifest_path} field declaration path {manifest_path}: {error}"
+            ))
+        } else {
+            CutError(format!("manifest {manifest_path}: {error}"))
+        }
+    })?;
     let selection = manifest.select(&paths);
     if !selection.issues.is_empty() {
+        if scoped {
+            return Err(CutError(
+                selection
+                    .issues
+                    .iter()
+                    .map(|issue| scoped_selection_issue(manifest_path, issue))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ));
+        }
         return Err(CutError(selection.issues.join("; ")));
     }
     for (kind, path) in [
@@ -578,23 +627,52 @@ pub fn select_source(
         ("documents", &manifest.public.licence_docs),
     ] {
         if !selection.included.contains(path) {
+            if scoped {
+                let field = if kind == "code" {
+                    "public.licence_code"
+                } else {
+                    "public.licence_docs"
+                };
+                return Err(CutError(format!(
+                    "manifest {manifest_path} field {field} path {path}: absent from selected publication"
+                )));
+            }
             return Err(CutError(format!(
                 "{kind} licence {path} is absent from the public set; both licence files must be included before cutting"
             )));
         }
     }
-    if !selection.included.contains(&manifest.public.readme) {
+    if !scoped && !selection.included.contains(&manifest.public.readme) {
         return Err(refuse("public README source is absent from the public set"));
     }
-    if manifest.public.readme == manifest.public.licence_code
-        || manifest.public.readme == manifest.public.licence_docs
-        || manifest.public.readme == manifest_path
+    if !scoped
+        && (manifest.public.readme == manifest.public.licence_code
+            || manifest.public.readme == manifest.public.licence_docs
+            || manifest.public.readme == manifest_path)
     {
         return Err(refuse(
             "public README source must differ from manifest and licence paths",
         ));
     }
     Ok((manifest, selection))
+}
+
+fn scoped_selection_issue(manifest_path: &str, issue: &str) -> String {
+    let field = if issue.starts_with("missing scope input:") {
+        "scope.inputs"
+    } else if issue.starts_with("missing scope package manifest:") {
+        "scope.packages"
+    } else if issue.starts_with("relocation ") {
+        "relocations"
+    } else if issue.starts_with("dead manifest row:") {
+        "include/exclude.rows"
+    } else {
+        "selection"
+    };
+    let path = issue
+        .split_once(": ")
+        .map_or(manifest_path, |(_, path)| path);
+    format!("manifest {manifest_path} field {field} path {path}: {issue}")
 }
 
 fn stage_tree(
@@ -626,6 +704,9 @@ pub fn project_tree_with_policy(
     included: Vec<String>,
     policy_bytes: Option<&[u8]>,
 ) -> Result<Projection, CutError> {
+    if manifest.scope().is_some() {
+        return project_shared_tree(request, commit, manifest, included);
+    }
     let root = request.repository_root;
     let manifest_path = request.manifest;
     let burn_register = request.burn_register;
@@ -720,6 +801,818 @@ pub fn project_tree_with_policy(
         projected.insert(path.clone(), (mode.clone(), content));
     }
     Ok(projected)
+}
+
+fn project_shared_tree(
+    request: &CutRequest<'_>,
+    commit: &str,
+    manifest: &Manifest,
+    included: Vec<String>,
+) -> Result<Projection, CutError> {
+    let manifest_path = request
+        .manifest
+        .to_str()
+        .ok_or_else(|| refuse("manifest must be UTF-8"))?;
+    let entries = tree_entries(request.repository_root, commit)?;
+    let mut selected = BTreeMap::new();
+    for source in included {
+        let destination = manifest
+            .relocations()
+            .iter()
+            .find(|row| row.source == source)
+            .map_or(source.as_str(), |row| row.destination.as_str());
+        if destination == "Cargo.toml" {
+            return Err(CutError(format!(
+                "manifest {manifest_path} field relocations path {destination}: generated root Cargo.toml must not be replaced"
+            )));
+        }
+        let (mode, object) = entries.get(&source).ok_or_else(|| {
+            CutError(format!(
+                "manifest {manifest_path} field include path {source}: missing Git entry"
+            ))
+        })?;
+        if mode == "120000" {
+            return Err(CutError(format!(
+                "manifest {manifest_path} field scope path {source}: symlink input is unsupported"
+            )));
+        }
+        if !matches!(mode.as_str(), "100644" | "100755") {
+            return Err(CutError(format!(
+                "manifest {manifest_path} field include path {source}: unsupported Git mode {mode}"
+            )));
+        }
+        if selected
+            .insert(
+                destination.to_owned(),
+                (source.clone(), mode.clone(), object.clone()),
+            )
+            .is_some()
+        {
+            return Err(CutError(format!(
+                "manifest {manifest_path} field relocations path {destination}: destination collision"
+            )));
+        }
+    }
+    check_shared_inputs(manifest_path, manifest, &selected)?;
+    let contents = blobs(
+        request.repository_root,
+        selected.values().map(|(_, _, object)| object),
+        false,
+    )?;
+    let mut projected = Projection::new();
+    for (destination, (_, mode, object)) in selected {
+        let bytes = contents
+            .get(&object)
+            .ok_or_else(|| refuse("missing selected blob"))?
+            .clone();
+        projected.insert(destination, (mode, bytes));
+    }
+    let source_root = git(
+        request.repository_root,
+        &["show", &format!("{commit}:Cargo.toml")],
+    )
+    .map_err(|_| {
+        refuse("manifest Cargo.toml field workspace path Cargo.toml: source root is missing")
+    })?;
+    let root_text = std::str::from_utf8(&source_root).map_err(|_| {
+        CutError(
+            "manifest Cargo.toml field workspace path Cargo.toml: source root is not UTF-8".into(),
+        )
+    })?;
+    let generated = shared_cargo_manifest(root_text, manifest, &projected)?;
+    validate_shared_tag(manifest_path, request.tag, root_text)?;
+    projected.insert(
+        "Cargo.toml".into(),
+        ("100644".into(), generated.into_bytes()),
+    );
+    projected.insert(
+        "docs/shared-library-provenance.toml".into(),
+        (
+            "100644".into(),
+            shared_provenance_bytes(request, commit, manifest_path, &entries)?,
+        ),
+    );
+    let source_manifest = projected
+        .get("public-set.toml")
+        .ok_or_else(|| refuse("missing projected public-set.toml"))?
+        .1
+        .clone();
+    let snapshot = public_manifest(&source_manifest, projected.keys())?;
+    projected.insert("public-set.toml".into(), ("100644".into(), snapshot));
+    Ok(projected)
+}
+
+fn shared_provenance_bytes(
+    request: &CutRequest<'_>,
+    commit: &str,
+    manifest_path: &str,
+    entries: &BTreeMap<String, (String, String)>,
+) -> Result<Vec<u8>, CutError> {
+    let source_tree = line(
+        request.repository_root,
+        &["rev-parse", &format!("{commit}^{{tree}}")],
+    )?;
+    let source_manifest_blob = entries
+        .get(manifest_path)
+        .ok_or_else(|| refuse("source manifest has no Git entry"))?
+        .1
+        .as_str();
+    let provenance = SharedProvenance {
+        tools_tag: request.tag,
+        source_commit: commit,
+        source_tree: &source_tree,
+        source_manifest_path: manifest_path,
+        source_manifest_blob,
+        projection_definition: SHARED_PROJECTION_DEFINITION,
+    };
+    let fields = toml::to_string(&provenance)
+        .map_err(|error| CutError(format!("shared provenance serialization failed: {error}")))?;
+    let mut member = String::from(
+        "# This records the source of this tree; it is not a signature. Verify that the signed tools tag named by `tools_tag` resolves to `source_commit`.\n",
+    );
+    member.push_str(&fields);
+    Ok(member.into_bytes())
+}
+
+fn validate_shared_tag(manifest_path: &str, tag: &str, root_text: &str) -> Result<(), CutError> {
+    let root: toml::Value = toml::from_str(root_text).map_err(|error| {
+        CutError(format!(
+            "manifest Cargo.toml field workspace.package.version path Cargo.toml: invalid source root: {error}"
+        ))
+    })?;
+    let version = root
+        .get("workspace")
+        .and_then(|workspace| workspace.get("package"))
+        .and_then(|package| package.get("version"))
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| {
+            refuse("manifest Cargo.toml field workspace.package.version path Cargo.toml: missing version")
+        })?;
+    let parts: Vec<_> = version.split('.').collect();
+    let canonical = parts.len() == 3
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+                && (part.len() == 1 || !part.starts_with('0'))
+        });
+    if !canonical || tag != format!("v{version}") {
+        return Err(CutError(format!(
+            "manifest {manifest_path} field tools_tag path Cargo.toml: scoped source tag {tag} must be vX.Y.Z matching workspace.package.version {version}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_shared_inputs(
+    manifest_path: &str,
+    manifest: &Manifest,
+    selected: &BTreeMap<String, (String, String, String)>,
+) -> Result<(), CutError> {
+    for (field, source, destination) in [
+        (
+            "public.readme",
+            manifest
+                .relocations()
+                .iter()
+                .find(|row| row.destination == "README.md")
+                .map_or("", |row| row.source.as_str()),
+            "README.md",
+        ),
+        ("manifest", manifest_path, "public-set.toml"),
+        (
+            "public.licence_code",
+            manifest.public.licence_code.as_str(),
+            manifest.public.licence_code.as_str(),
+        ),
+        (
+            "public.licence_docs",
+            manifest.public.licence_docs.as_str(),
+            manifest.public.licence_docs.as_str(),
+        ),
+    ] {
+        if !selected
+            .get(destination)
+            .is_some_and(|(path, mode, _)| path == source && mode != "120000")
+        {
+            return Err(CutError(format!(
+                "manifest {manifest_path} field {field} path {source}: must be selected as regular file and emitted at {destination}"
+            )));
+        }
+    }
+    if manifest.public.unpublished.is_some() {
+        return Err(CutError(format!(
+            "manifest {manifest_path} field public.unpublished path {}: unsupported for scoped projection",
+            manifest.public.unpublished.as_deref().unwrap_or_default()
+        )));
+    }
+    Ok(())
+}
+
+fn shared_cargo_manifest(
+    source: &str,
+    manifest: &Manifest,
+    projected: &Projection,
+) -> Result<String, CutError> {
+    let root: toml::Value = toml::from_str(source).map_err(|error| {
+        CutError(format!(
+            "manifest Cargo.toml field workspace path Cargo.toml: {error}"
+        ))
+    })?;
+    let workspace = checked_source_workspace(&root)?;
+    let workspace_package = workspace.get("package").and_then(toml::Value::as_table);
+    let dependencies = workspace
+        .get("dependencies")
+        .and_then(toml::Value::as_table);
+    let scope = manifest
+        .scope()
+        .ok_or_else(|| refuse("missing scoped manifest"))?;
+    let mut members = scope.packages.clone();
+    members.sort();
+    let mut inherited = BTreeSet::new();
+    for member in &members {
+        let path = format!("{member}/Cargo.toml");
+        let bytes = projected.get(&path).ok_or_else(|| {
+            CutError(format!(
+                "manifest {path} field package path {path}: selected member manifest is missing"
+            ))
+        })?;
+        if bytes.0 != "100644" && bytes.0 != "100755" {
+            return Err(CutError(format!(
+                "manifest {path} field package path {path}: member manifest must be regular"
+            )));
+        }
+        let text = std::str::from_utf8(&bytes.1).map_err(|_| {
+            CutError(format!(
+                "manifest {path} field package path {path}: not UTF-8"
+            ))
+        })?;
+        let member_manifest: toml::Value = toml::from_str(text).map_err(|error| {
+            CutError(format!(
+                "manifest {path} field package path {path}: {error}"
+            ))
+        })?;
+        check_member_manifest(
+            &path,
+            &member_manifest,
+            workspace_package,
+            workspace.get("lints").is_some(),
+            projected,
+            &members,
+            &mut inherited,
+        )?;
+    }
+    check_projected_manifests(&members, projected)?;
+    for field in ["readme", "license-file"] {
+        if let Some(value) = workspace_package.and_then(|table| table.get(field)) {
+            let path = value.as_str().ok_or_else(|| {
+                CutError(format!("manifest Cargo.toml field workspace.package.{field} path Cargo.toml: unsupported value"))
+            })?;
+            check_projected_file(
+                "Cargo.toml",
+                &format!("workspace.package.{field}"),
+                "",
+                path,
+                projected,
+            )?;
+        }
+    }
+    let mut retained = BTreeMap::new();
+    for name in inherited {
+        let field = format!("workspace.dependencies.{name}");
+        let declaration = dependencies
+            .and_then(|table| table.get(&name))
+            .ok_or_else(|| {
+                CutError(format!(
+                    "manifest Cargo.toml field {field} dependency {name}: missing inherited value"
+                ))
+            })?;
+        check_dependency(
+            "Cargo.toml",
+            &field,
+            declaration,
+            "",
+            projected,
+            &members,
+            None,
+        )?;
+        retained.insert(name, declaration);
+    }
+    let generated = render_shared_cargo(source, workspace, members, &retained)?;
+    toml::from_str::<toml::Value>(&generated).map_err(|error| {
+        CutError(format!(
+            "manifest Cargo.toml field workspace path Cargo.toml: generated manifest is invalid: {error}"
+        ))
+    })?;
+    Ok(generated)
+}
+
+fn check_projected_manifests(members: &[String], projected: &Projection) -> Result<(), CutError> {
+    let member_manifests: BTreeSet<_> = members
+        .iter()
+        .map(|member| format!("{member}/Cargo.toml"))
+        .collect();
+    for path in projected.keys() {
+        if path.rsplit('/').next() == Some("Cargo.toml") && !member_manifests.contains(path) {
+            return Err(CutError(format!(
+                "manifest {path} field workspace.members path {path}: projected manifest is outside selected members"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn checked_source_workspace(
+    root: &toml::Value,
+) -> Result<&toml::map::Map<String, toml::Value>, CutError> {
+    for field in ["patch", "replace"] {
+        if root.get(field).is_some() {
+            return Err(CutError(format!(
+                "manifest Cargo.toml field {field} path Cargo.toml: unsupported resolution-affecting table"
+            )));
+        }
+    }
+    let workspace = root
+        .get("workspace")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| {
+            refuse("manifest Cargo.toml field workspace path Cargo.toml: missing table")
+        })?;
+    for field in ["exclude", "default-members"] {
+        if workspace.contains_key(field) {
+            return Err(CutError(format!(
+                "manifest Cargo.toml field workspace.{field} path Cargo.toml: unsupported resolution-affecting form"
+            )));
+        }
+    }
+    Ok(workspace)
+}
+
+fn render_shared_cargo(
+    source: &str,
+    workspace: &toml::map::Map<String, toml::Value>,
+    members: Vec<String>,
+    retained: &BTreeMap<String, &toml::Value>,
+) -> Result<String, CutError> {
+    let resolver = workspace
+        .get("resolver")
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| {
+            refuse("manifest Cargo.toml field workspace.resolver path Cargo.toml: missing string")
+        })?;
+    let package_text = raw_cargo_sections(source, "workspace.package");
+    let workspace_package = workspace.get("package").and_then(toml::Value::as_table);
+    if workspace_package.is_some() && package_text.is_empty() {
+        return Err(refuse(
+            "manifest Cargo.toml field workspace.package path Cargo.toml: unsupported table form",
+        ));
+    }
+    let lints_text = raw_cargo_sections(source, "workspace.lints");
+    if workspace.get("lints").is_some() && lints_text.is_empty() {
+        return Err(refuse(
+            "manifest Cargo.toml field workspace.lints path Cargo.toml: unsupported table form",
+        ));
+    }
+    let mut generated =
+        String::from("# Generated from the selected tools workspace.\n[workspace]\nmembers = [\n");
+    for member in members {
+        writeln!(&mut generated, "    {member:?},").expect("writing to String cannot fail");
+    }
+    write!(&mut generated, "]\nresolver = {resolver:?}\n\n")
+        .expect("writing to String cannot fail");
+    generated.push_str(&package_text);
+    if !package_text.ends_with('\n') && !package_text.is_empty() {
+        generated.push('\n');
+    }
+    if !retained.is_empty() {
+        generated.push_str("\n[workspace.dependencies]\n");
+        generated.push_str(&raw_inherited_dependencies(source, retained)?);
+    }
+    generated.push('\n');
+    generated.push_str(&lints_text);
+    Ok(generated)
+}
+
+fn raw_inherited_dependencies(
+    source: &str,
+    retained: &BTreeMap<String, &toml::Value>,
+) -> Result<String, CutError> {
+    let section = raw_cargo_sections(source, "workspace.dependencies");
+    let mut declarations = BTreeMap::new();
+    let mut current = None;
+    let mut bytes = String::new();
+    for line in section.split_inclusive('\n').skip(1) {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            return Err(refuse(
+                "manifest Cargo.toml field workspace.dependencies path Cargo.toml: unsupported table-form dependency",
+            ));
+        }
+        if !line.starts_with(char::is_whitespace)
+            && !trimmed.starts_with('#')
+            && let Some((key, _)) = line.split_once('=')
+        {
+            if let Some(name) = current.take() {
+                declarations.insert(name, std::mem::take(&mut bytes));
+            }
+            current = Some(key.trim().trim_matches('"').to_owned());
+        }
+        if current.is_some() {
+            bytes.push_str(line);
+        }
+    }
+    if let Some(name) = current {
+        declarations.insert(name, bytes);
+    }
+    let mut result = String::new();
+    for name in retained.keys() {
+        let declaration = declarations.get(name).ok_or_else(|| {
+            CutError(format!("manifest Cargo.toml field workspace.dependencies.{name} dependency {name}: unsupported declaration form"))
+        })?;
+        result.push_str(declaration.trim_end_matches('\n'));
+        result.push('\n');
+    }
+    Ok(result)
+}
+
+fn raw_cargo_sections(source: &str, name: &str) -> String {
+    let mut selected = false;
+    let mut result = String::new();
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let heading = trimmed.trim_start_matches('[').trim_end_matches(']');
+            selected = heading == name
+                || heading
+                    .strip_prefix(name)
+                    .is_some_and(|suffix| suffix.starts_with('.'));
+        }
+        if selected {
+            result.push_str(line);
+        }
+    }
+    result
+}
+
+fn check_member_manifest(
+    path: &str,
+    value: &toml::Value,
+    workspace_package: Option<&toml::map::Map<String, toml::Value>>,
+    has_workspace_lints: bool,
+    projected: &Projection,
+    members: &[String],
+    inherited: &mut BTreeSet<String>,
+) -> Result<(), CutError> {
+    for field in ["patch", "replace", "workspace", "profile"] {
+        if value.get(field).is_some() {
+            return Err(CutError(format!(
+                "manifest {path} field {field} path {path}: unsupported resolution-affecting form"
+            )));
+        }
+    }
+    let base = path
+        .strip_suffix("/Cargo.toml")
+        .ok_or_else(|| refuse("invalid member path"))?;
+    let package = value
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| {
+            CutError(format!(
+                "manifest {path} field package path {path}: missing table"
+            ))
+        })?;
+    if package.contains_key("workspace") {
+        return Err(CutError(format!(
+            "manifest {path} field package.workspace path {path}: unsupported workspace override"
+        )));
+    }
+    for (field, declaration) in package {
+        if let Some(inherit) = declaration.get("workspace") {
+            if inherit.as_bool() != Some(true) {
+                return Err(CutError(format!(
+                    "manifest {path} field package.{field}.workspace path {field}: unsupported inheritance value"
+                )));
+            }
+            if workspace_package
+                .and_then(|table| table.get(field))
+                .is_none()
+            {
+                return Err(CutError(format!(
+                    "manifest {path} field package.{field} path {field}: missing inherited value"
+                )));
+            }
+        }
+    }
+    if let Some(inherit) = value.get("lints").and_then(|lints| lints.get("workspace"))
+        && (inherit.as_bool() != Some(true) || !has_workspace_lints)
+    {
+        return Err(CutError(format!(
+            "manifest {path} field lints.workspace path {path}: unsupported or missing inherited value"
+        )));
+    }
+    check_member_files(path, value, package, workspace_package, base, projected)?;
+    check_dependency_group(path, value, "", base, projected, members, inherited)?;
+    if let Some(targets) = value.get("target") {
+        let targets = targets.as_table().ok_or_else(|| {
+            CutError(format!(
+                "manifest {path} field target path {path}: unsupported target form"
+            ))
+        })?;
+        for (target, declaration) in targets {
+            check_dependency_group(
+                path,
+                declaration,
+                &format!("target.{target}."),
+                base,
+                projected,
+                members,
+                inherited,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn check_member_files(
+    path: &str,
+    value: &toml::Value,
+    package: &toml::map::Map<String, toml::Value>,
+    workspace_package: Option<&toml::map::Map<String, toml::Value>>,
+    base: &str,
+    projected: &Projection,
+) -> Result<(), CutError> {
+    for field in ["readme", "license-file", "build"] {
+        if let Some(declaration) = package.get(field) {
+            if let Some(local) = declaration.as_str() {
+                check_projected_file(path, &format!("package.{field}"), base, local, projected)?;
+            } else if declaration.as_bool() == Some(false) && field != "license-file" {
+                // Cargo disables the default README or build script with false.
+            } else if declaration.get("workspace").and_then(toml::Value::as_bool) == Some(true)
+                && field != "build"
+            {
+                if workspace_package
+                    .and_then(|table| table.get(field))
+                    .is_none()
+                {
+                    return Err(CutError(format!(
+                        "manifest {path} field package.{field} path {field}: missing inherited value"
+                    )));
+                }
+            } else {
+                return Err(CutError(format!(
+                    "manifest {path} field package.{field} path {field}: unsupported value"
+                )));
+            }
+        }
+    }
+    for field in ["lib", "bin", "example", "test", "bench"] {
+        if let Some(targets) = value.get(field) {
+            let entries: Vec<_> = if let Some(table) = targets.as_table() {
+                vec![table]
+            } else if let Some(array) = targets.as_array() {
+                if array.iter().any(|entry| !entry.is_table()) {
+                    return Err(CutError(format!(
+                        "manifest {path} field {field} path {path}: unsupported target form"
+                    )));
+                }
+                array.iter().filter_map(toml::Value::as_table).collect()
+            } else {
+                Vec::new()
+            };
+            if entries.is_empty() {
+                return Err(CutError(format!(
+                    "manifest {path} field {field} path {path}: unsupported target form"
+                )));
+            }
+            for entry in entries {
+                if let Some(target_path) = entry.get("path") {
+                    let local = target_path.as_str().ok_or_else(|| {
+                        CutError(format!(
+                            "manifest {path} field {field}.path path {path}: expected string"
+                        ))
+                    })?;
+                    check_projected_file(path, &format!("{field}.path"), base, local, projected)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_dependency_group(
+    manifest: &str,
+    value: &toml::Value,
+    prefix: &str,
+    base: &str,
+    projected: &Projection,
+    members: &[String],
+    inherited: &mut BTreeSet<String>,
+) -> Result<(), CutError> {
+    for table_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(dependencies) = value.get(table_name) {
+            let table = dependencies.as_table().ok_or_else(|| {
+                CutError(format!("manifest {manifest} field {prefix}{table_name} path {manifest}: unsupported dependency table"))
+            })?;
+            for (name, declaration) in table {
+                let field = format!("{prefix}{table_name}.{name}");
+                check_dependency(
+                    manifest,
+                    &field,
+                    declaration,
+                    base,
+                    projected,
+                    members,
+                    Some(&mut *inherited),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_dependency(
+    manifest: &str,
+    field: &str,
+    declaration: &toml::Value,
+    base: &str,
+    projected: &Projection,
+    members: &[String],
+    inherited: Option<&mut BTreeSet<String>>,
+) -> Result<(), CutError> {
+    let name = field.rsplit('.').next().unwrap_or(field);
+    if declaration.as_str().is_some() {
+        return Ok(());
+    }
+    let table = declaration.as_table().ok_or_else(|| {
+        CutError(format!(
+            "manifest {manifest} field {field} dependency {name}: unsupported declaration"
+        ))
+    })?;
+    check_dependency_shape(manifest, field, name, table)?;
+    if table.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+        if ["path", "git", "registry", "version", "branch", "tag", "rev"]
+            .iter()
+            .any(|key| table.contains_key(*key))
+        {
+            return Err(CutError(format!(
+                "manifest {manifest} field {field} dependency {name}: unsupported workspace source override"
+            )));
+        }
+        let set = inherited.ok_or_else(|| {
+            CutError(format!("manifest {manifest} field {field} dependency {name}: recursive workspace inheritance"))
+        })?;
+        set.insert(name.to_owned());
+    } else if table.contains_key("workspace") {
+        return Err(CutError(format!(
+            "manifest {manifest} field {field} dependency {name}: unsupported workspace value"
+        )));
+    }
+    if let Some(path) = table.get("path") {
+        let local = path.as_str().ok_or_else(|| {
+            CutError(format!(
+                "manifest {manifest} field {field}.path dependency {name}: expected string"
+            ))
+        })?;
+        let directory = resolved_local_path(manifest, &format!("{field}.path"), base, local)?;
+        let target = format!("{directory}/Cargo.toml");
+        if !members.iter().any(|member| member == &directory)
+            || !projected
+                .get(&target)
+                .is_some_and(|(mode, _)| mode == "100644" || mode == "100755")
+        {
+            let reason = if directory.starts_with("packages/") {
+                "unselected in-tree package"
+            } else {
+                "missing local package"
+            };
+            return Err(CutError(format!(
+                "manifest {manifest} field {field}.path dependency {name} path {local}: {reason} at {target}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_dependency_shape(
+    manifest: &str,
+    field: &str,
+    name: &str,
+    table: &toml::map::Map<String, toml::Value>,
+) -> Result<(), CutError> {
+    for (key, value) in table {
+        if ![
+            "version",
+            "path",
+            "git",
+            "branch",
+            "tag",
+            "rev",
+            "features",
+            "optional",
+            "default-features",
+            "package",
+            "registry",
+            "workspace",
+        ]
+        .contains(&key.as_str())
+        {
+            return Err(CutError(format!(
+                "manifest {manifest} field {field}.{key} dependency {name}: unsupported resolution-affecting form"
+            )));
+        }
+        let valid = match key.as_str() {
+            "features" => value
+                .as_array()
+                .is_some_and(|items| items.iter().all(|item| item.as_str().is_some())),
+            "optional" | "default-features" | "workspace" => value.as_bool().is_some(),
+            _ => value.as_str().is_some(),
+        };
+        if !valid {
+            return Err(CutError(format!(
+                "manifest {manifest} field {field}.{key} dependency {name}: unsupported value"
+            )));
+        }
+    }
+    let source_count = ["path", "git", "registry"]
+        .iter()
+        .filter(|key| table.contains_key(**key))
+        .count();
+    if source_count > 1 {
+        return Err(CutError(format!(
+            "manifest {manifest} field {field} dependency {name}: conflicting dependency sources"
+        )));
+    }
+    if source_count == 0 && !table.contains_key("version") && !table.contains_key("workspace") {
+        return Err(CutError(format!(
+            "manifest {manifest} field {field} dependency {name}: missing dependency source"
+        )));
+    }
+    if ["branch", "tag", "rev"]
+        .iter()
+        .any(|key| table.contains_key(*key))
+        && !table.contains_key("git")
+    {
+        return Err(CutError(format!(
+            "manifest {manifest} field {field} dependency {name}: Git selector without git source"
+        )));
+    }
+    Ok(())
+}
+
+fn check_projected_file(
+    manifest: &str,
+    field: &str,
+    base: &str,
+    local: &str,
+    projected: &Projection,
+) -> Result<(), CutError> {
+    let path = resolved_local_path(manifest, field, base, local)?;
+    if !projected
+        .get(&path)
+        .is_some_and(|(mode, _)| mode == "100644" || mode == "100755")
+    {
+        return Err(CutError(format!(
+            "manifest {manifest} field {field} path {local}: missing regular file at {path}"
+        )));
+    }
+    Ok(())
+}
+
+fn resolved_local_path(
+    manifest: &str,
+    field: &str,
+    base: &str,
+    local: &str,
+) -> Result<String, CutError> {
+    if local.is_empty() || local.starts_with('/') || local.contains(['\\', '\0', '\n', '\r']) {
+        return Err(CutError(format!(
+            "manifest {manifest} field {field} path {local}: unsafe local path"
+        )));
+    }
+    let mut parts: Vec<_> = base.split('/').filter(|part| !part.is_empty()).collect();
+    for part in local.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(CutError(format!(
+                        "manifest {manifest} field {field} path {local}: escapes projected root"
+                    )));
+                }
+            }
+            name if name.eq_ignore_ascii_case(".git") => {
+                return Err(CutError(format!(
+                    "manifest {manifest} field {field} path {local}: enters Git metadata"
+                )));
+            }
+            name => parts.push(name),
+        }
+    }
+    if parts.is_empty() {
+        return Err(CutError(format!(
+            "manifest {manifest} field {field} path {local}: resolves to projected root"
+        )));
+    }
+    Ok(parts.join("/"))
 }
 
 // A regular-file input avoids a pipe deadlock when Git emits output while reading
@@ -1290,6 +2183,10 @@ pub fn public_manifest<'a>(
     let mut public: toml::Value =
         toml::from_str(text).map_err(|error| CutError(error.to_string()))?;
     public["exclude"]["rows"] = toml::Value::Array(Vec::new());
+    if let Some(table) = public.as_table_mut() {
+        table.remove("scope");
+        table.remove("relocations");
+    }
     public["public"]["readme"] = toml::Value::String("README.md".to_owned());
     public["include"]["rows"] = toml::Value::Array(
         paths

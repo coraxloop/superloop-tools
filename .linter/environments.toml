@@ -1,4 +1,4 @@
-# Declares the environment heads and the kind each mints as the imported generic registry declares them; the loader refuses an import whose kind relation differs from this one, so this relation equals the snapshot under imports/.
+# Declares environment heads and the kind each mints. Where an imported generic registry is configured, the loader checks this relation against that registry.
 namespace = "org.superloop-tools.linter.environments"
 version = [1, 0, 0]
 

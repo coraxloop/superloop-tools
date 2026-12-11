@@ -846,6 +846,7 @@ fn run_check(
         collision_groups = report.profile.collision_groups,
         failures = report.failures,
         warnings = report.warnings,
+        tolerated = report.tolerated,
         deferred = report.deferred,
         elapsed_micros,
         "label check complete"

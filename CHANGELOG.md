@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-11
+
+### Added
+
+- Let `superloop-pack cut` project a scoped shared library from a `public-set` selection, with selected package members, a generated root Cargo manifest and a provenance member (``inv:buildcontracts:shared-source-projection``, ``inv:buildcontracts:shared-dependency-closure``). Compatibility: unscoped cuts and published source are unchanged; scoped cuts refuse symlinks, Cargo manifests outside selected members, path dependencies on unselected packages, and `--public-tag`.
+- Check a scoped shared cut in the release consumer battery: repeated tree identity, source fidelity, closure refusals, emitted-tree lint, nightly and stable workspace builds and tests, and two independent stable Git consumers (``req:publictools:shared-support-is-verified``). Compatibility: release verification now needs the selected stable toolchain, `/dev/full` as a character device, cached registry resolution for generated workspaces, and a reachable registry index through network or configured mirror for the Git consumers; the installed programs and published source are unchanged.
+- Author the shared selection, README, changelog and focused linter declarations in the tools tree, and exercise their projected tree in release acceptance; place the five accepted shared-publication statements at their lasting mints (``inv:buildcontracts:shared-source-projection``, ``inv:buildcontracts:shared-dependency-closure``, ``inv:publictools:signed-release-is-verified``, ``req:publictools:shared-support-is-verified``, ``rule:publictools:shared-publication-authority``). Compatibility: shared publication inputs and verification now use the real scoped manifest; no shared repository or release is created, and the tools' published source and installed programs are unchanged.
+
+### Fixed
+
+- Render no-context math and footnote input that the Markdown writer previously refused: collect definitions, choose spelling per complete top-level block, and validate the deferred run before writing. Compatibility: no public API or record change; the linter's formatter supplies footnote context and source ranges, so its output is unchanged. The source projection comes from the maintained writer fork at `d7ba1a59189cd13390d86f381f118a8dcea7e1ba`.
+- Make `check` admit fingerprint allowances written by `burn --append` for policies whose fingerprints audit observes, up to each row's `maximum`; keep every finding visible with tolerated ones marked, and count excess failures in the verdict (``claim:report:fingerprint-allowances-apply-per-pair-in-report-order``, ``claim:control:label-debt-round-trips-through-the-check-fingerprint``). Compatibility: repositories whose only failures are covered allowances may change from exit 3 to exit 0; no previously passing repository becomes failing. JSON adds a total `tolerated` count, `configuration.activations[].tolerated`, and `findings[].tolerated` on admitted findings; `warnings` no longer counts an advisory finding an allowance admits.
+- Let pack replay count only untolerated linter failures when checking its narrow pre-existing finding exception, and print the linter's tolerated count in verification evidence. Compatibility: older linter reports without the new fields still decode as zero tolerated; Rust callers matching every `CheckEvidence::Linter` field must account for its new `tolerated` field. The archive format is unchanged.
+- Seed the release pack consumer fixture from the workspace lock used by the build, then resolve its own dependency graph offline without selecting newer index versions. Compatibility: test only; the fixture publishes no resolution and source archives still omit the workspace lockfile.
+
 ## [0.18.1] - 2026-12-10
 
 ### Fixed
@@ -1434,7 +1449,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.18.1...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/coraxloop/superloop-tools/compare/v0.18.1...v0.19.0
 [0.18.1]: https://github.com/coraxloop/superloop-tools/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/coraxloop/superloop-tools/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/coraxloop/superloop-tools/compare/v0.16.0...v0.17.0

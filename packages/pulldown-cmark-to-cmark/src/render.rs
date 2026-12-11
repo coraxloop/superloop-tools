@@ -281,6 +281,88 @@ impl Renderer {
         }
     }
 
+    /// Keep a footnote-bearing run transactional while choosing delimiters for
+    /// each complete top-level block. A single whole-run comparison catches
+    /// references or content consumed across the boundaries.
+    pub(crate) fn deferred_footnote_blocks(
+        &mut self,
+        events: &[BufferedEvent],
+        next: Option<&Event<'_>>,
+        options: &Options<'_>,
+    ) -> Result<String, Error> {
+        let mut blocks = Vec::new();
+        let mut start = 0;
+        let mut depth = 0usize;
+        for (index, event) in events.iter().enumerate() {
+            match event.event {
+                Event::Start(_) => depth += 1,
+                Event::End(_) => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                blocks.push(start..=index);
+                start = index + 1;
+            }
+        }
+        let mut context = String::new();
+        for range in &blocks {
+            if events[range.clone()]
+                .iter()
+                .any(|event| matches!(event.event, Event::Start(Tag::FootnoteDefinition(_))))
+            {
+                let mut definition = Self::new(self.parser_options);
+                context.push_str(&definition.render_block(
+                    &events[range.clone()],
+                    None,
+                    options,
+                    false,
+                    Delimiters::PREFERRED,
+                )?);
+                context.push_str("\n\n");
+            }
+        }
+        if let Some(first_list) = blocks
+            .iter()
+            .position(|range| needs_list_placeholder(&events[range.clone()]))
+        {
+            let start = *blocks[first_list].start();
+            blocks.truncate(first_list + 1);
+            blocks[first_list] = start..=events.len() - 1;
+        }
+        let mut candidate = self.clone();
+        candidate.read_footnote_context(&context);
+        let mut output = String::new();
+        let mut retained_table_code = Vec::new();
+        for range in blocks {
+            let following = events
+                .get(range.end() + 1)
+                .map(|event| &event.event)
+                .or(next);
+            let offset = output.len();
+            output.push_str(&candidate.block(&events[range], following, options)?);
+            retained_table_code.extend(
+                candidate.retained_table_code.iter().map(|(range, event)| {
+                    (range.start + offset..range.end + offset, event.clone())
+                }),
+            );
+        }
+        let definitions = candidate.reference_definitions()?;
+        if let Err(first_event) = events_match(
+            &output,
+            &definitions,
+            events,
+            &self.reference_labels,
+            self.validation_options(),
+            &retained_table_code,
+            &self.footnote_definitions,
+            true,
+        ) {
+            return Err(Error::Unrepresentable { first_event });
+        }
+        *self = candidate;
+        Ok(output)
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "Keep the upstream event state machine reviewable against its release"
@@ -451,10 +533,12 @@ impl Renderer {
             // of that block. Emit all definitions before this final top-level block.
             let definitions = self.reference_definitions()?;
             let leading_newlines = output.len() - output.trim_start_matches('\n').len();
-            output.insert_str(
-                leading_newlines,
-                &format!("{}\n\n", definitions.trim_start_matches('\n')),
-            );
+            let inserted = format!("{}\n\n", definitions.trim_start_matches('\n'));
+            output.insert_str(leading_newlines, &inserted);
+            for (range, _) in &mut self.retained_table_code {
+                range.start += inserted.len();
+                range.end += inserted.len();
+            }
             self.references.clear();
         }
         if output.contains('[') {
@@ -2341,5 +2425,108 @@ fn event_kind(event: &Event<'_>) -> String {
         Event::HardBreak => "hard break".to_owned(),
         Event::Rule => "thematic break".to_owned(),
         Event::TaskListMarker(_) => "task list marker".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BufferedEvent, Renderer, events_match};
+    use crate::Options as WriterOptions;
+    use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd};
+    use std::collections::HashSet;
+
+    /// ´test:unit:retained-table-code-offset-after-terminal-raw-definitions´
+    #[test]
+    fn retained_table_code_offset_after_terminal_raw_definitions() {
+        let source = "> | cell |\n> | ---- |\n> | `a|b` |\n>\n> ```\n> raw\n> ```\n";
+        let protected = source.replace("`a|b`", "`axb`");
+        let flags = Options::ENABLE_TABLES;
+        let events: Vec<_> = Parser::new_ext(&protected, flags)
+            .into_offset_iter()
+            .map(|(event, range)| {
+                let source_spelling = matches!(event, Event::Code(_))
+                    .then(|| CowStr::from(&source[range.clone()]).into_static());
+                let event = if matches!(event, Event::Code(_)) {
+                    Parser::new(&source[range])
+                        .find(|event| matches!(event, Event::Code(_)))
+                        .unwrap()
+                } else {
+                    event
+                };
+                BufferedEvent {
+                    source: source_spelling,
+                    event: event.into_static(),
+                }
+            })
+            .collect();
+        let mut renderer = Renderer::new(flags);
+        renderer
+            .references
+            .push(("made".into(), "/destination".into(), String::new()));
+        let output = renderer
+            .block(&events, None, &WriterOptions::default())
+            .unwrap();
+        assert!(output.contains("[made]: /destination"));
+        assert_eq!(renderer.retained_table_code.len(), 1);
+        let (range, event) = &renderer.retained_table_code[0];
+        assert!(matches!(event, Event::Code(_)));
+        assert_eq!(&output[range.clone()], "`a|b`");
+    }
+
+    /// ´test:unit:footnote-context-does-not-consume-output-content´
+    #[test]
+    fn footnote_context_does_not_consume_output_content() {
+        let definitions = [("n".to_owned(), "[^n]: note".to_owned())];
+        let expected = [
+            BufferedEvent {
+                event: Event::Start(Tag::Paragraph),
+                source: None,
+            },
+            BufferedEvent {
+                event: Event::Text("swallowed".into()),
+                source: None,
+            },
+            BufferedEvent {
+                event: Event::End(TagEnd::Paragraph),
+                source: None,
+            },
+            BufferedEvent {
+                event: Event::Start(Tag::Paragraph),
+                source: None,
+            },
+            BufferedEvent {
+                event: Event::FootnoteReference("n".into()),
+                source: None,
+            },
+            BufferedEvent {
+                event: Event::End(TagEnd::Paragraph),
+                source: None,
+            },
+        ];
+        let matches = |output| {
+            events_match(
+                output,
+                "",
+                &expected,
+                &HashSet::new(),
+                Options::ENABLE_FOOTNOTES,
+                &[],
+                &definitions,
+                false,
+            )
+        };
+        assert!(matches("swallowed\n\n[^n]").is_ok());
+
+        let output = "    swallowed\n\n[^n]";
+        let context = format!("[^n]: note\n\n{output}");
+        let context_end = "[^n]: note\n\n".len();
+        assert!(
+            Parser::new_ext(&context, Options::ENABLE_FOOTNOTES)
+                .into_offset_iter()
+                .any(|(_, range)| range.start < context_end
+                    && range.end > context_end
+                    && !context[context_end..range.end].trim().is_empty())
+        );
+        assert!(matches(output).is_err());
     }
 }
