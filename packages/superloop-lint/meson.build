@@ -176,7 +176,7 @@ dependency_ledger += ['''
 ''']
 
 dependency_ledger += ['''
-{"kind":"program","identity":"bin/superloop-lint","output":"packages/superloop-lint/superloop-lint","package":"superloop-lint","version_authority":"packages/superloop-lint/Cargo.toml","form":"rust","installation_class":"bin","cargo_binary":"superloop-lint","callers":["meson:build-sync","release-suite","superloop-lint","superloop-pack"]}
+{"kind":"program","identity":"bin/superloop-lint","output":"packages/superloop-lint/superloop-lint","package":"superloop-lint","version_authority":"packages/superloop-lint/Cargo.toml","form":"rust","installation_class":"bin","cargo_binary":"superloop-lint","callers":["meson:build-sync","release-suite","shared-release-suite","superloop-lint","superloop-pack"]}
 ''']
 
 dependency_ledger += ['''
