@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-11
+
 ### Fixed
 
 - Publish executable runtime test fixtures through a separate reaped copy before the program under test starts them, removing a writable-inode race from release verification. Compatibility: test only; installed runtime exec behavior is unchanged.
@@ -1454,7 +1456,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.19.1...HEAD
+[0.19.1]: https://github.com/coraxloop/superloop-tools/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/coraxloop/superloop-tools/compare/v0.18.1...v0.19.0
 [0.18.1]: https://github.com/coraxloop/superloop-tools/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/coraxloop/superloop-tools/compare/v0.17.0...v0.18.0
