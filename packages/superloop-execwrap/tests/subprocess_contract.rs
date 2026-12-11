@@ -1,6 +1,7 @@
 //! Real child-process proofs of the library's capture and outcome contracts.
 
 use std::ffi::OsString;
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use superloop_execwrap::{ExecError, ExecOutcome, RoutingConfig, preflight_routing, run};
 
@@ -124,8 +125,9 @@ fn prefixed_redirect_tags_streams() {
 #[test]
 fn data_loss_fails_a_successful_child() {
     assert!(
-        Path::new("/dev/full").exists(),
-        "test prerequisite: /dev/full is required"
+        std::fs::metadata(Path::new("/dev/full"))
+            .is_ok_and(|metadata| metadata.file_type().is_char_device()),
+        "test prerequisite: /dev/full must be a character device"
     );
     let config = RoutingConfig {
         redirect: Some("/dev/full".into()),

@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - Let `superloop-pack cut` project a scoped shared library from a `public-set` selection, with selected package members, a generated root Cargo manifest and a provenance member (``inv:buildcontracts:shared-source-projection``, ``inv:buildcontracts:shared-dependency-closure``). Compatibility: unscoped cuts and published source are unchanged; scoped cuts refuse symlinks, Cargo manifests outside selected members, path dependencies on unselected packages, and `--public-tag`.
-- Check a scoped shared cut in the release consumer battery: repeated tree identity, source fidelity, closure refusals, emitted-tree lint, nightly and stable workspace builds and tests, and two independent stable Git consumers (``req:publictools:shared-support-is-verified``). Compatibility: release verification now needs the selected stable toolchain and local Cargo registry resolution; the installed programs and published source are unchanged.
+- Check a scoped shared cut in the release consumer battery: repeated tree identity, source fidelity, closure refusals, emitted-tree lint, nightly and stable workspace builds and tests, and two independent stable Git consumers (``req:publictools:shared-support-is-verified``). Compatibility: release verification now needs the selected stable toolchain, `/dev/full` as a character device, cached registry resolution for generated workspaces, and a reachable registry index through network or configured mirror for the Git consumers; the installed programs and published source are unchanged.
 
 ### Fixed
 

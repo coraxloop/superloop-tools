@@ -2,7 +2,7 @@
 
 This development-only library publishes fixture images for tests that later execute them. Callers own private fixture directories and use `publish_new` for an absent destination or `modify_existing` for an existing regular destination. The two operations stage bytes in a nonexecutable file, run the declared `/usr/bin/cp` writer and verify the result. They do not serve as a generic command runner or a hostile-path custody API.
 
-The implementation uses Unix file modes and requires executable `/usr/bin/cp`. Its publication fixture and independent Git consumer have been verified on Linux; other Unix platforms and Rust 1.90 remain unverified.
+The implementation uses Unix file modes and requires executable `/usr/bin/cp`. The tools' release battery exercises its publication fixture and an independent Git consumer on Linux; other Unix platforms and Rust 1.90 are unverified.
 
 **Specification (Isolated executable publication)** · `spec:testsupport:isolated-executable-publication`
 

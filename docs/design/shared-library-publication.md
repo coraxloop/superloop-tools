@@ -39,7 +39,7 @@ Execwrap uses Unix APIs, while initial verification is planned on Linux; the pub
 
 Stable would be selected explicitly for the generated workspace, overriding its nightly toolchain file. Compiler versions and dependency resolutions would be recorded. The later Rust 1.90 leg would first require that compiler to be provisioned; its two consumer workspaces would declare `rust-version = "1.90"` and resolver 3, resolve afresh and run their checks. Support claims would cover only configurations actually exercised, as (`req:publictools:shared-support-is-verified`) requires.
 
-The slice 3 fixture battery now selects stable explicitly, records compiler versions and each resolved lock identity in its release output, and verifies both generated-workspace builds and independent Git consumers on Linux. That fixture evidence establishes no Rust 1.90 or other Unix-platform claim, and the real shared manifest and publication inputs remain slice 4.
+The slice 3 fixture battery selects stable explicitly, verifies each compiler's channel, and records the compiler version and resolved lock identity for both generated workspaces and both independent Git consumers. Its Linux result establishes no Rust 1.90 or other Unix-platform claim; the real shared manifest and publication inputs belong to slice 4.
 
 ## Acceptance · `sec:sharedpublication:acceptance`
 

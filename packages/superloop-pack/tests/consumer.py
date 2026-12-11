@@ -22,6 +22,7 @@ parser.add_argument('--shared-manifest', required=True)
 args = parser.parse_args()
 args.pack = str(Path(args.pack).resolve())
 args.linter = str(Path(args.linter).resolve())
+args.rustc = str(Path(args.cargo).absolute().with_name('rustc'))
 
 
 def run(argv, cwd, env=None):
@@ -36,26 +37,72 @@ def run(argv, cwd, env=None):
 
 @contextmanager
 def battery(name):
-    """Report wall and child-resource deltas for one release acceptance leg."""
-    started = time.monotonic()
-    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    """Report cgroup and process samples for one release acceptance leg."""
+    before = sample(name, 'start')
     try:
         yield
     finally:
-        report_battery(name, started, before)
+        report_battery(name, before)
 
 
-def report_battery(name, started, before):
-    after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    keys = ('ru_utime', 'ru_stime', 'ru_minflt', 'ru_majflt',
-            'ru_inblock', 'ru_oublock', 'ru_nvcsw', 'ru_nivcsw')
-    print(json.dumps({
-        'battery': name, 'wall_seconds': time.monotonic() - started,
-        'resource_deltas': {key: getattr(after, key) - getattr(before, key)
-                            for key in keys},
-        'max_rss_kb_before': before.ru_maxrss,
-        'max_rss_kb_after': after.ru_maxrss,
-    }), flush=True)
+def sample(name, edge):
+    """Read the gate's cgroup fields; unknown counters stay unknown."""
+    cgroup_name = 'unknown'
+    for line in Path('/proc/self/cgroup').read_text().splitlines():
+        hierarchy, controllers, path = line.split(':', 2)
+        if hierarchy == '0' and not controllers:
+            cgroup_name = path
+            break
+    cgroup = Path('/sys/fs/cgroup') / cgroup_name.lstrip('/')
+    values = {'t': time.time()}
+    own = resource.getrusage(resource.RUSAGE_SELF)
+    children = resource.getrusage(resource.RUSAGE_CHILDREN)
+    values['own_user_s'] = own.ru_utime
+    values['own_system_s'] = own.ru_stime
+    values['child_user_s'] = children.ru_utime
+    values['child_system_s'] = children.ru_stime
+    cpu = cgroup / 'cpu.stat'
+    if cpu.is_file():
+        for line in cpu.read_text().splitlines():
+            key, value = line.split()[:2]
+            values['cpu_' + key] = float(value)
+    for name_part in ('memory.current', 'memory.peak'):
+        path = cgroup / name_part
+        if path.is_file():
+            values[name_part.replace('.', '_')] = float(path.read_text().strip())
+    for name_part in ('cpu', 'memory', 'io'):
+        path = cgroup / (name_part + '.pressure')
+        if path.is_file():
+            for line in path.read_text().splitlines():
+                level, *items = line.split()
+                for item in items:
+                    key, value = item.split('=', 1)
+                    values['_'.join((name_part, level, key))] = float(value)
+    keys = ['t', 'own_user_s', 'own_system_s', 'child_user_s', 'child_system_s',
+            'cpu_usage_usec', 'cpu_user_usec', 'cpu_system_usec',
+            'cpu_nr_throttled', 'memory_current', 'memory_peak']
+    keys.extend('_'.join((part, level, item))
+                for part in ('cpu', 'memory', 'io')
+                for level in ('some', 'full')
+                for item in ('avg10', 'avg60', 'avg300', 'total'))
+    words = ' '.join(f'{key}={values.get(key, "?")}' for key in keys)
+    print(f'SAMPLE {name} {edge} cgroup={cgroup_name} '
+          f'scope=shared-or-unisolated {words}', flush=True)
+    return cgroup_name, values, keys
+
+
+def report_battery(name, before):
+    cgroup_name, old, keys = before
+    _, new, _ = sample(name, 'end')
+    words = []
+    for key in keys[1:]:
+        if key in old and key in new:
+            words.append(f'{key}={new[key] - old[key]:.6f}')
+        else:
+            words.append(f'{key}=?')
+    print(f'DELTA {name} wall={new["t"] - old["t"]:.6f}s '
+          f'cgroup={cgroup_name} scope=shared-or-unisolated '
+          + ' '.join(words), flush=True)
 
 
 SHARED_MANIFEST = '''namespace = "org.superloop-tools.public-set"
@@ -209,6 +256,18 @@ def shared_refusals(proof, source, tag, published):
         assert run(['git', 'show-ref', '--heads'], published) == original_refs
 
 
+def record_toolchain(name, cwd, environment):
+    rustc = run([args.rustc, '--version'], cwd, environment).strip()
+    cargo = run([args.cargo, '--version'], cwd, environment).strip()
+    channel = 'nightly' if name == 'nightly' else 'stable'
+    assert rustc.startswith('rustc ') and (
+        ('-nightly ' in rustc) == (channel == 'nightly')), (name, rustc)
+    assert cargo.startswith('cargo ') and (
+        ('-nightly ' in cargo) == (channel == 'nightly')), (name, cargo)
+    print(json.dumps({'toolchain_leg': name, 'channel': channel,
+                      'rustc': rustc, 'cargo': cargo}), flush=True)
+
+
 def toolchain_workspace(proof, published, toolchain):
     workspace = proof / ('workspace-' + toolchain)
     run(['git', 'clone', '--no-hardlinks', '-q', published, workspace], proof)
@@ -216,9 +275,9 @@ def toolchain_workspace(proof, published, toolchain):
     environment = os.environ.copy()
     environment['RUSTUP_TOOLCHAIN'] = toolchain
     environment.pop('CARGO_TARGET_DIR', None)
-    print(json.dumps({'toolchain': toolchain,
-                      'rustc': run(['/usr/local/bin/rustc', '--version'], workspace, environment).strip(),
-                      'cargo': run([args.cargo, '--version'], workspace, environment).strip()}), flush=True)
+    record_toolchain(toolchain, workspace, environment)
+    print(f'CARGO_SOURCE {toolchain} registry=local-cache mode=offline '
+          'git=none', flush=True)
     run([args.cargo, 'generate-lockfile', '--offline'], workspace, environment)
     lock = (workspace / 'Cargo.lock').read_bytes()
     print(json.dumps({'toolchain': toolchain,
@@ -243,6 +302,9 @@ def git_consumer(proof, published, name, dependency_kind, rust_source):
     environment = os.environ.copy()
     environment['RUSTUP_TOOLCHAIN'] = 'stable'
     environment.pop('CARGO_TARGET_DIR', None)
+    record_toolchain(name, project, environment)
+    print(f'CARGO_SOURCE {name} registry=reachable-index mode=online '
+          'git=file-url', flush=True)
     run([args.cargo, 'generate-lockfile'], project, environment)
     lock = (project / 'Cargo.lock').read_bytes()
     print(json.dumps({'consumer': name, 'rev': commit,
@@ -282,8 +344,7 @@ def shared_acceptance(proof, declarations):
 
 with tempfile.TemporaryDirectory(prefix='pack-consumer-') as temporary:
     proof = Path(temporary)
-    archive_started = time.monotonic()
-    archive_resource_before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    archive_before = sample('archive', 'start')
     source = proof / 'source'
     source.mkdir()
     for name in ['superloop-cli-common']:
@@ -369,5 +430,5 @@ licence_docs = "LICENSE-DOCS"
     environment['CARGO_HOME'] = environment.get('CARGO_HOME', str(Path.home() / '.cargo'))
     environment.pop('HOME', None)
     run([args.cargo, 'build', '--offline'], product, environment)
-    report_battery('archive', archive_started, archive_resource_before)
+    report_battery('archive', archive_before)
     shared_acceptance(proof, declaration)
