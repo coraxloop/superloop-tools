@@ -68,6 +68,18 @@ Choose the release number by (`alg:contributing:release`).
 
 A public release is a selected source tree with independent Git history. The first release has one root commit; each later release adds one commit over the previous public release. The publication manifest declares the included sources and explains exclusions. A cut requires an explicit publishing identity and both committed licence files. For the tools, the signed release tag is published on the public forge's `main` before installation (`rule:deployment:tag-before-install`). Operations and anyone else building that tag use the same public source; its lock handling is (`sec:publictools:build`).
 
+**Invariant (Verified signed release)** · `inv:publictools:signed-release-is-verified`
+
+Every signed release tag published from these tools' public repositories names a tree whose required verification passed.
+
+**Requirement (Verified shared support)** · `req:publictools:shared-support-is-verified`
+
+The shared distribution states support only for platforms and toolchains that its recorded verification exercised.
+
+**Rule (Shared publication authority)** · `rule:publictools:shared-publication-authority`
+
+Only a person holding the shared repository's forge account creates that repository and pushes to it; each push only fast-forwards `main` and `development` and never moves or deletes a published tag, and preparation by tools or agents confers no push.
+
 ## Acknowledgements · `sec:publictools:acknowledgements`
 
 We thank the Torrust developers for the tooling that these tools grew beside.

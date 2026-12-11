@@ -2,6 +2,18 @@
 
 These contracts keep reusable source, executable identity and installation inputs independently checkable. The census compares declarations with measured build outputs and refuses disagreement.
 
+**Invariant (Shared source projection)** · `inv:buildcontracts:shared-source-projection`
+
+Each released tree of `superloop-tools-shared` is reproduced exactly from one recorded tools commit by the recorded projection definition, and each entry it publishes under `packages/` has the path, bytes and mode of that commit's entry.
+
+The scoped cut, entry comparisons and repeated-tree checks establish this property for a candidate shared tree.
+
+**Invariant (Shared dependency closure)** · `inv:buildcontracts:shared-dependency-closure`
+
+Every local path that a manifest in a released shared tree declares, directly or through workspace inheritance, resolves to an entry of that same tree.
+
+The cut validates declared paths before publication; the release battery builds and tests the generated workspace in isolation. Semantic admission remains with (`crit:buildcontracts:shared-library-eligibility`).
+
 **Rule (Repository boundaries)** · `rule:buildcontracts:repository-boundaries`
 
 The tools repository holds reusable implementations and their public contracts. The generic repository holds reusable policy and shapes. Each instance owns its values, deployment maps, operational instructions and history. Dependencies point from an instance to public tools and policy; public contracts never depend on private instance labels. Independent checkouts and pinned source identities make each layer reviewable without another repository's administrative files. A lane preserves and tests the same source object before import. Publication and deployment retain their respective source identities rather than inferring equality from similar content.

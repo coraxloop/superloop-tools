@@ -1,6 +1,6 @@
 # Shared library publication design · `rec:publictools:shared-library-publication-design`
 
-This record binds the planned build and its acceptance. The three invariants below are ratified and the requirement and rule are adopted, but the shared distribution, its projection, verification battery and repository have not been built or published. Their statements live here under the TOOLS owner until the build is accepted; the lasting locations are named below. Existing tools publication and installation follow (`alg:contributing:release`) and (`rule:deployment:tag-before-install`).
+This record binds the shared projection and its acceptance. The projection, publication inputs and verification battery are implemented; the shared repository and its release route remain for a later slice. The five adopted statements are minted at their lasting locations, listed below. Existing tools publication and installation follow (`alg:contributing:release`) and (`rule:deployment:tag-before-install`).
 
 ## Purpose and boundary · `sec:sharedpublication:purpose`
 
@@ -10,13 +10,13 @@ The design seeks source fidelity, declared-path closure, reproducible provenance
 
 ## Published shape and Cargo projection · `sec:sharedpublication:shape`
 
-The planned tree would contain each selected package's manifest, README, source and tests, plus root ``Cargo.toml``, ``README.md``, ``CHANGELOG.md``, ``LICENSE-CODE``, ``LICENSE-DOCS``, ``rust-toolchain.toml``, ``.gitignore``, ``public-set.toml``, focused ``.linter/`` declarations and generated ``docs/shared-library-provenance.toml``. Package ``meson.build`` files, the tools root Meson graph, unrelated packages and ``Cargo.lock`` would be excluded. Shared publication documents and focused linter declarations would be authored in the tools tree and copied to declared destinations; the published README would route contributions back here. Code would retain GPL-3.0-or-later and documents CC0-1.0, with both licence files included. The inherited `publish = false` would remain: initial consumption would be through Git, not a package registry.
+The projected tree contains each selected package's manifest, README, source and tests, plus root ``Cargo.toml``, ``README.md``, ``CHANGELOG.md``, ``LICENSE-CODE``, ``LICENSE-DOCS``, ``rust-toolchain.toml``, ``.gitignore``, ``public-set.toml``, focused ``.linter/`` declarations and generated ``docs/shared-library-provenance.toml``. Package ``meson.build`` files, the tools root Meson graph, unrelated packages and ``Cargo.lock`` are excluded. Shared publication documents and focused linter declarations are authored in the tools tree and copied to declared destinations; the projected README routes contributions back here. Code retains GPL-3.0-or-later and documents CC0-1.0, with both licence files included. The inherited `publish = false` remains: initial consumption is through Git, not a package registry.
 
 Only the root Cargo manifest would be projected: derive members from selected ``packages/*/Cargo.toml``, preserve the source resolver, copy `[workspace.package]` and `[workspace.lints]` verbatim, and retain only `[workspace.dependencies]` inherited by selected members without altering those retained declarations. The projection would copy no profiles and add no repository URL. Every package entry would retain its source path, bytes and mode, including member manifests. The existing emitted publication-manifest snapshot and the new provenance member would be generated separately, not as Cargo rewrites. The inherited dependencies currently needed are `textwrap`, `thiserror`, `tracing` and `tempfile`; neither selected package currently depends on another tools crate or on `pulldown-cmark-to-cmark`, whose separate fork publication would be unaffected.
 
 ## Scoped manifest and refusals · `sec:sharedpublication:selection`
 
-The planned ``public-set.shared.toml`` would select the two package scopes and named root inputs without classifying unrelated tools paths. Within that scope the existing common manifest reader would check missing inputs, ambiguity, unsafe paths and applicable dead rows; excluding package Meson fragments would be selection. Pack's existing blob projection would own generation and validation. Named input relocations would cover publication documents and configuration without a templating language. Implementation would belong in ``packages/superloop-cli-common/src/public_set.rs`` (tier 0) and ``packages/superloop-pack/src/cut.rs`` (tier 2), an edge already allowed by (`rule:buildcontracts:tiers`); no new crate or tool is planned.
+The ``public-set.shared.toml`` selects the two package scopes and named root inputs without classifying unrelated tools paths. Within that scope the common manifest reader checks missing inputs, ambiguity, unsafe paths and applicable dead rows; excluding package Meson fragments is selection. Pack's blob projection owns generation and validation. Named input relocations cover publication documents and configuration without a templating language. Implementation belongs in ``packages/superloop-cli-common/src/public_set.rs`` (tier 0) and ``packages/superloop-pack/src/cut.rs`` (tier 2), an edge allowed by (`rule:buildcontracts:tiers`); no new crate or tool was added.
 
 Pack would check local paths declared by selected manifests and the generated root: direct, inherited, renamed, optional and target-specific dependencies in ordinary, development and build tables; declared targets, build scripts, READMEs, licence files and workspace paths; and paths required by emitted publication or configuration manifests. An in-tree dependency on an unselected package, an escaping or missing local path, a missing inherited value or an unsupported resolution-affecting form would refuse the cut. The first implementation would refuse root `[patch]` and `[replace]` tables. Selection patterns would not be literal file references; provenance paths would name their source-repository context explicitly. A refusal would name the manifest, field and affected dependency or path, exit with status 3 and leave destination refs unchanged. Pack would neither silently add crates nor substitute registry dependencies for local paths.
 
@@ -30,7 +30,7 @@ The scoped cut requires `--tag vX.Y.Z` matching the source root's `workspace.pac
 
 ## Toolchain and platform claims · `sec:sharedpublication:support`
 
-Execwrap uses Unix APIs, while initial verification is planned on Linux; the publication would distinguish that implementation restriction from verified support and would claim no other Unix platform without evidence. Test support's Linux verification prerequisites would also be explicit. The copied `rust-version = "1.90"` field would be inherited metadata, not current evidence of Rust 1.90 support. Until the later minimum-version leg passes, the planned README would say: “The package manifests inherit `rust-version = "1.90"` from the tools workspace. This publication was verified on the recorded selected nightly and current stable toolchains; Rust 1.90 support has not been verified.” That sentence would become publishable only after its nightly and stable checks run.
+Execwrap uses Unix APIs, while verification runs on Linux; the shared README distinguishes that implementation restriction from verified support and claims no other Unix platform without evidence. Test support's Linux verification prerequisites are explicit. The copied `rust-version = "1.90"` field is inherited metadata, not current evidence of Rust 1.90 support. Until the later minimum-version leg passes, the shared README says: “The package manifests inherit `rust-version = "1.90"` from the tools workspace. This publication was verified on the recorded selected nightly and current stable toolchains; Rust 1.90 support has not been verified.” The nightly and stable checks ran for the projected tree.
 
 |Subject|Selected nightly|Current stable|Rust 1.90|
 |-------|----------------|--------------|---------|
@@ -39,7 +39,7 @@ Execwrap uses Unix APIs, while initial verification is planned on Linux; the pub
 
 Stable would be selected explicitly for the generated workspace, overriding its nightly toolchain file. Compiler versions and dependency resolutions would be recorded. The later Rust 1.90 leg would first require that compiler to be provisioned; its two consumer workspaces would declare `rust-version = "1.90"` and resolver 3, resolve afresh and run their checks. Support claims would cover only configurations actually exercised, as (`req:publictools:shared-support-is-verified`) requires.
 
-The slice 3 fixture battery selects stable explicitly, verifies each compiler's channel, and records the compiler version and resolved lock identity for both generated workspaces and both independent Git consumers. Its Linux result establishes no Rust 1.90 or other Unix-platform claim; the real shared manifest and publication inputs belong to slice 4.
+The release battery selects stable explicitly, verifies each compiler's channel, and records the compiler version and resolved lock identity for both generated workspaces and both independent Git consumers. Its Linux result establishes no Rust 1.90 or other Unix-platform claim. The actual shared manifest and publication inputs are exercised with a disposable source repository; only that repository receives the temporary matching version tag.
 
 ## Acceptance · `sec:sharedpublication:acceptance`
 
@@ -55,39 +55,9 @@ The only planned release-code extension is bootstrap: when `main` is absent, ini
 
 ## Ratified and adopted statements · `sec:sharedpublication:statements`
 
-The following three invariants are ratified under the TOOLS owner. The first two bind the planned shared build and its acceptance; the third already governs the tools' own signed releases by its words. Their labels would move to ``docs/spec/build-contracts.md`` for the first two and root ``README.md`` at (`sec:publictools:public-releases`) for the third only when the shared build is accepted, without duplicate mints.
+The two source and closure invariants are minted in (`inv:buildcontracts:shared-source-projection`) and (`inv:buildcontracts:shared-dependency-closure`) in the build contracts. The signed release invariant, verified support requirement and publication authority rule are minted in the root public releases section at (`inv:publictools:signed-release-is-verified`), (`req:publictools:shared-support-is-verified`) and (`rule:publictools:shared-publication-authority`). This record retains their design rationale and mints no second copy.
 
-**Invariant (Shared source projection)** · `inv:buildcontracts:shared-source-projection`
-
-Each released tree of `superloop-tools-shared` is reproduced exactly from one recorded tools commit by the recorded projection definition, and each entry it publishes under `packages/` has the path, bytes and mode of that commit's entry.
-
-This would preserve one authoring source and reproducible provenance. Planned blob projection, entry comparisons and repeated-tree checks would enforce it.
-
-**Invariant (Shared dependency closure)** · `inv:buildcontracts:shared-dependency-closure`
-
-Every local path that a manifest in a released shared tree declares, directly or through workspace inheritance, resolves to an entry of that same tree.
-
-This would prevent dependence on an enclosing tools checkout. Planned path validation and isolated builds would enforce its declared-path scope; semantic admission is separately governed by (`crit:buildcontracts:shared-library-eligibility`).
-
-**Invariant (Verified signed release)** · `inv:publictools:signed-release-is-verified`
-
-Every signed release tag published from these tools' public repositories names a tree whose required verification passed.
-
-This ensures released trees passed their required checks. The planned shared release preparation would bind verification evidence to the candidate tree before signing and publication.
-
-The following engineering statements are adopted under the TOOLS owner. The requirement would move to the root README and shared-distribution documentation, and the rule would move to root ``README.md`` at (`sec:publictools:public-releases`), only when the shared build is accepted.
-
-**Requirement (Verified shared support)** · `req:publictools:shared-support-is-verified`
-
-The shared distribution states support only for platforms and toolchains that its recorded verification exercised.
-
-This would keep shared-only support claims within the evidence. The planned recorded matrix and publication review would enforce it.
-
-**Rule (Shared publication authority)** · `rule:publictools:shared-publication-authority`
-
-Only a person holding the shared repository's forge account creates that repository and pushes to it; each push only fast-forwards `main` and `development` and never moves or deletes a published tag, and preparation by tools or agents confers no push.
-
-This assigns the external publication act and preserves names. The account holder's planned transport discipline and forge protections would enforce it; pack cannot enforce an independently performed push. Creating absent branches and tags would be bootstrap, not movement or deletion of published names.
+The source projection preserves one authoring source and reproducible provenance through blob projection, entry comparisons and repeated-tree checks. Path validation and isolated builds cover declared dependency closure; semantic admission is separately governed by (`crit:buildcontracts:shared-library-eligibility`). The recorded Linux nightly and stable matrix bounds the support claim. Shared release preparation must bind verification evidence to the candidate tree before signing and publication. Only the shared forge account holder performs that external publication act; pack cannot enforce an independently performed push.
 
 ## Delivery slices · `sec:sharedpublication:slices`
 
