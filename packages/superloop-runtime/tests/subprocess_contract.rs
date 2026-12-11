@@ -1,6 +1,5 @@
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::process::{Command, Output};
 
 use serde_json::{Value, json};
@@ -48,14 +47,14 @@ impl Fixture {
     fn new() -> Self {
         let directory = tempfile::tempdir().expect("fixture");
         let script = directory.path().join("engine");
-        fs::write(&script, ENGINE).expect("engine bytes");
-        fs::set_permissions(script, fs::Permissions::from_mode(0o755)).expect("engine mode");
+        superloop_test_support::publish_new(&script, ENGINE.as_bytes(), 0o755)
+            .expect("publish engine");
         Self(directory)
     }
     fn toolbox(&self) {
         let script = self.0.path().join("toolbox");
-        fs::write(&script, ENGINE).expect("toolbox bytes");
-        fs::set_permissions(script, fs::Permissions::from_mode(0o755)).expect("toolbox mode");
+        superloop_test_support::publish_new(&script, ENGINE.as_bytes(), 0o755)
+            .expect("publish toolbox");
     }
     fn command(&self, verb: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_superloop-runtime"));
@@ -350,12 +349,12 @@ fn version_and_usage_do_not_open_runtime_state() {
 fn host_agent_keeps_arguments_streams_and_exit_status() {
     let fixture = Fixture::new();
     let script = fixture.0.path().join("agent");
-    fs::write(
+    superloop_test_support::publish_new(
         &script,
         b"#!/bin/sh\nprintf '%s\\n' \"$@\"\nprintf 'agent error\\n' >&2\nexit 19\n",
+        0o755,
     )
-    .expect("agent");
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("mode");
+    .expect("publish agent");
     let output = fixture
         .command("run-host")
         .env("CODEX_REAL_BIN", script)
@@ -583,10 +582,14 @@ fn caller_death_terminates_the_container_agent_by_rendezvous() {
         mkfifo(&fixture.0.path().join(name), Mode::S_IRUSR | Mode::S_IWUSR).expect("rendezvous");
     }
     let sleep = fixture.0.path().join("sleep");
-    fs::write(&sleep, b"#!/bin/sh\nprintf '%s\\n' \"$1\" >\"$FIXTURE/sleep-ready\"\nread -r reply <\"$FIXTURE/sleep-release\"\n").expect("controlled sleep");
-    fs::set_permissions(&sleep, fs::Permissions::from_mode(0o755)).expect("sleep mode");
+    superloop_test_support::publish_new(
+        &sleep,
+        b"#!/bin/sh\nprintf '%s\\n' \"$1\" >\"$FIXTURE/sleep-ready\"\nread -r reply <\"$FIXTURE/sleep-release\"\n",
+        0o755,
+    )
+    .expect("publish controlled sleep");
     let agent = fixture.0.path().join("agent");
-    fs::write(
+    superloop_test_support::publish_new(
         &agent,
         r"#!/usr/bin/python3
 import os,pathlib,signal
@@ -597,10 +600,11 @@ def ended(sig,frame):
 signal.signal(signal.SIGTERM,ended)
 print('ready',flush=True)
 signal.pause()
-",
+"
+        .as_bytes(),
+        0o755,
     )
-    .expect("agent");
-    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).expect("agent mode");
+    .expect("publish agent");
     fs::write(fixture.0.path().join("state"), r#"{"running":true}"#).expect("container");
     let mut group = Group(
         fixture

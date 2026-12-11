@@ -21,6 +21,7 @@ sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+superloop-test-support.workspace = true
 
 [lints]
 workspace = true

@@ -261,6 +261,10 @@ owner = "SUPERLOOPRUNTIME"
 target = "SUPERLOOPCLICOMMON"
 
 [[may_cite]]
+owner = "SUPERLOOPRUNTIME"
+target = "SUPERLOOPTESTSUPPORT"
+
+[[may_cite]]
 owner = "SUPERLOOPLANE"
 target = "SUPERLOOPCLICOMMON"
 
