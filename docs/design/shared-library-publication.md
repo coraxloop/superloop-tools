@@ -39,6 +39,8 @@ Execwrap uses Unix APIs, while initial verification is planned on Linux; the pub
 
 Stable would be selected explicitly for the generated workspace, overriding its nightly toolchain file. Compiler versions and dependency resolutions would be recorded. The later Rust 1.90 leg would first require that compiler to be provisioned; its two consumer workspaces would declare `rust-version = "1.90"` and resolver 3, resolve afresh and run their checks. Support claims would cover only configurations actually exercised, as (`req:publictools:shared-support-is-verified`) requires.
 
+The slice 3 fixture battery now selects stable explicitly, records compiler versions and each resolved lock identity in its release output, and verifies both generated-workspace builds and independent Git consumers on Linux. That fixture evidence establishes no Rust 1.90 or other Unix-platform claim, and the real shared manifest and publication inputs remain slice 4.
+
 ## Acceptance · `sec:sharedpublication:acceptance`
 
 The existing `release-pack-consumer` owner in ``packages/superloop-pack/tests/consumer.py`` would gain the shared branch. It would check equal tree IDs from repeated identical cuts; fidelity of package entries and absence of package Meson files and ``Cargo.lock``; scoped selection, manifest-path closure and refusals that preserve destination refs; an explicit linter check of the emitted repository; fresh resolution followed by `cargo build --all-targets` and `cargo test` in the generated workspace on selected nightly and current stable; and two independent stable workspaces using Git file URL dependencies pinned by full `rev`. One would consume execwrap ordinarily; the other would exercise test support as a development dependency through `cargo test`.
