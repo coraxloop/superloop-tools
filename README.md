@@ -78,7 +78,7 @@ The shared distribution states support only for platforms and toolchains that it
 
 **Rule (Shared publication authority)** · `rule:publictools:shared-publication-authority`
 
-Only a person holding the shared repository's forge account creates that repository and pushes to it; each push only fast-forwards `main` and `development` and never moves or deletes a published tag, and preparation by tools or agents confers no push.
+The shared repository lives under the loop's forge account, which also publishes the tools; that account can technically push content. The loop may create the empty repository through its own sign-in because that publishes no content. Each content push is a person's act because it publishes content permanently: the person runs it, or the loop runs that one push on the person's explicit word. The first push atomically creates `main`, `development` and the release tag; later pushes only fast-forward the branches, and no push moves or deletes a published tag. The pack prepares objects and never pushes, no unattended automation pushes, and the loop reads public refs and signatures back afterward. This rule and the loop's conduct confine content pushes; the forge cannot protect the repository from its own account.
 
 ## Acknowledgements · `sec:publictools:acknowledgements`
 
