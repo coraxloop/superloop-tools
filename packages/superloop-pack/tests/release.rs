@@ -388,6 +388,47 @@ fn bootstrap_release_and_local_remote_readback() {
     }
 }
 
+/// A newline-less override still leaves a boundary for the signed tag armor.
+///
+/// # Panics
+/// Panics only if the isolated signer, release or Git signature verification fails.
+/// ´test:integration:bootstrap-tag-message-without-final-newline-verifies´
+#[test]
+fn bootstrap_tag_message_without_final_newline_verifies() {
+    let fixture = bootstrap_fixture("0.1.1");
+    let root = fixture.path();
+    let _home = SigningHome(root.join(".git/gnupg"));
+    signing_key(root);
+    git(root, &["config", "commit.gpgsign", "true"]);
+    git(root, &["config", "tag.gpgsign", "true"]);
+    let development = git(root, &["rev-parse", "development"]);
+    let message = "fixture-shared v0.1.1\n\nOverride without a final newline";
+    success(release_unpinned(
+        root,
+        "0.1.1",
+        &[
+            "--bootstrap",
+            "--expected-development",
+            &development,
+            "--tag-message",
+            message,
+            "--check",
+        ],
+    ));
+    success(release_unpinned(
+        root,
+        "0.1.1",
+        &[
+            "--bootstrap",
+            "--expected-development",
+            &development,
+            "--tag-message",
+            message,
+        ],
+    ));
+    git(root, &["verify-tag", "v0.1.1"]);
+}
+
 /// Bootstrap checks and applies refuse without both signing switches.
 ///
 /// # Panics
@@ -851,13 +892,13 @@ fn tag_message_verbatim() {
         "0.1.1",
         &["--tag-message", message],
     ));
-    // cat-file text helper trims; use the object size to prove the trailing bytes.
+    // The text helper trims; the object size proves one final LF remains.
     let text = git(fixture.path(), &["cat-file", "tag", "v0.1.1"]);
     assert!(text.ends_with(message.trim_end()));
     let size: usize = git(fixture.path(), &["cat-file", "-s", "v0.1.1"])
         .parse()
         .expect("size");
-    assert_eq!(size, text.len() + 2);
+    assert_eq!(size, text.len() + 1);
 }
 
 /// Apply requires both check pins, while previews can discover them.

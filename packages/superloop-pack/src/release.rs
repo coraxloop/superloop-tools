@@ -287,6 +287,8 @@ pub fn release(request: ReleaseRequest<'_>) -> Result<ReleaseReport, ReleaseErro
     } else {
         notes
     };
+    // Git's signature parser needs a line boundary before the armor block.
+    let message = format!("{}\n", message.trim_end_matches(['\r', '\n']));
     let (title, body) = message.split_once("\n\n").unwrap_or((&message, ""));
     let date = match request.date {
         Some(date) => {
