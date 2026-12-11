@@ -66,6 +66,10 @@ pub fn check_with(root: &Path, declared: &Configuration) -> CheckReport {
     check_with_plan(&plan)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the report assembles all passes in finding order"
+)]
 pub fn check_with_plan(plan: &ExecutionPlan) -> CheckReport {
     let root = plan.root();
     let declared = plan.snapshot();
@@ -125,40 +129,62 @@ pub fn check_with_plan(plan: &ExecutionPlan) -> CheckReport {
     let (mut configuration, configuration_findings) =
         verify_configuration_with_plan(plan, &cited_edges(adoption, &analysis));
 
-    let mut before: Vec<Finding> = workspace_findings
-        .into_iter()
-        .chain(carrier_findings)
-        .chain(profile_findings)
-        .chain(todo_census_findings)
-        .chain(todo_findings)
-        .chain(legacy_census_findings)
-        .chain(legacy_findings)
-        .chain(code_findings)
-        .chain(claim_findings)
-        .chain(constant_census_findings)
-        .chain(constant_findings)
-        .chain(index_findings)
-        .chain(matrix_walk_findings)
-        .chain(matrix_findings)
-        .chain(assembly_findings)
-        .chain(burn_findings)
-        .chain(layer_findings)
-        .chain(configuration_findings)
-        // The vacuity reports are raised here rather than where the configuration
-        // is verified, because a writing mode's guard refuses on any finding at
-        // all and an advisory that stopped a writer would be a warning deciding
-        // an exit code.
-        .chain(ungoverned_findings(configuration.as_ref()))
-        .collect();
+    let mut before = Vec::new();
+    let mut producers = Vec::new();
+    extend_findings(&mut before, &mut producers, workspace_findings, None);
+    extend_findings(&mut before, &mut producers, carrier_findings, None);
+    extend_findings(
+        &mut before,
+        &mut producers,
+        profile_findings,
+        Some("profile.tests-conform"),
+    );
+    extend_findings(&mut before, &mut producers, todo_census_findings, None);
+    extend_findings(
+        &mut before,
+        &mut producers,
+        todo_findings,
+        Some("profile.todos-conform"),
+    );
+    extend_findings(&mut before, &mut producers, legacy_census_findings, None);
+    extend_findings(
+        &mut before,
+        &mut producers,
+        legacy_findings,
+        Some("profile.legacy-conform"),
+    );
+    extend_findings(&mut before, &mut producers, code_findings, None);
+    extend_findings(&mut before, &mut producers, claim_findings, None);
+    extend_findings(&mut before, &mut producers, constant_census_findings, None);
+    extend_findings(&mut before, &mut producers, constant_findings, None);
+    extend_findings(&mut before, &mut producers, index_findings, None);
+    extend_findings(&mut before, &mut producers, matrix_walk_findings, None);
+    extend_findings(&mut before, &mut producers, matrix_findings, None);
+    extend_findings(&mut before, &mut producers, assembly_findings, None);
+    extend_findings(&mut before, &mut producers, burn_findings, None);
+    extend_findings(&mut before, &mut producers, layer_findings, None);
+    extend_findings(&mut before, &mut producers, configuration_findings, None);
+    // The vacuity reports are raised here rather than where the configuration
+    // is verified, because a writing mode's guard refuses on any finding at
+    // all and an advisory that stopped a writer would be a warning deciding
+    // an exit code.
+    extend_findings(
+        &mut before,
+        &mut producers,
+        ungoverned_findings(configuration.as_ref()),
+        None,
+    );
 
     let (public_set, public_set_findings) = crate::public_set::check(root);
-    before.extend(public_set_findings);
+    extend_findings(&mut before, &mut producers, public_set_findings, None);
     attribute_profile_owners(&mut before, &packages, adoption);
 
     // The pairs are counted here rather than where the configuration is
     // verified, because the verification runs before the passes it shares a
     // report with: what a pair produced is only known once every finding is in.
-    let tolerated = attribute_findings(plan, &analysis, &before, configuration.as_mut());
+    debug_assert_eq!(before.len(), producers.len());
+    let tolerated =
+        attribute_findings(plan, &analysis, &before, &producers, configuration.as_mut());
 
     let passes = Passes {
         profile,
@@ -180,8 +206,22 @@ pub fn check_with_plan(plan: &ExecutionPlan) -> CheckReport {
     };
 
     let mut report = CheckReport::new(root, &analysis, passes, verdicts, before, &tolerated);
+    for (reported, producer) in report.findings.iter_mut().zip(producers) {
+        reported.producer = producer;
+    }
     report.public_set = public_set;
     report.with_deferred(declared.deferred_policies())
+}
+
+/// Keep source attribution beside each finding without adding it to its hash or JSON.
+fn extend_findings(
+    findings: &mut Vec<Finding>,
+    producers: &mut Vec<Option<&'static str>>,
+    segment: Vec<Finding>,
+    producer: Option<&'static str>,
+) {
+    producers.extend(std::iter::repeat_n(producer, segment.len()));
+    findings.extend(segment);
 }
 
 // Label resolution still needs code mints and their owned commentary places
@@ -587,6 +627,15 @@ impl<'a> EmittingPolicy<'a> {
         }
     }
 
+    /// Resolve a producer declared at emission, falling back to an unambiguous variant join.
+    pub fn of_with_producer(
+        &mut self,
+        finding: &Finding,
+        producer: Option<&'static str>,
+    ) -> Option<&'static str> {
+        producer.or_else(|| self.of(finding))
+    }
+
     /// The programme that emitted this finding, where exactly one does.
     pub fn of(&mut self, finding: &Finding) -> Option<&'static str> {
         match finding {
@@ -639,6 +688,10 @@ impl<'a> EmittingPolicy<'a> {
             | Finding::DefectiveClaimLine { .. }
             | Finding::DuplicateClaimMint { .. }
             | Finding::UnresolvedClaimCitation { .. } => Some("profile.claims-conform"),
+            Finding::MalformedConstantIdentity { .. }
+            | Finding::MissingConstantWarrant { .. }
+            | Finding::UncataloguedPinningProgram { .. }
+            | Finding::RefusedConstantValue { .. } => Some("profile.constants-conform"),
             Finding::StaleTestIndex { .. } => Some(crate::subscribe::TEST_INDEXES_POLICY),
             Finding::StaleFolderMatrix { .. }
             | Finding::RepeatedFolderMatrix { .. }
@@ -700,6 +753,7 @@ fn attribute_findings(
     plan: &ExecutionPlan,
     analysis: &Analysis,
     raised: &[Finding],
+    producers: &[Option<&'static str>],
     mut counts: Option<&mut ConfigurationCounts>,
 ) -> BTreeSet<usize> {
     let mut tolerated = BTreeSet::new();
@@ -709,7 +763,10 @@ fn attribute_findings(
     let mut join = EmittingPolicy::new(plan.root());
 
     for (index, finding) in raised.iter().chain(analysis.findings()).enumerate() {
-        let attributed = join.of(finding).zip(governing_owner(partition, finding));
+        let producer = producers.get(index).copied().flatten();
+        let attributed = join
+            .of_with_producer(finding, producer)
+            .zip(governing_owner(partition, finding));
         let pair = attributed.and_then(|(policy, owner)| {
             plan.snapshot()
                 .policies()
@@ -787,7 +844,7 @@ fn fingerprint_is_tolerated(
 /// content policy's findings carry no location — what is wrong is a relation
 /// between a path and the section that governs it — and name their owner
 /// outright, which is the same owner the partition attributed the path to.
-fn governing_owner<'a>(partition: &'a PartitionPlan, finding: &'a Finding) -> Option<&'a str> {
+pub fn governing_owner<'a>(partition: &'a PartitionPlan, finding: &'a Finding) -> Option<&'a str> {
     let Some(location) = finding.primary_location() else {
         return named_owner(finding);
     };
@@ -1613,8 +1670,7 @@ mod tests {
 
     use super::{check, fingerprint_is_tolerated};
     use crate::declaration::AbnfPattern;
-    use crate::finding::{Finding, Location, MissingLabelReason};
-    use crate::label::Label;
+    use crate::finding::{Finding, Location};
     use crate::snapshot::{Allowance, OwnerRow, Pair, Rows};
     use crate::test_support::{declare_surface, initialise_and_track};
 
@@ -1930,8 +1986,8 @@ mod tests {
     ///
     /// # Panics
     ///
-    /// Panics only if the fixed finding cannot be serialized or the fixed label
-    /// cannot be parsed, which this test cannot arrange.
+    /// Panics only if a fixed finding cannot be serialized, which this test
+    /// cannot arrange.
     ///
     /// ´claim:report:fingerprint-allowances-apply-per-pair-in-report-order´
     /// ´test:unit:fingerprint-allowances-apply-per-pair-in-report-order´
@@ -1989,26 +2045,26 @@ mod tests {
             &mut seen
         ));
 
-        let profile_finding = Finding::MissingInventoryLabel {
-            label: Label::parse("test:integration:test-build-ok").expect("label"),
-            owner: "PROJECTA".to_owned(),
-            asset: "test_build_ok".to_owned(),
-            reason: MissingLabelReason::NoDocComment,
+        let stale_index = Finding::StaleTestIndex {
+            path: "ci/test_build.py".to_owned(),
+            cause: crate::finding::StaleTestIndexCause::RowCount,
+            expected: Some(1),
+            found: Some(0),
             location: Location::new("ci/test_build.py", "def test_build_ok():\n", 0),
         };
-        let profile_pair = Pair::singleton("PROJECTA", "profile.tests-conform");
-        let profile_lists = BTreeMap::from([(
-            profile_pair.clone(),
+        let unsupported_pair = Pair::singleton("PROJECTA", "projection.test-indexes-current");
+        let unsupported_lists = BTreeMap::from([(
+            unsupported_pair.clone(),
             Rows::Allowances(vec![Allowance {
-                fingerprint: crate::control::finding_fingerprint(&profile_finding)
+                fingerprint: crate::control::finding_fingerprint(&stale_index)
                     .expect("fingerprint"),
                 maximum: 1,
             }]),
         )]);
         assert!(!fingerprint_is_tolerated(
-            &profile_pair,
-            &profile_finding,
-            &profile_lists,
+            &unsupported_pair,
+            &stale_index,
+            &unsupported_lists,
             &mut seen
         ));
 

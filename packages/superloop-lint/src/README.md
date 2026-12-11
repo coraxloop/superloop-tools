@@ -182,6 +182,8 @@
 |(`test:unit:rewrites-a-stale-pin-and-authors-nothing-else`)|constant|The sweep rewrites a pin that is not the derivation, and writes nothing at all where no identity stands: a warrant, an identity, and a program citation are the judgments the policy asks a person for.|
 |(`test:unit:a-zero-allowance-ceiling-drops-its-row`)|control|A zero allowance ceiling is not a row the loader can read. The permissive reader drops it and names its fingerprint in the encoding anomaly.|
 |(`test:unit:a-negative-allowance-ceiling-drops-its-row`)|control|A negative allowance ceiling is dropped with an encoding anomaly that names its fingerprint.|
+|(`test:unit:unsupported-fingerprint-rows-keep-their-repair-diagnostics`)|control|An unsupported allowance remains readable while its diagnostic gives the authored repair or explains the absent roster producer.|
+|(`test:unit:fingerprint-observation-is-limited-to-admissible-policies`)|control|Recognition names every admitting fingerprint policy and excludes freshness and roster policies despite their shared list codec.|
 |(`test:unit:a-noncanonical-allowance-ceiling-names-its-row`)|control|A non-positive allowance ceiling names the fingerprint row it rejects in its anomaly.|
 |(`test:unit:a-zero-path-count-ceiling-drops-its-row`)|control|A zero path-count ceiling is not a row the loader can read. The permissive reader drops it and names its reversible path in the encoding anomaly.|
 |(`test:unit:a-negative-path-count-ceiling-drops-its-row`)|control|A negative path-count ceiling is dropped with an encoding anomaly that names its reversible path.|

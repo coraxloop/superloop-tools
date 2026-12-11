@@ -47,6 +47,8 @@
 //! |------|------|-------|
 //! | [`a_zero_allowance_ceiling_drops_its_row`] | control | A zero allowance ceiling is not a row the loader can read. The permissive reader drops it and names its fingerprint in the encoding anomaly. |
 //! | [`a_negative_allowance_ceiling_drops_its_row`] | control | A negative allowance ceiling is dropped with an encoding anomaly that names its fingerprint. |
+//! | [`unsupported_fingerprint_rows_keep_their_repair_diagnostics`] | control | An unsupported allowance remains readable while its diagnostic gives the authored repair or explains the absent roster producer. |
+//! | [`fingerprint_observation_is_limited_to_admissible_policies`] | control | Recognition names every admitting fingerprint policy and excludes freshness and roster policies despite their shared list codec. |
 //! | [`a_noncanonical_allowance_ceiling_names_its_row`] | control | A non-positive allowance ceiling names the fingerprint row it rejects in its anomaly. |
 //! | [`a_zero_path_count_ceiling_drops_its_row`] | control | A zero path-count ceiling is not a row the loader can read. The permissive reader drops it and names its reversible path in the encoding anomaly. |
 //! | [`a_negative_path_count_ceiling_drops_its_row`] | control | A negative path-count ceiling is dropped with an encoding anomaly that names its reversible path. |
@@ -71,7 +73,7 @@ use crate::plan::{
     ControlObservationPlan, ControlWritePlan, CorpusPlan, ExecutionPlan, PartitionPlan,
 };
 use crate::reference::Lexicon;
-use crate::report::{ReportedFinding, verify_write_guard};
+use crate::report::{CheckReport, ReportedFinding, verify_write_guard};
 use crate::snapshot::{
     Allowance, Configuration, CoreConfiguration, DIRECTORY, DeclarationCore, LISTS_FILE, OwnerRow,
     Pair, PathCount, Rows, Snapshot, core_configuration,
@@ -510,7 +512,11 @@ struct Observation {
 /// observes nothing, and that is not the same as observing zero: a declaration
 /// against one carries identities this binary could not have emitted, which the
 /// audit reports rather than silently calling stale.
-fn observe(root: &Path, route: Option<ControlObservationPlan<'_>>) -> Observation {
+fn observe(
+    root: &Path,
+    route: Option<ControlObservationPlan<'_>>,
+    report: &mut Option<CheckReport>,
+) -> Observation {
     let mut observation = Observation {
         rows: BTreeMap::new(),
         explanations: Vec::new(),
@@ -527,58 +533,87 @@ fn observe(root: &Path, route: Option<ControlObservationPlan<'_>>) -> Observatio
         Observer::InterchangeEnvelopes => observe_interchange(root, &route, &mut observation),
         Observer::TextNames => observe_text_names(&route, &mut observation),
         Observer::FilePathCitations => observe_file_path_citations(root, &route, &mut observation),
-        Observer::LabelGraph => observe_label_graph(root, &route, &mut observation),
-        Observer::TestProfile
-        | Observer::TodoProfile
-        | Observer::LegacyProfile
-        | Observer::ClaimProfile
-        | Observer::ConstantProfile
-        | Observer::TestIndexes
-        | Observer::TestMatrices
-        | Observer::ConstantPins
-        | Observer::AssemblyPublications
-        | Observer::OwnerReach
-        | Observer::OwnerRoster
-        | Observer::ReferenceMigration => {}
+        observer if observes_fingerprints(observer) => {
+            let Some(execution) = route.execution() else {
+                return observation;
+            };
+            let report =
+                report.get_or_insert_with(|| crate::application::check_with_plan(execution));
+            observe_fingerprints(root, &route, report, &mut observation);
+        }
+        _ => {}
     }
 
     observation
 }
 
-fn observe_label_graph(
+fn observe_fingerprints(
     root: &Path,
     route: &ControlObservationPlan<'_>,
+    report: &CheckReport,
     observation: &mut Observation,
 ) {
-    let Some(execution) = route.execution() else {
-        return;
-    };
-    let report = crate::application::check_with_plan(execution);
     let mut join = crate::application::EmittingPolicy::new(root);
+    let mut details = BTreeMap::<String, (String, u64)>::new();
 
     for reported in &report.findings {
         let finding = &reported.finding;
-        if join.of(finding) != Some(route.policy()) {
+        let policy = join.of_with_producer(finding, reported.producer);
+        let owner = crate::application::governing_owner(route.partition(), finding);
+        let location = finding
+            .primary_location()
+            .map_or_else(|| "unknown location".to_owned(), ToString::to_string);
+        // Defensive: check currently carries a producer for every shared
+        // profile variant it emits, but an unknown future source stays visible.
+        if policy.is_none()
+            && route.policy().starts_with("profile.")
+            && owner == Some(route.owner())
+            && matches!(
+                finding,
+                Finding::WrongInventoryLabel { .. }
+                    | Finding::CollidingDerivation { .. }
+                    | Finding::UnderivableAssetName { .. }
+                    | Finding::UnfixableStandardPlace { .. }
+            )
+        {
+            observation.explanations.push(format!(
+                "{} at {location}: producing profile is unknown; finding remains blocking and unobserved",
+                finding.code()
+            ));
+        }
+        if policy != Some(route.policy()) {
             continue;
         }
-        let Some(location) = finding.primary_location() else {
-            continue;
-        };
-        let Some(path) = location.byte_path() else {
-            continue;
-        };
-        if route.partition().owner(&path) != Some(route.owner()) {
+        if owner != Some(route.owner()) {
+            if owner.is_none() {
+                observation.explanations.push(format!(
+                    "{} at {location}: governing owner is unknown; finding remains blocking and unobserved",
+                    finding.code()
+                ));
+            }
             continue;
         }
         let Some(fingerprint) = finding_fingerprint(finding) else {
             continue;
         };
 
-        *observation
+        let count = observation
             .rows
-            .entry(Identity::Fingerprint { fingerprint })
-            .or_default() += 1;
+            .entry(Identity::Fingerprint {
+                fingerprint: fingerprint.clone(),
+            })
+            .or_default();
+        *count += 1;
+        details.insert(
+            fingerprint,
+            (format!("{} at {location}", finding.code()), *count),
+        );
     }
+    observation
+        .explanations
+        .extend(details.into_iter().map(|(fingerprint, (site, count))| {
+            format!("{fingerprint}: {site}: {count} occurrence(s)")
+        }));
 }
 
 /// Derive one finding's fingerprint from the structured fields emitted by `check`.
@@ -590,10 +625,47 @@ pub fn finding_fingerprint(finding: &Finding) -> Option<String> {
 
 /// Whether maintenance observes fingerprint findings for this policy.
 pub fn recognizes_fingerprints(policy: &str) -> bool {
-    matches!(
-        catalogued(policy).map(|row| row.observer),
-        Some(Observer::LabelGraph)
-    )
+    catalogued(policy).is_some_and(|row| observes_fingerprints(row.observer))
+}
+
+const fn observes_fingerprints(observer: Observer) -> bool {
+    match observer {
+        Observer::LabelGraph
+        | Observer::TestProfile
+        | Observer::TodoProfile
+        | Observer::LegacyProfile
+        | Observer::ClaimProfile
+        | Observer::ConstantProfile
+        | Observer::OwnerReach => true,
+        Observer::TestIndexes
+        | Observer::TestMatrices
+        | Observer::ConstantPins
+        | Observer::AssemblyPublications
+        | Observer::OwnerRoster
+        | Observer::ReferenceMigration
+        | Observer::BurnFamily(_)
+        | Observer::SpdxHeaders
+        | Observer::InterchangeEnvelopes
+        | Observer::TextNames
+        | Observer::FilePathCitations => false,
+    }
+}
+
+fn unsupported_fingerprint_reason(policy: &str) -> &'static str {
+    match policy {
+        "projection.test-indexes-current"
+        | "projection.test-matrices-current"
+        | "projection.constant-pins-current" => {
+            "this freshness policy deliberately offers no tolerance; repair authored defects and run superloop-lint project --root ROOT --write"
+        }
+        "assembly.publications-current" => {
+            "this freshness policy deliberately offers no tolerance; repair authored defects and run superloop-lint assemble --root ROOT --write"
+        }
+        "owners.crate-names-conform" => {
+            "this build does not emit roster findings, so it offers no fingerprint tolerance"
+        }
+        _ => "this policy has no fingerprint observation",
+    }
 }
 
 fn observe_burn(
@@ -1102,7 +1174,11 @@ fn allowances(
         if !recognizes_fingerprints {
             anomalies.push(Anomaly {
                 code: "unrecognized_fingerprint",
-                message: format!("{pair}: this binary emits no fingerprint for that policy yet"),
+                message: format!(
+                    "{pair}: {}: {}",
+                    row.fingerprint,
+                    unsupported_fingerprint_reason(&pair.policy)
+                ),
                 identity: Some(identity.clone()),
             });
         }
@@ -1581,11 +1657,12 @@ fn audit(
     targets: Vec<Target>,
 ) -> Result<Vec<AuditTarget>, String> {
     let mut audited = Vec::with_capacity(targets.len());
+    let mut report = None;
 
     for target in targets {
         let rows = declared.lists.get(&target.pair);
         let registered = registered_of(rows);
-        let observation = observe(plan.root(), plan.observation(&target.pair));
+        let observation = observe(plan.root(), plan.observation(&target.pair), &mut report);
         let observed = &observation.rows;
 
         let selected: Vec<Identity> = if target.selectors.is_empty() {
@@ -1637,6 +1714,13 @@ fn audit(
             classify(&mut record, identity, ceiling, held);
         }
 
+        if target.codec == Codec::Fingerprint
+            && !record.stale.is_empty()
+            && !record.growth.is_empty()
+        {
+            record.explanations.push("Finding locations may have moved: append each observed growth fingerprint at its observed maximum; remove a confirmed stale row by hand because burn --write keeps fingerprint rows.".to_owned());
+        }
+
         audited.push(record);
     }
 
@@ -1673,6 +1757,63 @@ fn truncation_refusals(declared: &Declared, target: &Target) -> Vec<AppendRefusa
         .collect()
 }
 
+fn row_identity(identity: &Identity) -> String {
+    match identity {
+        Identity::Path { path } => path.to_string(),
+        Identity::Fingerprint { fingerprint } => fingerprint.clone(),
+    }
+}
+
+fn unregistered_fingerprint_summary(
+    observation: &Observation,
+    registered: &BTreeMap<Identity, u64>,
+) -> String {
+    let mut count = 0;
+    let mut examples = Vec::new();
+    for identity in observation.rows.keys() {
+        let Identity::Fingerprint { fingerprint } = identity else {
+            continue;
+        };
+        if registered.contains_key(identity) {
+            continue;
+        }
+        count += 1;
+        if examples.len() < 3 {
+            let prefix = format!("{fingerprint}:");
+            if let Some(detail) = observation
+                .explanations
+                .iter()
+                .find(|explanation| explanation.starts_with(&prefix))
+            {
+                examples.push(detail.as_str());
+            }
+        }
+    }
+    let preview = if examples.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", examples.join("; "))
+    };
+    format!(
+        "; {count} observed fingerprint(s) have no row{preview}; run superloop-lint burn --audit to see all findings, append an observed fingerprint at its observed maximum, and remove a confirmed stale row by hand because burn --write keeps fingerprint rows"
+    )
+}
+
+fn fingerprint_refusal_suffix(identity: &Identity, observation: &Observation) -> String {
+    let Identity::Fingerprint { fingerprint } = identity else {
+        return String::new();
+    };
+    let prefix = format!("{fingerprint}:");
+    let detail = observation
+        .explanations
+        .iter()
+        .find(|explanation| explanation.starts_with(&prefix));
+    let context = detail.map_or_else(String::new, |detail| format!("; current finding: {detail}"));
+    format!(
+        "; run superloop-lint burn --audit to compare findings; append an observed fingerprint at its observed maximum; remove a confirmed stale row by hand because burn --write keeps fingerprint rows{context}"
+    )
+}
+
 /// Apply an append batch, atomically or not at all.
 ///
 /// A row is accepted only when it names growth the tree currently holds and its
@@ -1680,6 +1821,10 @@ fn truncation_refusals(declared: &Declared, target: &Target) -> Vec<AppendRefusa
 /// and inserting an absent identity are both appends; a row already equal, lower
 /// than the observation, greater than it, or absent from the tree is refused,
 /// and one refusal refuses the batch.
+#[expect(
+    clippy::too_many_lines,
+    reason = "each refusal is decided in request order"
+)]
 fn append(
     plan: ControlWritePlan<'_>,
     declared: &Declared,
@@ -1688,10 +1833,15 @@ fn append(
     let mut appended = Vec::with_capacity(targets.len());
     let mut staged = declared.lists.clone();
     let mut applied = true;
+    let mut report = None;
 
     for target in targets {
         let registered = registered_of(declared.lists.get(&target.pair));
-        let observed = observe(plan.root(), plan.observation(&target.pair)).rows;
+        let observation = observe(plan.root(), plan.observation(&target.pair), &mut report);
+        let observed = &observation.rows;
+        let unregistered = (target.codec == Codec::Fingerprint
+            && recognizes_fingerprints(&target.pair.policy))
+        .then(|| unregistered_fingerprint_summary(&observation, &registered));
 
         let mut changes = Vec::new();
         let mut refused = Vec::new();
@@ -1702,22 +1852,41 @@ fn append(
             let proposed = row.ceiling();
 
             if held == 0 {
+                let suffix = unregistered.as_deref().unwrap_or("");
                 refused.push(AppendRefusal {
                     row: row.clone(),
                     code: "not_observed",
-                    message: format!("{}: the tree holds no such occurrence", target.pair),
+                    message: format!(
+                        "{}: {}: the tree holds no such occurrence; {}{suffix}",
+                        target.pair,
+                        row_identity(&row.identity),
+                        if matches!(&row.identity, Identity::Fingerprint { .. })
+                            && !recognizes_fingerprints(&target.pair.policy)
+                        {
+                            unsupported_fingerprint_reason(&target.pair.policy)
+                        } else if matches!(&row.identity, Identity::Fingerprint { .. }) {
+                            "the requested fingerprint is not observed"
+                        } else {
+                            "inspect the current census"
+                        },
+                    ),
                 });
 
                 continue;
             }
 
-            if held <= before {
+            if excess_over_ceiling(before, held) == 0 {
+                let suffix = if matches!(&row.identity, Identity::Fingerprint { .. }) {
+                    "; this row already covers what the tree holds"
+                } else {
+                    ""
+                };
                 refused.push(AppendRefusal {
                     row: row.clone(),
                     code: "not_growth",
                     message: format!(
-                        "{}: the list already declares {before} and the tree holds {held}",
-                        target.pair
+                        "{}: the list already declares {before} and the tree holds {held}{suffix}",
+                        target.pair,
                     ),
                 });
 
@@ -1725,12 +1894,13 @@ fn append(
             }
 
             if proposed != held {
+                let suffix = fingerprint_refusal_suffix(&row.identity, &observation);
                 refused.push(AppendRefusal {
                     row: row.clone(),
                     code: "maximum_not_observed",
                     message: format!(
-                        "{}: the tree holds {held} and the row proposes {proposed}",
-                        target.pair
+                        "{}: the tree holds {held} and the row proposes {proposed}{suffix}",
+                        target.pair,
                     ),
                 });
 
@@ -1869,10 +2039,11 @@ pub fn lower(
     partition: &PartitionPlan,
 ) -> BTreeMap<Pair, Rows> {
     let mut lowered = snapshot.lists().clone();
+    let mut report = None;
 
     for (pair, rows) in &mut lowered {
         let route = ControlObservationPlan::compatibility(snapshot, pair, corpus, partition);
-        let observed = observe(root, Some(route)).rows;
+        let observed = observe(root, Some(route), &mut report).rows;
 
         lower_rows(rows, &observed);
     }
@@ -1883,9 +2054,13 @@ pub fn lower(
 fn lower_planned(plan: ControlWritePlan<'_>) -> BTreeMap<Pair, Rows> {
     let snapshot = plan.snapshot();
     let mut lowered = snapshot.lists().clone();
+    let mut report = None;
 
     for (pair, rows) in &mut lowered {
-        let observed = observe(plan.root(), plan.observation(pair)).rows;
+        if matches!(rows, Rows::Allowances(_)) {
+            continue;
+        }
+        let observed = observe(plan.root(), plan.observation(pair), &mut report).rows;
 
         lower_rows(rows, &observed);
     }
@@ -1913,9 +2088,10 @@ fn lower_rows(rows: &mut Rows, observed: &BTreeMap<Identity, u64>) {
             let identity = Identity::Path { path: path.clone() };
             observed.contains_key(&identity)
         }),
-        // No policy emits a fingerprint, so there is nothing to lower an
-        // allowance to. Treating that unrouted state as an empty observation
-        // would discard a debt rather than record one the corpus earned.
+        // Fingerprint allowances are preserved by lowering, including for policies
+        // maintenance observes. Audit reports shrink and staleness; this branch
+        // does not lower ceilings or remove rows. Compatibility routes may lack
+        // an execution plan, so an empty observation is not evidence of repair.
         Rows::Allowances(_) => {}
     }
 }
@@ -2591,6 +2767,92 @@ mod tests {
     #[test]
     fn a_negative_allowance_ceiling_drops_its_row() {
         assert_bad_allowance_ceiling(-1);
+    }
+
+    /// An unsupported allowance remains readable while its diagnostic gives
+    /// the authored repair or explains the absent roster producer.
+    ///
+    /// ´claim:control:unsupported-fingerprint-rows-retain-diagnostics´
+    /// ´test:unit:unsupported-fingerprint-rows-keep-their-repair-diagnostics´
+    #[test]
+    fn unsupported_fingerprint_rows_keep_their_repair_diagnostics() {
+        let fingerprint = format!("sha256:{}", "a".repeat(64));
+        for (policy, repair) in [
+            (
+                "projection.test-indexes-current",
+                "project --root ROOT --write",
+            ),
+            (
+                "projection.test-matrices-current",
+                "project --root ROOT --write",
+            ),
+            (
+                "projection.constant-pins-current",
+                "project --root ROOT --write",
+            ),
+            (
+                "assembly.publications-current",
+                "assemble --root ROOT --write",
+            ),
+            (
+                "owners.crate-names-conform",
+                "does not emit roster findings",
+            ),
+        ] {
+            let pair = Pair::singleton("PROJECTA", policy);
+            let row = crate::surface::AllowanceRow {
+                fingerprint: fingerprint.clone(),
+                maximum: 1,
+            };
+            let mut anomalies = Vec::new();
+            let mut dropped = Vec::new();
+            let parsed = allowances(&pair, &[row], false, &mut anomalies, &mut dropped);
+            assert_eq!(parsed.len(), 1, "{policy}");
+            assert!(dropped.is_empty(), "{policy}");
+            assert_eq!(anomalies[0].code, "unrecognized_fingerprint", "{policy}");
+            assert!(
+                anomalies[0].message.contains(repair),
+                "{policy}: {anomalies:?}"
+            );
+        }
+    }
+
+    /// Recognition names every admitting fingerprint policy and excludes
+    /// freshness and roster policies despite their shared list codec.
+    ///
+    /// ´claim:control:fingerprint-observation-is-limited-to-admissible-policies´
+    /// ´test:unit:fingerprint-observation-is-limited-to-admissible-policies´
+    #[test]
+    fn fingerprint_observation_is_limited_to_admissible_policies() {
+        for policy in [
+            "labels.mints-well-formed",
+            "labels.mints-kind-conform",
+            "labels.mints-unique",
+            "labels.heads-conform",
+            "labels.citations-local-resolve",
+            "labels.citations-imported-resolve",
+            "labels.citations-import-form",
+            "labels.citations-layer-conform",
+            "labels.generated-regions-conform",
+            "labels.outlines-conform",
+            "profile.tests-conform",
+            "profile.todos-conform",
+            "profile.legacy-conform",
+            "profile.claims-conform",
+            "profile.constants-conform",
+            "owners.reach-conform",
+        ] {
+            assert!(super::recognizes_fingerprints(policy), "{policy}");
+        }
+        for policy in [
+            "projection.test-indexes-current",
+            "projection.test-matrices-current",
+            "projection.constant-pins-current",
+            "assembly.publications-current",
+            "owners.crate-names-conform",
+        ] {
+            assert!(!super::recognizes_fingerprints(policy), "{policy}");
+        }
     }
 
     /// A non-positive allowance ceiling names the fingerprint row it rejects in its anomaly.

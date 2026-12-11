@@ -81,6 +81,9 @@ pub struct ReportedFinding {
     /// The finding itself, tagged by its code.
     #[serde(flatten)]
     pub finding: Finding,
+    /// The emitting profile where the finding's variant cannot identify it.
+    #[serde(skip)]
+    pub(crate) producer: Option<&'static str>,
 }
 
 impl From<Finding> for ReportedFinding {
@@ -90,6 +93,7 @@ impl From<Finding> for ReportedFinding {
             tolerated: false,
             message: finding.to_string(),
             finding,
+            producer: None,
         }
     }
 }
