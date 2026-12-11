@@ -3,11 +3,15 @@ version = [1, 0, 0]
 
 [scope]
 packages = ["packages/superloop-execwrap", "packages/superloop-test-support"]
-inputs = ["public-set.shared.toml", "docs/shared/README.md", "docs/shared/CHANGELOG.md", "LICENSE-CODE", "LICENSE-DOCS", "rust-toolchain.toml", ".gitignore", ".linter/environments.toml", "docs/shared/linter/owners.toml", "docs/shared/linter/policies.toml", "docs/shared/linter/lists.toml", "docs/shared/linter/shape.toml"]
+inputs = ["public-set.shared.toml", "docs/shared/README.md", "docs/shared/CHANGELOG.md", "LICENSE-CODE", "LICENSE-DOCS", "rust-toolchain.toml", "docs/shared/gitignore", ".linter/environments.toml", "docs/shared/linter/owners.toml", "docs/shared/linter/policies.toml", "docs/shared/linter/lists.toml", "docs/shared/linter/shape.toml"]
 
 [[relocations]]
 source = "public-set.shared.toml"
 destination = "public-set.toml"
+
+[[relocations]]
+source = "docs/shared/gitignore"
+destination = ".gitignore"
 
 [[relocations]]
 source = "docs/shared/README.md"

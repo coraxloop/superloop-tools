@@ -143,18 +143,40 @@ def cut_shared(source, tag, out, previous=None):
 
 
 def assert_shared_fidelity(source, published):
-    source_paths = set(run(['git', 'ls-tree', '-r', '--name-only', 'HEAD', '--',
-                            'packages'], source).splitlines())
-    expected = {path for path in source_paths if
-                path.startswith(tuple('packages/' + name + '/' for name in SHARED_PACKAGES))
-                and not path.endswith('/meson.build')}
-    actual = set(run(['git', 'ls-tree', '-r', '--name-only', 'HEAD', '--',
-                      'packages'], published).splitlines())
+    selection = tomllib.loads((source / args.shared_manifest).read_text())
+    source_paths = set(run(['git', 'ls-tree', '-r', '--name-only', 'HEAD'],
+                           source).splitlines())
+    includes = [row['pattern'] for row in selection['include']['rows']]
+    excludes = [row['pattern'] for row in selection['exclude']['rows']]
+
+    def matches(path, pattern):
+        return path.startswith(pattern) if pattern.endswith('/') else path == pattern
+
+    packages = set(selection['scope']['packages'])
+    package_entries = {path for path in source_paths if
+                       any(path.startswith(package + '/') for package in packages)
+                       and any(matches(path, pattern) for pattern in includes)
+                       and not any(matches(path, pattern) for pattern in excludes)}
+    relocations = {row['source']: row['destination']
+                   for row in selection['relocations']}
+    inputs = {relocations.get(path, path): path
+              for path in selection['scope']['inputs']}
+    del inputs['public-set.toml']
+    expected_sources = {**{path: path for path in package_entries}, **inputs}
+    generated = {'Cargo.toml', 'public-set.toml',
+                 'docs/shared-library-provenance.toml'}
+    expected = set(expected_sources) | generated
+    actual = set(run(['git', 'ls-tree', '-r', '--name-only', 'HEAD'],
+                     published).splitlines())
     assert actual == expected, {'missing': sorted(expected - actual),
                                 'unexpected': sorted(actual - expected)}
-    for path in sorted(expected):
-        assert run(['git', 'ls-tree', 'HEAD', '--', path], source) == run(
-            ['git', 'ls-tree', 'HEAD', '--', path], published), path
+    for destination, source_path in sorted(expected_sources.items()):
+        assert (source / source_path).read_bytes() == (
+            published / destination).read_bytes(), destination
+        source_entry = run(['git', 'ls-tree', 'HEAD', '--', source_path], source)
+        published_entry = run(['git', 'ls-tree', 'HEAD', '--', destination],
+                              published)
+        assert source_entry.split('\t', 1)[0] == published_entry.split('\t', 1)[0], destination
     assert not (published / 'Cargo.lock').exists()
     assert not (published / 'packages/superloop-cli-common').exists()
     manifest = tomllib.loads((published / 'Cargo.toml').read_text())
@@ -164,13 +186,6 @@ def assert_shared_fidelity(source, published):
         'textwrap', 'thiserror', 'tracing', 'tempfile'}
     assert (published / 'docs/shared-library-provenance.toml').is_file()
     assert (published / 'public-set.toml').is_file()
-    for source_path, destination_path in (
-            ('docs/shared/README.md', 'README.md'),
-            ('docs/shared/CHANGELOG.md', 'CHANGELOG.md'),
-            ('LICENSE-CODE', 'LICENSE-CODE'),
-            ('LICENSE-DOCS', 'LICENSE-DOCS')):
-        assert (source / source_path).read_bytes() == (
-            published / destination_path).read_bytes(), destination_path
     provenance = tomllib.loads(
         (published / 'docs/shared-library-provenance.toml').read_text())
     assert provenance == {

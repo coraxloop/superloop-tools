@@ -93,6 +93,9 @@ pattern = "docs/shared/README.md"
 pattern = "docs/shared/CHANGELOG.md"
 
 [[include.rows]]
+pattern = "docs/shared/gitignore"
+
+[[include.rows]]
 pattern = "docs/shared/linter/owners.toml"
 
 [[include.rows]]
