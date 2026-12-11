@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import shutil
 import subprocess
@@ -105,68 +106,22 @@ def report_battery(name, before):
           + ' '.join(words), flush=True)
 
 
-SHARED_MANIFEST = '''namespace = "org.superloop-tools.public-set"
-version = [1, 0, 0]
-[scope]
-packages = ["packages/superloop-execwrap", "packages/superloop-test-support"]
-inputs = ["public-set.shared.toml", "docs/shared.md", "CHANGELOG.md", "LICENSE-CODE", "LICENSE-DOCS", "rust-toolchain.toml", ".gitignore", ".linter/owners.toml", ".linter/environments.toml", ".linter/policies.toml", ".linter/lists.toml", ".linter/shape.toml"]
-[[relocations]]
-source = "public-set.shared.toml"
-destination = "public-set.toml"
-[[relocations]]
-source = "docs/shared.md"
-destination = "README.md"
-[[include.rows]]
-pattern = "packages/superloop-execwrap/Cargo.toml"
-[[include.rows]]
-pattern = "packages/superloop-execwrap/README.md"
-[[include.rows]]
-pattern = "packages/superloop-execwrap/src/"
-[[include.rows]]
-pattern = "packages/superloop-execwrap/tests/"
-[[exclude.rows]]
-pattern = "packages/superloop-execwrap/meson.build"
-reason = "Meson belongs to the tools build"
-[[include.rows]]
-pattern = "packages/superloop-test-support/Cargo.toml"
-[[include.rows]]
-pattern = "packages/superloop-test-support/README.md"
-[[include.rows]]
-pattern = "packages/superloop-test-support/src/"
-[[exclude.rows]]
-pattern = "packages/superloop-test-support/meson.build"
-reason = "Meson belongs to the tools build"
-[public]
-name = "shared-fixture"
-readme = "README.md"
-licence_code = "LICENSE-CODE"
-licence_docs = "LICENSE-DOCS"
-'''
 SHARED_PACKAGES = ('superloop-execwrap', 'superloop-test-support')
 
 
-def shared_source(proof, declarations):
+def shared_source(proof):
     source = proof / 'shared-source'
-    (source / 'docs').mkdir(parents=True)
-    (source / 'docs/shared.md').write_text('# Shared projection fixture\n')
-    for package in (*SHARED_PACKAGES, 'superloop-cli-common'):
-        shutil.copytree(args.root / 'packages' / package,
-                        source / 'packages' / package, symlinks=True)
-    for name in ('Cargo.toml', 'LICENSE-CODE', 'LICENSE-DOCS',
-                 'rust-toolchain.toml', '.gitignore'):
-        shutil.copy2(args.root / name, source / name)
-    (source / 'CHANGELOG.md').write_text('# Changelog\n\n## [Unreleased]\n')
-    shutil.copy2(args.lock, source / 'Cargo.lock')
-    shutil.copytree(declarations, source / '.linter')
-    (source / '.linter/policy-public-pack-values.toml').unlink()
-    (source / '.linter/policies.toml').write_text(
-        'namespace = "org.example.linter.policies"\nversion = [1, 0, 0]\n'
-        'policies = [{ owner = "PROJECTA", policy = "labels.mints-well-formed" }]\n')
-    (source / '.linter/lists.toml').write_text(
-        'namespace = "class.linter.lists"\nversion = [1, 0, 0]\n'
-        '[PROJECTA."labels.mints-well-formed"]\nallowances = []\n')
+    source.mkdir()
     assert args.shared_manifest == 'public-set.shared.toml', args.shared_manifest
-    (source / args.shared_manifest).write_text(SHARED_MANIFEST)
+    manifest = tomllib.loads((args.root / args.shared_manifest).read_text())
+    assert manifest['scope']['packages'] == [
+        'packages/' + name for name in SHARED_PACKAGES]
+    tracked = run(['git', 'ls-files', '-z'], args.root).split('\0')
+    for name in sorted(set(filter(None, tracked)) | set(manifest['scope']['inputs'])):
+        destination = source / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(args.root / name, destination, follow_symlinks=False)
+    shutil.copy2(args.lock, source / 'Cargo.lock')
     version = tomllib.loads((source / 'Cargo.toml').read_text())['workspace']['package']['version']
     tag = 'v' + version
     run(['git', 'init', '-q'], source)
@@ -209,6 +164,25 @@ def assert_shared_fidelity(source, published):
         'textwrap', 'thiserror', 'tracing', 'tempfile'}
     assert (published / 'docs/shared-library-provenance.toml').is_file()
     assert (published / 'public-set.toml').is_file()
+    for source_path, destination_path in (
+            ('docs/shared/README.md', 'README.md'),
+            ('docs/shared/CHANGELOG.md', 'CHANGELOG.md'),
+            ('LICENSE-CODE', 'LICENSE-CODE'),
+            ('LICENSE-DOCS', 'LICENSE-DOCS')):
+        assert (source / source_path).read_bytes() == (
+            published / destination_path).read_bytes(), destination_path
+    provenance = tomllib.loads(
+        (published / 'docs/shared-library-provenance.toml').read_text())
+    assert provenance == {
+        'tools_tag': 'v' + tomllib.loads(
+            (source / 'Cargo.toml').read_text())['workspace']['package']['version'],
+        'source_commit': run(['git', 'rev-parse', 'HEAD'], source).strip(),
+        'source_tree': run(['git', 'rev-parse', 'HEAD^{tree}'], source).strip(),
+        'source_manifest_path': args.shared_manifest,
+        'source_manifest_blob': run(
+            ['git', 'rev-parse', 'HEAD:' + args.shared_manifest], source).strip(),
+        'projection_definition': 'superloop-pack/shared-projection/1',
+    }, provenance
 
 
 def shared_refusals(proof, source, tag, published):
@@ -260,10 +234,9 @@ def record_toolchain(name, cwd, environment):
     rustc = run([args.rustc, '--version'], cwd, environment).strip()
     cargo = run([args.cargo, '--version'], cwd, environment).strip()
     channel = 'nightly' if name == 'nightly' else 'stable'
-    assert rustc.startswith('rustc ') and (
-        ('-nightly ' in rustc) == (channel == 'nightly')), (name, rustc)
-    assert cargo.startswith('cargo ') and (
-        ('-nightly ' in cargo) == (channel == 'nightly')), (name, cargo)
+    suffix = r'-nightly' if channel == 'nightly' else ''
+    assert re.fullmatch(r'rustc \d+\.\d+\.\d+' + suffix + r' \([^)]*\)', rustc), (name, rustc)
+    assert re.fullmatch(r'cargo \d+\.\d+\.\d+' + suffix + r' \([^)]*\)', cargo), (name, cargo)
     print(json.dumps({'toolchain_leg': name, 'channel': channel,
                       'rustc': rustc, 'cargo': cargo}), flush=True)
 
@@ -313,9 +286,9 @@ def git_consumer(proof, published, name, dependency_kind, rust_source):
     run([args.cargo, 'test', '--locked', '--no-fail-fast'], project, environment)
 
 
-def shared_acceptance(proof, declarations):
+def shared_acceptance(proof):
     with battery('shared-cut-and-fidelity'):
-        source, tag = shared_source(proof, declarations)
+        source, tag = shared_source(proof)
         first, second = proof / 'shared-first', proof / 'shared-second'
         run(cut_shared(source, tag, first), source)
         run(cut_shared(source, tag, second), source)
@@ -431,4 +404,4 @@ licence_docs = "LICENSE-DOCS"
     environment.pop('HOME', None)
     run([args.cargo, 'build', '--offline'], product, environment)
     report_battery('archive', archive_before)
-    shared_acceptance(proof, declaration)
+    shared_acceptance(proof)
