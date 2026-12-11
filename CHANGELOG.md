@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Separate the tools archive consumer into the installation `release` suite and the scoped projection, selected-toolchain and Git-consumer checks into `shared-release`; disable automatic Git GC and maintenance in the consumer fixture, since detached maintenance is a likely explanation for a loose object disappearing during a refusal clone, though it was not observed. Compatibility: the host installation release suite no longer needs the shared nightly and stable matrix or a registry index; the node whole-tree check still runs `shared-release`, which refuses missing selected toolchains or index access. `/dev/full` remains a character-device prerequisite wherever execwrap's tests run. Installed program behavior and projected shared source are unchanged.
+
 ## [0.19.0] - 2026-12-11
 
 ### Added
