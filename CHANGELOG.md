@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-11
+
 ### Added
 
 - Let `superloop-pack cut` project a scoped shared library from a `public-set` selection, with selected package members, a generated root Cargo manifest and a provenance member (``inv:buildcontracts:shared-source-projection``, ``inv:buildcontracts:shared-dependency-closure``). Compatibility: unscoped cuts and published source are unchanged; scoped cuts refuse symlinks, Cargo manifests outside selected members, path dependencies on unselected packages, and `--public-tag`.
@@ -1447,7 +1449,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.18.1...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/coraxloop/superloop-tools/compare/v0.18.1...v0.19.0
 [0.18.1]: https://github.com/coraxloop/superloop-tools/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/coraxloop/superloop-tools/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/coraxloop/superloop-tools/compare/v0.16.0...v0.17.0
