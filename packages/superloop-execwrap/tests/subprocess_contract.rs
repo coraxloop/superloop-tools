@@ -123,9 +123,10 @@ fn prefixed_redirect_tags_streams() {
 /// ´test:integration:data-loss-fails-a-successful-child´
 #[test]
 fn data_loss_fails_a_successful_child() {
-    if !Path::new("/dev/full").exists() {
-        return;
-    }
+    assert!(
+        Path::new("/dev/full").exists(),
+        "test prerequisite: /dev/full is required"
+    );
     let config = RoutingConfig {
         redirect: Some("/dev/full".into()),
         ..RoutingConfig::default()
