@@ -6,4 +6,4 @@ This records changes to the projected shared distribution. The tools repository'
 
 ### Added
 
-- Prepare the generated source distribution of `superloop-execwrap` and `superloop-test-support`, with a projected Cargo workspace, source provenance and independent release acceptance. Compatibility: no shared repository or release tag exists yet; initial consumption will use a pinned Git revision after publication.
+- Prepare the first generated Git source distribution of `superloop-execwrap` and `superloop-test-support`: source-faithful crate trees, a projected Cargo workspace, public contracts, both licences and source provenance. On Linux, the shared release battery verifies the projected workspace on the selected nightly and current stable toolchains and two independent Git consumers on stable; Rust 1.90 and other Unix platforms remain unverified. Compatibility: no earlier shared release or compatibility promise exists; consumption begins with a pinned Git revision after publication, not a package registry.
