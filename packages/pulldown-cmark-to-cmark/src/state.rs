@@ -64,6 +64,7 @@ pub struct State {
     status: Status,
     last_source_end: usize,
     defer_output: bool,
+    defer_footnotes: bool,
     footnote_context_supplied: bool,
 }
 
@@ -90,6 +91,7 @@ impl State {
             status: Status::Active,
             last_source_end: 0,
             defer_output: false,
+            defer_footnotes: false,
             footnote_context_supplied: false,
         }
     }
@@ -215,17 +217,17 @@ impl State {
                     _ => None,
                 };
                 if self.open.is_empty() && !self.pending.is_empty() && !self.defer_output {
-                    if crate::render::needs_list_placeholder(&self.pending)
-                        || (!self.footnote_context_supplied
-                            && self.pending.iter().any(|event| {
-                                matches!(
-                                    event.event,
-                                    Event::FootnoteReference(_)
-                                        | Event::Start(pulldown_cmark::Tag::FootnoteDefinition(_))
-                                )
-                            }))
-                    {
+                    let defer_footnotes = !self.footnote_context_supplied
+                        && self.pending.iter().any(|event| {
+                            matches!(
+                                event.event,
+                                Event::FootnoteReference(_)
+                                    | Event::Start(pulldown_cmark::Tag::FootnoteDefinition(_))
+                            )
+                        });
+                    if crate::render::needs_list_placeholder(&self.pending) || defer_footnotes {
                         self.defer_output = true;
+                        self.defer_footnotes = defer_footnotes;
                     } else {
                         progress.bytes_written += self.flush(Some(event), &mut writer)?;
                     }
@@ -271,7 +273,12 @@ impl State {
             strong_token: &self.strong_token,
             ..self.options.clone()
         };
-        let output = self.renderer.block(&self.pending, next, &options)?;
+        let output = if self.defer_footnotes {
+            self.renderer
+                .deferred_footnote_blocks(&self.pending, next, &options)?
+        } else {
+            self.renderer.block(&self.pending, next, &options)?
+        };
         if !output.is_empty() {
             writer.write_str(&output)?;
         }
