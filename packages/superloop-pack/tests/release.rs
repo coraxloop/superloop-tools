@@ -878,13 +878,13 @@ fn dry_run_no_writes() {
     );
 }
 
-/// Explicit notes preserve every byte including trailing blank lines.
+/// Explicit release notes keep internal bytes and end with exactly one LF.
 ///
 /// # Panics
 /// Panics only if the fixture or release contract fails.
-/// ´test:integration:tag-message-verbatim´
+/// ´test:integration:tag-message-final-lf´
 #[test]
-fn tag_message_verbatim() {
+fn tag_message_final_lf() {
     let fixture = fixture("0.1.1");
     let message = "Custom title\n\nExact notes.\n\n";
     success(release(
