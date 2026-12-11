@@ -237,6 +237,10 @@ fn the_repository_owner_surface_reconciles_in_both_directions() {
         .iter()
         .map(|row| (row.owner.clone(), row.target.clone()))
         .collect();
+    assert!(declared_reach.contains(&(
+        "SUPERLOOPRUNTIME".to_owned(),
+        "SUPERLOOPTESTSUPPORT".to_owned(),
+    )));
 
     let (crateless_reach, crate_reach): (BTreeSet<_>, BTreeSet<_>) = declared_reach
         .iter()
@@ -308,6 +312,6 @@ fn the_repository_owner_surface_reconciles_in_both_directions() {
     assert_eq!(repository_reach, expected_repository_reach);
     assert_eq!(
         declared_reach.len(),
-        47 + imported_reach.len() + repository_reach.len()
+        48 + imported_reach.len() + repository_reach.len()
     );
 }
