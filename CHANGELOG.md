@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Make later shared-library content pushes the loop's signed release step after the first person-authorized push established the public repository. Compatibility: pack commands and shared ref shapes are unchanged; later releases no longer wait for a separate person's word, while signed tags, fast-forward branches, immutable published tags and public ref and signature read-back remain required.
+
 ### Fixed
 
 - Admit attributable profile and owner-reach findings through fingerprint allowances and show their finding codes, locations and counts in maintenance evidence. Compatibility: existing label fingerprints, list syntax and the report's shape are unchanged; attributable shared-profile and constant findings now move from `configuration.unattributed_findings` into their pair's `configuration.activations[].findings`. An unchanged repository that passed `check` continues to pass. Previously unrecognized rows for these policies are now audited against observations, while projection and assembly freshness rows and roster rows retain their unsupported diagnostics. Projection and repair behavior, and audit `clean`, are unchanged.
