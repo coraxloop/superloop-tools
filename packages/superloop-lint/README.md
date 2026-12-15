@@ -73,6 +73,8 @@ A refused configuration leaves stdout empty and exits 1. Each JSON diagnostic pu
 
 ## Public-pack burn contract · `sec:indexlinter:public-pack-burn-contract`
 
+Literal candidate offsets and the optional ASCII-letter boundary behavior follow the library contract (`[SUPERLOOPBYTEMATCH-guide:bytematch:literal-byte-matching]`). The linter supplies its declared values and surface policy; rejected boundary candidates remain eligible to reveal later overlapping occurrences.
+
 The optional `public-pack.values-absent` policy declares one raw whole-file burn surface on its activating owner's table. Its keys follow the other policy documents: `surface` is an ABNF path pattern, `values` is a canonical repository-relative path, and optional `exclude` is an ABNF relation whose literal openings are path prefixes removed from this family alone. A minimal fictional declaration is:
 
 ```toml

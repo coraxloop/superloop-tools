@@ -2128,7 +2128,7 @@ fn guard_unpublished(
     document: &UnpublishedLabels,
     burn: &crate::BurnDocument,
 ) -> Result<(), CutError> {
-    use superloop_cli_common::burn_match::burn_offsets;
+    use superloop_byte_match::find_offsets;
 
     for (position, entry) in document.labels.iter().enumerate() {
         for (field, content) in [
@@ -2140,14 +2140,14 @@ fn guard_unpublished(
             for value in &burn.values {
                 let needle = value.value.to_lowercase();
                 let identifier = matches!(value.mode, crate::BurnMatch::Identifier);
-                if burn_offsets(content.as_bytes(), needle.as_bytes(), identifier)
+                if find_offsets(content.as_bytes(), needle.as_bytes(), identifier)
                     .next()
                     .is_some()
                 {
                     // Even a non-matching fragment can disclose a private value in context.
                     let label = entry.label.to_lowercase();
                     let private_label = burn.values.iter().any(|value| {
-                        burn_offsets(
+                        find_offsets(
                             label.as_bytes(),
                             value.value.to_lowercase().as_bytes(),
                             false,

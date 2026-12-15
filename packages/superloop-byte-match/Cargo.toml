@@ -1,0 +1,16 @@
+[package]
+name = "superloop-byte-match"
+description = "Literal byte matching with optional ASCII-letter boundaries"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[package.metadata.superloop]
+tier = 0
+release-group = "superloop-byte-match"
+
+[lints]
+workspace = true

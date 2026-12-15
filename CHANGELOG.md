@@ -6,12 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Adopt mechanism-first shared-library eligibility (`crit:buildcontracts:shared-library-eligibility`) and the focused tier-0 package decision (`dec:sharedpublication:foundational-tier-placement`), closing ``open:build:foundational-shared-helper-crate-tier``; extract `superloop-byte-match` with direct lint and pack consumers and shared Git-consumer acceptance. Compatibility: the old `superloop-cli-common::burn_match` module is removed without a re-export; callers use the new crate.
+
 ### Changed
 
+- Declare `tracing` in shared-library packages only when they emit events or spans, removing it from `superloop-byte-match` and `superloop-test-support`. Compatibility: their published dependency closure no longer includes `tracing` through these packages; `superloop-execwrap` still depends on it.
 - Make later shared-library content pushes the loop's signed release step after the first person-authorized push established the public repository. Compatibility: pack commands and shared ref shapes are unchanged; later releases no longer wait for a separate person's word, while signed tags, fast-forward branches, immutable published tags and public ref and signature read-back remain required.
 
 ### Fixed
 
+- Correct boundary-mode byte matching so a rejected candidate advances one byte while accepted matches remain non-overlapping. Compatibility: previously missed overlapping candidates may add linter census findings or change cut and replay leak-guard classifications and offsets; substring matching retains its behavior.
 - Admit attributable profile and owner-reach findings through fingerprint allowances and show their finding codes, locations and counts in maintenance evidence. Compatibility: existing label fingerprints, list syntax and the report's shape are unchanged; attributable shared-profile and constant findings now move from `configuration.unattributed_findings` into their pair's `configuration.activations[].findings`. An unchanged repository that passed `check` continues to pass. Previously unrecognized rows for these policies are now audited against observations, while projection and assembly freshness rows and roster rows retain their unsupported diagnostics. Projection and repair behavior, and audit `clean`, are unchanged.
 - Terminate `superloop-pack release --tag-message` with one LF before signing, so Git can verify a tag when the supplied text lacks a final newline. Compatibility: release override text keeps its internal bytes but now has exactly one final LF; unsigned `cut --tag-message` remains verbatim, and callers comparing release tag object IDs must use a new `--check` result.
 - Preserve per-site outcomes when `superloop-lint fix --profile test` rejects a Python repair candidate: correct sites remain unchanged, local refusals keep their reasons, and tentative edits report the file's rejection cause with their own expected label without counting as changes. Compatibility: source selection, accepted Python syntax and command exit statuses are unchanged; rejected repair candidates now report already-correct sites as unchanged.

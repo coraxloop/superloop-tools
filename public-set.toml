@@ -1373,6 +1373,18 @@ pattern = "packages/superloop-claude-hook/tests/orchestrator/subprocess_contract
 pattern = "packages/superloop-claude-hook/tests/orchestrator/support/mod.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-byte-match/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-byte-match/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-byte-match/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-byte-match/src/lib.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-cli-common/Cargo.toml"
 
 [[include.rows]]
@@ -1380,9 +1392,6 @@ pattern = "packages/superloop-cli-common/README.md"
 
 [[include.rows]]
 pattern = "packages/superloop-cli-common/meson.build"
-
-[[include.rows]]
-pattern = "packages/superloop-cli-common/src/burn_match.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-cli-common/src/bound_roots.rs"

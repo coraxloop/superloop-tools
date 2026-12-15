@@ -2,7 +2,7 @@
 
 `superloop-cli-common` is the shared scaffolding every command-line tool in this workspace is built on. It owns the ADR-010 command-line output contract: what may appear on stdout, what must appear on stderr, which exit classes exist, and what must never be printed at all.
 
-It is the workspace’s common command vocabulary at tier 0, as described by ``rule:buildcontracts:tiers`` in ``docs/spec/build-contracts.md``: shared output and argument contracts, source identity, publication selection, burn matching and inherited host-priority adjustment. A helper binary receives its subjects as explicit arguments (ADR-014), and nothing here resolves a repository path from a compiled location.
+It is the workspace’s common command vocabulary at tier 0, as described by ``rule:buildcontracts:tiers`` in ``docs/spec/build-contracts.md``: shared output and argument contracts, source identity, publication selection and inherited host-priority adjustment. A helper binary receives its subjects as explicit arguments (ADR-014), and nothing here resolves a repository path from a compiled location.
 
 The `driver_arguments` module interprets explicit driver option words and candidate paths for both the durable driver and the owner-side host entry. It handles clustered short options and attached values, stops at the shared argument boundary, and chooses the effective runs root from a continuation directory or supplied root. It uses only standard-library operations: configuration, registry matching, filesystem discovery and custody remain with its callers. See ``docs/design/host-worker-launch.md``.
 

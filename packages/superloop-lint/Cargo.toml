@@ -15,6 +15,7 @@ release-group = "superloop-lint"
 
 [dependencies]
 superloop-cli-common = { workspace = true }
+superloop-byte-match = { workspace = true }
 
 clap = { workspace = true }
 petgraph = { workspace = true }

@@ -4,6 +4,14 @@ This records changes to the projected shared distribution. The tools repository'
 
 ## [Unreleased]
 
+### Added
+
+- Select `superloop-byte-match` as a Git-consumable library with an independent consumer acceptance test. Its literal byte offsets, ASCII-letter boundary rule and non-overlapping accepted matches are specified in the package contract. Compatibility: no prior shared matcher contract exists.
+
+### Changed
+
+- Remove unused `tracing` dependencies from `superloop-byte-match` and `superloop-test-support`. Compatibility: neither crate now brings `tracing` into a consumer's dependency closure; `superloop-execwrap` continues to use it for emitted events.
+
 ## [0.20.0] - 2026-12-11
 
 ### Added

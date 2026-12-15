@@ -118,7 +118,7 @@ def report_battery(name, before):
           + ' '.join(words), flush=True)
 
 
-SHARED_PACKAGES = ('superloop-execwrap', 'superloop-test-support')
+SHARED_PACKAGES = ('superloop-byte-match', 'superloop-execwrap', 'superloop-test-support')
 
 
 def shared_source(proof):
@@ -316,14 +316,15 @@ def git_consumer(proof, published, name, dependency_kind, rust_source):
     project = proof / name
     (project / 'src').mkdir(parents=True)
     commit = run(['git', 'rev-parse', 'HEAD'], published).strip()
-    dependency = ('superloop-execwrap' if name == 'execwrap-consumer'
-                  else 'superloop-test-support')
+    dependency = {'byte-match-consumer': 'superloop-byte-match',
+                  'execwrap-consumer': 'superloop-execwrap',
+                  'test-support-consumer': 'superloop-test-support'}[name]
     (project / 'Cargo.toml').write_text(
         '[package]\nname = ' + json.dumps(name) + '\nversion = "0.1.0"\n'
         'edition = "2024"\n[workspace]\nresolver = "3"\n[' + dependency_kind + ']\n'
         + dependency + ' = { git = ' + json.dumps(published.resolve().as_uri())
         + ', rev = ' + json.dumps(commit) + ' }\n')
-    (project / 'src' / ('main.rs' if name == 'execwrap-consumer' else 'lib.rs')).write_text(rust_source)
+    (project / 'src' / ('lib.rs' if name == 'test-support-consumer' else 'main.rs')).write_text(rust_source)
     environment = os.environ.copy()
     environment['RUSTUP_TOOLCHAIN'] = 'stable'
     environment.pop('CARGO_TARGET_DIR', None)
@@ -356,7 +357,14 @@ def shared_acceptance(proof):
             toolchain_workspace(proof, first, toolchain)
     with battery('shared-execwrap-git-consumer'):
         git_consumer(proof, first, 'execwrap-consumer', 'dependencies',
-                     'fn main() { let _ = superloop_execwrap::Stream::Stdout; }\n')
+                     '#[test] fn published_api() { let _ = superloop_execwrap::Stream::Stdout; }\n'
+                     'fn main() {}\n')
+    with battery('shared-byte-match-git-consumer'):
+        git_consumer(proof, first, 'byte-match-consumer', 'dependencies',
+                     '#[test] fn overlapping_boundary() { '
+                     'assert_eq!(superloop_byte_match::find_offsets('
+                     'b"xab-ab-ab", b"ab-ab", true).collect::<Vec<_>>(), vec![4]); }\n'
+                     'fn main() {}\n')
     with battery('shared-test-support-git-consumer'):
         git_consumer(proof, first, 'test-support-consumer', 'dev-dependencies',
                      '#[cfg(test)] mod tests { #[test] fn publish() { '

@@ -1,6 +1,6 @@
 namespace = "org.superloop-tools.linter.owners"
 version = [1, 0, 0]
-owners = ["TOOLS", "SUPERLOOPEXECWRAP", "SUPERLOOPTESTSUPPORT"]
+owners = ["TOOLS", "SUPERLOOPBYTEMATCH", "SUPERLOOPEXECWRAP", "SUPERLOOPTESTSUPPORT"]
 root_owner = "TOOLS"
 may_cite = []
 
@@ -18,6 +18,11 @@ pattern = '%s".linter" [ "/" *VCHAR ]'
 name = "provenance"
 owner = "TOOLS"
 pattern = '%s"docs" [ "/" *VCHAR ]'
+
+[[partitions]]
+name = "byte-match-package"
+owner = "SUPERLOOPBYTEMATCH"
+pattern = '%s"packages/superloop-byte-match" [ "/" *VCHAR ]'
 
 [[partitions]]
 name = "execwrap-package"

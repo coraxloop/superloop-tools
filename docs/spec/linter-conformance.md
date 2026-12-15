@@ -1,6 +1,6 @@
 # Linter conformance · `spec:conformance:linter-conformance`
 
-This specification extracts the linter construction and verification contracts from the generic conformance and evidence part (`[ORCHESTRATION-spec:conformance:conformance-and-evidence]`). Evidence authority and corpus-standing principles remain with that part; the contracts here govern the tool that checks them. The recorded three-package census and eight-test frontier describe the specification adoption campaign, not a measurement of the current workspace. Current verification derives repository membership and assembly membership from their declarations.
+This specification extracts the linter construction and verification contracts from the generic conformance and evidence part (`[ORCHESTRATION-spec:conformance:conformance-and-evidence]`). Evidence authority and corpus-standing principles remain with that part; the contracts here govern the tool that checks them. The recorded adoption census and eight-test frontier describe the specification adoption campaign, not a measurement of the current workspace. Current verification derives repository membership and assembly membership from their declarations.
 
 ## Linter ownership · `sec:conformance:linter-ownership`
 
@@ -46,14 +46,15 @@ Anti-vacuity bounds are derived from the committed current-workspace census in t
 
 **Table (Test census)** · `tab:conformance:test-census`
 
-This is the committed basis derived on 2026-08-22 from the three member manifests and their live `src/` and `tests/` Rust sources. All live test attributes use the plain `#[test]` form. The recount excludes lookalike text in string literals, counts each attributed function once, and classifies by the package-relative file rules above.
+This is the committed basis derived from the current member manifests and their live `src/` and `tests/` Rust sources. All live test attributes use the plain `#[test]` form. The recount excludes lookalike text in string literals, counts each attributed function once, and classifies by the package-relative file rules above.
 
 |Package|Unit|Crate|Integration|Total|
 |-------|---:|----:|----------:|----:|
 |`superloop-cli-common`|0|69|5|74|
+|`superloop-byte-match`|5|0|0|5|
 |`superloop-execwrap`|0|25|18|43|
 |`superloop-lint`|408|0|35|443|
-|**Workspace**|**408**|**94**|**58**|**560**|
+|**Workspace**|**413**|**94**|**58**|**565**|
 
 **Verification (Live and dead test citations)** · `verif:conformance:live-and-dead-test-citations`
 

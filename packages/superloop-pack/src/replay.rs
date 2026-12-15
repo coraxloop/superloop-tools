@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use superloop_cli_common::burn_match::burn_offsets;
+use superloop_byte_match::find_offsets;
 use superloop_cli_common::public_set::Manifest;
 
 use crate::cut::{self, Projection};
@@ -314,7 +314,7 @@ fn scan_with_root(
     for value in &burn.values {
         let identifier = matches!(value.mode, crate::BurnMatch::Identifier);
         let needle = value.value.to_lowercase();
-        if burn_offsets(folded.as_bytes(), needle.as_bytes(), identifier)
+        if find_offsets(folded.as_bytes(), needle.as_bytes(), identifier)
             .next()
             .is_some()
         {
@@ -326,7 +326,7 @@ fn scan_with_root(
             evidence.current.matcher_kind = Some(kind.into());
             evidence.current.register_kind = Some("values".into());
             if root_folded.as_ref().is_some_and(|root| {
-                burn_offsets(root.as_bytes(), needle.as_bytes(), identifier)
+                find_offsets(root.as_bytes(), needle.as_bytes(), identifier)
                     .next()
                     .is_some()
             }) {
@@ -990,7 +990,7 @@ fn redact_diagnostic_paths(request: &ReplayRequest<'_>, evidence: &mut Validatio
         if let Some(path) = &mut context.path {
             let folded = path.to_lowercase();
             if burn.values.iter().any(|value| {
-                burn_offsets(
+                find_offsets(
                     folded.as_bytes(),
                     value.value.to_lowercase().as_bytes(),
                     matches!(value.mode, crate::BurnMatch::Identifier),
