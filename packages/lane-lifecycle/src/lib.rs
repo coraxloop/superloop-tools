@@ -774,8 +774,19 @@ impl UsageError {
 enum ResumeRefusal {
     MissingReport(PathBuf),
     StepCollision(PathBuf),
-    LiveLock { path: PathBuf, pid: Option<u32> },
-    CrashRecovery { path: PathBuf, pid: Option<u32> },
+    LiveLock {
+        path: PathBuf,
+        pid: Option<u32>,
+    },
+    UnknownLock {
+        path: PathBuf,
+        pid: u32,
+        cause: String,
+    },
+    CrashRecovery {
+        path: PathBuf,
+        pid: Option<u32>,
+    },
     ContextRecord(String),
     MissingEvents(PathBuf),
     UnreadableEvents(PathBuf),
@@ -807,6 +818,11 @@ impl ResumeRefusal {
             Self::LiveLock { path, pid: None } => writeln!(
                 &mut diagnostic,
                 "{backend_name}: resume_live_lock: a step lock has no valid holder pid: {}",
+                path.display()
+            ),
+            Self::UnknownLock { path, pid, cause } => writeln!(
+                &mut diagnostic,
+                "{backend_name}: resume_unknown_lock: cannot determine whether holder pid {pid} is live ({cause}): {}; inspect the process from an account that can see it, then remove this lock only if it is neither the driver nor its child",
                 path.display()
             ),
             Self::CrashRecovery {
@@ -1632,22 +1648,14 @@ fn recover_dead_lock(
         path: path.clone(),
         pid: None,
     })?;
-    if process_exists(pid) {
-        return Err(ResumeRefusal::LiveLock {
-            path,
-            pid: Some(pid),
-        });
-    }
+    refuse_unless_dead(&path, pid)?;
     // A dead driver whose child is still alive is not a crashed step: the work
     // is still being done, the transcript is still growing, and a CRASHED
     // report written over it would settle a step that has not ended and
     // publish a finish nobody reached. The lock is live for as long as the
     // process it names is, whichever of the two that is.
-    if let Some(child) = child.filter(|child| process_exists(*child)) {
-        return Err(ResumeRefusal::LiveLock {
-            path,
-            pid: Some(child),
-        });
+    if let Some(child) = child {
+        refuse_unless_dead(&path, child)?;
     }
     let report_path = run_dir.join("run-report.txt");
     let rollback = if report_path.is_file() {
@@ -1956,8 +1964,32 @@ fn reconstruct_finish(
     sync_directory(run_dir)
 }
 
-fn process_exists(pid: u32) -> bool {
-    Path::new("/proc").join(pid.to_string()).exists()
+fn refuse_unless_dead(path: &Path, pid: u32) -> Result<(), ResumeRefusal> {
+    refuse_unless_dead_observed(
+        path,
+        pid,
+        superloop_cli_common::bound_roots::pid_live_from_proc(pid),
+    )
+}
+
+fn refuse_unless_dead_observed(
+    path: &Path,
+    pid: u32,
+    observation: superloop_cli_common::bound_roots::ProcessObservation,
+) -> Result<(), ResumeRefusal> {
+    use superloop_cli_common::bound_roots::ProcessObservation;
+    match observation {
+        ProcessObservation::Dead => Ok(()),
+        ProcessObservation::Alive { .. } => Err(ResumeRefusal::LiveLock {
+            path: path.to_path_buf(),
+            pid: Some(pid),
+        }),
+        ProcessObservation::Unknown(cause) => Err(ResumeRefusal::UnknownLock {
+            path: path.to_path_buf(),
+            pid,
+            cause,
+        }),
+    }
 }
 
 /// Read the prompt exactly as the deployed wrapper does.
@@ -6006,6 +6038,7 @@ mod tests {
     /// ´test:unit:dead-lock-fixture-pid-exceeds-kernel-limit-and-live-lock-refuses´
     #[test]
     fn dead_lock_fixture_pid_exceeds_kernel_limit_and_live_lock_refuses() {
+        use superloop_cli_common::bound_roots::ProcessObservation;
         let limit: u32 = fs::read_to_string("/proc/sys/kernel/pid_max")
             .expect("kernel PID limit")
             .trim()
@@ -6016,7 +6049,25 @@ mod tests {
         assert!(child.is_none());
         assert!(dead > 4_194_304);
         assert!(dead > limit);
-        assert!(!super::process_exists(dead));
+        assert!(super::refuse_unless_dead(Path::new("/proc"), dead).is_ok());
+        let path = Path::new("/proc/42");
+        assert!(super::refuse_unless_dead_observed(path, 42, ProcessObservation::Dead).is_ok());
+        assert!(matches!(
+            super::refuse_unless_dead_observed(
+                path,
+                42,
+                ProcessObservation::Alive { start_ticks: 1 }
+            ),
+            Err(ResumeRefusal::LiveLock { pid: Some(42), .. })
+        ));
+        assert!(matches!(
+            super::refuse_unless_dead_observed(
+                path,
+                42,
+                ProcessObservation::Unknown(String::from("permission denied"))
+            ),
+            Err(ResumeRefusal::UnknownLock { pid: 42, cause, .. }) if cause == "permission denied"
+        ));
         let fixture = FreshRunFixture::new("live-lock-control");
         let lock = fixture.0.join(".test-lane.lock");
         let live = std::process::id();

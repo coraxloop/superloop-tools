@@ -112,11 +112,11 @@ pub fn command(arguments: &[OsString]) -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    let record = superloop_cli_common::ControlPlaneRecord::usage_error(
+    let record = superloop_machine_output::ControlPlaneRecord::usage_error(
         "superloop-lane",
         "driver {start|resume} --backend {claude|codex} ARGS; driver status RUN; driver follow RUN [--save-offset]",
     );
-    if superloop_cli_common::emit_control_plane_record(&record).is_err() {
+    if superloop_machine_output::emit_control_plane_record(&record).is_err() {
         return ExitCode::FAILURE;
     }
     ExitCode::from(2)

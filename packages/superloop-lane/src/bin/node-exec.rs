@@ -3,7 +3,7 @@ use std::io::{self, Write as _};
 use std::path::Path;
 
 fn main() {
-    superloop_cli_common::version_or_exit(
+    superloop_machine_output::version_or_exit(
         "superloop-lane-node-exec",
         env!("CARGO_PKG_VERSION"),
         None,

@@ -97,9 +97,8 @@ use std::process::Command;
 
 use serde::Serialize;
 
-use crate::claim::line_holds_claim;
 use crate::finding::Finding;
-use crate::profile::{self, CoveredAsset};
+use crate::profile::{self, CoveredAsset, is_sole_attestation, line_holds_claim};
 use crate::todo::{CoveredNotice, Placement, place_label};
 
 /// What one asset's standard place needed.
@@ -484,8 +483,8 @@ fn plan(asset: &CoveredAsset) -> Result<Option<(Repair, LineEdit)>, String> {
     // reader enforces. The paragraph break belongs above the claim, where the
     // gloss ends, and the labels stand together as the one paragraph they are;
     // a break driven between them writes a comment the check refuses. The
-    // judgment of what a claim line is comes from the claim profile's own
-    // recognizer rather than a copy made here
+    // judgment of what a claim line is comes from the standard-place
+    // predicate in the profile module rather than a copy made here
     // (´[TOOLS-rule:lintcontracts:burn-families]´).
     let separator_needed = |above: &str| !above.trim().is_empty() && !line_holds_claim(above);
     let separator_above_last = |lines: &[String]| {
@@ -567,20 +566,6 @@ fn plan(asset: &CoveredAsset) -> Result<Option<(Repair, LineEdit)>, String> {
             text: appended,
         },
     )))
-}
-
-/// Whether a line is one acute-delimited span and nothing else.
-pub fn is_sole_attestation(line: &str) -> bool {
-    let acute = profile::ACUTE;
-    let mut characters = line.chars();
-
-    if characters.next() != Some(acute) || characters.next_back() != Some(acute) {
-        return false;
-    }
-
-    let interior = &line[acute.len_utf8()..line.len() - acute.len_utf8()];
-
-    !interior.is_empty() && !interior.contains(acute)
 }
 
 /// Apply whole-line edits to a text, from the bottom up.

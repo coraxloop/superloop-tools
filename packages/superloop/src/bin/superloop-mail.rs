@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 fn main() -> ExitCode {
-    superloop_cli_common::version_or_exit("superloop-mail", env!("CARGO_PKG_VERSION"), None);
+    superloop_machine_output::version_or_exit("superloop-mail", env!("CARGO_PKG_VERSION"), None);
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     if arguments
         .first()
@@ -15,7 +15,7 @@ fn main() -> ExitCode {
                 &mut std::io::stderr().lock(),
             );
         }
-        superloop_cli_common::init_json_tracing(tracing::Level::INFO);
+        let _installed = superloop_machine_output::init_json_tracing(false, tracing::Level::INFO);
     }
     ExitCode::from(loop_home::mail::command::entry(
         &arguments,

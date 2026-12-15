@@ -65,9 +65,7 @@ impl UnpublishedLabels {
         for row in &document.labels {
             if Label::parse(&row.label).is_none()
                 || crate::label::Prefix::parse(&row.owner).is_none()
-                || !superloop_cli_common::public_set::safe_path(
-                    row.path_class.trim_end_matches('/'),
-                )
+                || !superloop_publication_profile::safe_path(row.path_class.trim_end_matches('/'))
                 || !seen.insert((&row.owner, &row.label))
             {
                 return Err("invalid or duplicate unpublished-label entry".to_owned());

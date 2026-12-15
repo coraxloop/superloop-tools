@@ -81,6 +81,9 @@ pub struct ReportedFinding {
     /// The finding itself, tagged by its code.
     #[serde(flatten)]
     pub finding: Finding,
+    /// The emitting profile where the finding's variant cannot identify it.
+    #[serde(skip)]
+    pub(crate) producer: Option<&'static str>,
 }
 
 impl From<Finding> for ReportedFinding {
@@ -90,6 +93,7 @@ impl From<Finding> for ReportedFinding {
             tolerated: false,
             message: finding.to_string(),
             finding,
+            producer: None,
         }
     }
 }
@@ -99,7 +103,7 @@ impl From<Finding> for ReportedFinding {
 pub struct CheckReport {
     /// Complete publication classification, absent where no manifest is declared.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub public_set: Option<superloop_cli_common::public_set::Selection>,
+    pub public_set: Option<superloop_publication_profile::Selection>,
     /// The root the carrier was taken from.
     pub root: String,
     /// Whether the command used the public-pack snapshot contract.

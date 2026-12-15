@@ -32,7 +32,7 @@ impl<W: io::Write> CommandStderr<W> {
 }
 
 fn main() {
-    superloop_cli_common::version_or_exit("door-ssh", env!("CARGO_PKG_VERSION"), None);
+    superloop_machine_output::version_or_exit("door-ssh", env!("CARGO_PKG_VERSION"), None);
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let socket = Path::new("/home/worker/.local/door/capability.sock");
     let errors = io::stderr();

@@ -490,7 +490,7 @@ fn run(args: &[OsString]) -> Result<serde_json::Value> {
 
 /// Render a strict registry into an explicit staging directory and report changes.
 pub fn command(args: &[OsString]) -> std::process::ExitCode {
-    superloop_cli_common::install_json_panic_hook("superloop-lane render-routes");
+    superloop_machine_output::install_json_panic_hook("superloop-lane render-routes");
     let started = std::time::Instant::now();
     let result = if std::io::stdout().is_terminal() {
         Err(String::from("arguments: terminal stdout refused"))

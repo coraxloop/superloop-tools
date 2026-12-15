@@ -10987,12 +10987,13 @@ mod tests {
         let record = json!({"helper_pid":pid,"helper_start":start});
         let _lock = lock_runs_root(fixture.path(), true, owner).expect("protected run lock");
         let error = retire_dead_helper_sockets_with(&driver, &record, owner, |pid, start| {
-            crate::container_helper::process_presence_with(pid, start, |_| {
-                Err(crate::error::LaneError::input(
-                    "helper-session",
+            let _ = pid;
+            crate::container_helper::process_presence_from_observation(
+                start,
+                &superloop_cli_common::bound_roots::ProcessObservation::Unknown(String::from(
                     "injected process-record read error",
-                ))
-            })
+                )),
+            )
         })
         .expect_err("unknown helper liveness refuses retirement");
         assert_eq!(error.kind, "helper-socket");

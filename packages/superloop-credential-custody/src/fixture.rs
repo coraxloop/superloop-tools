@@ -225,7 +225,7 @@ pub fn emit(path: &Path) -> Result<()> {
     if !matches!(case.behavior, Behavior::Normal | Behavior::ReexecExtra) {
         return Err("fixture-injected-failure");
     }
-    superloop_cli_common::emit(&Envelope {
+    superloop_machine_output::emit_result(&Envelope {
         schema: 1,
         command: "fixture-emit",
         case: case.case,

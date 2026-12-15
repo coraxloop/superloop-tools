@@ -7,7 +7,14 @@
 //!
 //! | Test | Area | Claim |
 //! |------|------|-------|
-//! | [`label_debt_round_trips_through_its_finding_fingerprint`] | control | Label debt appends under the check finding's fingerprint. Check then admits that finding while audit observes its row as equal; after source repair, check is clean and audit calls the row stale. |
+//! | [`label_debt_round_trips_through_its_finding_fingerprint`] | control | Label debt appends under the check finding's fingerprint. Check then admits that finding while audit observes its row as equal; a line insertion leaves the old row stale and the moved finding as growth; source repair leaves the row stale. |
+//! | [`profile_debt_round_trips_and_line_drift_is_visible`] | control | A missing test label round trips through append, tolerated check and equal audit. Moving it does not transfer the allowance to its new location. |
+//! | [`todo_legacy_and_claim_debt_append_under_their_producers`] | control | Specialized to-do, legacy and claim findings use the same fingerprint at the check and maintenance boundaries. |
+//! | [`shared_profile_findings_round_trip_under_their_producers`] | control | Wrong to-do and legacy inventory labels carry their actual producer through append, tolerated check and equal audit. |
+//! | [`an_unowned_finding_explains_why_it_is_unobserved`] | control | Audit explains that a reach finding on an unowned path remains blocking and unobserved. |
+//! | [`unsupported_fingerprint_append_names_the_repair_route`] | control | Append refuses freshness and roster fingerprints with their policy-specific explanations. |
+//! | [`constant_and_reach_debt_append_at_their_repairing_owner`] | control | A constant warrant defect and a reach declaration disagreement are attributable findings in the same fingerprint maintenance path. |
+//! | [`reach_uses_the_declaration_owner_and_unknown_producers_stay_unknown`] | control | A reach finding's subject is not its repairing owner, and a shared profile variant needs explicit producer context to become admissible. |
 //! | [`second_finding_allowance_aligns_report_positions`] | control | An allowance for the second of two findings marks that finding alone as tolerated, leaving the first failure and the verdict in place. |
 //! | [`a_rendered_list_loads_back_unchanged`] | control | A list the writer renders is a list the loader reads back unchanged, so a maintained declaration stays a declaration rather than becoming something only the writer can read. The rows come back in decoded byte-path order whatever order they were written in. |
 //! | [`a_kept_reason_round_trips_through_a_rendered_list`] | control | A kept reason is read as the row's own text and rendered after its ceiling with TOML escaping, so a rewritten list carries the same reason back into the decoded row. |
@@ -189,6 +196,35 @@ fn label_tree() -> TempDir {
              ignore = []\n",
     );
 
+    initialise_and_track(root.path());
+    root
+}
+
+/// A one-package test profile with one attested and one missing test label.
+pub(super) fn profile_tree() -> TempDir {
+    let root = TempDir::new().expect("temporary root");
+    write(
+        root.path(),
+        "Cargo.toml",
+        "[workspace]\nmembers = [\".\"]\n\n[package]\nname = \"example-demo\"\n",
+    );
+    write(
+        root.path(),
+        "src/lib.rs",
+        "/// ´test:unit:covered´\n#[test]\nfn covered() {}\n\n#[test]\nfn bare() {}\n",
+    );
+    crate::test_support::declare_surface(
+        root.path(),
+        &[crate::snapshot::OwnerRow {
+            name: "root".to_owned(),
+            owner: "PROJECTA".to_owned(),
+            pattern: crate::declaration::AbnfPattern::parse("*VCHAR").expect("root pattern"),
+        }],
+        &[
+            Pair::singleton("PROJECTA", "labels.mints-well-formed"),
+            Pair::singleton("PROJECTA", "profile.tests-conform"),
+        ],
+    );
     initialise_and_track(root.path());
     root
 }
@@ -602,7 +638,7 @@ fn request(root: &Path, text: &str) -> (Vec<u8>, std::path::PathBuf) {
 /// The response object a completed run wrote, parsed.
 fn completed(control: Control) -> serde_json::Value {
     let Control::Completed { bytes, .. } = control else {
-        panic!("expected a completed run")
+        panic!("expected a completed run: {control:?}")
     };
 
     serde_json::from_slice(&bytes).expect("one JSON object")
@@ -656,12 +692,17 @@ const AUDIT: &str = r#"{
     }"#;
 
 /// Label debt appends under the check finding's fingerprint. Check then admits
-/// that finding while audit observes its row as equal; after source repair,
-/// check is clean and audit calls the row stale.
+/// that finding while audit observes its row as equal; a line insertion leaves
+/// the old row stale and the moved finding as growth;
+/// source repair leaves the row stale.
 ///
 /// ´claim:control:label-debt-round-trips-through-the-check-fingerprint´
 /// ´test:crate:label-debt-round-trips-through-its-finding-fingerprint´
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the test exercises the complete allowance lifecycle"
+)]
 fn label_debt_round_trips_through_its_finding_fingerprint() {
     let root = label_tree();
     let report = check(root.path());
@@ -758,6 +799,36 @@ fn label_debt_round_trips_through_its_finding_fingerprint() {
         fingerprint
     );
 
+    write(
+        root.path(),
+        "note.md",
+        "A new opening paragraph.\n\nA paragraph carries one unpaired ` delimiter.\n",
+    );
+    let moved_report = check(root.path());
+    let moved_fingerprint = moved_report
+        .findings
+        .iter()
+        .find(|reported| matches!(reported.finding, Finding::UnpairedBacktick { .. }))
+        .and_then(|reported| finding_fingerprint(&reported.finding))
+        .expect("moved finding");
+    assert_ne!(moved_fingerprint, fingerprint);
+    let (input, output) = request(root.path(), initial_audit);
+    let moved = completed(maintain(root.path(), Operation::Audit, &input, &output));
+    assert_eq!(
+        moved["targets"][0]["stale"][0]["registered"], 1,
+        "{moved:#}"
+    );
+    assert_eq!(moved["targets"][0]["growth"][0]["observed"], 1, "{moved:#}");
+    assert!(
+        moved["targets"][0]["explanations"]
+            .as_array()
+            .is_some_and(|explanations| explanations.iter().any(|explanation| {
+                explanation
+                    .as_str()
+                    .is_some_and(|text| text.contains("remove a confirmed stale row by hand"))
+            }))
+    );
+
     write(root.path(), "note.md", "A clean paragraph.\n");
     let repaired = check(root.path());
     assert!(repaired.clean);
@@ -767,6 +838,568 @@ fn label_debt_round_trips_through_its_finding_fingerprint() {
     let stale = completed(maintain(root.path(), Operation::Audit, &input, &output));
     assert_eq!(stale["targets"][0]["stale"][0]["observed"], 0);
     assert_eq!(stale["targets"][0]["stale"][0]["registered"], 1);
+}
+
+/// A missing test label round trips through append, tolerated check and equal
+/// audit. Moving it does not transfer the allowance to its new location.
+///
+/// ´claim:control:profile-debt-round-trips-through-fingerprint-observation´
+/// ´test:crate:profile-debt-round-trips-and-line-drift-is-visible´
+#[test]
+fn profile_debt_round_trips_and_line_drift_is_visible() {
+    let root = profile_tree();
+    let path = "src/lib.rs";
+    let original = std::fs::read_to_string(root.path().join(path)).expect("test source");
+
+    let report = check(root.path());
+    let finding = report
+        .findings
+        .iter()
+        .find(|reported| matches!(reported.finding, Finding::MissingInventoryLabel { .. }))
+        .expect("missing test label");
+    assert!(!finding.tolerated);
+    let fingerprint = finding_fingerprint(&finding.finding).expect("fingerprint");
+    let request_for = |operation: &str, rows: &str| {
+        format!(
+            "{{\"schema\":1,\"operation\":\"{operation}\",\"targets\":[{{\"owner\":\"PROJECTA\",\"policy\":\"profile.tests-conform\",\"syntax\":\"fingerprint\",\"rows\":[{rows}],\"authority\":{{\"authorized_by\":\"owner\",\"ruling\":\"admit known test debt\",\"reason\":\"record the current finding\"}}}}]}}"
+        )
+    };
+
+    let append = request_for(
+        "append",
+        &format!("{{\"fingerprint\":\"{fingerprint}\",\"maximum\":1}}"),
+    );
+    let (input, output) = request(root.path(), &append);
+    let appended = completed(maintain(root.path(), Operation::Append, &input, &output));
+    assert_eq!(appended["applied"], true, "{appended:#}");
+
+    let covered = check(root.path());
+    assert!(covered.findings.iter().any(|reported| {
+        reported.tolerated
+            && finding_fingerprint(&reported.finding).as_deref() == Some(fingerprint.as_str())
+    }));
+    let audit = request_for("audit", "");
+    let (input, output) = request(root.path(), &audit);
+    let equal = completed(maintain(root.path(), Operation::Audit, &input, &output));
+    assert_eq!(equal["targets"][0]["equal"][0]["observed"], 1, "{equal:#}");
+    assert!(
+        equal["targets"][0]["explanations"][0]
+            .as_str()
+            .is_some_and(|text| text.contains("missing_inventory_label") && text.contains(path))
+    );
+
+    write(root.path(), path, &format!("\n{original}"));
+    let (input, output) = request(root.path(), &audit);
+    let drifted = completed(maintain(root.path(), Operation::Audit, &input, &output));
+    assert_eq!(
+        drifted["targets"][0]["stale"][0]["registered"], 1,
+        "{drifted:#}"
+    );
+    assert_eq!(
+        drifted["targets"][0]["growth"][0]["observed"], 1,
+        "{drifted:#}"
+    );
+    let (input, output) = request(root.path(), &append);
+    let refused = completed(maintain(root.path(), Operation::Append, &input, &output));
+    let message = refused["targets"][0]["refused"][0]["message"]
+        .as_str()
+        .expect("refusal message");
+    assert!(message.contains("burn --audit"), "{message}");
+    assert!(message.contains("observed maximum"), "{message}");
+    assert!(
+        message.contains("remove a confirmed stale row by hand"),
+        "{message}"
+    );
+    assert!(!message.contains("this stale fingerprint"), "{message}");
+
+    write(
+        root.path(),
+        path,
+        &original.replace("\n#[test]\nfn bare() {}\n", "\n"),
+    );
+    let (input, output) = request(root.path(), &audit);
+    let repaired = completed(maintain(root.path(), Operation::Audit, &input, &output));
+    assert_eq!(
+        repaired["targets"][0]["stale"][0]["observed"], 0,
+        "{repaired:#}"
+    );
+}
+
+/// Specialized to-do, legacy and claim findings use the same fingerprint at
+/// the check and maintenance boundaries.
+///
+/// # Panics
+///
+/// Panics only if the fixed fixture cannot be read or the expected finding is
+/// absent, which this test's source and declarations cannot arrange.
+///
+/// ´claim:control:profile-producers-share-check-and-maintenance-attribution´
+/// ´test:crate:todo-legacy-and-claim-debt-append-under-their-producers´
+#[test]
+fn todo_legacy_and_claim_debt_append_under_their_producers() {
+    let root = profile_tree();
+    let path = "src/lib.rs";
+    let source = std::fs::read_to_string(root.path().join(path)).expect("source");
+    write(
+        root.path(),
+        path,
+        &format!("{source}\n// ´todo:unit:orphan´\n// ´legacy:code:orphan´\n"),
+    );
+    crate::test_support::declare_surface(
+        root.path(),
+        &[crate::snapshot::OwnerRow {
+            name: "root".to_owned(),
+            owner: "PROJECTA".to_owned(),
+            pattern: crate::declaration::AbnfPattern::parse("*VCHAR").expect("root pattern"),
+        }],
+        &[
+            Pair::singleton("PROJECTA", "labels.mints-well-formed"),
+            Pair::singleton("PROJECTA", "profile.tests-conform"),
+            Pair::singleton("PROJECTA", "profile.todos-conform"),
+            Pair::singleton("PROJECTA", "profile.legacy-conform"),
+            Pair::singleton("PROJECTA", "profile.claims-conform"),
+        ],
+    );
+
+    for (policy, code) in [
+        ("profile.todos-conform", "orphan_todo_label"),
+        ("profile.legacy-conform", "orphan_legacy_label"),
+        ("profile.claims-conform", "missing_claim_label"),
+    ] {
+        let report = check(root.path());
+        let finding = report
+            .findings
+            .iter()
+            .find(|reported| reported.finding.code() == code)
+            .unwrap_or_else(|| panic!("missing {code}: {:#?}", report.findings));
+        let fingerprint = finding_fingerprint(&finding.finding).expect("fingerprint");
+        let append = format!(
+            "{{\"schema\":1,\"operation\":\"append\",\"targets\":[{{\"owner\":\"PROJECTA\",\"policy\":\"{policy}\",\"syntax\":\"fingerprint\",\"rows\":[{{\"fingerprint\":\"{fingerprint}\",\"maximum\":1}}],\"authority\":{{\"authorized_by\":\"owner\",\"ruling\":\"admit known debt\",\"reason\":\"record the current finding\"}}}}]}}"
+        );
+        let (input, output) = request(root.path(), &append);
+        let appended = completed(maintain(root.path(), Operation::Append, &input, &output));
+        assert_eq!(appended["applied"], true, "{policy}: {appended:#}");
+        assert!(check(root.path()).findings.iter().any(|reported| {
+            reported.tolerated
+                && finding_fingerprint(&reported.finding).as_deref() == Some(fingerprint.as_str())
+        }));
+        let audit = format!(
+            "{{\"schema\":1,\"operation\":\"audit\",\"targets\":[{{\"owner\":\"PROJECTA\",\"policy\":\"{policy}\",\"syntax\":\"fingerprint\",\"rows\":[],\"authority\":{{\"authorized_by\":\"owner\",\"ruling\":\"inspect known debt\",\"reason\":\"check its observation\"}}}}]}}"
+        );
+        let (input, output) = request(root.path(), &audit);
+        let observed = completed(maintain(root.path(), Operation::Audit, &input, &output));
+        assert_eq!(
+            observed["targets"][0]["equal"][0]["observed"], 1,
+            "{policy}: {observed:#}"
+        );
+    }
+}
+
+/// Wrong to-do and legacy inventory labels carry their actual producer through
+/// append, tolerated check and equal audit.
+///
+/// # Panics
+///
+/// Panics only if the fixed source or declarations cannot be read or the
+/// expected findings are absent, which this fixture cannot arrange.
+///
+/// ´claim:control:shared-profile-findings-keep-their-producer´
+/// ´test:crate:shared-profile-findings-round-trip-under-their-producers´
+#[test]
+fn shared_profile_findings_round_trip_under_their_producers() {
+    let root = profile_tree();
+    let source = std::fs::read_to_string(root.path().join("src/lib.rs")).expect("source");
+    write(
+        root.path(),
+        "src/lib.rs",
+        &format!(
+            "{source}\n// TODO ´todo:code:other´: read the flag\n// LEGACY ´legacy:code:other´: old result\n"
+        ),
+    );
+    crate::test_support::declare_surface(
+        root.path(),
+        &[crate::snapshot::OwnerRow {
+            name: "root".to_owned(),
+            owner: "PROJECTA".to_owned(),
+            pattern: crate::declaration::AbnfPattern::parse("*VCHAR").expect("root pattern"),
+        }],
+        &[
+            Pair::singleton("PROJECTA", "labels.mints-well-formed"),
+            Pair::singleton("PROJECTA", "profile.tests-conform"),
+            Pair::singleton("PROJECTA", "profile.todos-conform"),
+            Pair::singleton("PROJECTA", "profile.legacy-conform"),
+        ],
+    );
+    assert_fingerprint_append(
+        root.path(),
+        "PROJECTA",
+        "profile.todos-conform",
+        "wrong_inventory_label",
+        Some("read the flag"),
+    );
+    assert_fingerprint_append(
+        root.path(),
+        "PROJECTA",
+        "profile.legacy-conform",
+        "wrong_inventory_label",
+        Some("old result"),
+    );
+}
+
+/// Audit explains that a reach finding on an unowned path remains blocking and
+/// unobserved.
+///
+/// ´claim:control:unowned-fingerprint-findings-remain-unobserved´
+/// ´test:crate:an-unowned-finding-explains-why-it-is-unobserved´
+#[test]
+fn an_unowned_finding_explains_why_it_is_unobserved() {
+    let root = profile_tree();
+    write(
+        root.path(),
+        "Cargo.toml",
+        "[workspace]\nmembers = [\".\", \"packages/other\"]\n\n[package]\nname = \"example-demo\"\n",
+    );
+    write(
+        root.path(),
+        "packages/other/Cargo.toml",
+        "[package]\nname = \"example-other\"\nversion = \"0.1.0\"\n",
+    );
+    crate::test_support::declare_surface(
+        root.path(),
+        &[
+            crate::snapshot::OwnerRow {
+                name: "root".to_owned(),
+                owner: "PROJECTA".to_owned(),
+                pattern: crate::declaration::AbnfPattern::parse(
+                    "( %s\"Cargo.toml\" / %s\"src\" [ \"/\" *VCHAR ] )",
+                )
+                .expect("root pattern"),
+            },
+            crate::snapshot::OwnerRow {
+                name: "other".to_owned(),
+                owner: "PROJECTB".to_owned(),
+                pattern: crate::declaration::AbnfPattern::parse(
+                    "%s\"packages/other\" [ \"/\" *VCHAR ]",
+                )
+                .expect("other pattern"),
+            },
+        ],
+        &[
+            Pair::singleton("PROJECTA", "labels.mints-well-formed"),
+            Pair::singleton("PROJECTA", "profile.tests-conform"),
+            Pair::singleton("PROJECTA", "owners.reach-conform"),
+        ],
+    );
+    let owners_path = root.path().join(".linter/owners.toml");
+    let owners = std::fs::read_to_string(&owners_path).expect("owners");
+    let changed = owners.replace(
+        "may_cite = []",
+        "may_cite = [{ owner = \"PROJECTA\", target = \"PROJECTB\" }]",
+    );
+    assert_ne!(changed, owners);
+    std::fs::write(&owners_path, changed).expect("reach declaration");
+    crate::test_support::track_all(root.path());
+
+    let report = check(root.path());
+    let unowned = report
+        .findings
+        .iter()
+        .find(|reported| matches!(reported.finding, Finding::ReachDeclarationDivergence { .. }))
+        .expect("unowned reach finding");
+    let fingerprint = finding_fingerprint(&unowned.finding).expect("fingerprint");
+    let lists_path = root.path().join(".linter/lists.toml");
+    let lists = std::fs::read_to_string(&lists_path).expect("lists");
+    let with_row = lists.replacen(
+        "[PROJECTA.\"owners.reach-conform\"]\nallowances = []",
+        &format!(
+            "[PROJECTA.\"owners.reach-conform\"]\nallowances = [{{ fingerprint = \"{fingerprint}\", maximum = 1 }}]"
+        ),
+        1,
+    );
+    assert_ne!(with_row, lists);
+    std::fs::write(&lists_path, with_row).expect("unowned allowance");
+    let blocked = check(root.path());
+    assert!(blocked.findings.iter().any(|reported| {
+        matches!(reported.finding, Finding::ReachDeclarationDivergence { .. })
+            && !reported.tolerated
+    }));
+    let audit = r#"{"schema":1,"operation":"audit","targets":[{"owner":"PROJECTA","policy":"owners.reach-conform","syntax":"fingerprint","rows":[],"authority":{"authorized_by":"owner","ruling":"inspect","reason":"find unowned debt"}}]}"#;
+    let (input, output) = request(root.path(), audit);
+    let response = completed(maintain(root.path(), Operation::Audit, &input, &output));
+    assert_eq!(response["targets"][0]["equal"], serde_json::json!([]));
+    assert_eq!(response["targets"][0]["growth"], serde_json::json!([]));
+    assert!(
+        response["targets"][0]["explanations"]
+            .as_array()
+            .is_some_and(|explanations| explanations.iter().any(|explanation| {
+                explanation.as_str().is_some_and(|text| {
+                    text.contains("reach_declaration_divergence")
+                        && text.contains("governing owner is unknown")
+                })
+            })),
+        "{response:#}"
+    );
+}
+
+/// Append refuses freshness and roster fingerprints with their policy-specific
+/// explanations.
+///
+/// ´claim:control:unsupported-fingerprint-append-explains-policy´
+/// ´test:crate:unsupported-fingerprint-append-names-the-repair-route´
+#[test]
+fn unsupported_fingerprint_append_names_the_repair_route() {
+    let root = profile_tree();
+    crate::test_support::declare_surface(
+        root.path(),
+        &[crate::snapshot::OwnerRow {
+            name: "root".to_owned(),
+            owner: "PROJECTA".to_owned(),
+            pattern: crate::declaration::AbnfPattern::parse("*VCHAR").expect("root pattern"),
+        }],
+        &[
+            Pair::singleton("PROJECTA", "labels.mints-well-formed"),
+            Pair::singleton("PROJECTA", "profile.tests-conform"),
+            Pair::singleton("PROJECTA", "projection.test-indexes-current"),
+            Pair::singleton("PROJECTA", "owners.crate-names-conform"),
+        ],
+    );
+    for (policy, explanation) in [
+        (
+            "projection.test-indexes-current",
+            "project --root ROOT --write",
+        ),
+        (
+            "owners.crate-names-conform",
+            "does not emit roster findings",
+        ),
+    ] {
+        let fingerprint = format!("sha256:{}", "a".repeat(64));
+        let append = format!(
+            "{{\"schema\":1,\"operation\":\"append\",\"targets\":[{{\"owner\":\"PROJECTA\",\"policy\":\"{policy}\",\"syntax\":\"fingerprint\",\"rows\":[{{\"fingerprint\":\"{fingerprint}\",\"maximum\":1}}],\"authority\":{{\"authorized_by\":\"owner\",\"ruling\":\"inspect\",\"reason\":\"test unsupported debt\"}}}}]}}"
+        );
+        let (input, output) = request(root.path(), &append);
+        let response = completed(maintain(root.path(), Operation::Append, &input, &output));
+        assert_eq!(response["applied"], false, "{response:#}");
+        assert_eq!(response["targets"][0]["refused"][0]["code"], "not_observed");
+        let message = response["targets"][0]["refused"][0]["message"]
+            .as_str()
+            .expect("refusal message");
+        assert!(message.contains(explanation), "{message}");
+        assert!(message.contains(&fingerprint), "{message}");
+        assert!(!message.contains("Fingerprint {"), "{message}");
+        assert!(!message.contains("burn --audit"), "{message}");
+    }
+}
+
+/// A constant warrant defect and a reach declaration disagreement are
+/// attributable findings in the same fingerprint maintenance path.
+///
+/// # Panics
+///
+/// Panics only if the fixed source or declarations cannot be read or written,
+/// which this temporary fixture cannot arrange.
+///
+/// ´claim:control:constant-and-reach-debt-uses-fingerprint-observation´
+/// ´test:crate:constant-and-reach-debt-append-at-their-repairing-owner´
+#[test]
+fn constant_and_reach_debt_append_at_their_repairing_owner() {
+    let constant_root = profile_tree();
+    let source =
+        std::fs::read_to_string(constant_root.path().join("src/lib.rs")).expect("test source");
+    write(
+        constant_root.path(),
+        "src/lib.rs",
+        &format!(
+            "{source}\n/// Caps a width.\n/// ´const:demo:width´ (´[PROJECTA-alg:const:count]´)\nconst WIDTH: usize = 16;\n"
+        ),
+    );
+    crate::test_support::declare_surface(
+        constant_root.path(),
+        &[crate::snapshot::OwnerRow {
+            name: "root".to_owned(),
+            owner: "PROJECTA".to_owned(),
+            pattern: crate::declaration::AbnfPattern::parse("*VCHAR").expect("root pattern"),
+        }],
+        &[
+            Pair::singleton("PROJECTA", "labels.mints-well-formed"),
+            Pair::singleton("PROJECTA", "profile.tests-conform"),
+            Pair::singleton("PROJECTA", "profile.constants-conform"),
+        ],
+    );
+    assert_fingerprint_append(
+        constant_root.path(),
+        "PROJECTA",
+        "profile.constants-conform",
+        "missing_constant_warrant",
+        None,
+    );
+
+    let reach_root = profile_tree();
+    write(
+        reach_root.path(),
+        "Cargo.toml",
+        "[workspace]\nmembers = [\".\", \"packages/other\"]\n\n[package]\nname = \"example-demo\"\n",
+    );
+    write(
+        reach_root.path(),
+        "packages/other/Cargo.toml",
+        "[package]\nname = \"example-other\"\nversion = \"0.1.0\"\n",
+    );
+    crate::test_support::declare_surface(
+        reach_root.path(),
+        &[
+            crate::snapshot::OwnerRow {
+                name: "root".to_owned(),
+                owner: "PROJECTA".to_owned(),
+                pattern: crate::declaration::AbnfPattern::parse(
+                    "( %s\"Cargo.toml\" / %s\"src\" [ \"/\" *VCHAR ] / %s\".linter\" [ \"/\" *VCHAR ] )",
+                )
+                .expect("root pattern"),
+            },
+            crate::snapshot::OwnerRow {
+                name: "other".to_owned(),
+                owner: "PROJECTB".to_owned(),
+                pattern: crate::declaration::AbnfPattern::parse(
+                    "%s\"packages/other\" [ \"/\" *VCHAR ]",
+                )
+                .expect("other pattern"),
+            },
+        ],
+        &[
+            Pair::singleton("PROJECTA", "labels.mints-well-formed"),
+            Pair::singleton("PROJECTA", "profile.tests-conform"),
+            Pair::singleton("PROJECTA", "owners.reach-conform"),
+        ],
+    );
+    let owners_path = reach_root.path().join(".linter/owners.toml");
+    let owners = std::fs::read_to_string(&owners_path).expect("owner declaration");
+    std::fs::write(
+        &owners_path,
+        owners.replace(
+            "may_cite = []",
+            "may_cite = [{ owner = \"PROJECTA\", target = \"PROJECTB\" }]",
+        ),
+    )
+    .expect("reach declaration");
+    crate::test_support::track_all(reach_root.path());
+    assert_fingerprint_append(
+        reach_root.path(),
+        "PROJECTA",
+        "owners.reach-conform",
+        "reach_declaration_divergence",
+        None,
+    );
+}
+
+/// Append one emitted finding, then show that check and audit agree on it.
+///
+/// # Panics
+///
+/// Panics only if the fixed fixture does not emit the expected finding or
+/// maintenance refuses the matching current fingerprint.
+fn assert_fingerprint_append(
+    root: &Path,
+    owner: &str,
+    policy: &str,
+    code: &str,
+    expected_asset: Option<&str>,
+) {
+    let report = check(root);
+    let finding = report
+        .findings
+        .iter()
+        .find(|reported| {
+            reported.finding.code() == code
+                && match (expected_asset, &reported.finding) {
+                    (Some(expected), Finding::WrongInventoryLabel { asset, .. }) => {
+                        asset == expected
+                    }
+                    (None, _) => true,
+                    _ => false,
+                }
+        })
+        .unwrap_or_else(|| panic!("missing {code}: {:#?}", report.findings));
+    if expected_asset.is_some() {
+        assert_eq!(finding.producer, Some(policy), "{:#?}", finding.finding);
+    }
+    let fingerprint = finding_fingerprint(&finding.finding).expect("fingerprint");
+    let append = format!(
+        "{{\"schema\":1,\"operation\":\"append\",\"targets\":[{{\"owner\":\"{owner}\",\"policy\":\"{policy}\",\"syntax\":\"fingerprint\",\"rows\":[{{\"fingerprint\":\"{fingerprint}\",\"maximum\":1}}],\"authority\":{{\"authorized_by\":\"owner\",\"ruling\":\"admit known debt\",\"reason\":\"record the current finding\"}}}}]}}"
+    );
+    let (input, output) = request(root, &append);
+    let appended = completed(maintain(root, Operation::Append, &input, &output));
+    assert_eq!(appended["applied"], true, "{policy}: {appended:#}");
+    assert!(check(root).findings.iter().any(|reported| {
+        reported.tolerated
+            && finding_fingerprint(&reported.finding).as_deref() == Some(fingerprint.as_str())
+    }));
+    let audit = format!(
+        "{{\"schema\":1,\"operation\":\"audit\",\"targets\":[{{\"owner\":\"{owner}\",\"policy\":\"{policy}\",\"syntax\":\"fingerprint\",\"rows\":[],\"authority\":{{\"authorized_by\":\"owner\",\"ruling\":\"inspect known debt\",\"reason\":\"check its observation\"}}}}]}}"
+    );
+    let (input, output) = request(root, &audit);
+    let observed = completed(maintain(root, Operation::Audit, &input, &output));
+    assert_eq!(
+        observed["targets"][0]["equal"][0]["observed"], 1,
+        "{policy}: {observed:#}"
+    );
+}
+
+/// A reach finding's subject is not its repairing owner, and a shared profile
+/// variant needs explicit producer context to become admissible.
+///
+/// ´claim:control:declaration-ownership-and-profile-provenance-govern-observation´
+/// ´test:crate:reach-uses-the-declaration-owner-and-unknown-producers-stay-unknown´
+#[test]
+fn reach_uses_the_declaration_owner_and_unknown_producers_stay_unknown() {
+    let root = label_tree();
+    let plan = crate::ExecutionPlan::compile(root.path(), configuration(root.path()))
+        .expect("compiled plan");
+    let partition = plan.topology().partition();
+    let reach = Finding::ReachDeclarationDivergence {
+        corpus: "OTHER".to_owned(),
+        registered: vec!["OTHER".to_owned()],
+        derived: vec!["PROJECTA".to_owned()],
+        location: crate::finding::Location::new("note.md", "A note.\n", 0),
+    };
+    assert_eq!(
+        crate::application::governing_owner(partition, &reach),
+        Some("PROJECTA")
+    );
+    let mut join = crate::application::EmittingPolicy::new(root.path());
+    assert_eq!(join.of(&reach), Some("owners.reach-conform"));
+    let unowned = Finding::ReachDeclarationOmission {
+        corpus: "OTHER".to_owned(),
+        location: crate::finding::Location::new("absent.md", "A note.\n", 0),
+    };
+    assert_eq!(
+        crate::application::governing_owner(partition, &unowned),
+        None
+    );
+
+    let shared = Finding::UnfixableStandardPlace {
+        owner: "PROJECTA".to_owned(),
+        asset: "case".to_owned(),
+        reason: "a source shape".to_owned(),
+        location: crate::finding::Location::new("note.md", "A note.\n", 0),
+    };
+    assert_eq!(join.of_with_producer(&shared, None), None);
+    assert_eq!(
+        join.of_with_producer(&shared, Some("profile.tests-conform")),
+        Some("profile.tests-conform")
+    );
+    assert_eq!(
+        join.of_with_producer(&shared, Some("profile.todos-conform")),
+        Some("profile.todos-conform")
+    );
+    assert_eq!(
+        join.of_with_producer(&shared, Some("profile.legacy-conform")),
+        Some("profile.legacy-conform")
+    );
+    let constant = Finding::MissingConstantWarrant {
+        identity: crate::label::Label::parse("const:demo:width").expect("constant label"),
+        location: crate::finding::Location::new("note.md", "A note.\n", 0),
+    };
+    assert_eq!(join.of(&constant), Some("profile.constants-conform"));
 }
 
 /// An allowance for the second of two findings marks that finding alone as
@@ -1590,6 +2223,11 @@ fn append_accepts_only_current_growth_at_the_observation() {
 
         assert_eq!(response["applied"], false, "{code}");
         assert_eq!(response["targets"][0]["refused"][0]["code"], code);
+        let message = response["targets"][0]["refused"][0]["message"]
+            .as_str()
+            .expect("refusal message");
+        assert!(!message.contains("current findings:"), "{message}");
+        assert!(!message.contains("BytePath("), "{message}");
         assert_eq!(
             response["before_lists_sha256"],
             response["after_lists_sha256"]

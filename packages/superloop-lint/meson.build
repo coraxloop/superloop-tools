@@ -6,6 +6,9 @@ pkg_superloop_lint_rust = files(
   'src/areas.rs',
   'src/assembly.rs',
   'src/bin/superloop-lint.rs',
+  'src/bin/superloop-lint/checker_output.rs',
+  'src/bin/superloop-lint/checker_output/tests.rs',
+  'tests/finalizer_terminal.rs',
   'src/burn.rs',
   'src/carrier.rs',
   'src/catalogue.rs',
@@ -39,6 +42,7 @@ pkg_superloop_lint_rust = files(
   'src/matrix.rs',
   'src/macro_carrier.rs',
   'src/meson_census.rs',
+  'src/output_policy.rs',
   'src/names.rs',
   'src/occurrence.rs',
   'src/outline.rs',
@@ -221,19 +225,21 @@ dependency_ledger += ['''
 {"kind":"call","site":"packages/superloop-lint/tests/fmt.rs:env ! (\"CARGO_BIN_EXE_superloop-lint\")#10","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"env ! (\"CARGO_BIN_EXE_superloop-lint\")","callee":"bin/superloop-lint","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_superloop-lint"}
 {"kind":"call","site":"packages/superloop-lint/tests/fmt.rs:env ! (\"CARGO_BIN_EXE_superloop-lint\")#11","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"env ! (\"CARGO_BIN_EXE_superloop-lint\")","callee":"bin/superloop-lint","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_superloop-lint"}
 {"kind":"call","site":"packages/superloop-lint/tests/meson_census.rs:\"git\"#1","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"\"git\"","callee":"external:git","lookup":"public-command","contract":"Git repository, index and object operations; exact arguments and status remain owned by the calling operation"}
+{"kind":"call","site":"packages/superloop-lint/tests/finalizer_terminal.rs:env ! (\"CARGO_BIN_EXE_superloop-lint\")#1","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"env ! (\"CARGO_BIN_EXE_superloop-lint\")","callee":"bin/superloop-lint","lookup":"test-executable","contract":"Verify terminal finalizer refusals through the built executable","binding":"CARGO_BIN_EXE_superloop-lint"}
+{"kind":"call","site":"packages/superloop-lint/tests/finalizer_terminal.rs:env ! (\"CARGO_BIN_EXE_superloop-lint\")#2","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"env ! (\"CARGO_BIN_EXE_superloop-lint\")","callee":"bin/superloop-lint","lookup":"test-executable","contract":"Verify terminal finalizer refusals through the built executable","binding":"CARGO_BIN_EXE_superloop-lint"}
 {"kind":"call","site":"packages/superloop-lint/tests/meson_census.rs:env ! (\"CARGO_BIN_EXE_superloop-lint\")#1","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"env ! (\"CARGO_BIN_EXE_superloop-lint\")","callee":"bin/superloop-lint","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_superloop-lint"}
 {"kind":"call","site":"packages/superloop-lint/tests/meson_census.rs:env ! (\"CARGO_BIN_EXE_superloop-lint\")#2","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"env ! (\"CARGO_BIN_EXE_superloop-lint\")","callee":"bin/superloop-lint","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_superloop-lint"}
 {"kind":"call","site":"packages/superloop-lint/tests/meson_census.rs:env ! (\"CARGO_BIN_EXE_superloop-lint\")#3","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"env ! (\"CARGO_BIN_EXE_superloop-lint\")","callee":"bin/superloop-lint","lookup":"test-executable","contract":"Cargo supplies this workspace binary to its integration fixture; arguments and asserted streams/status belong to the named test","binding":"CARGO_BIN_EXE_superloop-lint"}
 ''']
 
 dependency_ledger += ['''
-{"kind":"meson-call","site":"packages/superloop-lint/meson.build:custom_target#1","sha256":"5d58c2a0c06db241bdc59317f8835ada6178fe82df36e415a7caf5c97866d81a","caller":"meson:superloop-lint","owner":"superloop-lint","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"2408b3e6f4356e17b0f815f2b52db2e86c299ab780b45752e1f08bab760f3eb8"}
-{"kind":"meson-call","site":"packages/superloop-lint/meson.build:custom_target#2","sha256":"71814269cf68d9111e5f2c4a7c3b227c4fa1f87c0842cf5a87f34510a96edfd3","caller":"meson:superloop-lint","owner":"superloop-lint","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage a release-tagged regular copy and its own build record from the same compiled linter image","scope_sha256":"2408b3e6f4356e17b0f815f2b52db2e86c299ab780b45752e1f08bab760f3eb8"}
+{"kind":"meson-call","site":"packages/superloop-lint/meson.build:custom_target#1","sha256":"5d58c2a0c06db241bdc59317f8835ada6178fe82df36e415a7caf5c97866d81a","caller":"meson:superloop-lint","owner":"superloop-lint","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"8a730c47e2ea45681fbcf73b52f4c5c6dfa05914ec9f0eabf78eb5cfbe2dac3d"}
+{"kind":"meson-call","site":"packages/superloop-lint/meson.build:custom_target#2","sha256":"71814269cf68d9111e5f2c4a7c3b227c4fa1f87c0842cf5a87f34510a96edfd3","caller":"meson:superloop-lint","owner":"superloop-lint","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage a release-tagged regular copy and its own build record from the same compiled linter image","scope_sha256":"8a730c47e2ea45681fbcf73b52f4c5c6dfa05914ec9f0eabf78eb5cfbe2dac3d"}
 ''']
 
 dependency_ledger += ['''
-{"kind":"meson-call","site":"packages/superloop-lint/meson.build:find_program#1","caller":"meson:superloop-lint","owner":"superloop-lint","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"2408b3e6f4356e17b0f815f2b52db2e86c299ab780b45752e1f08bab760f3eb8"}
-{"kind":"meson-call","site":"packages/superloop-lint/meson.build:find_program#2","caller":"meson:superloop-lint","owner":"superloop-lint","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env for the tagged copy's build-sync stage","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"2408b3e6f4356e17b0f815f2b52db2e86c299ab780b45752e1f08bab760f3eb8"}
+{"kind":"meson-call","site":"packages/superloop-lint/meson.build:find_program#1","caller":"meson:superloop-lint","owner":"superloop-lint","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"8a730c47e2ea45681fbcf73b52f4c5c6dfa05914ec9f0eabf78eb5cfbe2dac3d"}
+{"kind":"meson-call","site":"packages/superloop-lint/meson.build:find_program#2","caller":"meson:superloop-lint","owner":"superloop-lint","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env for the tagged copy's build-sync stage","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"8a730c47e2ea45681fbcf73b52f4c5c6dfa05914ec9f0eabf78eb5cfbe2dac3d"}
 ''']
 
 # Publication command dependencies.
@@ -261,10 +267,10 @@ dependency_ledger += ['''
 
 # Identity evidence fixture process boundaries.
 dependency_ledger += ['''
-{"kind":"call","site":"packages/superloop-lint/tests/corpus.rs:& python#1","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"& python","callee":"external:python3","lookup":"public-command","contract":"Create the runtime-reader executable in a separate reaped Python process so parallel tests cannot inherit its writable descriptor"}
 {"kind":"call","site":"packages/superloop-lint/tests/corpus.rs:env ! (\"CARGO_BIN_EXE_superloop-lint\")#32","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"env ! (\"CARGO_BIN_EXE_superloop-lint\")","callee":"bin/superloop-lint","lookup":"test-executable","binding":"CARGO_BIN_EXE_superloop-lint","contract":"Check that the frozen semantic byte oracle excludes identity and runtime evidence"}
 {"kind":"call","site":"packages/superloop-lint/tests/corpus.rs:env ! (\"CARGO_BIN_EXE_superloop-lint\")#33","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"env ! (\"CARGO_BIN_EXE_superloop-lint\")","callee":"bin/superloop-lint","lookup":"test-executable","binding":"CARGO_BIN_EXE_superloop-lint","contract":"Verify a code-formatted title retains its words in the exported head and the registry reader accepts the row"}
 {"kind":"call","site":"packages/superloop-lint/tests/corpus.rs:env ! (\"CARGO_BIN_EXE_superloop-lint\")#34","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"env ! (\"CARGO_BIN_EXE_superloop-lint\")","callee":"bin/superloop-lint","lookup":"test-executable","binding":"CARGO_BIN_EXE_superloop-lint","contract":"Verify export refuses a head with no words, names its label, file and empty head, and writes no output"}
 {"kind":"call","site":"packages/superloop-lint/tests/corpus.rs:env ! (\"CARGO_BIN_EXE_superloop-lint\")#35","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"env ! (\"CARGO_BIN_EXE_superloop-lint\")","callee":"bin/superloop-lint","lookup":"test-executable","binding":"CARGO_BIN_EXE_superloop-lint","contract":"Verify incapable and malformed Python readers refuse before report or stamp publication"}
 {"kind":"call","site":"packages/superloop-lint/tests/corpus.rs:env ! (\"CARGO_BIN_EXE_superloop-lint\")#36","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"env ! (\"CARGO_BIN_EXE_superloop-lint\")","callee":"bin/superloop-lint","lookup":"test-executable","binding":"CARGO_BIN_EXE_superloop-lint","contract":"Verify Python fix repairs safe docstrings, preserves correct spellings and refuses unsafe sites"}
+{"kind":"call","site":"packages/superloop-lint/src/bin/superloop-lint/checker_output/tests.rs:\"sh\"#1","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"\"sh\"","callee":"external:sh","lookup":"public-command","contract":"Exercise the removed-working-directory checker fixture through the POSIX shell"}
 ''']

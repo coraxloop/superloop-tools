@@ -14,7 +14,10 @@ tier = 2
 release-group = "superloop-lint"
 
 [dependencies]
-superloop-cli-common = { workspace = true }
+superloop-byte-match = { workspace = true }
+superloop-file-publication = { workspace = true }
+superloop-machine-output = { workspace = true }
+superloop-publication-profile = { workspace = true }
 
 clap = { workspace = true }
 petgraph = { workspace = true }
@@ -28,12 +31,15 @@ sha2 = { workspace = true }
 syn.workspace = true
 toml = { workspace = true }
 tracing = { workspace = true }
+thiserror = { workspace = true }
 
 [build-dependencies]
 superloop-cli-common = { workspace = true }
 
 [dev-dependencies]
+superloop-test-support = { workspace = true }
 tempfile = { workspace = true }
+nix = { workspace = true }
 
 [lints]
 workspace = true

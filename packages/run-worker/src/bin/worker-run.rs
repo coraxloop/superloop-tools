@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    superloop_cli_common::version_or_exit("worker-run", env!("CARGO_PKG_VERSION"), None);
+    superloop_machine_output::version_or_exit("worker-run", env!("CARGO_PKG_VERSION"), None);
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     if arguments.first().is_some_and(|argument| {
         argument == "_mail-worker-birth"

@@ -6,6 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-15
+
+### Added
+
+- Set and preserve a configurable shared-container task limit in `superloop-runtime create`. Launches near the limit refuse with capacity evidence, and `status` reports usage and refusals. Compatibility: the default limit is 8,192 tasks; an existing higher or unlimited setting is retained.
+- Extract `superloop-file-publication` for staged file and batch publication with explicit mode, link, replacement and interruption behavior. Compatibility: callers use its retained publication entry points and receive a working-directory read error instead of a relative fallback.
+- Extract `superloop-machine-output` for machine JSON results and control records, with `ExitClass`, `EarlyExit`, `DebugArgs` and `emit_result`, diagnostic redaction, and a bounded panic publisher. Compatibility: tools callers use the new crate directly; the old `superloop-cli-common` output API is removed.
+- Extract `superloop-publication-selection` for pure path selection, including `must_exist` presence, relocation-source collision diagnostics and `MustExistMissing` issues. The tools publication profile is a separate tier-1 package; checker verdict and stamp composition belongs to lint. Compatibility: the old `superloop-cli-common` public-set API is removed.
+- Verify the shared publication on Rust 1.90.0 in the generated workspace and independent Git consumers, alongside the nightly and stable legs. Compatibility: the acceptance battery now requires the installed Rust 1.90.0 toolchain.
+- Adopt mechanism-first shared-library eligibility (`crit:buildcontracts:shared-library-eligibility`) and the focused tier-0 package decision (`dec:sharedpublication:foundational-tier-placement`), closing ``open:build:foundational-shared-helper-crate-tier``; extract `superloop-byte-match` with direct lint and pack consumers and shared Git-consumer acceptance. Compatibility: the old `superloop-cli-common::burn_match` module is removed without a re-export; callers use the new crate.
+
+### Changed
+
+- Include Claude worktree transcripts in chat export, assign overlapping folders to the longest registered loop name, and preserve written order while interleaving sessions. Compatibility: older worktree conversations can move to later page addresses when first included.
+- Declare `tracing` in shared-library packages only when they emit events or spans, removing it from `superloop-byte-match` and `superloop-test-support`. Compatibility: their published dependency closure no longer includes `tracing` through these packages; `superloop-execwrap` still depends on it.
+- Make later shared-library content pushes the loop's signed release step after the first person-authorized push established the public repository. Compatibility: pack commands and shared ref shapes are unchanged; later releases no longer wait for a separate person's word, while signed tags, fast-forward branches, immutable published tags and public ref and signature read-back remain required.
+
+### Fixed
+
+- Keep unknown process evidence scoped to its affected work, defer that work without blocking other lanes, and retain unreadable desktop sessions. Compatibility: uncertain holders require inspection before their work can resume.
+- Tolerate unreadable runtime task counts, start a stopped container before raising its lower limit, and name possible host limits in capacity diagnostics. Compatibility: an unreadable count alone permits launch.
+- Preserve publication I/O errors in checker output and classify a failed working-directory lookup separately from aliased output paths. The session toggle and hook refuse an unknown working directory. Compatibility: these paths now report the underlying failure before writing project state.
+- Refuse linter export and projection writes after mixed Python runtime reader observations, and keep both readers' evidence before returning a refusal. Compatibility: those commands leave existing output files unchanged on a mixed-reader failure.
+- Refuse unknown or malformed process evidence during bound-root clearance, cache migration, lock recovery and ticket reaping, instead of treating an uncertain holder as dead. Compatibility: recovery can now defer where previous evidence was incomplete.
+- Make linter citation-site and export terminal refusals return process exit 2, matching their records; they previously returned 1.
+- Correct boundary-mode byte matching so a rejected candidate advances one byte while accepted matches remain non-overlapping. Compatibility: previously missed overlapping candidates may add linter census findings or change cut and replay leak-guard classifications and offsets; substring matching retains its behavior.
+- Admit attributable profile and owner-reach findings through fingerprint allowances and show their finding codes, locations and counts in maintenance evidence. Compatibility: existing label fingerprints, list syntax and the report's shape are unchanged; attributable shared-profile and constant findings now move from `configuration.unattributed_findings` into their pair's `configuration.activations[].findings`. An unchanged repository that passed `check` continues to pass. Previously unrecognized rows for these policies are now audited against observations, while projection and assembly freshness rows and roster rows retain their unsupported diagnostics. Projection and repair behavior, and audit `clean`, are unchanged.
+- Terminate `superloop-pack release --tag-message` with one LF before signing, so Git can verify a tag when the supplied text lacks a final newline. Compatibility: release override text keeps its internal bytes but now has exactly one final LF; unsigned `cut --tag-message` remains verbatim, and callers comparing release tag object IDs must use a new `--check` result.
+- Preserve per-site outcomes when `superloop-lint fix --profile test` rejects a Python repair candidate: correct sites remain unchanged, local refusals keep their reasons, and tentative edits report the file's rejection cause with their own expected label without counting as changes. Compatibility: source selection, accepted Python syntax and command exit statuses are unchanged; rejected repair candidates now report already-correct sites as unchanged.
+
 ## [0.20.0] - 2026-12-11
 
 ### Added
@@ -1466,7 +1496,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/coraxloop/superloop-tools/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/coraxloop/superloop-tools/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/coraxloop/superloop-tools/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/coraxloop/superloop-tools/compare/v0.18.1...v0.19.0

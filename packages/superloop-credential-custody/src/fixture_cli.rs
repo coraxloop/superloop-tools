@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use superloop_cli_common::{CommandExit, ControlPlaneRecord, emit_control_plane_record};
+use superloop_machine_output::{ControlPlaneRecord, ExitClass, emit_control_plane_record};
 
 const PROGRAM: &str = "credential-fixture";
 #[derive(Parser)]
@@ -21,7 +21,7 @@ enum Command {
         case_record: PathBuf,
     },
 }
-fn diagnostic(class: &'static str, status: CommandExit) -> ExitCode {
+fn diagnostic(class: &'static str, status: ExitClass) -> ExitCode {
     let _ignored = emit_control_plane_record(&ControlPlaneRecord::diagnostic(
         PROGRAM,
         &process::diagnostic_message(class),
@@ -31,29 +31,29 @@ fn diagnostic(class: &'static str, status: CommandExit) -> ExitCode {
 pub fn main() -> ExitCode {
     std::panic::set_hook(Box::new(|_| {}));
     std::panic::catch_unwind(run)
-        .unwrap_or_else(|_| diagnostic("internal-error", CommandExit::Failure))
+        .unwrap_or_else(|_| diagnostic("internal-error", ExitClass::Failure))
 }
 fn run() -> ExitCode {
     if let Err(class) = process::initialize() {
-        return diagnostic(class, CommandExit::Failure);
+        return diagnostic(class, ExitClass::Failure);
     }
-    let cli = match superloop_cli_common::parse_args_from::<Cli, _, _>(std::env::args_os()) {
+    let cli = match superloop_machine_output::parse_args_from::<Cli, _, _>(std::env::args_os()) {
         Ok(cli) => cli,
         Err(control) => {
             return if emit_control_plane_record(&control.record).is_ok() {
                 control.exit_code()
             } else {
-                CommandExit::Failure.exit_code()
+                ExitClass::Failure.exit_code()
             };
         }
     };
     if std::io::stdout().is_terminal() {
         let _ignored = emit_control_plane_record(&ControlPlaneRecord::tty_refusal(PROGRAM));
-        return CommandExit::Usage.exit_code();
+        return ExitClass::Usage.exit_code();
     }
     let Command::Emit { case_record } = cli.command;
     match fixture::emit(&case_record) {
-        Ok(()) => CommandExit::Success.exit_code(),
-        Err(class) => diagnostic(class, CommandExit::Failure),
+        Ok(()) => ExitClass::Success.exit_code(),
+        Err(class) => diagnostic(class, ExitClass::Failure),
     }
 }

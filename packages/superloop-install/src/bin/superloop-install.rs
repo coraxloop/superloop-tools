@@ -4,8 +4,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use superloop_cli_common::{CommandExit, ControlPlaneFields, parse_args_from};
 use superloop_install::{InstallRequest, install, write_report};
+use superloop_machine_output::{ControlPlaneFields, ExitClass, parse_args_from};
 
 const USAGE_DIAGNOSTIC: &[u8] = b"superloop-install: usage_error: invalid command-line arguments\n";
 const INTERNAL_DIAGNOSTIC: &[u8] =
@@ -58,7 +58,7 @@ struct Args {
 }
 
 fn main() -> ExitCode {
-    superloop_cli_common::version_or_exit("superloop-install", env!("CARGO_PKG_VERSION"), None);
+    superloop_machine_output::version_or_exit("superloop-install", env!("CARGO_PKG_VERSION"), None);
     install_panic_hook();
     let started = Instant::now();
     match std::panic::catch_unwind(|| run_main(started)) {
@@ -122,7 +122,7 @@ fn run_main(started: Instant) -> ExitCode {
     let mut output = stdout.lock();
     if write_report(&result, started.elapsed(), &mut output).is_err() {
         emit_stderr(PUBLICATION_DIAGNOSTIC);
-        return CommandExit::Failure.exit_code();
+        return ExitClass::Failure.exit_code();
     }
     ExitCode::from(status)
 }
@@ -306,12 +306,12 @@ fn run_selection_root_establish(
     }
 }
 
-fn publish_parse_exit(exit: superloop_cli_common::CliExit, wall: Duration) -> ExitCode {
+fn publish_parse_exit(exit: superloop_machine_output::EarlyExit, wall: Duration) -> ExitCode {
     match exit.record.fields {
         Some(
             ControlPlaneFields::Help { text } | ControlPlaneFields::Version { version: text, .. },
         ) => publish_control_text(text.as_bytes(), wall, exit.exit.code(), "ok"),
-        _ => publish_boundary_failure(USAGE_DIAGNOSTIC, wall, CommandExit::Usage.code()),
+        _ => publish_boundary_failure(USAGE_DIAGNOSTIC, wall, ExitClass::Usage.code()),
     }
 }
 
@@ -324,7 +324,7 @@ fn publish_boundary_failure(diagnostic: &[u8], wall: Duration, status: u8) -> Ex
         .is_err()
     {
         emit_stderr(PUBLICATION_DIAGNOSTIC);
-        return CommandExit::Failure.exit_code();
+        return ExitClass::Failure.exit_code();
     }
     ExitCode::from(status)
 }
@@ -340,7 +340,7 @@ fn publish_control_text(text: &[u8], wall: Duration, status: u8, verdict: &str) 
     });
     if published.is_err() {
         emit_stderr(PUBLICATION_DIAGNOSTIC);
-        CommandExit::Failure.exit_code()
+        ExitClass::Failure.exit_code()
     } else {
         ExitCode::from(status)
     }

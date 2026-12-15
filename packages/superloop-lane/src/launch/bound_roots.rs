@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{IsTerminal as _, Write as _};
+use std::io::{self, IsTerminal as _, Write as _};
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -44,8 +44,16 @@ impl Request {
 }
 
 fn scan(request: &Request) -> Result<(Value, u8), &'static str> {
+    scan_with_reader(request, &superloop_cli_common::bound_roots::read_proc_stat)
+}
+
+fn scan_with_reader(
+    request: &Request,
+    reader: &impl Fn(u32) -> io::Result<Vec<u8>>,
+) -> Result<(Value, u8), &'static str> {
     let root = File::open(&request.runs_root).map_err(|_| "bound-roots-read")?;
-    let result = superloop_cli_common::bound_roots::scan(&root, &request.paths, None)?;
+    let result =
+        superloop_cli_common::bound_roots::scan_with_reader(&root, &request.paths, None, reader)?;
     Ok((result.report, result.status))
 }
 
@@ -57,7 +65,7 @@ fn diagnostic(kind: &str, status: u8) -> ExitCode {
 
 /// Publish one clearance result, or a classed diagnostic, without changing runs.
 pub fn command(args: &[OsString]) -> ExitCode {
-    superloop_cli_common::install_json_panic_hook("superloop-lane bound-roots");
+    superloop_machine_output::install_json_panic_hook("superloop-lane bound-roots");
     if std::io::stdout().is_terminal() {
         return diagnostic("bound-roots-terminal", 2);
     }
@@ -115,6 +123,63 @@ mod tests {
             paths: vec!["/clone".into(), "/clon".into()],
         })
         .expect("scan")
+    }
+
+    fn stat(state: &str) -> Vec<u8> {
+        let mut fields = vec!["0"; 20];
+        fields[0] = state;
+        fields[19] = "42";
+        format!("123 (fixture) {}", fields.join(" ")).into_bytes()
+    }
+
+    /// The clearance caller distinguishes live, dead and unreadable process evidence.
+    ///
+    /// # Panics
+    /// Panics only if fixture setup or the scan's three verdicts differ.
+    ///
+    /// ´test:unit:bound-roots-proc-evidence-has-three-verdicts´
+    #[test]
+    fn bound_roots_proc_evidence_has_three_verdicts() {
+        let root = fixture();
+        run(
+            root.path(),
+            "recorded",
+            Some(json!({"schema":1,"roots":["/clone"]})),
+            Some(123),
+        );
+        let request = Request {
+            runs_root: root.path().into(),
+            paths: vec!["/clone".into()],
+        };
+        let (alive, status) = scan_with_reader(&request, &|_| Ok(stat("R"))).expect("alive");
+        assert_eq!(status, 3);
+        assert_eq!(alive["refusal"]["kind"], "bound-roots-live");
+        let (dead, status) = scan_with_reader(&request, &|_| Ok(stat("Z"))).expect("dead");
+        assert_eq!(status, 0);
+        assert_eq!(dead["verdict"], "clear");
+        for (unknown, status, cause) in [
+            {
+                let (report, status) = scan_with_reader(&request, &|_| {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                })
+                .expect("unreadable");
+                (report, status, "stat read")
+            },
+            {
+                let (report, status) =
+                    scan_with_reader(&request, &|_| Ok(b"malformed".to_vec())).expect("malformed");
+                (report, status, "malformed stat")
+            },
+        ] {
+            assert_eq!(status, 1);
+            assert_eq!(unknown["kind"], "bound-roots-process");
+            assert_eq!(unknown["failures"][0]["pid"], 123);
+            assert!(
+                unknown["failures"][0]["cause"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(cause))
+            );
+        }
     }
 
     /// A live driver blocks an ancestor of its recorded root, without matching a string prefix.

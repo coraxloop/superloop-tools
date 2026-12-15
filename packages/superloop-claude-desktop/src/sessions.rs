@@ -3,8 +3,9 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, FileTimes};
 use std::io::{self, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use superloop_cli_common::bound_roots::{ProcessObservation, pid_live_in_root};
 
 #[derive(Clone)]
 struct Copy {
@@ -100,7 +101,16 @@ fn union(stores: &[PathBuf]) -> io::Result<(BTreeMap<String, Copy>, usize)> {
 }
 
 fn live(paths: &Paths) -> io::Result<BTreeSet<String>> {
+    live_with_readers(paths, &files::read, &|path| fs::read(path))
+}
+
+fn live_with_readers(
+    paths: &Paths,
+    reader: &impl Fn(&Path) -> io::Result<Vec<u8>>,
+    plain_reader: &impl Fn(&Path) -> io::Result<Vec<u8>>,
+) -> io::Result<BTreeSet<String>> {
     let mut sessions = BTreeSet::new();
+    let mut warned = BTreeSet::new();
     for path in files::list(&paths.registry)? {
         if path.extension().is_none_or(|extension| extension != "json") || !path.is_file() {
             continue;
@@ -122,29 +132,46 @@ fn live(paths: &Paths) -> io::Result<BTreeSet<String>> {
             continue;
         };
         let stat = paths.proc_root.join(pid.to_string()).join("stat");
-        let Ok(bytes) = files::read(&stat) else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        let Some((_, fields)) = text.rsplit_once(')') else {
-            continue;
-        };
+        let observation = i32::try_from(pid).map_or(ProcessObservation::Dead, |valid_pid| {
+            pid_live_in_root(
+                valid_pid.cast_unsigned(),
+                &paths.proc_root,
+                &|_| match reader(&stat) {
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                        plain_reader(&stat)
+                    }
+                    result => result,
+                },
+            )
+        });
         let expected = data
             .get("procStart")
             .filter(|value| !value.is_null() && value.as_u64() != Some(0));
-        let matches = expected.is_none_or(|expected| {
-            fields.split_whitespace().nth(19).is_some_and(|actual| {
-                expected.as_str().map_or_else(
-                    || {
-                        expected
-                            .as_u64()
-                            .is_some_and(|expected| actual.parse::<u64>() == Ok(expected))
-                    },
-                    |expected| expected == actual,
-                )
-            })
-        });
-        if matches {
+        let held = match observation {
+            superloop_cli_common::bound_roots::ProcessObservation::Alive { start_ticks } => {
+                expected.is_none_or(|expected| {
+                    expected.as_u64().map_or_else(
+                        || {
+                            expected
+                                .as_str()
+                                .is_some_and(|value| value == start_ticks.to_string())
+                        },
+                        |value| value == start_ticks,
+                    )
+                })
+            }
+            superloop_cli_common::bound_roots::ProcessObservation::Dead => false,
+            superloop_cli_common::bound_roots::ProcessObservation::Unknown(cause) => {
+                if warned.insert(pid) {
+                    let _notice = writeln!(
+                        io::stderr().lock(),
+                        "session process {pid}: liveness unknown ({cause}); inspect it from an account that can read its process record"
+                    );
+                }
+                true
+            }
+        };
+        if held {
             sessions.insert(session.to_owned());
         }
     }
@@ -397,4 +424,77 @@ pub fn run(
         changes.len()
     )?;
     Ok(if held == 0 { 0 } else { 3 })
+}
+
+#[cfg(test)]
+mod process_tests {
+    use super::*;
+
+    /// An unreadable live-session process holds its session index back.
+    ///
+    /// # Panics
+    /// Panics only if the fixture or one of the process-evidence verdicts differs.
+    /// ´test:unit:session-index-retains-unknown-process´
+    #[test]
+    fn session_index_retains_unknown_process() {
+        let root = tempfile::tempdir().expect("fixture root");
+        let registry = root.path().join("registry");
+        fs::create_dir(&registry).expect("registry");
+        fs::write(
+            registry.join("session.json"),
+            serde_json::json!({"entrypoint":"claude-desktop","pid":std::process::id(),"sessionId":"held","procStart":73}).to_string(),
+        )
+        .expect("session record");
+        let paths = Paths {
+            leveldb: root.path().join("leveldb"),
+            lock: root.path().join("lock"),
+            sessions: root.path().join("sessions"),
+            registry,
+            projects: root.path().join("projects"),
+            proc_root: root.path().join("proc"),
+        };
+        let unknown = live_with_readers(
+            &paths,
+            &|_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            &|_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        )
+        .expect("unknown process evidence");
+        assert!(unknown.contains("held"));
+        let dead = live_with_readers(
+            &paths,
+            &|_| Err(io::Error::from(io::ErrorKind::NotFound)),
+            &|path| fs::read(path),
+        )
+        .expect("kernel-confirmed absence");
+        assert!(!dead.contains("held"));
+        let mut fields = vec!["0"; 20];
+        fields[0] = "R";
+        fields[19] = "73";
+        let stat = format!("123 (fixture) {}", fields.join(" ")).into_bytes();
+        let present = live_with_readers(&paths, &|_| Ok(stat.clone()), &|path| fs::read(path))
+            .expect("present process");
+        assert!(present.contains("held"));
+        let retried = live_with_readers(
+            &paths,
+            &|_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            &|_| Ok(stat.clone()),
+        )
+        .expect("plain read after permission denial");
+        assert!(retried.contains("held"));
+        let reused_stat = String::from_utf8(stat.clone())
+            .expect("ASCII stat")
+            .replace(" 73", " 74")
+            .into_bytes();
+        let reused = live_with_readers(
+            &paths,
+            &|_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            &|_| Ok(reused_stat.clone()),
+        )
+        .expect("reused process number");
+        assert!(!reused.contains("held"));
+        fs::write(paths.registry.join("session.json"), serde_json::json!({"entrypoint":"claude-desktop","pid":i64::from(i32::MAX)+1,"sessionId":"held","procStart":73}).to_string()).expect("impossible process number");
+        let impossible = live_with_readers(&paths, &|_| Ok(stat.clone()), &|path| fs::read(path))
+            .expect("impossible process number");
+        assert!(!impossible.contains("held"));
+    }
 }

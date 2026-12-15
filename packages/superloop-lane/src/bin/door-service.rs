@@ -1,6 +1,6 @@
 use std::io::{self, Write as _};
 fn main() {
-    superloop_cli_common::version_or_exit("door-service", env!("CARGO_PKG_VERSION"), None);
+    superloop_machine_output::version_or_exit("door-service", env!("CARGO_PKG_VERSION"), None);
     let mut args = std::env::args().skip(1);
     let Some(loop_name) = args.next() else {
         let _written = writeln!(io::stderr().lock(), "door-service-usage: LOOP");

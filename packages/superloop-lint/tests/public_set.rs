@@ -224,7 +224,7 @@ fn publication_classification_is_optional_and_complete() {
 /// ´test:integration:tools-manifest-classifies-generated-provenance´
 #[test]
 fn tools_manifest_classifies_generated_provenance() {
-    use superloop_cli_common::public_set::{Manifest, tracked_paths};
+    use superloop_publication_profile::{Manifest, tracked_paths};
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let manifest =

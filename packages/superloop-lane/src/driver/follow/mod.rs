@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lane_lifecycle::parse_utc_instant;
 use serde_json::{Value, json};
-use superloop_cli_common::{CliExit, CommandExit, ControlPlaneRecord};
+use superloop_machine_output::{ControlPlaneRecord, EarlyExit, ExitClass};
 
 use super::monitor_lock;
 #[cfg(test)]
@@ -157,11 +157,11 @@ impl std::error::Error for FeedError {}
 ///
 /// # Errors
 ///
-/// Returns a [`CliExit`] carrying the ADR-010 usage record and exit class when
+/// Returns a [`EarlyExit`] carrying the ADR-010 usage record and exit class when
 /// the command line is invalid. Argument values and paths are never copied into
 /// that record.
 #[allow(clippy::result_large_err)]
-pub fn parse_args<I, A>(args: I) -> Result<Config, CliExit>
+pub fn parse_args<I, A>(args: I) -> Result<Config, EarlyExit>
 where
     I: IntoIterator<Item = A>,
     A: Into<OsString>,
@@ -218,10 +218,10 @@ where
     })
 }
 
-fn usage_exit() -> CliExit {
-    CliExit::new(
+fn usage_exit() -> EarlyExit {
+    EarlyExit::new(
         ControlPlaneRecord::usage_error(COMMAND_NAME, "invalid_arguments"),
-        CommandExit::Usage,
+        ExitClass::Usage,
     )
 }
 

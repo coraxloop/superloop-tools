@@ -118,7 +118,9 @@ def report_battery(name, before):
           + ' '.join(words), flush=True)
 
 
-SHARED_PACKAGES = ('superloop-execwrap', 'superloop-test-support')
+SHARED_PACKAGES = ('superloop-byte-match', 'superloop-file-publication',
+                   'superloop-machine-output', 'superloop-publication-selection',
+                   'superloop-execwrap', 'superloop-test-support')
 
 
 def shared_source(proof):
@@ -195,7 +197,8 @@ def assert_shared_fidelity(source, published):
     assert manifest['workspace']['members'] == sorted(
         'packages/' + name for name in SHARED_PACKAGES)
     assert set(manifest['workspace']['dependencies']) == {
-        'textwrap', 'thiserror', 'tracing', 'tempfile'}
+        'clap', 'serde', 'serde_json', 'tempfile', 'textwrap', 'thiserror',
+        'tracing', 'tracing-subscriber', 'url'}
     assert (published / 'docs/shared-library-provenance.toml').is_file()
     assert (published / 'public-set.toml').is_file()
     provenance = tomllib.loads(
@@ -289,6 +292,9 @@ def record_toolchain(name, cwd, environment, channel=None):
     channel = channel or ('nightly' if name == 'nightly' else 'stable')
     assert re.fullmatch(version_pattern('rustc', channel), rustc), (name, rustc)
     assert re.fullmatch(version_pattern('cargo', channel), cargo), (name, cargo)
+    if environment.get('RUSTUP_TOOLCHAIN') == '1.90.0':
+        assert rustc.startswith('rustc 1.90.0 '), (name, rustc)
+        assert cargo.startswith('cargo 1.90.0 '), (name, cargo)
     print(json.dumps({'toolchain_leg': name, 'channel': channel,
                       'rustc': rustc, 'cargo': cargo}), flush=True)
 
@@ -312,22 +318,26 @@ def toolchain_workspace(proof, published, toolchain):
     run([args.cargo, 'test', '--locked', '--no-fail-fast', '--offline'], workspace, environment)
 
 
-def git_consumer(proof, published, name, dependency_kind, rust_source):
-    project = proof / name
+def git_consumer(proof, published, name, dependency_kind, rust_source, toolchain):
+    project = proof / (name + '-' + toolchain)
     (project / 'src').mkdir(parents=True)
     commit = run(['git', 'rev-parse', 'HEAD'], published).strip()
-    dependency = ('superloop-execwrap' if name == 'execwrap-consumer'
-                  else 'superloop-test-support')
+    dependency = {'byte-match-consumer': 'superloop-byte-match',
+                  'file-publication-consumer': 'superloop-file-publication',
+                  'machine-output-consumer': 'superloop-machine-output',
+                  'publication-selection-consumer': 'superloop-publication-selection',
+                  'execwrap-consumer': 'superloop-execwrap',
+                  'test-support-consumer': 'superloop-test-support'}[name]
     (project / 'Cargo.toml').write_text(
         '[package]\nname = ' + json.dumps(name) + '\nversion = "0.1.0"\n'
-        'edition = "2024"\n[workspace]\nresolver = "3"\n[' + dependency_kind + ']\n'
+        'edition = "2024"\nrust-version = "1.90"\n[workspace]\nresolver = "3"\n[' + dependency_kind + ']\n'
         + dependency + ' = { git = ' + json.dumps(published.resolve().as_uri())
         + ', rev = ' + json.dumps(commit) + ' }\n')
-    (project / 'src' / ('main.rs' if name == 'execwrap-consumer' else 'lib.rs')).write_text(rust_source)
+    (project / 'src' / ('lib.rs' if name == 'test-support-consumer' else 'main.rs')).write_text(rust_source)
     environment = os.environ.copy()
-    environment['RUSTUP_TOOLCHAIN'] = 'stable'
+    environment['RUSTUP_TOOLCHAIN'] = toolchain
     environment.pop('CARGO_TARGET_DIR', None)
-    record_toolchain(name, project, environment)
+    record_toolchain(name + '-' + toolchain, project, environment)
     print(f'CARGO_SOURCE {name} registry=reachable-index mode=online '
           'git=file-url', flush=True)
     run([args.cargo, 'generate-lockfile'], project, environment)
@@ -351,20 +361,71 @@ def shared_acceptance(proof):
         shared_refusals(proof, source, tag, first)
     with battery('shared-emitted-linter'):
         run([args.linter, 'check', '--root', first], first)
-    for toolchain in ('nightly', 'stable'):
+    for toolchain in ('nightly', 'stable', '1.90.0'):
         with battery('shared-' + toolchain + '-workspace'):
             toolchain_workspace(proof, first, toolchain)
-    with battery('shared-execwrap-git-consumer'):
-        git_consumer(proof, first, 'execwrap-consumer', 'dependencies',
-                     'fn main() { let _ = superloop_execwrap::Stream::Stdout; }\n')
-    with battery('shared-test-support-git-consumer'):
-        git_consumer(proof, first, 'test-support-consumer', 'dev-dependencies',
-                     '#[cfg(test)] mod tests { #[test] fn publish() { '
-                     'let path = std::env::temp_dir().join(format!("shared-test-{}", std::process::id())); '
-                     'let _ = std::fs::remove_file(&path); '
-                     'superloop_test_support::publish_new(&path, b"fixture", 0o700).unwrap(); '
-                     'assert_eq!(std::fs::read(&path).unwrap(), b"fixture"); '
-                     'std::fs::remove_file(path).unwrap(); } }\n')
+    consumers = (
+        ('execwrap-consumer', 'dependencies',
+         '#[test] fn published_api() { let _ = superloop_execwrap::Stream::Stdout; }\n'
+         'fn main() {}\n'),
+        ('byte-match-consumer', 'dependencies',
+         '#[test] fn overlapping_boundary() { '
+         'assert_eq!(superloop_byte_match::find_offsets('
+         'b"xab-ab-ab", b"ab-ab", true).collect::<Vec<_>>(), vec![4]); }\n'
+         'fn main() {}\n'),
+        ('file-publication-consumer', 'dependencies',
+         '#[test] fn publishes_bytes_and_mode() { '
+         'let dir = std::env::temp_dir().join(format!("file-publication-{}", std::process::id())); '
+         'std::fs::create_dir_all(&dir).unwrap(); '
+         'let path = dir.join("out"); '
+         'let change = superloop_file_publication::publish_file('
+         '&path, b"published", superloop_file_publication::PublicationMode::Public).unwrap(); '
+         'assert!(change.bytes_changed); '
+         'assert_eq!(std::fs::read(&path).unwrap(), b"published"); '
+         '#[cfg(unix)] { use std::os::unix::fs::PermissionsExt as _; '
+         'assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777, 0o644); } '
+         'std::fs::remove_file(&path).unwrap(); '
+         'std::fs::remove_dir(&dir).unwrap(); }\n'
+         'fn main() {}\n'),
+        ('machine-output-consumer', 'dependencies',
+         '#[test] fn panic_record_omits_sensitive_details() { '
+         'let record = superloop_machine_output::ControlPlaneRecord::panic('
+         '"fixture", Some("main")); '
+         'assert_eq!(record.kind, '
+         'superloop_machine_output::ControlPlaneRecordKind::Panic); '
+         'assert!(matches!(record.fields, '
+         'Some(superloop_machine_output::ControlPlaneFields::Panic '
+         '{ exit_code: 1, thread: Some(_), .. }))); }\n'
+         'fn main() {}\n'),
+        ('publication-selection-consumer', 'dependencies',
+         'use superloop_publication_selection::{Class, Plan, RelPath, Relocation, Rule, Spec};\n'
+         '#[test] fn selected_destination() {\n'
+         '  let path = |value| RelPath::new(value).unwrap();\n'
+         '  let plan = Plan::new(Spec {\n'
+         '    rules: vec![Rule { pattern: "src/".into(), class: Class::Include, reserved: false },\n'
+         '                Rule { pattern: "private.txt".into(), class: Class::Exclude, reserved: false }],\n'
+         '    must_exist: vec![path("private.txt")],\n'
+         '    relocations: vec![Relocation { source: path("src/lib.rs"), destination: path("lib.rs") }],\n'
+         '    ..Spec::default()\n'
+         '  }).unwrap();\n'
+         '  let selected = plan.select(&[path("src/lib.rs"), path("private.txt")]).unwrap();\n'
+         '  assert_eq!(selected.excluded, 1);\n'
+         '  assert_eq!(selected.mappings.len(), 1);\n'
+         '  assert_eq!(selected.mappings[0].destination.as_str(), "lib.rs");\n'
+         '}\n'
+         'fn main() {}\n'),
+        ('test-support-consumer', 'dev-dependencies',
+         '#[cfg(test)] mod tests { #[test] fn publish() { '
+         'let path = std::env::temp_dir().join(format!("shared-test-{}", std::process::id())); '
+         'let _ = std::fs::remove_file(&path); '
+         'superloop_test_support::publish_new(&path, b"fixture", 0o700).unwrap(); '
+         'assert_eq!(std::fs::read(&path).unwrap(), b"fixture"); '
+         'std::fs::remove_file(path).unwrap(); } }\n'),
+    )
+    for toolchain in ('stable', '1.90.0'):
+        for name, dependency_kind, rust_source in consumers:
+            with battery('shared-' + name + '-' + toolchain):
+                git_consumer(proof, first, name, dependency_kind, rust_source, toolchain)
 
 
 test_version_patterns()
@@ -453,7 +514,7 @@ if args.battery == 'archive':
             library = next(stage.rglob(name + '/Cargo.toml')).parent
             dependencies += name + ' = { path = ' + json.dumps(str(library)) + ' }\n'
         (product / 'Cargo.toml').write_text('[package]\nname="consumer"\nversion="0.1.0"\nedition="2024"\n[dependencies]\n' + dependencies)
-        (product / 'src/main.rs').write_text('fn main() { let _ = superloop_cli_common::CommandExit::Success; }\n')
+        (product / 'src/main.rs').write_text('fn main() { let _ = superloop_cli_common::host_priority::MARKER_ENV; }\n')
         shutil.copyfile(args.lock, product / 'Cargo.lock')
         environment = os.environ.copy()
         environment['CARGO_HOME'] = environment.get('CARGO_HOME', str(Path.home() / '.cargo'))

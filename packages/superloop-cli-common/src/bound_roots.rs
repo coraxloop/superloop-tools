@@ -2,13 +2,15 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::Read as _;
+use std::io::{self, Read as _};
 use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
+use nix::sys::signal::kill;
+use nix::unistd::Pid;
 use serde_json::{Value, json};
 
 // Two decimal PIDs and their separators fit in far less than 4 KiB. This bound
@@ -41,18 +43,106 @@ pub fn parse_lock(bytes: &[u8]) -> Option<(u32, Option<u32>)> {
     lines.next().is_none().then_some((driver, child))
 }
 
-/// Read process state from procfs, excluding zombie and dead tasks.
-#[must_use]
-pub fn pid_live_from_proc(pid: u32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/stat"))
+/// What one procfs process-state read establishes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProcessObservation {
+    Alive { start_ticks: u64 },
+    Dead,
+    Unknown(String),
+}
+
+/// Read a procfs stat record as bytes; process names need not be UTF-8.
+///
+/// # Errors
+/// Returns the kernel's read error, including when the process disappears.
+pub fn read_proc_stat(pid: u32) -> io::Result<Vec<u8>> {
+    fs::read(format!("/proc/{pid}/stat"))
+}
+
+fn probe_pid(pid: u32) -> Result<(), Errno> {
+    let pid = i32::try_from(pid)
         .ok()
-        .and_then(|record| {
-            record
-                .rsplit_once(") ")
-                .map(|(_, fields)| fields.to_owned())
-        })
-        .and_then(|fields| fields.as_bytes().first().copied())
-        .is_some_and(|state| !matches!(state, b'Z' | b'X'))
+        .filter(|pid| *pid > 0)
+        .ok_or(Errno::ESRCH)?;
+    kill(Pid::from_raw(pid), None)
+}
+
+/// Read process state and start time from procfs without turning unreadable evidence into death.
+#[must_use]
+pub fn pid_live_from_proc(pid: u32) -> ProcessObservation {
+    pid_live_with(pid, &read_proc_stat)
+}
+
+/// Interpret one process read; callers may supply a reader to exercise failures without privileges.
+#[must_use]
+pub fn pid_live_with(pid: u32, reader: &impl Fn(u32) -> io::Result<Vec<u8>>) -> ProcessObservation {
+    pid_live_with_probe(pid, reader, &probe_pid)
+}
+
+/// Interpret a read from a chosen process root. Only the live `/proc` needs a
+/// second kernel probe to distinguish hidden processes from absent ones.
+#[must_use]
+pub fn pid_live_in_root(
+    pid: u32,
+    root: &Path,
+    reader: &impl Fn(u32) -> io::Result<Vec<u8>>,
+) -> ProcessObservation {
+    if root == Path::new("/proc") {
+        pid_live_with(pid, reader)
+    } else {
+        pid_live_with_probe(pid, reader, &|_| Err(Errno::ESRCH))
+    }
+}
+
+fn pid_live_with_probe(
+    pid: u32,
+    reader: &impl Fn(u32) -> io::Result<Vec<u8>>,
+    probe: &impl Fn(u32) -> Result<(), Errno>,
+) -> ProcessObservation {
+    let record = match reader(pid) {
+        Ok(record) => record,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(Errno::ESRCH as i32) =>
+        {
+            return match probe(pid) {
+                Err(Errno::ESRCH) => ProcessObservation::Dead,
+                Ok(()) => {
+                    ProcessObservation::Unknown(format!("stat read: {error}; process still exists"))
+                }
+                Err(cause) => ProcessObservation::Unknown(format!(
+                    "stat read: {error}; process probe: {cause}"
+                )),
+            };
+        }
+        Err(error) => return ProcessObservation::Unknown(format!("stat read: {error}")),
+    };
+    let Some(separator) = record.windows(2).rposition(|window| window == b") ") else {
+        return ProcessObservation::Unknown(String::from(
+            "malformed stat: missing state separator",
+        ));
+    };
+    let fields = record[separator + 2..]
+        .split(u8::is_ascii_whitespace)
+        .filter(|field| !field.is_empty())
+        .collect::<Vec<_>>();
+    let Some(state) = fields.first().filter(|state| state.len() == 1) else {
+        return ProcessObservation::Unknown(String::from("malformed stat: missing state"));
+    };
+    let Some(start_ticks) = fields
+        .get(19)
+        .and_then(|field| std::str::from_utf8(field).ok())
+        .and_then(|field| field.parse().ok())
+    else {
+        return ProcessObservation::Unknown(String::from("malformed stat: missing start ticks"));
+    };
+    match state[0] {
+        b'Z' | b'X' => ProcessObservation::Dead,
+        b'R' | b'S' | b'D' | b'T' | b't' | b'K' | b'W' | b'P' | b'I' => {
+            ProcessObservation::Alive { start_ticks }
+        }
+        _ => ProcessObservation::Unknown(String::from("malformed stat: unknown state")),
+    }
 }
 
 fn open_child(parent: &File, name: &Path, directory: bool) -> Result<Option<File>, Errno> {
@@ -122,21 +212,35 @@ pub fn record_roots(bytes: &[u8]) -> Result<Vec<PathBuf>, &'static str> {
         .collect()
 }
 
-fn run_evidence(run: &str, directory: &File) -> (Value, bool) {
-    let mut invalid = false;
+fn run_evidence(
+    run: &str,
+    directory: &File,
+    reader: &impl Fn(u32) -> io::Result<Vec<u8>>,
+) -> (Value, Vec<Value>) {
+    let mut failures = Vec::new();
     let mut locks = Vec::new();
     for name in [".codex-lane.lock", ".claude-lane.lock"] {
         match read_child(directory, name, LOCK_MAX_BYTES) {
             Ok(None) => {}
-            Err(()) => {
-                invalid = true;
-            }
+            Err(()) => failures.push(json!({"kind": "bound-roots-lock", "run": run})),
             Ok(Some((bytes, modified))) => {
                 if let Some((pid, child)) = parse_lock(&bytes) {
-                    let live = pid_live_from_proc(pid) || child.is_some_and(pid_live_from_proc);
+                    let driver = pid_live_with(pid, reader);
+                    let child_state = child.map(|child| pid_live_with(child, reader));
+                    for (pid, state) in [
+                        (pid, Some(&driver)),
+                        (child.unwrap_or(0), child_state.as_ref()),
+                    ] {
+                        if let Some(ProcessObservation::Unknown(cause)) = state {
+                            failures.push(json!({"kind": "bound-roots-process", "run": run, "pid": pid, "cause": cause}));
+                        }
+                    }
+                    let live = !matches!(driver, ProcessObservation::Dead)
+                        || child_state
+                            .is_some_and(|state| !matches!(state, ProcessObservation::Dead));
                     locks.push(((live, modified, name), (name, pid, child, live)));
                 } else {
-                    invalid = true;
+                    failures.push(json!({"kind": "bound-roots-lock", "run": run}));
                 }
             }
         }
@@ -153,7 +257,7 @@ fn run_evidence(run: &str, directory: &File) -> (Value, bool) {
             "child_pid": lock.and_then(|(_, _, child, _)| child),
             "live": lock.is_some_and(|(_, _, _, live)| live),
         }),
-        invalid,
+        failures,
     )
 }
 
@@ -162,6 +266,19 @@ fn run_evidence(run: &str, directory: &File) -> (Value, bool) {
 /// # Errors
 /// Returns a named bound-roots refusal when directory enumeration or evidence reading fails.
 pub fn scan(root: &File, paths: &[PathBuf], loop_uid: Option<u32>) -> Result<Scan, &'static str> {
+    scan_with_reader(root, paths, loop_uid, &read_proc_stat)
+}
+
+/// Scan with a supplied process reader, retaining the production scan's verdict and report form.
+///
+/// # Errors
+/// Returns a named bound-roots refusal when directory enumeration or evidence reading fails.
+pub fn scan_with_reader(
+    root: &File,
+    paths: &[PathBuf],
+    loop_uid: Option<u32>,
+    reader: &impl Fn(u32) -> io::Result<Vec<u8>>,
+) -> Result<Scan, &'static str> {
     let entries = fs::read_dir(format!("/proc/self/fd/{}", root.as_raw_fd()))
         .map_err(|_| "bound-roots-read")?;
     let mut directories = Vec::new();
@@ -201,10 +318,8 @@ pub fn scan(root: &File, paths: &[PathBuf], loop_uid: Option<u32>) -> Result<Sca
         }) {
             counts.loop_owned_runs_scanned += 1;
         }
-        let (evidence, invalid_lock) = run_evidence(&name, &directory);
-        if invalid_lock {
-            failures.push(json!({"kind": "bound-roots-lock", "run": name}));
-        }
+        let (evidence, lock_failures) = run_evidence(&name, &directory, reader);
+        failures.extend(lock_failures);
         let roots = match read_child(&directory, "bound-roots.json", RECORD_MAX_BYTES) {
             Ok(Some((bytes, _modified))) => record_roots(&bytes),
             Ok(None) => {
@@ -262,4 +377,57 @@ pub fn scan(root: &File, paths: &[PathBuf], loop_uid: Option<u32>) -> Result<Sca
         status,
         counts,
     })
+}
+
+#[cfg(test)]
+mod process_tests {
+    use super::*;
+
+    /// ´test:unit:process-stat-absence-needs-kernel-confirmation´
+    #[test]
+    fn process_stat_absence_needs_kernel_confirmation() {
+        let absent = |_| Err(io::Error::from_raw_os_error(Errno::ENOENT as i32));
+        assert_eq!(
+            pid_live_with_probe(42, &absent, &|_| Err(Errno::ESRCH)),
+            ProcessObservation::Dead
+        );
+        assert!(matches!(
+            pid_live_with_probe(42, &absent, &|_| Ok(())),
+            ProcessObservation::Unknown(cause) if cause.contains("still exists")
+        ));
+        assert!(matches!(
+            pid_live_with_probe(42, &absent, &|_| Err(Errno::EPERM)),
+            ProcessObservation::Unknown(cause) if cause.contains("EPERM") || cause.contains("Operation not permitted")
+        ));
+    }
+
+    /// ´test:unit:alternate-process-root-does-not-probe-live-proc´
+    #[test]
+    fn alternate_process_root_does_not_probe_live_proc() {
+        let pid = std::process::id();
+        let absent = |_| Err(io::Error::from(io::ErrorKind::NotFound));
+        assert_eq!(
+            pid_live_in_root(pid, Path::new("/fixture/proc"), &absent),
+            ProcessObservation::Dead
+        );
+        assert!(matches!(
+            pid_live_in_root(pid, Path::new("/proc"), &absent),
+            ProcessObservation::Unknown(_)
+        ));
+    }
+
+    /// ´test:unit:process-stat-name-does-not-need-utf8´
+    #[test]
+    fn process_stat_name_does_not_need_utf8() {
+        let mut record = b"42 (".to_vec();
+        record.push(0xff);
+        record.extend_from_slice(b") R ");
+        let mut fields = vec!["0"; 18];
+        fields.push("73");
+        record.extend_from_slice(fields.join(" ").as_bytes());
+        assert_eq!(
+            pid_live_with(42, &|_| Ok(record.clone())),
+            ProcessObservation::Alive { start_ticks: 73 }
+        );
+    }
 }

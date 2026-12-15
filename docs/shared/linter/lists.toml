@@ -4,6 +4,18 @@ version = [1, 0, 0]
 [TOOLS."labels.mints-well-formed"]
 allowances = []
 
+[SUPERLOOPBYTEMATCH."labels.mints-well-formed"]
+allowances = []
+
+[SUPERLOOPFILEPUBLICATION."labels.mints-well-formed"]
+allowances = []
+
+[SUPERLOOPMACHINEOUTPUT."labels.mints-well-formed"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONSELECTION."labels.mints-well-formed"]
+allowances = []
+
 [SUPERLOOPEXECWRAP."labels.mints-well-formed"]
 allowances = []
 

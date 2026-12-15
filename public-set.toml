@@ -1373,6 +1373,78 @@ pattern = "packages/superloop-claude-hook/tests/orchestrator/subprocess_contract
 pattern = "packages/superloop-claude-hook/tests/orchestrator/support/mod.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-byte-match/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-byte-match/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-byte-match/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-byte-match/src/lib.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-file-publication/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-file-publication/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-file-publication/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-file-publication/src/lib.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-file-publication/src/tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-machine-output/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-machine-output/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-machine-output/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-machine-output/src/lib.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-machine-output/src/tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-machine-output/tests/public_api.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-publication-selection/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-publication-selection/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-publication-selection/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-publication-selection/src/lib.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-publication-profile/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-publication-profile/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-publication-profile/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-publication-profile/src/lib.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-publication-profile/tests/public_api.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-cli-common/Cargo.toml"
 
 [[include.rows]]
@@ -1380,9 +1452,6 @@ pattern = "packages/superloop-cli-common/README.md"
 
 [[include.rows]]
 pattern = "packages/superloop-cli-common/meson.build"
-
-[[include.rows]]
-pattern = "packages/superloop-cli-common/src/burn_match.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-cli-common/src/bound_roots.rs"
@@ -1397,19 +1466,7 @@ pattern = "packages/superloop-cli-common/src/host_priority.rs"
 pattern = "packages/superloop-cli-common/src/lib.rs"
 
 [[include.rows]]
-pattern = "packages/superloop-cli-common/src/public_set.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-cli-common/src/publication.rs"
-
-[[include.rows]]
 pattern = "packages/superloop-cli-common/src/source_identity.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-cli-common/src/tests/mod.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-cli-common/tests/public_api.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-correspondence/Cargo.toml"
@@ -2936,6 +2993,15 @@ pattern = "packages/superloop-lint/src/bin/README.md"
 pattern = "packages/superloop-lint/src/bin/superloop-lint.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lint/src/bin/superloop-lint/checker_output.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lint/src/bin/superloop-lint/checker_output/tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lint/tests/finalizer_terminal.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lint/src/burn.rs"
 
 [[include.rows]]
@@ -3060,6 +3126,9 @@ pattern = "packages/superloop-lint/src/public_set.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lint/src/python.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lint/src/output_policy.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lint/src/reference.rs"

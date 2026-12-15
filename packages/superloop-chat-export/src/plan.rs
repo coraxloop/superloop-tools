@@ -282,6 +282,7 @@ pub fn plan(heads: &Heads, tree: &Tree, agents: &[AgentThread], budget: u64) -> 
                 ));
             }
         }
+        let mut branch_numbers: HashMap<&str, usize> = HashMap::new();
         for (branch_index, branch) in conversation.branches.iter().enumerate() {
             let sequence = Sequence {
                 kind: PageKind::Branch,
@@ -294,7 +295,9 @@ pub fn plan(heads: &Heads, tree: &Tree, agents: &[AgentThread], budget: u64) -> 
             let size = record_sizes(heads, &branch.nodes);
             let parts = pack(&branch.turns, &size, budget, limit);
             for (number, part) in parts.into_iter().enumerate() {
-                let path = format!("{prefix}branches/{stem}-{:02}.html", number + 1);
+                let next = branch_numbers.entry(stem).or_default();
+                *next += 1;
+                let path = format!("{prefix}branches/{stem}-{next:02}.html");
                 pages.push(node_page(heads, &sequence, path, None, number + 1, part));
             }
         }

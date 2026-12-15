@@ -15,7 +15,22 @@ const WATCHDOG: &str = include_str!("watchdog.sh");
 const PREPARE: &str = include_str!("prepare.sh");
 const LABEL: &str = "superloop.runtime.identity";
 const READY: &str = "/var/lib/superloop-runtime/ready";
+// The shared container held roughly 55 tasks per active lane; 2,048 refused
+// new tasks with 34 agents. 8,192 leaves room for the observed concurrent work.
+const DEFAULT_PIDS_LIMIT: u64 = 8_192;
+// About two more lanes at the observed 55 tasks each, with a small margin.
+const LAUNCH_PIDS_HEADROOM: u64 = 128;
+const PIDS_CURRENT: &str = "/sys/fs/cgroup/pids.current";
+const PIDS_MAX: &str = "/sys/fs/cgroup/pids.max";
+const PIDS_EVENTS: &str = "/sys/fs/cgroup/pids.events";
 type Result<T> = std::result::Result<T, String>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Pids {
+    current: u64,
+    limit: Option<u64>,
+    refusals: u64,
+}
 
 fn required(name: &str) -> Result<OsString> {
     env::var_os(name)
@@ -97,6 +112,121 @@ fn checked(command: Command) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+fn parse_pids(bytes: &[u8]) -> Result<Pids> {
+    let text = std::str::from_utf8(bytes).map_err(|error| format!("pids evidence: {error}"))?;
+    let mut lines = text.lines();
+    let current = lines
+        .next()
+        .ok_or("pids.current is absent")?
+        .parse::<u64>()
+        .map_err(|error| format!("pids.current: {error}"))?;
+    let limit = match lines.next().ok_or("pids.max is absent")? {
+        "max" => None,
+        value => Some(
+            value
+                .parse::<u64>()
+                .map_err(|error| format!("pids.max: {error}"))?,
+        ),
+    };
+    let refusals = lines
+        .find_map(|line| line.strip_prefix("max "))
+        .ok_or("pids.events has no max count")?
+        .parse::<u64>()
+        .map_err(|error| format!("pids.events max: {error}"))?;
+    Ok(Pids {
+        current,
+        limit,
+        refusals,
+    })
+}
+
+fn limit_failure(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    detail.contains("resource temporarily unavailable") || detail.contains("pids limit")
+}
+
+fn probe_pids() -> Result<Pids> {
+    let mut command = engine_args(&[
+        "exec",
+        "-u",
+        "root",
+        CONTAINER,
+        "cat",
+        PIDS_CURRENT,
+        PIDS_MAX,
+        PIDS_EVENTS,
+    ])?;
+    // Failure to start the engine client does not identify which process limit
+    // was reached; an unreadable diagnostic must not withhold a launch.
+    let output = command
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("pids probe unavailable: {error}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(if limit_failure(&detail) {
+            format!(
+                "pids-limit-hit: container {CONTAINER} or its host may be at a process limit: {detail}"
+            )
+        } else {
+            format!("pids probe unavailable: {detail}")
+        });
+    }
+    parse_pids(&output.stdout)
+}
+
+fn pids_action(limit: Option<u64>) -> String {
+    let setting = limit.map_or_else(
+        || String::from("a higher value"),
+        |limit| format!("a value above {limit}"),
+    );
+    format!(
+        "wait for lanes to end, or set SUPERLOOP_RUNTIME_PIDS_LIMIT to {setting} and run superloop-runtime create"
+    )
+}
+
+fn check_launch_capacity() -> Result<()> {
+    match probe_pids() {
+        Ok(Pids {
+            current,
+            limit: Some(limit),
+            ..
+        }) if limit.saturating_sub(current) < LAUNCH_PIDS_HEADROOM => Err(format!(
+            "runtime-pids-limit: container {CONTAINER} has {current} tasks of limit {limit}; fewer than {LAUNCH_PIDS_HEADROOM} places remain; {}",
+            pids_action(Some(limit))
+        )),
+        Err(error) if error.starts_with("pids-limit-hit:") => Err(format!(
+            "runtime-pids-limit: container {CONTAINER} or its host could not start the count probe; count and limit are unavailable ({error}); {}",
+            pids_action(None)
+        )),
+        // A missing or unreadable count cannot justify withholding an agent.
+        Ok(_) | Err(_) => Ok(()),
+    }
+}
+
+/// Print the shared container's current task count, effective limit and kernel refusals.
+///
+/// # Errors
+/// Returns an error when the container or its cgroup evidence cannot be read.
+pub fn status() -> Result<()> {
+    let pids = probe_pids().map_err(|error| {
+        format!(
+            "runtime status cannot read container {CONTAINER} task figures ({error}); {}",
+            pids_action(None)
+        )
+    })?;
+    let limit = pids
+        .limit
+        .map_or_else(|| String::from("max"), |n| n.to_string());
+    writeln!(
+        io::stdout().lock(),
+        "RUNTIME-STATUS container={CONTAINER} pids.current={} pids.max={limit} pids.events.max={}",
+        pids.current,
+        pids.refusals
+    )
+    .map_err(|error| format!("runtime status publication: {error}"))
+}
+
 fn engine_args(args: &[&str]) -> Result<Command> {
     let mut command = engine()?;
     command.args(args);
@@ -169,6 +299,7 @@ pub fn execute(args: &[OsString]) -> Result<()> {
     let cwd = env::current_dir().map_err(|error| format!("current directory: {error}"))?;
     let priority = worker_priority();
     ensure_started()?;
+    check_launch_capacity()?;
     let mut command = engine_args(&["exec", "-i"])?;
     command
         .env_remove("HOST_NICENESS_CHAIN")
@@ -309,6 +440,7 @@ pub fn run_toolbox(args: &[OsString]) -> Result<()> {
 
 pub fn create() -> Result<()> {
     let started = std::time::Instant::now();
+    let requested_pids_limit = requested_pids_limit()?;
     let home = home()?;
     let image = env::var("SUPERLOOP_RUNTIME_IMAGE")
         .unwrap_or_else(|_| "registry.fedoraproject.org/fedora-toolbox:44".into());
@@ -345,9 +477,32 @@ pub fn create() -> Result<()> {
                     "existing runtime container differs from the requested configuration".into(),
                 );
             }
+            // A stopped adopted container must be started before an engine
+            // update; this does not restart an already running lane.
+            ensure_started()?;
+            let current_limit = checked(engine_args(&[
+                "inspect",
+                "--format",
+                "{{.HostConfig.PidsLimit}}",
+                CONTAINER,
+            ])?)?;
+            let current_limit = std::str::from_utf8(&current_limit)
+                .map_err(|error| format!("container pids limit: {error}"))?
+                .trim()
+                .parse::<i64>()
+                .map_err(|error| format!("container pids limit: {error}"))?;
+            if current_limit > 0 && current_limit.cast_unsigned() < requested_pids_limit {
+                checked(engine_args(&[
+                    "update",
+                    "--pids-limit",
+                    &requested_pids_limit.to_string(),
+                    CONTAINER,
+                ])?)?;
+            }
         }
         Some(1) => {
-            create_container(&home, &image, &uid, &identity)?;
+            create_container(&home, &image, &uid, &identity, requested_pids_limit)?;
+            ensure_started()?;
         }
         _ => {
             return Err(format!(
@@ -356,12 +511,18 @@ pub fn create() -> Result<()> {
             ));
         }
     }
-    ensure_started()?;
+    let pids_limit = match probe_pids() {
+        Ok(Pids {
+            limit: Some(limit), ..
+        }) => limit.to_string(),
+        Ok(Pids { limit: None, .. }) => String::from("max"),
+        Err(_) => String::from("unknown"),
+    };
     let ready = captured(engine_args(&[
         "exec", "-u", "root", CONTAINER, "cat", READY,
     ])?)?;
     if ready.status.success() && ready.stdout == format!("{identity}\n").as_bytes() {
-        report_ready(started, &identity, "existing-ready-record")?;
+        report_ready(started, &identity, "existing-ready-record", &pids_limit)?;
         return Ok(());
     }
     if !ready.status.success() && ready.status.code() != Some(1) {
@@ -378,11 +539,34 @@ pub fn create() -> Result<()> {
     if evidence != format!("{identity}\n").as_bytes() {
         return Err("runtime readiness record differs after preparation".into());
     }
-    report_ready(started, &identity, "prepared-ready-record")?;
+    report_ready(started, &identity, "prepared-ready-record", &pids_limit)?;
     Ok(())
 }
 
-fn create_container(home: &std::path::Path, image: &str, uid: &str, identity: &str) -> Result<()> {
+fn requested_pids_limit() -> Result<u64> {
+    let Some(value) = env::var_os("SUPERLOOP_RUNTIME_PIDS_LIMIT") else {
+        return Ok(DEFAULT_PIDS_LIMIT);
+    };
+    let value = value
+        .to_str()
+        .ok_or("SUPERLOOP_RUNTIME_PIDS_LIMIT must be a positive decimal integer")?
+        .parse::<u64>()
+        .map_err(|error| format!("SUPERLOOP_RUNTIME_PIDS_LIMIT: {error}"))?;
+    if value < LAUNCH_PIDS_HEADROOM || value > i64::MAX as u64 {
+        return Err(format!(
+            "SUPERLOOP_RUNTIME_PIDS_LIMIT must be at least {LAUNCH_PIDS_HEADROOM} and at most i64::MAX; lower limits leave fewer than {LAUNCH_PIDS_HEADROOM} places and refuse every launch"
+        ));
+    }
+    Ok(value)
+}
+
+fn create_container(
+    home: &std::path::Path,
+    image: &str,
+    uid: &str,
+    identity: &str,
+    pids_limit: u64,
+) -> Result<()> {
     let mut command = engine_args(&[
         "create",
         "--name",
@@ -402,8 +586,9 @@ fn create_container(home: &std::path::Path, image: &str, uid: &str, identity: &s
         "--ipc",
         "host",
         "--no-hosts=false",
-        "--label",
+        "--pids-limit",
     ])?;
+    command.arg(pids_limit.to_string()).arg("--label");
     command.arg(format!("{LABEL}={identity}"));
     let mut mount = home.as_os_str().to_owned();
     mount.push(":");
@@ -430,8 +615,12 @@ fn create_container(home: &std::path::Path, image: &str, uid: &str, identity: &s
     Ok(())
 }
 
-fn report_ready(started: std::time::Instant, identity: &str, evidence: &str) -> Result<()> {
-    use std::io::Write as _;
-    writeln!(io::stdout().lock(), "RUNTIME-READY container={CONTAINER} wall={:.3}s readiness={READY} identity={identity} evidence={evidence}", started.elapsed().as_secs_f64())
+fn report_ready(
+    started: std::time::Instant,
+    identity: &str,
+    evidence: &str,
+    pids_limit: &str,
+) -> Result<()> {
+    writeln!(io::stdout().lock(), "RUNTIME-READY container={CONTAINER} wall={:.3}s readiness={READY} identity={identity} evidence={evidence} pids_limit={pids_limit}", started.elapsed().as_secs_f64())
         .map_err(|error| format!("runtime readiness publication: {error}"))
 }

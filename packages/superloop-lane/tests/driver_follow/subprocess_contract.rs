@@ -1,6 +1,6 @@
 //! # `worker-monitor` subprocess contract matrix
 //!
-//! These tests pin the complete stdout document, superloop-cli-common control records on
+//! These tests pin the complete stdout document, superloop-machine-output control records on
 //! stderr, exit classes, redaction, stream invariance, and state ownership.
 
 mod support;

@@ -426,7 +426,7 @@ fn shared_cut_preserves_package_entries_and_repeatable_tree() {
     assert!(!published.contains("[scope]"));
     assert!(!published.contains("[[relocations]]"));
     assert!(published.contains("readme = \"README.md\""));
-    let public = superloop_cli_common::public_set::Manifest::parse(&published)
+    let public = superloop_publication_profile::Manifest::parse(&published)
         .expect("emitted whole-tree manifest");
     let emitted_paths: Vec<_> = git(&first, &["ls-tree", "-r", "--name-only", "HEAD"])
         .lines()
@@ -1458,7 +1458,7 @@ fn cuts_reproduce_the_public_tree_and_append_only_public_history() {
         fs::read_to_string(source.join("public-set.toml")).expect("source manifest"),
         MANIFEST
     );
-    let manifest = superloop_cli_common::public_set::Manifest::parse(&public_manifest)
+    let manifest = superloop_publication_profile::Manifest::parse(&public_manifest)
         .expect("public manifest schema");
     let paths = git(&first, &["ls-files"])
         .lines()

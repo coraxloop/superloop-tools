@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use superloop_cli_common::{CommandExit, ControlPlaneFields, parse_args_from};
+use superloop_machine_output::{ControlPlaneFields, ExitClass, parse_args_from};
 use superloop_pack::{
     BuildRequest, VerifyRequest, build, verify, write_build_report, write_verify_report,
 };
@@ -148,14 +148,14 @@ impl ReleaseArgs {
         .is_err()
         {
             emit_stderr(PUBLICATION_DIAGNOSTIC);
-            return CommandExit::Failure.exit_code();
+            return ExitClass::Failure.exit_code();
         }
         ExitCode::from(status)
     }
 }
 
 fn main() -> ExitCode {
-    superloop_cli_common::version_or_exit("superloop-pack", env!("CARGO_PKG_VERSION"), None);
+    superloop_machine_output::version_or_exit("superloop-pack", env!("CARGO_PKG_VERSION"), None);
     install_panic_hook();
     let started = Instant::now();
     match std::panic::catch_unwind(|| run_main(started)) {
@@ -220,7 +220,7 @@ fn run_command(command: PackCommand, started: Instant) -> ExitCode {
                     return publish_boundary_failure(
                         INTERNAL_DIAGNOSTIC,
                         started.elapsed(),
-                        CommandExit::Failure.code(),
+                        ExitClass::Failure.code(),
                     );
                 }
             };
@@ -238,7 +238,7 @@ fn run_command(command: PackCommand, started: Instant) -> ExitCode {
             let mut output = stdout.lock();
             if write_build_report(&result, started.elapsed(), &mut output).is_err() {
                 emit_stderr(PUBLICATION_DIAGNOSTIC);
-                return CommandExit::Failure.exit_code();
+                return ExitClass::Failure.exit_code();
             }
             ExitCode::from(status)
         }
@@ -261,7 +261,7 @@ fn run_command(command: PackCommand, started: Instant) -> ExitCode {
             let mut output = stdout.lock();
             if write_verify_report(&result, started.elapsed(), &mut output).is_err() {
                 emit_stderr(PUBLICATION_DIAGNOSTIC);
-                return CommandExit::Failure.exit_code();
+                return ExitClass::Failure.exit_code();
             }
             ExitCode::from(status)
         }
@@ -275,17 +275,17 @@ fn publish_cut_result(
     let status = if result.is_ok() { 0 } else { 3 };
     if superloop_pack::write_cut_report(result, wall, &mut io::stdout().lock()).is_err() {
         emit_stderr(PUBLICATION_DIAGNOSTIC);
-        return CommandExit::Failure.exit_code();
+        return ExitClass::Failure.exit_code();
     }
     ExitCode::from(status)
 }
 
-fn publish_parse_exit(exit: superloop_cli_common::CliExit, wall: Duration) -> ExitCode {
+fn publish_parse_exit(exit: superloop_machine_output::EarlyExit, wall: Duration) -> ExitCode {
     match exit.record.fields {
         Some(
             ControlPlaneFields::Help { text } | ControlPlaneFields::Version { version: text, .. },
         ) => publish_control_text(text.as_bytes(), wall, exit.exit.code(), "ok"),
-        _ => publish_boundary_failure(USAGE_DIAGNOSTIC, wall, CommandExit::Usage.code()),
+        _ => publish_boundary_failure(USAGE_DIAGNOSTIC, wall, ExitClass::Usage.code()),
     }
 }
 
@@ -298,7 +298,7 @@ fn publish_boundary_failure(diagnostic: &[u8], wall: Duration, status: u8) -> Ex
         .is_err()
     {
         emit_stderr(PUBLICATION_DIAGNOSTIC);
-        return CommandExit::Failure.exit_code();
+        return ExitClass::Failure.exit_code();
     }
     ExitCode::from(status)
 }
@@ -314,7 +314,7 @@ fn publish_control_text(text: &[u8], wall: Duration, status: u8, verdict: &str) 
     });
     if published.is_err() {
         emit_stderr(PUBLICATION_DIAGNOSTIC);
-        CommandExit::Failure.exit_code()
+        ExitClass::Failure.exit_code()
     } else {
         ExitCode::from(status)
     }
@@ -407,7 +407,7 @@ fn run_replay(args: ReplayArgs, started: Instant) -> ExitCode {
         .is_err()
     {
         emit_stderr(PUBLICATION_DIAGNOSTIC);
-        return CommandExit::Failure.exit_code();
+        return ExitClass::Failure.exit_code();
     }
     ExitCode::from(status)
 }

@@ -14,7 +14,7 @@ use superloop_chat_export::input::{Project, Reached};
 use superloop_chat_export::load::{Heads, LoopSource};
 use superloop_chat_export::names::is_segment;
 use superloop_chat_export::plan::{PAGE_BUDGET, Summary, plan, write_dump};
-use superloop_chat_export::registry::{project_slug, read_registry};
+use superloop_chat_export::registry::{project_folders, project_slug, read_registry};
 use superloop_chat_export::render::{
     Outcome, RenderError, Settings, render_loop, write_loops_index,
 };
@@ -165,6 +165,8 @@ struct Export<'a> {
     /// The operator's projects folder, which every loop's project folder
     /// lies in.
     projects: &'a Path,
+    /// Project slugs of every registered loop, including unselected loops.
+    registered_slugs: &'a [String],
     limit: usize,
 }
 
@@ -217,37 +219,48 @@ fn tell_unread<'p>(name: &str, source: &LoopSource, skipped: impl Iterator<Item 
     }
 }
 
-/// Opens a loop's project folder in the projects folder without following a
-/// link; none, with the loop's report line printed, when no folder stands at
-/// its name.
-fn open_project(
+/// Opens the loop's own project folder first, then its worktree folders in
+/// name order, without following a link. Reports when none can be read.
+fn open_projects(
     export: &Export<'_>,
     name: &str,
     slug: &str,
     started: Instant,
     out: &mut impl Write,
-) -> Result<Option<Project>, Failure> {
-    match Project::open(export.projects, OsStr::new(slug)) {
-        Ok(Reached::Found(project)) => return Ok(Some(project)),
-        Ok(Reached::Absent) => {}
-        Ok(Reached::Refused) => tell(&format!(
-            "loop {name}: left unread {:?}: the loop's project folder is a link or not a folder",
-            export.projects.join(slug).display().to_string()
-        )),
-        Err(error) => {
-            return Err(Failure::Io(format!(
+) -> Result<Vec<Project>, Failure> {
+    let names =
+        project_folders(export.projects, slug, export.registered_slugs).map_err(|error| {
+            Failure::Io(format!(
                 "unreadable projects directory {}: {error}",
                 export.projects.display()
-            )));
+            ))
+        })?;
+    let mut opened = Vec::new();
+    for folder in names {
+        match Project::open(export.projects, OsStr::new(&folder)) {
+            Ok(Reached::Found(project)) => opened.push(project),
+            Ok(Reached::Absent) => {}
+            Ok(Reached::Refused) => tell(&format!(
+                "loop {name}: left unread {:?}: the project folder is a link or not a folder",
+                export.projects.join(&folder).display().to_string()
+            )),
+            Err(error) => {
+                return Err(Failure::Io(format!(
+                    "unreadable project folder {}: {error}",
+                    export.projects.join(&folder).display()
+                )));
+            }
         }
     }
-    writeln!(
-        out,
-        "loop={name} files=0 status=no-projects-directory wall_ms={}",
-        started.elapsed().as_millis()
-    )
-    .map_err(Failure::from)?;
-    Ok(None)
+    if opened.is_empty() {
+        writeln!(
+            out,
+            "loop={name} folders=0 files=0 status=no-projects-directory wall_ms={}",
+            started.elapsed().as_millis()
+        )
+        .map_err(Failure::from)?;
+    }
+    Ok(opened)
 }
 
 /// Exports one loop and prints its report line; returns whether the loop was
@@ -256,20 +269,32 @@ fn export_loop(
     export: &Export<'_>,
     name: &str,
     slug: &str,
+    folders_read: &mut usize,
     dump: Option<&mut BufWriter<File>>,
     out: &mut impl Write,
 ) -> Result<bool, Failure> {
     let started = Instant::now();
-    let Some(project) = open_project(export, name, slug, started, out)? else {
+    let projects = open_projects(export, name, slug, started, out)?;
+    *folders_read = projects.len();
+    if projects.is_empty() {
         return Ok(false);
-    };
+    }
     let unreadable = |error: io::Error| {
         Failure::Io(format!(
             "unreadable transcript under {}: {error}",
-            project.path.display()
+            export.projects.display()
         ))
     };
-    let source = LoopSource::discover(&project).map_err(unreadable)?;
+    let mut source = LoopSource::default();
+    for project in &projects {
+        source.append(LoopSource::discover(project).map_err(|error| {
+            Failure::Io(format!(
+                "unreadable transcript under {}: {error}",
+                project.path.display()
+            ))
+        })?);
+    }
+    let no_transcripts = source.sessions.is_empty() && source.agents.is_empty();
     let heads = Heads::load(&source).map_err(unreadable)?;
     let (mut agents, skipped_agents) = load_agents(&source.agents).map_err(unreadable)?;
     tell_unread(name, &source, heads.skipped.iter().chain(&skipped_agents));
@@ -287,7 +312,8 @@ fn export_loop(
         ));
         writeln!(
             out,
-            "loop={name} status=refused wall_ms={}",
+            "loop={name} folders={} status=refused wall_ms={}",
+            projects.len(),
             started.elapsed().as_millis()
         )
         .map_err(Failure::from)?;
@@ -305,7 +331,7 @@ fn export_loop(
     };
     let settings = Settings {
         name,
-        project: &project.path,
+        project: export.projects,
         folder: &folder,
         limit: export.limit,
         program: concat!("superloop-chat-export ", env!("CARGO_PKG_VERSION")),
@@ -327,9 +353,15 @@ fn export_loop(
             )));
         }
     };
+    let status = if no_transcripts {
+        " status=no-transcripts"
+    } else {
+        ""
+    };
     writeln!(
         out,
-        "loop={name} {} {} {outcome} wall_ms={}",
+        "loop={name} folders={} {} {} {outcome}{status} wall_ms={}",
+        projects.len(),
         heads.report().with_agents(&agents, skipped_agents.len()),
         Summary::of(&heads, &tree, &agents, &pages),
         started.elapsed().as_millis()
@@ -337,6 +369,40 @@ fn export_loop(
     .map_err(Failure::from)?;
     tell_foreign(name, &output, &outcome);
     Ok(false)
+}
+
+/// Exports the selected loops independently, recording input or render
+/// failures while allowing the remaining loops to finish.
+fn export_selected(
+    export: &Export<'_>,
+    names: &[String],
+    registered: &BTreeMap<String, String>,
+    dump: &mut Option<BufWriter<File>>,
+    out: &mut impl Write,
+) -> Result<(usize, usize), Failure> {
+    let mut refused = 0;
+    let mut failed = 0;
+    for name in names {
+        let loop_started = Instant::now();
+        let mut folders_read = 0;
+        let slug = project_slug(&registered[name]);
+        match export_loop(export, name, &slug, &mut folders_read, dump.as_mut(), out) {
+            Ok(true) => refused += 1,
+            Ok(false) => {}
+            Err(Failure::Io(message)) => {
+                tell(&format!("loop {name}: {message}"));
+                writeln!(
+                    out,
+                    "loop={name} folders={folders_read} status=failed wall_ms={}",
+                    loop_started.elapsed().as_millis()
+                )
+                .map_err(Failure::from)?;
+                failed += 1;
+            }
+            Err(Failure::Usage(message)) => return Err(Failure::Usage(message)),
+        }
+    }
+    Ok((refused, failed))
 }
 
 fn run(args: Args, out: &mut impl Write) -> Result<(), Failure> {
@@ -368,6 +434,7 @@ fn run(args: Args, out: &mut impl Write) -> Result<(), Failure> {
         ));
     }
     let names = selected(loops, all, &registered)?;
+    let registered_slugs: Vec<String> = registered.values().map(|cwd| project_slug(cwd)).collect();
     std::fs::create_dir_all(&chats).map_err(|error| {
         Failure::Io(format!(
             "unwritable chats directory {}: {error}",
@@ -389,15 +456,10 @@ fn run(args: Args, out: &mut impl Write) -> Result<(), Failure> {
         chats: &chats_folder,
         chats_path: &chats,
         projects: &projects,
+        registered_slugs: &registered_slugs,
         limit: usize::try_from(max_block_bytes).unwrap_or(usize::MAX),
     };
-    let mut refused = 0;
-    for name in &names {
-        let slug = project_slug(&registered[name]);
-        if export_loop(&export, name, &slug, dump.as_mut(), out)? {
-            refused += 1;
-        }
-    }
+    let (refused, failed) = export_selected(&export, &names, &registered, &mut dump, out)?;
     if let Some(dump) = dump.as_mut() {
         dump.flush().map_err(Failure::from)?;
     }
@@ -421,6 +483,11 @@ fn run(args: Args, out: &mut impl Write) -> Result<(), Failure> {
         started.elapsed().as_millis()
     )
     .map_err(Failure::from)?;
+    if failed > 0 {
+        return Err(Failure::Io(format!(
+            "failed {failed} loops and refused {refused} loops; see the messages above"
+        )));
+    }
     if refused > 0 || !root.refused.is_empty() || !outside.is_empty() {
         return Err(Failure::Io(format!(
             "refused {refused} loops, {} files at the output root and {} registered names; see the messages above",
@@ -432,7 +499,11 @@ fn run(args: Args, out: &mut impl Write) -> Result<(), Failure> {
 }
 
 fn main() -> ExitCode {
-    superloop_cli_common::version_or_exit("superloop-chat-export", env!("CARGO_PKG_VERSION"), None);
+    superloop_machine_output::version_or_exit(
+        "superloop-chat-export",
+        env!("CARGO_PKG_VERSION"),
+        None,
+    );
     let args = Args::parse();
     match run(args, &mut io::stdout().lock()) {
         Ok(()) => ExitCode::SUCCESS,

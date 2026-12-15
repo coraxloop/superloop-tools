@@ -98,7 +98,7 @@ fn line(root: &Path, args: &[&str]) -> Result<String, ReleaseError> {
 fn blob(root: &Path, commit: &str, path: &Path) -> Result<String, ReleaseError> {
     let path = path
         .to_str()
-        .filter(|value| superloop_cli_common::public_set::safe_path(value))
+        .filter(|value| superloop_publication_profile::safe_path(value))
         .ok_or_else(|| refuse("path", "expected a safe repository-relative path"))?;
     let bytes = run(
         command(root).args(["show", &format!("{commit}:{path}")]),
@@ -287,6 +287,8 @@ pub fn release(request: ReleaseRequest<'_>) -> Result<ReleaseReport, ReleaseErro
     } else {
         notes
     };
+    // Git's signature parser needs a line boundary before the armor block.
+    let message = format!("{}\n", message.trim_end_matches(['\r', '\n']));
     let (title, body) = message.split_once("\n\n").unwrap_or((&message, ""));
     let date = match request.date {
         Some(date) => {
@@ -703,11 +705,12 @@ fn tag_shape_matches(bytes: &[u8], expected: &[u8], signed: bool) -> bool {
     if !signed {
         return bytes == expected;
     }
+    if !expected.ends_with(b"\n") {
+        return false;
+    }
     let Some(signature) = bytes.strip_prefix(expected) else {
         return false;
     };
-    // Git inserts a separator newline when verbatim tag text has no final newline.
-    let signature = signature.strip_prefix(b"\n").unwrap_or(signature);
     [
         b"-----BEGIN PGP SIGNATURE-----\n".as_slice(),
         b"-----BEGIN SSH SIGNATURE-----\n",
@@ -907,8 +910,8 @@ mod signing_shape_tests {
     const COMMIT: &str =
         "tree pinned\nparent first\nparent second\nauthor pinned\ncommitter pinned\n\nmessage\n";
     const SIGNED_COMMIT: &str = "tree pinned\nparent first\nparent second\nauthor pinned\ncommitter pinned\ngpgsig signature\n continuation\n\nmessage\n";
-    const TAG_BODY: &str = "type commit\ntag v1\ntagger pinned\n\nnotes";
-    const SIGNATURE: &str = "\n-----BEGIN PGP SIGNATURE-----\nsignature\n";
+    const TAG_BODY: &str = "type commit\ntag v1\ntagger pinned\n\nnotes\n";
+    const SIGNATURE: &str = "-----BEGIN PGP SIGNATURE-----\nsignature\n";
 
     fn shape_repository() -> tempfile::TempDir {
         let root = tempfile::tempdir().expect("shape repository");
@@ -979,6 +982,13 @@ mod signing_shape_tests {
                 "{field}"
             );
         }
+        let glued_body = TAG_BODY.trim_end_matches('\n');
+        let glued_tag = format!("{glued_body}{SIGNATURE}");
+        let report = shape_report(root.path(), SIGNED_COMMIT.as_bytes(), &glued_tag);
+        let preview = format!("object preview\n{glued_body}");
+        let error = verify_shapes(|| command(root.path()), &report, (COMMIT, &preview))
+            .expect_err("a glued signature must refuse");
+        assert_eq!(error.code, "signing");
     }
 
     /// Signature removal retains every unsigned header and message byte.
@@ -1000,10 +1010,14 @@ mod signing_shape_tests {
             unsigned_commit(b"tree pinned\n\ngpgsig message text\n"),
             b"tree pinned\n\n"
         );
-        let tag = b"object final\ntype commit\ntag v1\ntagger pinned\n\nnotes";
+        let tag = b"object final\ntype commit\ntag v1\ntagger pinned\n\nnotes\n";
         let mut signed_tag = tag.to_vec();
-        signed_tag.extend_from_slice(b"\n-----BEGIN PGP SIGNATURE-----\nsignature\n");
+        signed_tag.extend_from_slice(b"-----BEGIN PGP SIGNATURE-----\nsignature\n");
         assert!(tag_shape_matches(&signed_tag, tag, true));
+        let glued_body = b"object final\ntype commit\ntag v1\ntagger pinned\n\nnotes";
+        let mut glued_tag = glued_body.to_vec();
+        glued_tag.extend_from_slice(b"-----BEGIN PGP SIGNATURE-----\nsignature\n");
+        assert!(!tag_shape_matches(&glued_tag, glued_body, true));
         signed_tag[7] = b'X';
         assert!(!tag_shape_matches(&signed_tag, tag, true));
         assert!(!tag_shape_matches(b"changed notes", tag, true));

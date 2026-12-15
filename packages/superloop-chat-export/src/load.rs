@@ -17,7 +17,7 @@ use std::time::SystemTime;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::agents::{AgentThread, MetaFile};
+use crate::agents::AgentThread;
 use crate::head::{Compaction, Kind, RawHead, RecordId, parse_timestamp};
 use crate::input::{EntryKind, InputFile, Project, Reached};
 use crate::names::is_segment;
@@ -381,6 +381,36 @@ fn is_transcript(name: &OsStr) -> bool {
 }
 
 impl LoopSource {
+    /// Appends a later project folder's files and diagnostics. Discovery has
+    /// already dropped repeated agent ids within each folder; across folders
+    /// the agent loader joins files of one id and session into one thread.
+    pub fn append(&mut self, other: Self) {
+        self.sessions.extend(other.sessions);
+        for input in other.agents {
+            let session = |file: &InputFile| {
+                file.path
+                    .parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                    .map(OsStr::to_owned)
+            };
+            let first = self
+                .agents
+                .iter()
+                .find(|earlier| agent_id(&earlier.path) == agent_id(&input.path));
+            if let Some(first) = first
+                && session(first) != session(&input)
+            {
+                self.repeated.push((input.path, first.path.clone()));
+            } else {
+                self.agents.push(input);
+            }
+        }
+        self.ignored.extend(other.ignored);
+        self.repeated.extend(other.repeated);
+        self.skipped.extend(other.skipped);
+    }
+
     /// Lists a project folder's session files and subagent files, each in
     /// path order, reaching every folder and entry through the project
     /// folder's descriptor without following a link; of the subagent files
@@ -502,6 +532,14 @@ pub fn scan_file(input: &InputFile) -> io::Result<Option<SourceFile>> {
     }))
 }
 
+/// A scanned record and the timestamp used to interleave resumed files.
+struct OrderedLine {
+    file: usize,
+    number: usize,
+    latest: Option<i64>,
+    head: Head,
+}
+
 impl Heads {
     /// Scans every session file of a loop on the scan pool, then merges them.
     ///
@@ -515,7 +553,10 @@ impl Heads {
         let mut files = Vec::new();
         let mut skipped = source.skipped.clone();
         for (input, file) in source.sessions.iter().zip(scanned) {
-            match file? {
+            let file = file.map_err(|error| {
+                io::Error::new(error.kind(), format!("{}: {error}", input.path.display()))
+            })?;
+            match file {
                 Some(file) => files.push(file),
                 None => skipped.push(input.path.clone()),
             }
@@ -527,9 +568,10 @@ impl Heads {
         Ok(heads)
     }
 
-    /// Orders the files by their first timestamp, a file with more distinct
-    /// records first among equals (an original before its prefix copies), then
-    /// by name, and keeps each id's first copy in that order.
+    /// Orders files by first timestamp, distinct record count, then name.
+    /// Files of the same name are grouped and their records interleaved by
+    /// the latest timestamp seen so far in each file; a unique file keeps
+    /// its original write order. Each id's first copy in this order is kept.
     ///
     /// # Errors
     ///
@@ -551,9 +593,38 @@ impl Heads {
         let too_many =
             || io::Error::other("more transcript files or records than one loop can address");
         let mut heads = Self::default();
+        let mut group_of = HashMap::new();
+        let mut groups: Vec<Vec<OrderedLine>> = Vec::new();
+        let mut file_counts = Vec::new();
         for (position, file) in files.iter_mut().enumerate() {
-            let file_index = u16::try_from(position).map_err(|_| too_many())?;
-            for line in std::mem::take(&mut file.scan.lines) {
+            u16::try_from(position).map_err(|_| too_many())?;
+            let group = *group_of.entry(file.stem.clone()).or_insert_with(|| {
+                groups.push(Vec::new());
+                file_counts.push(0);
+                groups.len() - 1
+            });
+            file_counts[group] += 1;
+            let mut latest: Option<i64> = None;
+            for (line_number, line) in std::mem::take(&mut file.scan.lines).into_iter().enumerate()
+            {
+                if let Some(timestamp) = line.timestamp {
+                    latest = Some(latest.map_or(timestamp, |seen| seen.max(timestamp)));
+                }
+                groups[group].push(OrderedLine {
+                    file: position,
+                    number: line_number,
+                    latest,
+                    head: line,
+                });
+            }
+        }
+        for (group, count) in groups.iter_mut().zip(file_counts) {
+            if count > 1 {
+                group.sort_by_key(|line| (line.latest, line.file, line.number));
+            }
+            for ordered in group.drain(..) {
+                let file_index = u16::try_from(ordered.file).map_err(|_| too_many())?;
+                let line = ordered.head;
                 let next = u32::try_from(heads.nodes.len()).map_err(|_| too_many())?;
                 match heads.index.entry(line.id) {
                     Entry::Occupied(_) => heads.copies_dropped += 1,
@@ -630,10 +701,11 @@ impl LoadReport {
     #[must_use]
     pub fn with_agents(mut self, agents: &[AgentThread], skipped: usize) -> Self {
         for agent in agents {
-            let scan = &agent.file().scan;
-            self.malformed += scan.malformed;
-            self.oversized += scan.oversized;
-            self.meta_skipped += usize::from(agent.meta_file == MetaFile::Skipped);
+            for file in &agent.heads.files {
+                self.malformed += file.scan.malformed;
+                self.oversized += file.scan.oversized;
+            }
+            self.meta_skipped += agent.meta_skipped;
         }
         self.skipped += skipped;
         self

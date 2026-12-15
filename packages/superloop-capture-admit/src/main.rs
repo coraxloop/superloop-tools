@@ -15,7 +15,7 @@ fn main() -> ExitCode {
     std::panic::set_hook(Box::new(|_panic| {}));
     let start = Instant::now();
     let result = catch_operation(|| {
-        superloop_cli_common::version_or_exit(
+        superloop_machine_output::version_or_exit(
             "superloop-capture-admit",
             env!("CARGO_PKG_VERSION"),
             None,

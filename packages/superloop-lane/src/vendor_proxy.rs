@@ -481,7 +481,7 @@ fn serve(
 }
 
 fn main() {
-    superloop_cli_common::version_or_exit("vendor-proxy", env!("CARGO_PKG_VERSION"), None);
+    superloop_machine_output::version_or_exit("vendor-proxy", env!("CARGO_PKG_VERSION"), None);
     let result = parameters().map_err(io::Error::other).and_then(
         |(socket, group, hosts, observation, socket_fd, owner_home)| {
             serve(

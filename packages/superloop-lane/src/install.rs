@@ -1792,16 +1792,16 @@ fn probe_move_target(owner_home: &Path, target: &Path) -> Result<(), LaneError> 
         "proxy-program",
     );
     let result = crate::build::run_child(&spec, None)?;
-    let record: superloop_cli_common::ControlPlaneRecord = serde_json::from_slice(&result.stderr)
-        .map_err(|_| {
-        LaneError::input("proxy-program", "target has no structured version answer")
-    })?;
+    let record: superloop_machine_output::ControlPlaneRecord =
+        serde_json::from_slice(&result.stderr).map_err(|_| {
+            LaneError::input("proxy-program", "target has no structured version answer")
+        })?;
     if !result.status.success()
         || !result.stdout.is_empty()
         || record.schema != 1
         || record.command != "vendor-proxy"
-        || record.kind != superloop_cli_common::ControlPlaneRecordKind::Version
-        || !matches!(record.fields, Some(superloop_cli_common::ControlPlaneFields::Version { version, .. }) if version == format!("vendor-proxy {}", env!("CARGO_PKG_VERSION")))
+        || record.kind != superloop_machine_output::ControlPlaneRecordKind::Version
+        || !matches!(record.fields, Some(superloop_machine_output::ControlPlaneFields::Version { version, .. }) if version == format!("vendor-proxy {}", env!("CARGO_PKG_VERSION")))
     {
         return Err(LaneError::input(
             "proxy-program",

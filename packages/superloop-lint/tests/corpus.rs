@@ -18,7 +18,7 @@
 //!
 //! | Test | Area | Claim |
 //! |------|------|-------|
-//! | [`runtime_fixture_has_an_isolated_writer`] | identity | Executable fixture descriptors belong to a separately reaped writer process. |
+//! | [`runtime_fixture_executes_after_publication`] | identity | A published reader fixture executes through the production command. |
 //! | [`python_runtime_is_evidence_beside_stable_build_identity`] | identity | Build reports retain the reader process's runtime and change only that member when the same reader protocol reports another implementation version. |
 //! | [`mixed_python_readers_refuse_before_publication`] | identity | An invocation observing different Python readers refuses rather than publishing a verdict that attributes both readings to one interpreter. |
 //! | [`unusable_python_readers_refuse_before_publication`] | identity | A reader missing a required capability or answering outside the protocol refuses before either build artifact is published. |
@@ -37,6 +37,8 @@
 //! | [`duplicate_python_claims_are_named`] | carrier | A second Python test minting the same claim is refused with the claim's name and both sites instead of disappearing from the label census. |
 //! | [`python_source_boundaries_are_explicit`] | carrier | Python syntax errors refuse by name, while ordinary strings and files outside the owned test-path convention never mint a claim. |
 //! | [`python_fix_repairs_only_safe_docstring_shapes`] | fix | A Python sweep writes only shapes with a reliable source map and preserves a correct docstring even when its spelling is outside the writer's subset. |
+//! | [`python_repair_table_respects_place_endings_and_owner_scope`] | fix | A repair sweep refuses misplaced labels, mixed endings, and same-owner collisions while it can repair the same name in separate owners. |
+//! | [`python_candidate_rejection_preserves_site_outcomes_and_continues`] | fix | Candidate rejection rolls back only the tentative site and leaves another file repairable in both preview and write mode. |
 //! | [`an_export_round_trips_through_the_import_loader`] | cli | Export writes every fixture mint with its kind and head, and the import loader reads it back with the same relation. |
 //! | [`an_exported_code_font_title_round_trips`] | cli | A code-formatted title exports its words and the published row is accepted by the same registry reader used by an importing corpus. |
 //! | [`export_refuses_a_head_with_no_words`] | cli | Export refuses a mint whose heading has no words and leaves its requested output absent, naming the label, file, and invalid field. |
@@ -205,7 +207,6 @@ fn python_fixture() -> tempfile::TempDir {
 }
 
 fn runtime_reader() -> tempfile::TempDir {
-    use std::io::Write as _;
     let directory = tempfile::tempdir().expect("reader fixture");
     let python = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
         .map(|path| path.join("python3"))
@@ -229,51 +230,75 @@ if os.environ.get('FIXTURE_PYTHON_MIXED') and 'ok' not in record:
     counter = pathlib.Path(os.environ['FIXTURE_PYTHON_COUNTER'])
     number = int(counter.read_text()) if counter.exists() else 0
     counter.write_text(str(number + 1))
-    version = '9.8.7-final0' if number == 0 else '9.8.8-final0'
+    switch_at = int(os.environ.get('FIXTURE_PYTHON_SWITCH_AT', '2'))
+    version = '9.8.7-final0' if number + 1 < switch_at else '9.8.8-final0'
 record['runtime'] = dict(implementation='fixture', version=version)
 print(json.dumps(record))
 ";
     let path = directory.path().join("python3");
-    let mut writer = Command::new(&python)
-        .args(["-c", "import os, pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_bytes(sys.stdin.buffer.read()); p.chmod(0o755); p.with_name('writer-pid').write_text(str(os.getpid()))"])
-        .arg(&path)
-        .stdin(std::process::Stdio::piped())
-        .spawn().expect("reader writer process");
-    writer
-        .stdin
-        .take()
-        .expect("writer input")
-        .write_all(program.as_bytes())
-        .expect("reader bytes");
-    assert!(writer.wait().expect("reap executable writer").success());
+    superloop_test_support::publish_new(&path, program.as_bytes(), 0o755)
+        .expect("publish reader fixture");
     directory
 }
 
-/// Executable fixture descriptors belong to a separately reaped writer process.
-///
-/// # Panics
-/// Panics only if fixture creation fails or this process wrote its executable.
-///
-/// ´claim:identity:runtime-fixture-has-an-isolated-writer´
-/// ´test:integration:runtime-fixture-has-an-isolated-writer´
-#[test]
-fn runtime_fixture_has_an_isolated_writer() {
-    let reader = runtime_reader();
-    let writer: u32 = fs::read_to_string(reader.path().join("writer-pid"))
-        .expect("writer witness")
-        .parse()
-        .expect("writer pid");
-    assert_ne!(writer, std::process::id());
+fn rejecting_candidate_reader() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().expect("candidate reader fixture");
+    let python = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+        .map(|path| path.join("python3"))
+        .find(|path| path.is_file())
+        .expect("Python reader");
+    let program = format!("#!{}\n", python.display())
+        + r"
+import json, subprocess, sys
+source = sys.stdin.buffer.read()
+result = subprocess.run([sys.executable, *sys.argv[1:]], input=source, capture_output=True)
+if result.returncode:
+    sys.stderr.buffer.write(result.stderr)
+    sys.exit(result.returncode)
+record = json.loads(result.stdout)
+if sys.argv[-1] == 'repair' and b'test:integration:test-repairable' in source:
+    record['code_signature'] = 'candidate verification fixture'
+print(json.dumps(record))
+";
+    superloop_test_support::publish_new(
+        &directory.path().join("python3"),
+        program.as_bytes(),
+        0o755,
+    )
+    .expect("publish candidate reader");
+    directory
 }
 
-fn runtime_command(root: &Path, reader: &Path, version: &str) -> Command {
+/// A published reader fixture executes through the production command.
+///
+/// # Panics
+/// Panics only if fixture creation or the reader command fails.
+///
+/// ´claim:identity:runtime-fixture-executes-after-publication´
+/// ´test:integration:runtime-fixture-executes-after-publication´
+#[test]
+fn runtime_fixture_executes_after_publication() {
+    let root = python_fixture();
+    let reader = runtime_reader();
+    let output = runtime_command(root.path(), reader.path(), "9.8.7-final0")
+        .output()
+        .expect("published reader");
+    assert!(output.status.success(), "{output:?}");
+}
+
+fn reader_command(reader: &Path) -> Command {
     let mut paths = vec![reader.to_path_buf()];
     paths.extend(std::env::split_paths(
         &std::env::var_os("PATH").expect("PATH"),
     ));
     let mut command = Command::new(env!("CARGO_BIN_EXE_superloop-lint"));
+    command.env("PATH", std::env::join_paths(paths).expect("reader PATH"));
     command
-        .env("PATH", std::env::join_paths(paths).expect("reader PATH"))
+}
+
+fn runtime_command(root: &Path, reader: &Path, version: &str) -> Command {
+    let mut command = reader_command(reader);
+    command
         .env("FIXTURE_PYTHON_VERSION", version)
         .args(["check", "--root"])
         .arg(root);
@@ -368,6 +393,81 @@ fn mixed_python_readers_refuse_before_publication() {
         String::from_utf8_lossy(&output.stderr).contains("mixed Python reader runtimes"),
         "{output:?}"
     );
+    // The report command reads Python again after preflight. Its second
+    // reader must be recorded before either observer's error is returned.
+    let mut command = reader_command(reader.path());
+    let report_output = command
+        .env("FIXTURE_PYTHON_VERSION", "9.8.7-final0")
+        .env("FIXTURE_PYTHON_MIXED", "1")
+        .env("FIXTURE_PYTHON_SWITCH_AT", "3")
+        .env(
+            "FIXTURE_PYTHON_COUNTER",
+            reader.path().join("report-counter"),
+        )
+        .args(["report", "--root"])
+        .arg(root.path())
+        .output()
+        .expect("mixed report readers");
+    assert_eq!(report_output.status.code(), Some(1), "{report_output:?}");
+    assert!(report_output.stdout.is_empty(), "{report_output:?}");
+    assert!(
+        String::from_utf8_lossy(&report_output.stderr).contains("mixed Python reader runtimes"),
+        "{report_output:?}"
+    );
+
+    // File-writing commands must refuse the same mixed observation before
+    // creating an export or changing any tracked projection file.
+    let out = reader.path().join("export.toml");
+    let export = reader_command(reader.path())
+        .env("FIXTURE_PYTHON_VERSION", "9.8.7-final0")
+        .env("FIXTURE_PYTHON_MIXED", "1")
+        .env(
+            "FIXTURE_PYTHON_COUNTER",
+            reader.path().join("export-counter"),
+        )
+        .args(["export", "--owner", "PROJECTA", "--root"])
+        .arg(root.path())
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .expect("mixed export readers");
+    assert_eq!(export.status.code(), Some(1), "{export:?}");
+    assert!(!out.exists());
+    assert!(
+        String::from_utf8_lossy(&export.stderr).contains("mixed Python reader runtimes"),
+        "{export:?}"
+    );
+
+    let before = Command::new("git")
+        .arg("-C")
+        .arg(root.path())
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+        .expect("status before project");
+    let project = reader_command(reader.path())
+        .env("FIXTURE_PYTHON_VERSION", "9.8.7-final0")
+        .env("FIXTURE_PYTHON_MIXED", "1")
+        .env(
+            "FIXTURE_PYTHON_COUNTER",
+            reader.path().join("project-counter"),
+        )
+        .args(["project", "--write", "--root"])
+        .arg(root.path())
+        .output()
+        .expect("mixed project readers");
+    assert_eq!(project.status.code(), Some(1), "{project:?}");
+    assert!(project.stdout.is_empty(), "{project:?}");
+    assert!(
+        String::from_utf8_lossy(&project.stderr).contains("mixed Python reader runtimes"),
+        "{project:?}"
+    );
+    let after = Command::new("git")
+        .arg("-C")
+        .arg(root.path())
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+        .expect("status after project");
+    assert_eq!(before.stdout, after.stdout);
 }
 
 /// A reader missing a required capability or answering outside the protocol
@@ -1199,6 +1299,176 @@ fn python_fix_repairs_only_safe_docstring_shapes() {
         "{report}"
     );
     assert!(report.to_string().contains("one-line suite"), "{report}");
+}
+
+/// A repair sweep refuses misplaced labels, mixed endings, and same-owner
+/// collisions while it can repair the same name in separate owners.
+///
+/// # Panics
+/// Panics only if a fixture or the Python sweep cannot be run as described.
+///
+/// ´claim:fix:python-repair-table-respects-place-endings-and-owner-scope´
+/// ´test:integration:python-repair-table-respects-place-endings-and-owner-scope´
+#[test]
+fn python_repair_table_respects_place_endings_and_owner_scope() {
+    let root = carrier_fixture();
+    let misplaced = "def test_misplaced():\n    \"\"\"´test:integration:old-name´\n    Authored words.\n    \"\"\"\n    pass\n";
+    let endings = "def test_correct():\n    \"\"\"´test:integration:test-correct´\"\"\"\n    pass\n\ndef test_endings():\r\n    pass\r\n";
+    let collision = "def test_duplicate():\n    pass\n";
+    write(root.path(), "ci/test_misplaced.py", misplaced);
+    write(root.path(), "ci/test_endings.py", endings);
+    write(root.path(), "ci/test_collision_a.py", collision);
+    write(root.path(), "ci/test_collision_b.py", collision);
+    track(root.path());
+    let (status, report) = run(
+        &["fix", "--profile", "test", "--write", "--allow-dirty"],
+        root.path(),
+    );
+    assert_eq!(status, Some(3), "{report}");
+    assert_eq!(report["inserted"], 0, "{report}");
+    assert_eq!(report["repaired"], 0, "{report}");
+    assert_eq!(report["unchanged"], 1, "{report}");
+    assert_eq!(report["refused"], 4, "{report}");
+    for reason in [
+        "earlier test label",
+        "mixed line endings",
+        "collides in this owner",
+    ] {
+        assert!(report.to_string().contains(reason), "{reason}: {report}");
+    }
+    for (path, original) in [
+        ("ci/test_misplaced.py", misplaced),
+        ("ci/test_endings.py", endings),
+        ("ci/test_collision_a.py", collision),
+        ("ci/test_collision_b.py", collision),
+    ] {
+        assert_eq!(
+            fs::read_to_string(root.path().join(path)).expect(path),
+            original
+        );
+    }
+
+    let other = tempfile::tempdir().expect("different owners fixture");
+    write(
+        other.path(),
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"packages/other\"]\n",
+    );
+    write(
+        other.path(),
+        "packages/other/Cargo.toml",
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\n",
+    );
+    write(other.path(), "ci/test_owner_a.py", collision);
+    write(other.path(), "packages/other/ci/test_owner_b.py", collision);
+    let policies = [
+        "labels.mints-well-formed",
+        "labels.mints-unique",
+        "labels.citations-local-resolve",
+        "profile.tests-conform",
+        "profile.claims-conform",
+    ];
+    let mut activations = String::from("policies = [\n");
+    let mut lists = String::new();
+    for owner in ["PROJECTA", "PROJECTB"] {
+        for policy in policies {
+            writeln!(
+                activations,
+                "{{ owner = \"{owner}\", policy = \"{policy}\" }},"
+            )
+            .expect("policy row");
+            writeln!(lists, "[{owner}.\"{policy}\"]\nallowances = []").expect("policy list");
+        }
+    }
+    activations.push_str("]\n");
+    declare(
+        other.path(),
+        "root_owner = \"PROJECTA\"\nowners = [\"PROJECTA\", \"PROJECTB\"]\npartitions = [{ name = \"root\", owner = \"PROJECTA\", pattern = '(%s\".linter\" [ \"/\" *VCHAR ] / %s\"Cargo.toml\" / %s\"ci\" [ \"/\" *VCHAR ])' }, { name = \"other\", owner = \"PROJECTB\", pattern = '%s\"packages/other\" [ \"/\" *VCHAR ]' }]\nmay_cite = []\n",
+        FIXTURE_ENVIRONMENTS,
+        &activations,
+        &lists,
+    );
+    track(other.path());
+    let (status, report) = run(
+        &["fix", "--profile", "test", "--write", "--allow-dirty"],
+        other.path(),
+    );
+    assert_eq!(status, Some(0), "{report}");
+    assert_eq!(report["inserted"], 2, "{report}");
+    assert_eq!(report["refused"], 0, "{report}");
+}
+
+/// Candidate rejection rolls back only the tentative site and leaves another
+/// file repairable in both preview and write mode.
+///
+/// # Panics
+/// Panics only if the published reader fixture or repair command fails.
+///
+/// ´claim:fix:python-candidate-rejection-preserves-site-outcomes-and-continues´
+/// ´test:integration:python-candidate-rejection-preserves-site-outcomes-and-continues´
+#[test]
+fn python_candidate_rejection_preserves_site_outcomes_and_continues() {
+    let root = carrier_fixture();
+    let rollback = "def test_correct():\n    \"\"\"´test:integration:test-correct´\"\"\"\n    pass\n\ndef test_repairable():\n    pass\n\ndef test_unsafe():\n    \"\"\"One line.\"\"\"\n    pass\n";
+    let other = "def test_other():\n    pass\n";
+    write(root.path(), "ci/test_rollback.py", rollback);
+    write(root.path(), "ci/test_other.py", other);
+    track(root.path());
+    let reader = rejecting_candidate_reader();
+
+    for write_mode in [false, true] {
+        let mut command = reader_command(reader.path());
+        command
+            .args(["fix", "--profile", "test", "--allow-dirty", "--root"])
+            .arg(root.path());
+        if write_mode {
+            command.arg("--write");
+        }
+        let output = command.output().expect("candidate rejection sweep");
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("repair report");
+        assert_eq!(report["unchanged"], 1, "{report}");
+        assert_eq!(report["refused"], 2, "{report}");
+        assert_eq!(report["inserted"], 1, "{report}");
+        assert_eq!(report["repaired"], 0, "{report}");
+        assert_eq!(report["files_changed"], 1, "{report}");
+        let findings = report["findings"].as_array().expect("site findings");
+        assert_eq!(findings.len(), 2, "{report}");
+        let repairable = findings
+            .iter()
+            .find(|finding| finding["asset"] == "test_repairable")
+            .expect("repairable site finding");
+        assert_eq!(repairable["code"], "unfixable_standard_place");
+        assert!(
+            repairable["reason"].as_str().is_some_and(|reason| reason
+                .contains("candidate Python code changed outside docstrings")
+                && reason.contains("expected ´test:integration:test-repairable´")),
+            "{repairable}"
+        );
+        let unsafe_site = findings
+            .iter()
+            .find(|finding| finding["asset"] == "test_unsafe")
+            .expect("unsafe site finding");
+        assert!(
+            unsafe_site["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("one-line docstring")
+                    && !reason.contains("candidate Python")),
+            "{unsafe_site}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join("ci/test_rollback.py")).expect("rollback source"),
+            rollback
+        );
+        let written_other =
+            fs::read_to_string(root.path().join("ci/test_other.py")).expect("other source");
+        if write_mode {
+            assert!(written_other.contains("´test:integration:test-other´"));
+        } else {
+            assert_eq!(written_other, other);
+        }
+    }
 }
 
 fn imported_fixture(document: &RegistryDocument) -> tempfile::TempDir {

@@ -352,7 +352,7 @@ fn caller(registry: &permission_triage::Registry) -> Result<CallerRole, Error> {
 }
 
 fn main() -> ExitCode {
-    superloop_cli_common::version_or_exit("requests-helper", env!("CARGO_PKG_VERSION"), None);
+    superloop_machine_output::version_or_exit("requests-helper", env!("CARGO_PKG_VERSION"), None);
     let result = execute(&std::env::args().skip(1).collect::<Vec<_>>());
     match result {
         Ok(value) => {

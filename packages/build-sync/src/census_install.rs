@@ -38,7 +38,7 @@ fn input_paths(ledger: &[Value], field: &str) -> Result<Vec<String>> {
         .ok_or_else(|| format!("installation-inputs lacks {field}"))?
     {
         let path = value.as_str().ok_or("installation input must be a path")?;
-        if !superloop_cli_common::public_set::safe_path(path) || !paths.insert(path.to_owned()) {
+        if !superloop_publication_profile::safe_path(path) || !paths.insert(path.to_owned()) {
             return Err(format!("invalid or duplicate installation input: {field}"));
         }
     }
@@ -180,13 +180,12 @@ fn documents(
     for document in documents {
         let document = document.as_str();
         let public = root.join("public-set.toml").exists()
-            && superloop_cli_common::public_set::Manifest::parse(
+            && superloop_publication_profile::Manifest::parse(
                 &fs::read_to_string(root.join("public-set.toml"))
                     .map_err(|error| error.to_string())?,
             )?
-            .select(&[document.to_owned()])
-            .included
-            .contains(&document.to_owned());
+            .classify_one(document)
+                == Some(true);
         if !installed.iter().any(|row| {
             row["route"] == "map"
                 && row["target"]["kind"] == "copy"

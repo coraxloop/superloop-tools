@@ -527,13 +527,32 @@ fn held_runs_root(path: &Path) -> Result<File, MigrationFailure> {
 
 fn quiescence(runs_root: &Path, uid: u32) -> Result<serde_json::Value, MigrationFailure> {
     let held = held_runs_root(runs_root)?;
-    let scan = superloop_cli_common::bound_roots::scan(&held, &[PathBuf::from("/")], Some(uid))
-        .map_err(|kind| {
-            refused(
-                runs_root,
-                format!("lane-driver measurement refused: {kind}"),
-            )
-        })?;
+    quiescence_with_reader(
+        &held,
+        runs_root,
+        uid,
+        &superloop_cli_common::bound_roots::read_proc_stat,
+    )
+}
+
+fn quiescence_with_reader(
+    held: &File,
+    runs_root: &Path,
+    uid: u32,
+    reader: &impl Fn(u32) -> io::Result<Vec<u8>>,
+) -> Result<serde_json::Value, MigrationFailure> {
+    let scan = superloop_cli_common::bound_roots::scan_with_reader(
+        held,
+        &[PathBuf::from("/")],
+        Some(uid),
+        reader,
+    )
+    .map_err(|kind| {
+        refused(
+            runs_root,
+            format!("lane-driver measurement refused: {kind}"),
+        )
+    })?;
     if scan.status != 0 {
         let refusal = if scan.status == 1 {
             &scan.report["failures"]
@@ -835,6 +854,52 @@ pub(crate) mod tests {
     const LOOP_UID: u32 = 41001;
 
     struct NoRunner;
+
+    fn proc_stat(state: &str) -> Vec<u8> {
+        let mut fields = vec!["0"; 20];
+        fields[0] = state;
+        fields[19] = "42";
+        format!("123 (fixture) {}", fields.join(" ")).into_bytes()
+    }
+
+    /// Migration accepts a dead holder, refuses a live one, and names uncertain proc evidence.
+    ///
+    /// # Panics
+    /// Panics only if fixture setup or one of the three migration verdicts fails.
+    ///
+    /// ´claim:loophome:migration-proc-evidence-has-three-verdicts´
+    /// ´test:unit:migration-proc-evidence-has-three-verdicts´
+    #[test]
+    fn migration_proc_evidence_has_three_verdicts() {
+        let root = std::env::temp_dir().join(format!(
+            "migration-proc-evidence-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let run = root.join("recorded");
+        fs::create_dir_all(&run).expect("run directory");
+        fs::write(run.join(".codex-lane.lock"), b"123\n").expect("driver lock");
+        fs::write(
+            run.join("bound-roots.json"),
+            br#"{"schema":1,"roots":["/clone"]}"#,
+        )
+        .expect("bound roots");
+        let held = File::open(&root).expect("held runs root");
+        let alive = quiescence_with_reader(&held, &root, u32::MAX, &|_| Ok(proc_stat("R")))
+            .expect_err("live holder refuses migration");
+        assert!(alive.to_string().contains("bound-roots-live"));
+        let dead = quiescence_with_reader(&held, &root, u32::MAX, &|_| Ok(proc_stat("Z")))
+            .expect("dead holder permits migration measurement");
+        assert_eq!(dead["lane_drivers"], 0);
+        let unknown = quiescence_with_reader(&held, &root, u32::MAX, &|_| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .expect_err("unreadable process refuses migration");
+        assert!(unknown.to_string().contains("bound-roots-process"));
+        assert!(unknown.to_string().contains("123"));
+        assert!(unknown.to_string().contains("stat read"));
+        fs::remove_dir_all(&root).expect("fixture cleanup");
+    }
 
     impl Runner for NoRunner {
         fn run(

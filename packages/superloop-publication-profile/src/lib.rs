@@ -128,6 +128,35 @@ impl Manifest {
             (excluded && matches_path(&row.pattern, path)).then_some(row.pattern.as_str())
         })
     }
+
+    /// Classification of one path without requiring the complete tracked set.
+    /// `true` selects the source; `false` excludes it. Ambiguous paths return `None`.
+    #[must_use]
+    pub fn classify_one(&self, path: &str) -> Option<bool> {
+        if !safe_path(path)
+            || self
+                .scope
+                .as_ref()
+                .is_some_and(|scope| !scope.contains(path))
+        {
+            return None;
+        }
+        if self
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.inputs.iter().any(|input| input == path))
+        {
+            return Some(true);
+        }
+        let classes: Vec<_> = self
+            .rows()
+            .filter_map(|(row, excluded, _)| matches_path(&row.pattern, path).then_some(!excluded))
+            .collect();
+        match classes.as_slice() {
+            [class] => Some(*class),
+            _ => None,
+        }
+    }
     /// Decode a whole-tree declaration without accepting a scoped projection.
     ///
     /// # Errors
@@ -261,158 +290,187 @@ impl Manifest {
             .chain(self.reserved.rows.iter().map(|row| (row, true, true)))
     }
 
-    /// Classify every tracked path once, and account for every live row.
+    /// Classify every tracked path and validate the projected destinations.
+    /// After any defect other than dead rows, `included` and `excluded` stay empty;
+    /// dead rows retain the otherwise valid selection for historical replay.
     #[must_use]
     pub fn select(&self, paths: &[String]) -> Selection {
+        use superloop_publication_selection as engine;
         let rows: Vec<_> = self.rows().collect();
-        let mut hits = vec![0_usize; rows.len()];
+        let spec = self.selection_spec();
+        let mut issues = Vec::new();
         let scoped_paths: Vec<_> = paths
             .iter()
             .filter(|path| self.scope.as_ref().is_none_or(|scope| scope.contains(path)))
+            .collect();
+        let valid_paths: Vec<_> = scoped_paths
+            .iter()
+            .filter_map(|path| {
+                engine::RelPath::new((*path).clone()).map_or_else(
+                    |_| {
+                        issues.push(format!("unsafe tracked path: {path}"));
+                        None
+                    },
+                    Some,
+                )
+            })
             .collect();
         let mut selection = Selection {
             tracked: scoped_paths.len(),
             ..Selection::default()
         };
-        if let Some(scope) = &self.scope {
-            for package in &scope.packages {
-                let manifest = format!("{package}/Cargo.toml");
-                if !scoped_paths.contains(&&manifest) {
-                    selection
-                        .issues
-                        .push(format!("missing scope package manifest: {manifest}"));
-                }
+        match engine::Plan::new(spec.clone()).and_then(|plan| plan.select(&valid_paths)) {
+            Ok(result) => {
+                selection.included = result
+                    .mappings
+                    .into_iter()
+                    .map(|mapping| mapping.source.as_str().to_owned())
+                    .collect();
+                selection.excluded = result.excluded;
             }
-            for input in &scope.inputs {
-                if !scoped_paths.contains(&input) {
-                    selection
-                        .issues
-                        .push(format!("missing scope input: {input}"));
+            Err(defects) => {
+                if defects
+                    .iter()
+                    .all(|issue| issue.kind == engine::IssueKind::DeadRule)
+                {
+                    let mut relaxed = spec;
+                    for rule in &mut relaxed.rules {
+                        rule.reserved = true;
+                    }
+                    if let Ok(result) =
+                        engine::Plan::new(relaxed).and_then(|plan| plan.select(&valid_paths))
+                    {
+                        selection.included = result
+                            .mappings
+                            .into_iter()
+                            .map(|mapping| mapping.source.as_str().to_owned())
+                            .collect();
+                        selection.excluded = result.excluded;
+                    }
                 }
+                issues.extend(defects.iter().map(Self::describe_issue));
             }
         }
-        for path in scoped_paths {
-            if !safe_path(path) {
-                selection
-                    .issues
-                    .push(format!("unsafe tracked path: {path}"));
-                continue;
-            }
-            let mut matched = Vec::new();
-            for (index, (row, excluded, _)) in rows.iter().enumerate() {
-                if matches_path(&row.pattern, path) {
-                    hits[index] += 1;
-                    matched.push(*excluded);
-                }
-            }
-            if self
-                .scope
-                .as_ref()
-                .is_some_and(|scope| scope.inputs.contains(path))
-            {
-                if !matched.is_empty() {
-                    selection.issues.push(format!(
-                        "scope input {path} is named already; matching include/exclude row is redundant"
-                    ));
-                }
-                selection.included.push(path.clone());
-                continue;
-            }
-            match matched.as_slice() {
-                [false] => selection.included.push(path.clone()),
-                [true] => selection.excluded += 1,
-                [] => selection
-                    .issues
-                    .push(format!("unclassified tracked file: {path}")),
-                _ => selection
-                    .issues
-                    .push(format!("multiply classified tracked file: {path}")),
-            }
-        }
-        for ((row, _, reserved), count) in rows.iter().zip(hits) {
-            if count == 0 && !reserved {
-                selection
-                    .issues
-                    .push(format!("dead manifest row: {}", row.pattern));
-            }
-        }
-        selection.included.sort();
         if let Some(scope) = &self.scope {
             for package in &scope.packages {
                 let path = format!("{package}/Cargo.toml");
-                if !selection.included.contains(&path) {
-                    selection
-                        .issues
-                        .push(format!("scope package manifest is not included: {path}"));
+                if scoped_paths.contains(&&path) && self.classify_one(&path) != Some(true) {
+                    issues.push(format!("scope package manifest is not included: {path}"));
                 }
             }
-        }
-        if self.scope.is_some() {
-            check_scoped_destinations(&self.relocations, &mut selection);
         }
         if self.public.readme != "README.md"
             && selection.included.iter().any(|path| path == "README.md")
         {
             for (row, excluded, _) in &rows {
                 if !excluded && matches_path(&row.pattern, "README.md") {
-                    selection.issues.push(format!(
-                        "include selector {} selects root README.md, which public.readme {} would replace; change the row to an exclusion with a reason",
-                        row.pattern, self.public.readme
-                    ));
+                    issues.push(format!("include selector {} selects root README.md, which public.readme {} would replace; change the row to an exclusion with a reason", row.pattern, self.public.readme));
                 }
             }
         }
+        selection.issues = issues;
         selection.issues.sort();
         selection
     }
-}
 
-fn check_scoped_destinations(relocations: &[Relocation], selection: &mut Selection) {
-    let moves: std::collections::HashMap<_, _> = relocations
-        .iter()
-        .map(|row| (row.source.as_str(), row.destination.as_str()))
-        .collect();
-    for relocation in relocations {
-        if selection
-            .included
-            .binary_search(&relocation.source)
-            .is_err()
-        {
-            selection.issues.push(format!(
-                "relocation source is not included: {}",
-                relocation.source
-            ));
+    fn selection_spec(&self) -> superloop_publication_selection::Spec {
+        use superloop_publication_selection as engine;
+        let rows: Vec<_> = self.rows().collect();
+        let scope = self.scope.as_ref().map(|scope| engine::Scope {
+            roots: scope.packages.iter().map(|path| checked(path)).collect(),
+            inputs: scope.inputs.iter().map(|path| checked(path)).collect(),
+        });
+        let mut required = Vec::new();
+        if let Some(scope) = &self.scope {
+            required.extend(
+                scope
+                    .packages
+                    .iter()
+                    .map(|package| checked(&format!("{package}/Cargo.toml"))),
+            );
+            required.extend(scope.inputs.iter().map(|path| checked(path)));
+        }
+        let relocations = self
+            .relocations
+            .iter()
+            .map(|row| engine::Relocation {
+                source: checked(&row.source),
+                destination: checked(&row.destination),
+            })
+            .collect();
+        let generated = if self.scope.is_some() {
+            [
+                "Cargo.toml",
+                "public-set.toml",
+                "docs/shared-library-provenance.toml",
+            ]
+            .into_iter()
+            .map(|path| engine::Generated {
+                destination: checked(path),
+                replaces: (path == "public-set.toml").then(|| {
+                    self.relocations
+                        .iter()
+                        .find(|row| row.destination == path)
+                        .map_or_else(|| checked(path), |row| checked(&row.source))
+                }),
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
+        let rules = rows
+            .iter()
+            .map(|(row, excluded, reserved)| engine::Rule {
+                pattern: row.pattern.clone(),
+                class: if *excluded {
+                    engine::Class::Exclude
+                } else {
+                    engine::Class::Include
+                },
+                reserved: *reserved,
+            })
+            .collect();
+        engine::Spec {
+            scope,
+            rules,
+            must_exist: required,
+            relocations,
+            generated,
         }
     }
-    let generated = [
-        "Cargo.toml",
-        "public-set.toml",
-        "docs/shared-library-provenance.toml",
-    ];
-    let mut destinations: std::collections::HashMap<&str, &str> =
-        generated.into_iter().map(|path| (path, path)).collect();
-    for source in &selection.included {
-        let destination = moves
-            .get(source.as_str())
-            .copied()
-            .unwrap_or(source.as_str());
-        // The source manifest is intentionally replaced by the emitted snapshot.
-        if let Some(previous) = destinations.insert(destination, source.as_str())
-            && !(destination == "public-set.toml" && previous == "public-set.toml")
-        {
-            selection.issues.push(format!(
-                "relocation destination collision: {previous} and {source} at {destination}"
-            ));
-        }
-    }
-    for destination in destinations.keys() {
-        for (index, _) in destination.match_indices('/') {
-            let prefix = &destination[..index];
-            if destinations.contains_key(prefix) {
-                selection.issues.push(format!(
-                    "relocation destination collision: {prefix} and {destination}"
-                ));
+
+    fn describe_issue(issue: &superloop_publication_selection::Issue) -> String {
+        use superloop_publication_selection::IssueKind as Kind;
+        match issue.kind {
+            Kind::MustExistMissing => {
+                if issue.path.ends_with("/Cargo.toml") {
+                    format!("missing scope package manifest: {}", issue.path)
+                } else {
+                    format!("missing scope input: {}", issue.path)
+                }
             }
+            Kind::Unclassified => format!("unclassified tracked file: {}", issue.path),
+            Kind::MultiplyClassified => format!("multiply classified tracked file: {}", issue.path),
+            Kind::RedundantInputRule => format!(
+                "scope input {} is named already; matching include/exclude row is redundant",
+                issue.path
+            ),
+            Kind::DeadRule => format!("dead manifest row: {}", issue.path),
+            Kind::UnselectedRelocation => {
+                format!("relocation source is not included: {}", issue.path)
+            }
+            Kind::DestinationCollision => {
+                format!(
+                    "relocation destination collision: {} and {} at {}",
+                    issue.path,
+                    issue.other.as_deref().unwrap_or("generated"),
+                    issue.path
+                )
+            }
+            _ => format!(
+                "invalid publication selection: {:?}: {}",
+                issue.kind, issue.path
+            ),
         }
     }
 }
@@ -501,41 +559,21 @@ fn safe_literal_path(path: &str) -> bool {
 /// Whether a tracked path stays below the repository and outside Git metadata.
 #[must_use]
 pub fn safe_path(path: &str) -> bool {
-    !path.is_empty()
-        && !path.contains(['\0', '\n', '\r', '\\'])
-        && path.split('/').all(|part| {
-            !part.is_empty() && part != "." && part != ".." && !part.eq_ignore_ascii_case(".git")
-        })
+    superloop_publication_selection::RelPath::new(path).is_ok()
 }
 
 fn matches_path(pattern: &str, path: &str) -> bool {
-    if pattern.ends_with('/') {
-        return path.starts_with(pattern);
-    }
-    let mut parts = path.split('/');
-    pattern.split('/').all(|pattern| {
-        parts
-            .next()
-            .is_some_and(|part| glob_component(pattern.as_bytes(), part.as_bytes()))
-    }) && parts.next().is_none()
+    use superloop_publication_selection::{Class, RelPath, Rule};
+    RelPath::new(path).is_ok_and(|path| {
+        Rule {
+            pattern: pattern.to_owned(),
+            class: Class::Include,
+            reserved: false,
+        }
+        .matches(&path)
+    })
 }
 
-fn glob_component(pattern: &[u8], text: &[u8]) -> bool {
-    let mut previous = vec![false; text.len() + 1];
-    previous[0] = true;
-    for byte in pattern {
-        let mut next = vec![false; text.len() + 1];
-        if *byte == b'*' {
-            next[0] = previous[0];
-        }
-        for (index, value) in text.iter().enumerate() {
-            next[index + 1] = if *byte == b'*' {
-                previous[index + 1] || next[index]
-            } else {
-                previous[index] && (*byte == b'?' || byte == value)
-            };
-        }
-        previous = next;
-    }
-    previous[text.len()]
+fn checked(path: &str) -> superloop_publication_selection::RelPath {
+    superloop_publication_selection::RelPath::new(path).expect("validated profile path")
 }

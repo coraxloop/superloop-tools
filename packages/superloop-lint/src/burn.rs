@@ -1287,7 +1287,7 @@ fn external_occurrences(path: &Path, source: &[u8], values: &[BurnValue]) -> Vec
     let mut found = Vec::new();
 
     for declared in values {
-        for offset in superloop_cli_common::burn_match::burn_offsets(
+        for offset in superloop_byte_match::find_offsets(
             source,
             declared.value().as_bytes(),
             declared.mode() == MatchMode::Identifier,

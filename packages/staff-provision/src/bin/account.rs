@@ -37,7 +37,7 @@ impl Runner for PinnedRunner {
 }
 
 fn main() -> ExitCode {
-    superloop_cli_common::version_or_exit("account", env!("CARGO_PKG_VERSION"), None);
+    superloop_machine_output::version_or_exit("account", env!("CARGO_PKG_VERSION"), None);
     let mut arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     let mut output = io::stdout().lock();
     let mut error = io::stderr().lock();
