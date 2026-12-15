@@ -66,3 +66,53 @@ pub fn project_slug(cwd: &str) -> String {
         })
         .collect()
 }
+
+/// The loop's own project folder followed by its worktree folders in name
+/// order.
+///
+/// A worktree folder has the loop slug, the harness marker and a nonempty
+/// remainder. The longest matching registered slug owns a folder.
+///
+/// # Errors
+///
+/// Returns the error of a projects directory that cannot be listed.
+pub fn project_folders(
+    projects: &Path,
+    slug: &str,
+    registered: &[String],
+) -> io::Result<Vec<String>> {
+    let marker = format!("{slug}--claude-worktrees-");
+    let mut worktrees = Vec::new();
+    for entry in fs::read_dir(projects)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let belongs = name == slug
+            || name
+                .strip_prefix(&marker)
+                .is_some_and(|rest| !rest.is_empty());
+        if !belongs {
+            continue;
+        }
+        let longest = registered
+            .iter()
+            .filter(|candidate| {
+                name == candidate.as_str()
+                    || name
+                        .strip_prefix(&format!("{candidate}--claude-worktrees-"))
+                        .is_some_and(|rest| !rest.is_empty())
+            })
+            .map(String::len)
+            .max();
+        if longest == Some(slug.len()) && name != slug {
+            worktrees.push(name.to_owned());
+        }
+    }
+    worktrees.sort();
+    let mut folders = Vec::with_capacity(worktrees.len() + 1);
+    folders.push(slug.to_owned());
+    folders.extend(worktrees);
+    Ok(folders)
+}

@@ -1,6 +1,6 @@
-//! Subagent threads: one transcript file per agent under a session's
-//! `subagents/` directory, with a meta file beside it naming the tool call
-//! that spawned it.
+//! Subagent threads: transcript files under sessions' `subagents/` folders,
+//! joined by agent id across project folders, with a meta file beside each
+//! transcript naming the tool call that spawned it.
 //!
 //! A thread's heads are read with the session files and put in order once;
 //! its records stay on disk until a page needs them.
@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 use crate::input::{InputFile, Reached};
-use crate::load::{Heads, SourceFile, agent_id, scan_file};
+use crate::load::{Heads, agent_id, scan_file};
 use crate::pool;
 use crate::tree::{Answers, Turn, link, topological_order, turns_of};
 
@@ -58,7 +58,7 @@ pub enum MetaFile {
 #[derive(Debug)]
 pub struct AgentThread {
     pub id: String,
-    /// The thread's records, from its one transcript file.
+    /// The thread's records, joined across project folders when resumed.
     pub heads: Heads,
     /// Each record's parent within the thread.
     pub parents: Vec<Option<usize>>,
@@ -68,15 +68,9 @@ pub struct AgentThread {
     pub turns: Vec<Turn>,
     pub meta: AgentMeta,
     pub meta_file: MetaFile,
+    /// Meta files present but left unread or unusable across the thread's sources.
+    pub meta_skipped: usize,
     pub spawn: Spawn,
-}
-
-impl AgentThread {
-    /// The thread's transcript file.
-    #[must_use]
-    pub fn file(&self) -> &SourceFile {
-        &self.heads.files[0]
-    }
 }
 
 /// Reads an agent's meta file: reached like its transcript, without following
@@ -100,26 +94,52 @@ fn read_meta(input: &InputFile) -> (AgentMeta, MetaFile) {
     }
 }
 
-fn load_one(input: &InputFile) -> io::Result<Option<AgentThread>> {
-    let Some(file) = scan_file(input)? else {
-        return Ok(None);
+fn load_one(inputs: &[InputFile]) -> io::Result<(Option<AgentThread>, Vec<PathBuf>)> {
+    let mut files = Vec::new();
+    let mut skipped = Vec::new();
+    let mut chosen_meta = (AgentMeta::default(), MetaFile::Absent);
+    let mut meta_skipped = 0;
+    for input in inputs {
+        let file = scan_file(input).map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", input.path.display()))
+        })?;
+        match file {
+            Some(file) => {
+                let candidate = read_meta(&input.beside(&format!("{}.meta.json", file.stem)));
+                meta_skipped += usize::from(candidate.1 == MetaFile::Skipped);
+                if chosen_meta.1 != MetaFile::Read
+                    && (candidate.1 == MetaFile::Read || chosen_meta.1 == MetaFile::Absent)
+                {
+                    chosen_meta = candidate;
+                }
+                files.push(file);
+            }
+            None => skipped.push(input.path.clone()),
+        }
+    }
+    let Some(first) = files.first() else {
+        return Ok((None, skipped));
     };
-    let id = agent_id(&input.path).unwrap_or(&file.stem).to_owned();
-    let (meta, meta_file) = read_meta(&input.beside(&format!("{}.meta.json", file.stem)));
-    let heads = Heads::merge(vec![file])?;
+    let id = agent_id(&first.path).unwrap_or(&first.stem).to_owned();
+    let (meta, meta_file) = chosen_meta;
+    let heads = Heads::merge(files)?;
     let parents = link(&heads).parent;
     let (order, _) = topological_order(&parents);
     let turns = turns_of(&heads, &Answers::of(&heads), &order, 0..order.len());
-    Ok(Some(AgentThread {
-        id,
-        heads,
-        parents,
-        order,
-        turns,
-        meta,
-        meta_file,
-        spawn: Spawn::Unattached,
-    }))
+    Ok((
+        Some(AgentThread {
+            id,
+            heads,
+            parents,
+            order,
+            turns,
+            meta,
+            meta_file,
+            meta_skipped,
+            spawn: Spawn::Unattached,
+        }),
+        skipped,
+    ))
 }
 
 /// Reads every agent file's heads and meta on the scan pool, in the order the
@@ -130,15 +150,26 @@ fn load_one(input: &InputFile) -> io::Result<Option<AgentThread>> {
 ///
 /// Returns the first error opening or reading an agent file.
 pub fn load_agents(inputs: &[InputFile]) -> io::Result<(Vec<AgentThread>, Vec<PathBuf>)> {
-    let loaded = pool::run(inputs.len(), pool::SCAN_THREADS, &|index| {
-        load_one(&inputs[index])
+    let mut grouped: Vec<Vec<InputFile>> = Vec::new();
+    let mut ids = HashMap::new();
+    for input in inputs {
+        let id = agent_id(&input.path).unwrap_or_default();
+        let index = *ids.entry(id.to_owned()).or_insert_with(|| {
+            grouped.push(Vec::new());
+            grouped.len() - 1
+        });
+        grouped[index].push(input.clone());
+    }
+    let loaded = pool::run(grouped.len(), pool::SCAN_THREADS, &|index| {
+        load_one(&grouped[index])
     });
     let mut threads = Vec::new();
     let mut skipped = Vec::new();
-    for (input, thread) in inputs.iter().zip(loaded) {
-        match thread? {
-            Some(thread) => threads.push(thread),
-            None => skipped.push(input.path.clone()),
+    for result in loaded {
+        let (thread, unread) = result?;
+        skipped.extend(unread);
+        if let Some(thread) = thread {
+            threads.push(thread);
         }
     }
     Ok((threads, skipped))

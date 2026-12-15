@@ -29,7 +29,7 @@ use crate::view::{self, LINE_CHARS, Link, Links, PageView, PromptView, TurnView,
 /// What a loop's render needs besides its tree and plan.
 pub struct Settings<'a> {
     pub name: &'a str,
-    /// The loop's project directory, which source paths are relative to.
+    /// The directory against which manifest source paths are relative.
     pub project: &'a Path,
     /// The loop's output folder, opened without following links.
     pub folder: &'a Folder,
@@ -953,7 +953,7 @@ fn loop_manifest(
         sources: heads
             .files
             .iter()
-            .chain(agents.iter().map(AgentThread::file))
+            .chain(agents.iter().flat_map(|agent| agent.heads.files.iter()))
             .map(|file| source_entry(settings.project, file))
             .collect(),
         pages: Vec::new(),

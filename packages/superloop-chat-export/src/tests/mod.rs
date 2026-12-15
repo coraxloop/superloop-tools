@@ -277,6 +277,29 @@ fn files_merge_in_first_timestamp_order_the_larger_first_among_equals() {
     assert_eq!(heads.copies_dropped, 2);
 }
 
+/// ´test:crate:interleaving-resumed-files-keeps-each-files-write-order´
+#[test]
+fn interleaving_resumed_files_keeps_each_files_write_order() {
+    let line = |number: u64, second: Option<u32>| {
+        let timestamp = second.map(|second| format!("2026-01-05T00:00:{second:02}Z"));
+        let value = serde_json::json!({
+            "type": "user",
+            "uuid": id(number).to_string(),
+            "timestamp": timestamp,
+            "message": {"content": "Words."},
+        });
+        format!("{value}\n")
+    };
+    let own = line(1, None) + &line(2, Some(3)) + &line(3, None) + &line(4, Some(2));
+    let worktree = line(5, Some(1)) + &line(6, Some(4));
+    let heads = load(&[
+        ("SESSION", own.as_bytes()),
+        ("SESSION", worktree.as_bytes()),
+    ]);
+    let ordered: Vec<_> = heads.nodes.iter().map(|head| head.id).collect();
+    assert_eq!(ordered, [id(1), id(5), id(2), id(3), id(4), id(6)]);
+}
+
 /// ´test:crate:the-registry-maps-names-to-working-directories-and-slugs-them´
 #[test]
 fn the_registry_maps_names_to_working_directories_and_slugs_them() {
