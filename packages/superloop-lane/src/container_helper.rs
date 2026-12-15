@@ -777,8 +777,17 @@ fn next_client(
     cancelled: &AtomicBool,
     launcher: LauncherIdentity,
 ) -> Result<Option<UnixStream>, LaneError> {
+    next_client_with(listener, cancelled, launcher, &process_presence)
+}
+
+fn next_client_with(
+    listener: &UnixListener,
+    cancelled: &AtomicBool,
+    launcher: LauncherIdentity,
+    observe: &impl Fn(u32, u64) -> ProcessPresence,
+) -> Result<Option<UnixStream>, LaneError> {
     while !cancelled.load(Ordering::Acquire) {
-        if !launcher_alive(launcher) {
+        if observe(launcher.pid, launcher.start) == ProcessPresence::Absent {
             cancelled.store(true, Ordering::Release);
             break;
         }
@@ -915,12 +924,7 @@ fn pinned_request_record(
             LaneError::input("helper-pin", "reservation has no launcher start tick")
         })?,
     };
-    if !launcher_alive(launcher) {
-        return Err(LaneError::input(
-            "helper-pin",
-            "launcher's recorded process is absent",
-        ));
-    }
+    admit_launcher(launcher, &process_presence)?;
     let (plan, settings) = crate::launch::pinned_plan_from_record_admitted(
         owner_home, loop_name, run, podman, &record, admission,
     )
@@ -958,6 +962,26 @@ fn pinned_request_record(
         record,
         launcher,
     })
+}
+
+fn admit_launcher(
+    launcher: LauncherIdentity,
+    observe: &impl Fn(u32, u64) -> ProcessPresence,
+) -> Result<(), LaneError> {
+    match observe(launcher.pid, launcher.start) {
+        ProcessPresence::Present => Ok(()),
+        ProcessPresence::Absent => Err(LaneError::input(
+            "helper-pin",
+            "launcher's recorded process is absent",
+        )),
+        ProcessPresence::Unknown => Err(LaneError::input(
+            "helper-pin",
+            format!(
+                "launcher pid {} cannot be identified; inspect the process before retrying",
+                launcher.pid
+            ),
+        )),
+    }
 }
 
 /// Check a prospective resumed request without publishing or starting the service.
@@ -2039,7 +2063,7 @@ pub(crate) fn process_start(pid: u32) -> Result<u64, LaneError> {
 }
 
 pub(crate) fn process_alive(pid: u32, start: u64) -> bool {
-    process_info(pid).is_ok_and(|(_, found, state)| found == start && !matches!(state, b'Z' | b'X'))
+    process_presence(pid, start) != ProcessPresence::Absent
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2050,23 +2074,23 @@ pub(crate) enum ProcessPresence {
 }
 
 pub(crate) fn process_presence(pid: u32, start: u64) -> ProcessPresence {
-    process_presence_with(pid, start, process_info)
+    process_presence_from_observation(
+        start,
+        &superloop_cli_common::bound_roots::pid_live_from_proc(pid),
+    )
 }
 
-pub(crate) fn process_presence_with(
-    pid: u32,
+pub(crate) const fn process_presence_from_observation(
     start: u64,
-    probe: impl FnOnce(u32) -> Result<(u32, u64, u8), LaneError>,
+    observation: &superloop_cli_common::bound_roots::ProcessObservation,
 ) -> ProcessPresence {
-    match probe(pid) {
-        Ok((_, found, state)) if found == start && !matches!(state, b'Z' | b'X') => {
+    use superloop_cli_common::bound_roots::ProcessObservation;
+    match observation {
+        ProcessObservation::Alive { start_ticks } if *start_ticks == start => {
             ProcessPresence::Present
         }
-        Ok(_) => ProcessPresence::Absent,
-        Err(_) => match fs::symlink_metadata(format!("/proc/{pid}")) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => ProcessPresence::Absent,
-            _ => ProcessPresence::Unknown,
-        },
+        ProcessObservation::Alive { .. } | ProcessObservation::Dead => ProcessPresence::Absent,
+        ProcessObservation::Unknown(_) => ProcessPresence::Unknown,
     }
 }
 
@@ -6606,6 +6630,43 @@ exit 0
         assert!(!launcher_alive(identity), "unreaped zombie is absent");
         child.wait().expect("reap launcher");
         assert!(!launcher_alive(identity));
+    }
+
+    /// Unknown launcher evidence refuses admission but does not end an idle wait.
+    ///
+    /// # Panics
+    /// Panics only if the injected presence verdict or socket wait differs.
+    /// ´test:unit:helper-unknown-launcher-refuses-admission-and-keeps-waiting´
+    #[test]
+    fn helper_unknown_launcher_refuses_admission_and_keeps_waiting() {
+        use super::{ProcessPresence, admit_launcher, next_client_with};
+        use std::cell::Cell;
+        use std::sync::atomic::AtomicBool;
+
+        let launcher = LauncherIdentity { pid: 42, start: 17 };
+        let refusal = admit_launcher(launcher, &|_, _| ProcessPresence::Unknown)
+            .expect_err("unmeasured launcher cannot be admitted");
+        assert!(refusal.line().contains("pid 42"));
+        assert!(admit_launcher(launcher, &|_, _| ProcessPresence::Present).is_ok());
+
+        let root = tempfile::tempdir().expect("socket directory");
+        let listener = std::os::unix::net::UnixListener::bind(root.path().join("control.sock"))
+            .expect("listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let seen = Cell::new(0);
+        let cancelled = AtomicBool::new(false);
+        let outcome = next_client_with(&listener, &cancelled, launcher, &|_, _| {
+            let count = seen.get() + 1;
+            seen.set(count);
+            if count == 1 {
+                ProcessPresence::Unknown
+            } else {
+                ProcessPresence::Absent
+            }
+        })
+        .expect("idle wait");
+        assert!(outcome.is_none());
+        assert_eq!(seen.get(), 2, "unknown continues the wait until absence");
     }
 
     /// ´test:unit:helper-cancels-a-silent-container-and-waits-for-the-named-stop´

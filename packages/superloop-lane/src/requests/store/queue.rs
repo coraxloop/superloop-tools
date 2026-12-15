@@ -201,19 +201,37 @@ fn pid_namespace() -> Result<String, LaneError> {
 }
 
 fn process_start(pid: u32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(") ")?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
+    match superloop_cli_common::bound_roots::pid_live_from_proc(pid) {
+        superloop_cli_common::bound_roots::ProcessObservation::Alive { start_ticks } => {
+            Some(start_ticks)
+        }
+        _ => None,
+    }
 }
 
 fn live(entry: &Entry, now: u64, boot: &str, namespace: &str) -> bool {
-    entry.expires_ms > now
-        && entry.boot == boot
-        && (entry.pid_namespace != namespace || process_start(entry.pid) == Some(entry.start))
+    live_with(entry, now, boot, namespace, &|pid| {
+        superloop_cli_common::bound_roots::pid_live_from_proc(pid)
+    })
+}
+
+fn live_with(
+    entry: &Entry,
+    now: u64,
+    boot: &str,
+    namespace: &str,
+    observe: &impl Fn(u32) -> superloop_cli_common::bound_roots::ProcessObservation,
+) -> bool {
+    use superloop_cli_common::bound_roots::ProcessObservation;
+    if entry.expires_ms <= now || entry.boot != boot || entry.pid_namespace != namespace {
+        return entry.expires_ms > now && entry.boot == boot;
+    }
+    match observe(entry.pid) {
+        ProcessObservation::Alive { start_ticks } => start_ticks == entry.start,
+        ProcessObservation::Dead => false,
+        // Keep the ticket's place until its bounded expiry when identity is uncertain.
+        ProcessObservation::Unknown(_) => true,
+    }
 }
 
 fn open_turn_lock(directory: &OwnedFd, owner: u32) -> Result<File, LaneError> {
@@ -301,9 +319,13 @@ fn with_state<R>(
     let boot = boot_id()?;
     let namespace = pid_namespace()?;
     let count = state.entries.len();
-    state
-        .entries
-        .retain(|entry| live(entry, now, &boot, &namespace));
+    let mut retained = Vec::with_capacity(state.entries.len());
+    for entry in state.entries.drain(..) {
+        if live(&entry, now, &boot, &namespace) {
+            retained.push(entry);
+        }
+    }
+    state.entries = retained;
     let (result, changed) = action(&mut state, now)?;
     if changed || state.entries.len() != count {
         let bytes = serde_json::to_vec(&state)
@@ -442,6 +464,32 @@ mod tests {
     use std::time::Instant;
 
     const HANG: Duration = Duration::from_secs(120);
+
+    /// ´test:unit:request-writer-queue-retains-unknown-holder´
+    #[test]
+    fn request_writer_queue_retains_unknown_holder() {
+        use superloop_cli_common::bound_roots::ProcessObservation;
+        let entry = Entry {
+            number: 1,
+            access: Access::Write,
+            pid: 42,
+            start: 17,
+            pid_namespace: String::from("pid:[1]"),
+            boot: String::from("boot"),
+            expires_ms: 100,
+        };
+        let check = |observation: ProcessObservation| {
+            live_with(&entry, 50, "boot", "pid:[1]", &|_| observation.clone())
+        };
+        assert!(check(ProcessObservation::Alive { start_ticks: 17 }));
+        assert!(!check(ProcessObservation::Dead));
+        assert!(check(ProcessObservation::Unknown(String::from(
+            "permission denied"
+        ))));
+        assert!(!live_with(&entry, 100, "boot", "pid:[1]", &|_| {
+            ProcessObservation::Unknown(String::from("permission denied"))
+        }));
+    }
 
     fn receive<T>(rx: &Receiver<T>) -> T {
         rx.recv_timeout(HANG)

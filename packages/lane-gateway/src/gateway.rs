@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use superloop_cli_common::bound_roots::ProcessObservation;
 
 use crate::types::{
     ActionLockReapReason, AuditEvent, AuditRecord, AuditedRequest, CommandBudgetStatus,
@@ -566,6 +567,15 @@ impl Gateway {
     }
 
     pub(crate) fn try_lock_lane(&self, lane: &str) -> Result<Option<LaneLock>, GatewayError> {
+        self.try_lock_lane_with(lane, false, &process_observation)
+    }
+
+    fn try_lock_lane_with(
+        &self,
+        lane: &str,
+        direct_request: bool,
+        observe: &impl Fn(u32) -> ProcessObservation,
+    ) -> Result<Option<LaneLock>, GatewayError> {
         Self::require_safe_lane(lane)?;
         self.ensure_layout()?;
         let path = self.locks_dir().join(lane);
@@ -574,12 +584,16 @@ impl Gateway {
         }
 
         match read_lane_lock(&path) {
-            StoredLaneLock::Pid(pid) if !process_exists(pid) => {
-                self.reap_action_lock(lane, &path, Some(pid), ActionLockReapReason::DeadPid)?;
-                Self::create_lane_lock(&path)
+            StoredLaneLock::Pid(pid) => {
+                if holder_is_dead(pid, &path, observe(pid), direct_request)? {
+                    self.reap_action_lock(lane, &path, Some(pid), ActionLockReapReason::DeadPid)?;
+                    Self::create_lane_lock(&path)
+                } else {
+                    Ok(None)
+                }
             }
             StoredLaneLock::Missing => Self::create_lane_lock(&path),
-            StoredLaneLock::Pid(_) | StoredLaneLock::MalformedOrUnreadable => Ok(None),
+            StoredLaneLock::MalformedOrUnreadable => Ok(None),
         }
     }
 
@@ -603,14 +617,23 @@ impl Gateway {
     }
 
     pub(crate) fn lock_lane(&self, lane: &str) -> Result<LaneLock, GatewayError> {
-        self.try_lock_lane(lane)?.ok_or_else(|| {
-            let path = self.locks_dir().join(lane);
-            let pid = match read_lane_lock(&path) {
-                StoredLaneLock::Pid(pid) => Some(pid),
-                StoredLaneLock::Missing | StoredLaneLock::MalformedOrUnreadable => None,
-            };
-            GatewayError::LaneBusy { pid, path }
-        })
+        self.lock_lane_with(lane, &process_observation)
+    }
+
+    fn lock_lane_with(
+        &self,
+        lane: &str,
+        observe: &impl Fn(u32) -> ProcessObservation,
+    ) -> Result<LaneLock, GatewayError> {
+        self.try_lock_lane_with(lane, true, observe)?
+            .ok_or_else(|| {
+                let path = self.locks_dir().join(lane);
+                let pid = match read_lane_lock(&path) {
+                    StoredLaneLock::Pid(pid) => Some(pid),
+                    StoredLaneLock::Missing | StoredLaneLock::MalformedOrUnreadable => None,
+                };
+                GatewayError::LaneBusy { pid, path }
+            })
     }
 
     /// Reap stale action locks before serve begins proposal reconciliation.
@@ -622,6 +645,13 @@ impl Gateway {
     /// Returns an error when the lock directory, a reaped lock, or its audit
     /// record cannot be read or mutated safely.
     pub(crate) fn reconcile_action_locks(&self) -> Result<Option<String>, GatewayError> {
+        self.reconcile_action_locks_with(&process_observation)
+    }
+
+    fn reconcile_action_locks_with(
+        &self,
+        observe: &impl Fn(u32) -> ProcessObservation,
+    ) -> Result<Option<String>, GatewayError> {
         self.ensure_layout()?;
         let mut lanes = fs::read_dir(self.locks_dir())
             .map_err(|source| GatewayError::io("read_lane_locks", source))?
@@ -641,8 +671,21 @@ impl Gateway {
             let path = self.locks_dir().join(&lane);
             let (pid, reason) = match read_lane_lock(&path) {
                 StoredLaneLock::Missing => continue,
-                StoredLaneLock::Pid(pid) if process_exists(pid) => continue,
-                StoredLaneLock::Pid(pid) => (Some(pid), ActionLockReapReason::DeadPid),
+                StoredLaneLock::Pid(pid) => {
+                    let observation = observe(pid);
+                    if let ProcessObservation::Unknown(cause) = &observation {
+                        let _notice = writeln!(
+                            io::stderr().lock(),
+                            "{}",
+                            unknown_holder_notice(&lane, pid, cause, &path)
+                        );
+                    }
+                    if holder_is_dead(pid, &path, observation, false)? {
+                        (Some(pid), ActionLockReapReason::DeadPid)
+                    } else {
+                        continue;
+                    }
+                }
                 StoredLaneLock::MalformedOrUnreadable => {
                     (None, ActionLockReapReason::MalformedOrUnreadable)
                 }
@@ -917,9 +960,34 @@ fn read_lane_lock(path: &Path) -> StoredLaneLock {
     }
 }
 
-/// Test process existence only; PID reuse deliberately keeps a lock live.
-fn process_exists(pid: u32) -> bool {
-    Path::new("/proc").join(pid.to_string()).exists()
+/// Observe a lock holder; PID reuse deliberately keeps a lock live.
+fn process_observation(pid: u32) -> ProcessObservation {
+    superloop_cli_common::bound_roots::pid_live_from_proc(pid)
+}
+
+fn unknown_holder_notice(lane: &str, pid: u32, cause: &str, path: &Path) -> String {
+    format!(
+        "lane {lane}: cannot identify action-lock holder pid {pid} ({cause}): {}; inspect the process from an account that can see it, then remove this lock only if it is not a gateway process",
+        path.display()
+    )
+}
+
+fn holder_is_dead(
+    pid: u32,
+    path: &Path,
+    observation: ProcessObservation,
+    direct_request: bool,
+) -> Result<bool, GatewayError> {
+    match observation {
+        ProcessObservation::Dead => Ok(true),
+        ProcessObservation::Alive { .. } => Ok(false),
+        ProcessObservation::Unknown(_) if !direct_request => Ok(false),
+        ProcessObservation::Unknown(cause) => Err(GatewayError::ProcessUnknown {
+            pid,
+            path: path.to_path_buf(),
+            cause,
+        }),
+    }
 }
 
 impl Drop for LaneLock {
@@ -1042,6 +1110,15 @@ pub enum GatewayError {
         /// Exact action-lock path inspected during acquisition.
         path: PathBuf,
     },
+    /// The kernel did not provide enough evidence to reap a recorded holder.
+    ProcessUnknown {
+        /// Recorded holder PID.
+        pid: u32,
+        /// Exact action-lock path inspected.
+        path: PathBuf,
+        /// Procfs read or parse failure.
+        cause: String,
+    },
     /// No unresolved proposal matches the supplied lane and sequence.
     ProposalNotPending,
     /// One or more proposals remain pending or parked for this lane.
@@ -1131,6 +1208,11 @@ impl fmt::Display for GatewayError {
                 "lane already has an action in flight (malformed or unreadable lock record: no pid parseable, {})",
                 path.display()
             ),
+            Self::ProcessUnknown { pid, path, cause } => write!(
+                formatter,
+                "cannot determine whether action-lock holder pid {pid} is live ({cause}): {}; inspect the process from an account that can see it, then remove this lock only if it is not a gateway process",
+                path.display()
+            ),
             Self::RequestChannel(detail) => write!(formatter, "gateway request channel: {detail}"),
             Self::ProposalNotPending => formatter.write_str("proposal is not open"),
             Self::OpenProposals => formatter.write_str("lane has open proposals"),
@@ -1181,5 +1263,103 @@ impl Error for GatewayError {
             Self::CrashReportWriteFailed { failure, .. } => Some(failure.as_ref()),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod process_evidence_tests {
+    use super::*;
+
+    /// ´test:unit:unknown-holder-startup-notice-names-remedy´
+    #[test]
+    fn unknown_holder_startup_notice_names_remedy() {
+        let notice = unknown_holder_notice(
+            "lane-a",
+            41,
+            "permission denied",
+            Path::new("/state/locks/lane-a"),
+        );
+        for word in [
+            "lane-a",
+            "41",
+            "permission denied",
+            "/state/locks/lane-a",
+            "inspect the process",
+        ] {
+            assert!(notice.contains(word));
+        }
+    }
+
+    /// An unreadable holder blocks its own lane without ending startup or another lane's work.
+    ///
+    /// # Panics
+    /// Panics only if the fixture or an action-lock verdict differs.
+    /// ´test:unit:unknown-action-lock-keeps-one-lane-busy´
+    #[test]
+    fn unknown_action_lock_keeps_one_lane_busy() {
+        let root = std::env::temp_dir().join(format!(
+            "gateway-process-evidence-{}-{}",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let gateway = Gateway::new(&root);
+        gateway.ensure_layout().expect("layout");
+        let unknown_path = gateway.locks_dir().join("lane-a");
+        let dead_path = gateway.locks_dir().join("lane-b");
+        fs::write(&unknown_path, b"41\n").expect("unknown holder");
+        fs::write(&dead_path, b"42\n").expect("dead holder");
+        let observe = |pid| {
+            if pid == 41 {
+                ProcessObservation::Unknown(String::from("permission denied"))
+            } else {
+                ProcessObservation::Dead
+            }
+        };
+        assert!(
+            gateway
+                .try_lock_lane_with("lane-a", false, &observe)
+                .unwrap()
+                .is_none()
+        );
+        let refusal = gateway
+            .lock_lane_with("lane-a", &observe)
+            .expect_err("direct request names the uncertain holder");
+        assert!(matches!(
+            refusal,
+            GatewayError::ProcessUnknown { pid: 41, .. }
+        ));
+        assert!(refusal.to_string().contains("permission denied"));
+        assert_eq!(
+            gateway.reconcile_action_locks_with(&observe).unwrap(),
+            Some(String::from("lane-b"))
+        );
+        assert!(unknown_path.exists());
+        assert!(!dead_path.exists());
+        drop(
+            gateway
+                .try_lock_lane_with("lane-b", false, &observe)
+                .unwrap()
+                .expect("other lane acquires its lock"),
+        );
+        fs::remove_dir_all(root).expect("fixture cleanup");
+    }
+
+    /// ´test:unit:gateway-action-lock-process-evidence-has-three-verdicts´
+    #[test]
+    fn gateway_action_lock_process_evidence_has_three_verdicts() {
+        let path = Path::new("/tmp/action-lock");
+        assert!(holder_is_dead(42, path, ProcessObservation::Dead, true).unwrap());
+        assert!(
+            !holder_is_dead(42, path, ProcessObservation::Alive { start_ticks: 1 }, true).unwrap()
+        );
+        let error = holder_is_dead(
+            42,
+            path,
+            ProcessObservation::Unknown(String::from("permission denied")),
+            true,
+        )
+        .expect_err("unreadable holder must not be reaped");
+        assert!(error.to_string().contains("pid 42"));
+        assert!(error.to_string().contains("permission denied"));
     }
 }

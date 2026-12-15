@@ -3640,7 +3640,8 @@ mod tests {
                 .expect("identity");
         let pid = u32::try_from(record["pid"].as_u64().expect("pid")).expect("u32 pid");
         let start = record["start"].as_u64().expect("start");
-        let alive = crate::container_helper::process_alive(pid, start);
+        let alive = crate::container_helper::process_presence(pid, start)
+            == crate::container_helper::ProcessPresence::Present;
         if alive {
             let _ignored = nix::sys::signal::killpg(
                 nix::unistd::Pid::from_raw(i32::try_from(pid).expect("group")),
@@ -3767,7 +3768,9 @@ mod tests {
     struct ClaudeWatchdogDescendant(u32, u64);
     impl Drop for ClaudeWatchdogDescendant {
         fn drop(&mut self) {
-            if crate::container_helper::process_alive(self.0, self.1) {
+            if crate::container_helper::process_presence(self.0, self.1)
+                == crate::container_helper::ProcessPresence::Present
+            {
                 let pid = i32::try_from(self.0).expect("fixture pid");
                 let _ignored = nix::sys::signal::kill(
                     nix::unistd::Pid::from_raw(pid),

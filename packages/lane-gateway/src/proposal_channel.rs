@@ -161,7 +161,13 @@ impl Gateway {
                 proposal: None,
                 claim: None,
             };
-            consume_proposal(&mut custody)?;
+            match consume_proposal(&mut custody) {
+                Ok(())
+                | Err(GatewayError::LaneBusy { .. } | GatewayError::ProcessUnknown { .. }) => {
+                    // This lane keeps its proposal for the next service pass.
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }

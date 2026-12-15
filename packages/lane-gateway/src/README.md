@@ -12,6 +12,9 @@ The supervision seam always stops and joins an initialized publisher, and marks 
 
 |Test|Area|Claim|
 |----|----|-----|
+|(`test:unit:unknown-holder-startup-notice-names-remedy`)||—|
+|(`test:unit:unknown-action-lock-keeps-one-lane-busy`)||—|
+|(`test:unit:gateway-action-lock-process-evidence-has-three-verdicts`)||—|
 |(`test:unit:target-root-hashes-the-canonical-checkout-path`)||—|
 |(`test:unit:absent-target-root-uses-the-checkout-target-directory`)||—|
 |(`test:unit:target-root-hashing-falls-back-when-checkout-canonicalization-fails`)||—|
@@ -147,6 +150,7 @@ The supervision seam always stops and joins an initialized publisher, and marks 
 |(`test:unit:approve-margin-environment-requires-positive-value`)||—|
 |(`test:unit:gateway-common-migration-preserves-pending-and-parked-projections`)||—|
 |(`test:unit:gateway-common-decision-executes-once-across-claim-and-restart`)||—|
+|(`test:unit:busy-common-proposal-waits-for-next-pass`)||—|
 |(`test:unit:gateway-check-and-status-leave-missing-and-existing-state-unchanged`)||—|
 |(`test:unit:gateway-common-refusals-and-withdrawal-publish-one-terminal-result`)||—|
 |(`test:unit:gateway-decided-withdrawal-completes-unclaimed-common-row`)||—|

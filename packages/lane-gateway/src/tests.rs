@@ -128,6 +128,7 @@
 //! | [`approve_margin_environment_requires_positive_value`] |  | — |
 //! | [`gateway_common_migration_preserves_pending_and_parked_projections`] |  | — |
 //! | [`gateway_common_decision_executes_once_across_claim_and_restart`] |  | — |
+//! | [`busy_common_proposal_waits_for_next_pass`] |  | — |
 //! | [`gateway_check_and_status_leave_missing_and_existing_state_unchanged`] |  | — |
 //! | [`gateway_common_refusals_and_withdrawal_publish_one_terminal_result`] |  | — |
 //! | [`gateway_decided_withdrawal_completes_unclaimed_common_row`] |  | — |
@@ -6886,6 +6887,57 @@ fn gateway_common_decision_executes_once_across_claim_and_restart() {
     assert_eq!(
         rows[0].service_result.as_ref().expect("result")["exit_code"],
         0
+    );
+}
+
+/// A busy proposal stays available for the next pass instead of ending service.
+///
+/// # Panics
+/// Panics only if the fixture or proposal service differs from its contract.
+/// ´test:unit:busy-common-proposal-waits-for-next-pass´
+#[test]
+fn busy_common_proposal_waits_for_next_pass() {
+    let fixture = GitFixture::registered();
+    let (config, _) = fixture.runner_config(1024 * 1024);
+    fixture
+        .gateway
+        .process_request("lane-031", r#"{"schema":1,"seq":1,"op":"push"}"#, &config)
+        .expect("snapshot");
+    fixture
+        .gateway
+        .process_request(
+            "lane-031",
+            r#"{"schema":1,"seq":2,"op":"propose","argv":["/bin/true"],"reason":"busy lane"}"#,
+            &config,
+        )
+        .expect("proposal");
+    decide_common(&fixture.gateway, 2, &serde_json::json!({"outcome":"deny"}));
+    let lock = fixture.gateway.state_dir().join("locks/lane-031");
+    fs::write(&lock, format!("{}\n", std::process::id())).expect("busy lock");
+    fixture
+        .gateway
+        .service_common_proposals(&config)
+        .expect("busy lane does not stop service");
+    assert!(
+        fixture
+            .gateway
+            .common_proposals()
+            .expect("proposals")
+            .iter()
+            .any(|row| row.state != request_core::State::Completed)
+    );
+    fs::remove_file(lock).expect("release lock");
+    fixture
+        .gateway
+        .service_common_proposals(&config)
+        .expect("next pass completes proposal");
+    assert!(
+        fixture
+            .gateway
+            .common_proposals()
+            .expect("proposals")
+            .iter()
+            .all(|row| row.state == request_core::State::Completed)
     );
 }
 
