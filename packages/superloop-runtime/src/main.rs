@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use superloop_cli_common::{ControlPlaneRecord, emit_control_plane_record};
 
 const COMMAND: &str = "superloop-runtime";
-const HELP: &str = "superloop-runtime create\nsuperloop-runtime exec [--] AGENT_ARGUMENTS...\nsuperloop-runtime run-host [--] AGENT_ARGUMENTS...\nsuperloop-runtime run-toolbox [--] AGENT_ARGUMENTS...";
+const HELP: &str = "superloop-runtime create\nsuperloop-runtime status\nsuperloop-runtime exec [--] AGENT_ARGUMENTS...\nsuperloop-runtime run-host [--] AGENT_ARGUMENTS...\nsuperloop-runtime run-toolbox [--] AGENT_ARGUMENTS...";
 
 fn main() -> ExitCode {
     superloop_cli_common::version_or_exit(COMMAND, env!("CARGO_PKG_VERSION"), None);
@@ -20,6 +20,7 @@ fn main() -> ExitCode {
             return publish(&ControlPlaneRecord::help(COMMAND, HELP), 0);
         }
         Some("create") if tail.is_empty() => runtime::create(),
+        Some("status") if tail.is_empty() => runtime::status(),
         Some("exec") => runtime::execute(&tail),
         Some("run-host") => runtime::run_host(&tail),
         Some("run-toolbox") => runtime::run_toolbox(&tail),

@@ -20,13 +20,27 @@ if args[0]=='inspect' and os.environ.get('FIXTURE_NEVER_CREATED')=='1':
  print('no such container: superloop-runtime',file=sys.stderr);sys.exit(1)
 if args[:3]==['inspect','--format','{{json .Config.Labels}}']:
  print(json.dumps({'superloop.runtime.identity':s['identity']}));sys.exit(0)
-if args[0]=='inspect': print('true' if s.get('running') else 'false');sys.exit(0)
+if args[:3]==['inspect','--format','{{.HostConfig.PidsLimit}}']:
+ print(s.get('pids_limit',2048));sys.exit(0)
+if args[0]=='inspect':
+ if os.environ.get('FIXTURE_REMOVE_ENGINE_AFTER_INSPECT')=='1': os.unlink(sys.argv[0])
+ print('true' if s.get('running') else 'false');sys.exit(0)
 if args[0]=='create':
- s={'identity':args[args.index('--label')+1].split('=',1)[1],'running':False};save();sys.exit(0)
+ s={'identity':args[args.index('--label')+1].split('=',1)[1],'running':False,'pids_limit':int(args[args.index('--pids-limit')+1]),'pids_current':42,'pids_refusals':0};save();sys.exit(0)
+if args[:2]==['update','--pids-limit']:
+ s['pids_limit']=int(args[2]);save();sys.exit(0)
 if args[0]=='start':
  if os.environ.get('FIXTURE_START_REFUSE')=='1': print('engine refused',file=sys.stderr);sys.exit(1)
  s['running']=True;save();sys.exit(0)
 if args[:5]==['exec','-u','root','superloop-runtime','cat']:
+ if args[5]=='/sys/fs/cgroup/pids.current':
+  if os.environ.get('FIXTURE_PIDS_HIT')=='1':
+   print('Resource temporarily unavailable (os error 11)',file=sys.stderr);sys.exit(125)
+  if os.environ.get('FIXTURE_PIDS_UNREADABLE')=='1':
+   print('permission denied',file=sys.stderr);sys.exit(1)
+  print(os.environ.get('FIXTURE_PIDS_CURRENT',s.get('pids_current',42)))
+  print(os.environ.get('FIXTURE_PIDS_MAX',s.get('pids_limit',2048)))
+  print('max '+str(s.get('pids_refusals',0)));sys.exit(0)
  if 'ready' not in s: sys.exit(1)
  print(s['ready']);sys.exit(0)
 if args[:5]==['exec','-u','root','superloop-runtime','/bin/sh']:
@@ -466,7 +480,9 @@ fn container_exec_starts_once_and_preserves_agent_contract() {
     assert_eq!(output.stderr, b"agent stderr\n");
     let calls = fixture.calls();
     assert_eq!(calls[1], json!(["start", "superloop-runtime"]));
-    let args = calls[2].as_array().expect("argv");
+    assert_eq!(calls[2][0], "exec");
+    assert_eq!(calls[2][5], "/sys/fs/cgroup/pids.current");
+    let args = calls[3].as_array().expect("argv");
     assert!(args.contains(&json!("CODEX_HOME=/lane home")));
     assert!(args.iter().any(|arg| {
         arg.as_str()
@@ -554,6 +570,223 @@ fn create_repeats_without_mutation_and_refuses_foreign_shape() {
     );
     assert!(String::from_utf8_lossy(&changed.stderr).contains("differs"));
     assert_eq!(fs::read(state).expect("state"), bytes);
+}
+
+/// # Panics
+/// Panics only if the fake engine does not preserve the requested task limit.
+/// ´test:integration:create-raises-task-limit-without-restarting-or-lowering´
+#[test]
+fn create_raises_task_limit_without_restarting_or_lowering() {
+    let fixture = Fixture::new();
+    let first = fixture.command("create").output().expect("first create");
+    success(&first);
+    assert!(String::from_utf8_lossy(&first.stdout).contains("pids_limit=8192"));
+    assert!(fixture.calls().iter().any(|args| {
+        args.as_array().is_some_and(|words| {
+            words.iter().any(|word| word == "--pids-limit")
+                && words.iter().any(|word| word == "8192")
+        })
+    }));
+    let state_path = fixture.0.path().join("state");
+    let mut state: Value =
+        serde_json::from_slice(&fs::read(&state_path).expect("state")).expect("JSON state");
+    state["pids_limit"] = json!(2048);
+    fs::write(
+        &state_path,
+        serde_json::to_vec(&state).expect("state bytes"),
+    )
+    .expect("lower limit");
+    let before = fixture.calls().len();
+    let raised = fixture
+        .command("create")
+        .output()
+        .expect("adopt lower limit");
+    success(&raised);
+    assert!(String::from_utf8_lossy(&raised.stdout).contains("pids_limit=8192"));
+    let calls = fixture.calls();
+    assert_eq!(
+        calls[before..]
+            .iter()
+            .filter(|args| args[0] == "update")
+            .collect::<Vec<_>>(),
+        vec![&json!([
+            "update",
+            "--pids-limit",
+            "8192",
+            "superloop-runtime"
+        ])]
+    );
+    assert!(!calls[before..].iter().any(|args| args[0] == "start"));
+    state["pids_limit"] = json!(10_000);
+    fs::write(
+        &state_path,
+        serde_json::to_vec(&state).expect("state bytes"),
+    )
+    .expect("higher limit");
+    let before = fixture.calls().len();
+    let kept = fixture
+        .command("create")
+        .env("SUPERLOOP_RUNTIME_PIDS_LIMIT", "9000")
+        .output()
+        .expect("adopt higher limit");
+    success(&kept);
+    assert!(String::from_utf8_lossy(&kept.stdout).contains("pids_limit=10000"));
+    assert!(
+        !fixture.calls()[before..]
+            .iter()
+            .any(|args| args[0] == "update")
+    );
+    let invalid = fixture
+        .command("create")
+        .env("SUPERLOOP_RUNTIME_PIDS_LIMIT", "0")
+        .output()
+        .expect("invalid limit");
+    assert_status(&invalid, 1);
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("SUPERLOOP_RUNTIME_PIDS_LIMIT"));
+    let custom = Fixture::new();
+    let created = custom
+        .command("create")
+        .env("SUPERLOOP_RUNTIME_PIDS_LIMIT", "4096")
+        .output()
+        .expect("custom limit");
+    success(&created);
+    assert!(String::from_utf8_lossy(&created.stdout).contains("pids_limit=4096"));
+    assert!(custom.calls().iter().any(|args| {
+        args.as_array().is_some_and(|words| {
+            words.iter().any(|word| word == "--pids-limit")
+                && words.iter().any(|word| word == "4096")
+        })
+    }));
+}
+
+/// A stopped matching container starts before its lower limit is raised.
+///
+/// # Panics
+/// Panics only if the fixture or creation order and readiness differ.
+/// ´test:integration:create-starts-stopped-container-before-limit-update´
+#[test]
+fn create_starts_stopped_container_before_limit_update() {
+    let fixture = Fixture::new();
+    success(&fixture.command("create").output().expect("initial create"));
+    let state_path = fixture.0.path().join("state");
+    let mut state: Value =
+        serde_json::from_slice(&fs::read(&state_path).expect("state")).expect("JSON state");
+    state["running"] = json!(false);
+    state["pids_limit"] = json!(1024);
+    fs::write(
+        &state_path,
+        serde_json::to_vec(&state).expect("state bytes"),
+    )
+    .expect("stopped lower limit");
+    let before = fixture.calls().len();
+    success(
+        &fixture
+            .command("create")
+            .output()
+            .expect("start before update"),
+    );
+    let calls = fixture.calls();
+    let new_calls = &calls[before..];
+    let start = new_calls
+        .iter()
+        .position(|args| args[0] == "start")
+        .expect("start stopped container");
+    let update = new_calls
+        .iter()
+        .position(|args| args[0] == "update")
+        .expect("raise limit");
+    assert!(start < update);
+
+    let too_small = fixture
+        .command("create")
+        .env("SUPERLOOP_RUNTIME_PIDS_LIMIT", "127")
+        .output()
+        .expect("too-small limit");
+    assert_status(&too_small, 1);
+    assert!(String::from_utf8_lossy(&too_small.stderr).contains("refuse every launch"));
+
+    let unreadable = fixture
+        .command("create")
+        .env("FIXTURE_PIDS_UNREADABLE", "1")
+        .output()
+        .expect("unreadable readiness count");
+    success(&unreadable);
+    assert!(String::from_utf8_lossy(&unreadable.stdout).contains("pids_limit=unknown"));
+}
+
+/// # Panics
+/// Panics only if status or the prelaunch task-limit verdict differs.
+/// ´test:integration:runtime-task-limit-status-and-prelaunch-refusal´
+#[test]
+fn runtime_task_limit_status_and_prelaunch_refusal() {
+    let fixture = Fixture::new();
+    success(&fixture.command("create").output().expect("create"));
+    let state_path = fixture.0.path().join("state");
+    let mut state: Value =
+        serde_json::from_slice(&fs::read(&state_path).expect("state")).expect("JSON state");
+    state["pids_current"] = json!(8_100);
+    state["pids_refusals"] = json!(416);
+    fs::write(
+        &state_path,
+        serde_json::to_vec(&state).expect("state bytes"),
+    )
+    .expect("load");
+    let status = fixture.command("status").output().expect("status");
+    success(&status);
+    assert!(
+        String::from_utf8_lossy(&status.stdout)
+            .contains("pids.current=8100 pids.max=8192 pids.events.max=416")
+    );
+    let before = fixture.calls().len();
+    let refused = fixture.command("exec").output().expect("preflight");
+    assert_status(&refused, 1);
+    let diagnostic = String::from_utf8_lossy(&refused.stderr);
+    assert!(diagnostic.contains("8100"));
+    assert!(diagnostic.contains("8192"));
+    assert!(diagnostic.contains("wait for lanes to end"));
+    assert!(diagnostic.contains("above 8192"));
+    assert!(!fixture.calls()[before..].iter().any(|args| {
+        args.as_array()
+            .is_some_and(|words| words.iter().any(|word| word == "-i"))
+    }));
+    let unreadable = fixture
+        .command("exec")
+        .env("FIXTURE_PIDS_UNREADABLE", "1")
+        .output()
+        .expect("unreadable count");
+    assert_status(&unreadable, 23);
+    let hit = fixture
+        .command("exec")
+        .env("FIXTURE_PIDS_HIT", "1")
+        .output()
+        .expect("count probe at limit");
+    assert_status(&hit, 1);
+    assert!(String::from_utf8_lossy(&hit.stderr).contains("could not start the count probe"));
+    assert!(String::from_utf8_lossy(&hit.stderr).contains("or its host"));
+    let status_hit = fixture
+        .command("status")
+        .env("FIXTURE_PIDS_HIT", "1")
+        .output()
+        .expect("status at limit");
+    assert_status(&status_hit, 1);
+    assert!(String::from_utf8_lossy(&status_hit.stderr).contains("wait for lanes to end"));
+
+    let missing_client = Fixture::new();
+    success(
+        &missing_client
+            .command("create")
+            .output()
+            .expect("create for missing client"),
+    );
+    let attempted = missing_client
+        .command("exec")
+        .env("FIXTURE_REMOVE_ENGINE_AFTER_INSPECT", "1")
+        .output()
+        .expect("engine removed after inspect");
+    assert_status(&attempted, 1);
+    let attempted_error = String::from_utf8_lossy(&attempted.stderr);
+    assert!(attempted_error.contains("runtime exec"));
+    assert!(!attempted_error.contains("runtime-pids-limit"));
 }
 
 /// # Panics
