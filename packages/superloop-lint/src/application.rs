@@ -1327,6 +1327,22 @@ fn project_from_plan(
     let packages = plan.workspace().packages().to_vec();
     let workspace_findings = plan.workspace().findings().to_vec();
     let (census, census_findings) = take_planned_census(root, plan.profiles().sources());
+    if write && let Err(error) = crate::output_policy::require_consistent_runtime() {
+        tracing::error!(%error, "projection write refused");
+        return ProjectReport {
+            root: root.to_string_lossy().into_owned(),
+            write,
+            index: ProjectionOutcome::default(),
+            matrix: ProjectionOutcome::default(),
+            constant: ProjectionOutcome::default(),
+            failures: 1,
+            findings: workspace_findings
+                .into_iter()
+                .chain(census_findings)
+                .map(ReportedFinding::from)
+                .collect(),
+        };
+    }
     let (assets, cover_findings) = cover(&packages, &census);
 
     let mut findings: Vec<Finding> = workspace_findings

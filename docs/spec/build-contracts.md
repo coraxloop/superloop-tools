@@ -78,6 +78,10 @@ Tools-only workspace packages declare the shared `tracing` dependency, including
 |`superloop-claude-hook`|Tier 3; release group `claude-hook`.|
 |`superloop-cli-common`|Tier 0; release group `superloop-cli-common`.|
 |`superloop-byte-match`|Tier 0; release group `superloop-byte-match`.|
+|`superloop-file-publication`|Tier 0; release group `superloop-file-publication`.|
+|`superloop-machine-output`|Tier 0; release group `superloop-machine-output`.|
+|`superloop-publication-selection`|Tier 0; release group `superloop-publication-selection`.|
+|`superloop-publication-profile`|Tools-only tier 1; release group `tools`.|
 |`superloop-correspondence`|Tier 2; release group `correspondence`.|
 |`superloop-execwrap`|Tier 1; release group `superloop-execwrap`.|
 |`superloop-gate-submit`|Tier 2; release group `superloop-gate-submit`.|

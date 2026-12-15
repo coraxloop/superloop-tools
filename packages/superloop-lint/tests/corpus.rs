@@ -230,7 +230,8 @@ if os.environ.get('FIXTURE_PYTHON_MIXED') and 'ok' not in record:
     counter = pathlib.Path(os.environ['FIXTURE_PYTHON_COUNTER'])
     number = int(counter.read_text()) if counter.exists() else 0
     counter.write_text(str(number + 1))
-    version = '9.8.7-final0' if number == 0 else '9.8.8-final0'
+    switch_at = int(os.environ.get('FIXTURE_PYTHON_SWITCH_AT', '2'))
+    version = '9.8.7-final0' if number + 1 < switch_at else '9.8.8-final0'
 record['runtime'] = dict(implementation='fixture', version=version)
 print(json.dumps(record))
 ";
@@ -392,6 +393,81 @@ fn mixed_python_readers_refuse_before_publication() {
         String::from_utf8_lossy(&output.stderr).contains("mixed Python reader runtimes"),
         "{output:?}"
     );
+    // The report command reads Python again after preflight. Its second
+    // reader must be recorded before either observer's error is returned.
+    let mut command = reader_command(reader.path());
+    let report_output = command
+        .env("FIXTURE_PYTHON_VERSION", "9.8.7-final0")
+        .env("FIXTURE_PYTHON_MIXED", "1")
+        .env("FIXTURE_PYTHON_SWITCH_AT", "3")
+        .env(
+            "FIXTURE_PYTHON_COUNTER",
+            reader.path().join("report-counter"),
+        )
+        .args(["report", "--root"])
+        .arg(root.path())
+        .output()
+        .expect("mixed report readers");
+    assert_eq!(report_output.status.code(), Some(1), "{report_output:?}");
+    assert!(report_output.stdout.is_empty(), "{report_output:?}");
+    assert!(
+        String::from_utf8_lossy(&report_output.stderr).contains("mixed Python reader runtimes"),
+        "{report_output:?}"
+    );
+
+    // File-writing commands must refuse the same mixed observation before
+    // creating an export or changing any tracked projection file.
+    let out = reader.path().join("export.toml");
+    let export = reader_command(reader.path())
+        .env("FIXTURE_PYTHON_VERSION", "9.8.7-final0")
+        .env("FIXTURE_PYTHON_MIXED", "1")
+        .env(
+            "FIXTURE_PYTHON_COUNTER",
+            reader.path().join("export-counter"),
+        )
+        .args(["export", "--owner", "PROJECTA", "--root"])
+        .arg(root.path())
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .expect("mixed export readers");
+    assert_eq!(export.status.code(), Some(1), "{export:?}");
+    assert!(!out.exists());
+    assert!(
+        String::from_utf8_lossy(&export.stderr).contains("mixed Python reader runtimes"),
+        "{export:?}"
+    );
+
+    let before = Command::new("git")
+        .arg("-C")
+        .arg(root.path())
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+        .expect("status before project");
+    let project = reader_command(reader.path())
+        .env("FIXTURE_PYTHON_VERSION", "9.8.7-final0")
+        .env("FIXTURE_PYTHON_MIXED", "1")
+        .env(
+            "FIXTURE_PYTHON_COUNTER",
+            reader.path().join("project-counter"),
+        )
+        .args(["project", "--write", "--root"])
+        .arg(root.path())
+        .output()
+        .expect("mixed project readers");
+    assert_eq!(project.status.code(), Some(1), "{project:?}");
+    assert!(project.stdout.is_empty(), "{project:?}");
+    assert!(
+        String::from_utf8_lossy(&project.stderr).contains("mixed Python reader runtimes"),
+        "{project:?}"
+    );
+    let after = Command::new("git")
+        .arg("-C")
+        .arg(root.path())
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+        .expect("status after project");
+    assert_eq!(before.stdout, after.stdout);
 }
 
 /// A reader missing a required capability or answering outside the protocol

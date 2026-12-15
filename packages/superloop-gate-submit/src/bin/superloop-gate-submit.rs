@@ -8,7 +8,11 @@ use superloop_gate_submit::{
 };
 
 fn main() -> ExitCode {
-    superloop_cli_common::version_or_exit("superloop-gate-submit", env!("CARGO_PKG_VERSION"), None);
+    superloop_machine_output::version_or_exit(
+        "superloop-gate-submit",
+        env!("CARGO_PKG_VERSION"),
+        None,
+    );
     install_panic_hook();
     let started = Instant::now();
     match std::panic::catch_unwind(|| run_main(started)) {

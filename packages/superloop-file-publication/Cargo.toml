@@ -1,0 +1,23 @@
+[package]
+name = "superloop-file-publication"
+description = "Staged single-file and batch file publication"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[package.metadata.superloop]
+tier = 0
+release-group = "superloop-file-publication"
+
+[dependencies]
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

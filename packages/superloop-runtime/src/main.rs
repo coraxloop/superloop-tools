@@ -1,14 +1,14 @@
 mod runtime;
 
 use std::process::ExitCode;
-use superloop_cli_common::{ControlPlaneRecord, emit_control_plane_record};
+use superloop_machine_output::{ControlPlaneRecord, emit_control_plane_record};
 
 const COMMAND: &str = "superloop-runtime";
 const HELP: &str = "superloop-runtime create\nsuperloop-runtime status\nsuperloop-runtime exec [--] AGENT_ARGUMENTS...\nsuperloop-runtime run-host [--] AGENT_ARGUMENTS...\nsuperloop-runtime run-toolbox [--] AGENT_ARGUMENTS...";
 
 fn main() -> ExitCode {
-    superloop_cli_common::version_or_exit(COMMAND, env!("CARGO_PKG_VERSION"), None);
-    superloop_cli_common::install_json_panic_hook(COMMAND);
+    superloop_machine_output::version_or_exit(COMMAND, env!("CARGO_PKG_VERSION"), None);
+    superloop_machine_output::install_json_panic_hook(COMMAND);
     let mut args = std::env::args_os().skip(1);
     let verb = args.next();
     let mut tail: Vec<_> = args.collect();

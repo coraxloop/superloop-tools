@@ -21,9 +21,8 @@ pub(crate) fn expects_source(root: &Path, path: &str) -> Result<bool> {
         return Ok(true);
     }
     let manifest =
-        superloop_cli_common::public_set::Manifest::parse(&read(&root.join("public-set.toml"))?)?;
-    let selected = manifest.select(&[path.to_owned()]);
-    Ok(!selected.included.is_empty() || selected.excluded != 0)
+        superloop_publication_profile::Manifest::parse(&read(&root.join("public-set.toml"))?)?;
+    Ok(manifest.classify_one(path).is_some())
 }
 
 fn record(root: &Path, path: &str) -> Result<Option<String>> {
@@ -229,7 +228,7 @@ fn measure(root: &Path, cargo: &Path, configured_ledger: &Path) -> Result<Value>
             let path = path
                 .as_str()
                 .ok_or("when_source_absent must name a source path")?;
-            if !superloop_cli_common::public_set::safe_path(path) {
+            if !superloop_publication_profile::safe_path(path) {
                 return Err("when_source_absent must be a normalized relative path".into());
             }
         }
@@ -678,10 +677,9 @@ fn lock_census(
 ) -> Result<(Vec<Value>, Vec<String>)> {
     // The source ledger describes the estate lock, not a consumer's resolution.
     let check_closure = if root.join("public-set.toml").exists() {
-        superloop_cli_common::public_set::Manifest::parse(&read(&root.join("public-set.toml"))?)?
-            .select(&["Cargo.lock".into()])
-            .excluded
-            != 0
+        superloop_publication_profile::Manifest::parse(&read(&root.join("public-set.toml"))?)?
+            .classify_one("Cargo.lock")
+            == Some(false)
     } else {
         true
     };

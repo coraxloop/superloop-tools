@@ -98,7 +98,7 @@ fn line(root: &Path, args: &[&str]) -> Result<String, ReleaseError> {
 fn blob(root: &Path, commit: &str, path: &Path) -> Result<String, ReleaseError> {
     let path = path
         .to_str()
-        .filter(|value| superloop_cli_common::public_set::safe_path(value))
+        .filter(|value| superloop_publication_profile::safe_path(value))
         .ok_or_else(|| refuse("path", "expected a safe repository-relative path"))?;
     let bytes = run(
         command(root).args(["show", &format!("{commit}:{path}")]),

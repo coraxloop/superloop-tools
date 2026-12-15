@@ -12,7 +12,7 @@ const USAGE: &str =
     "usage: permission-triage-topology --fixture-root DIR [--verdict FILE] [--test-roster ROSTER]";
 
 fn main() -> ExitCode {
-    superloop_cli_common::version_or_exit(
+    superloop_machine_output::version_or_exit(
         "permission-triage-topology",
         env!("CARGO_PKG_VERSION"),
         None,

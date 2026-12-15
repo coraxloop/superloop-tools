@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use crate::finding::{Finding, Location};
-use superloop_cli_common::public_set::{Manifest, Selection, tracked_paths};
+use superloop_publication_profile::{Manifest, Selection, tracked_paths};
 
 pub fn check(root: &Path) -> (Option<Selection>, Vec<Finding>) {
     let path = root.join("public-set.toml");

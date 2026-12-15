@@ -17,5 +17,5 @@ release-group = "superloop-gate-submit"
 workspace = true
 
 [dependencies]
+superloop-machine-output.workspace = true
 tracing = { workspace = true }
-superloop-cli-common.workspace = true

@@ -21,8 +21,8 @@ name = "account"
 path = "src/bin/account.rs"
 
 [dependencies]
+superloop-machine-output.workspace = true
 tracing = { workspace = true }
-superloop-cli-common.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

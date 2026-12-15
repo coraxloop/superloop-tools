@@ -499,7 +499,11 @@ fn run(args: Args, out: &mut impl Write) -> Result<(), Failure> {
 }
 
 fn main() -> ExitCode {
-    superloop_cli_common::version_or_exit("superloop-chat-export", env!("CARGO_PKG_VERSION"), None);
+    superloop_machine_output::version_or_exit(
+        "superloop-chat-export",
+        env!("CARGO_PKG_VERSION"),
+        None,
+    );
     let args = Args::parse();
     match run(args, &mut io::stdout().lock()) {
         Ok(()) => ExitCode::SUCCESS,

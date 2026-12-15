@@ -1,6 +1,6 @@
 namespace = "org.superloop-tools.linter.owners"
 version = [1, 0, 0]
-owners = ["TOOLS", "SUPERLOOPBYTEMATCH", "SUPERLOOPEXECWRAP", "SUPERLOOPTESTSUPPORT"]
+owners = ["TOOLS", "SUPERLOOPBYTEMATCH", "SUPERLOOPFILEPUBLICATION", "SUPERLOOPMACHINEOUTPUT", "SUPERLOOPPUBLICATIONSELECTION", "SUPERLOOPEXECWRAP", "SUPERLOOPTESTSUPPORT"]
 root_owner = "TOOLS"
 may_cite = []
 
@@ -25,6 +25,16 @@ owner = "SUPERLOOPBYTEMATCH"
 pattern = '%s"packages/superloop-byte-match" [ "/" *VCHAR ]'
 
 [[partitions]]
+name = "machine-output-package"
+owner = "SUPERLOOPMACHINEOUTPUT"
+pattern = '%s"packages/superloop-machine-output" [ "/" *VCHAR ]'
+
+[[partitions]]
+name = "publication-selection-package"
+owner = "SUPERLOOPPUBLICATIONSELECTION"
+pattern = '%s"packages/superloop-publication-selection" [ "/" *VCHAR ]'
+
+[[partitions]]
 name = "execwrap-package"
 owner = "SUPERLOOPEXECWRAP"
 pattern = '%s"packages/superloop-execwrap" [ "/" *VCHAR ]'
@@ -33,3 +43,8 @@ pattern = '%s"packages/superloop-execwrap" [ "/" *VCHAR ]'
 name = "test-support-package"
 owner = "SUPERLOOPTESTSUPPORT"
 pattern = '%s"packages/superloop-test-support" [ "/" *VCHAR ]'
+
+[[partitions]]
+name = "file-publication-package"
+owner = "SUPERLOOPFILEPUBLICATION"
+pattern = '%s"packages/superloop-file-publication" [ "/" *VCHAR ]'

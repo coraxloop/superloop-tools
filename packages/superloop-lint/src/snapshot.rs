@@ -3641,7 +3641,7 @@ fn repository_programme(
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != "..");
     let prefix = format!("{package}/");
-    let tracked = superloop_cli_common::public_set::tracked_paths(root).map_err(|_| {
+    let tracked = superloop_publication_profile::tracked_paths(root).map_err(|_| {
         format!(
             "programme package {package:?}: cannot enumerate the repository's tracked paths required by the tracked-directory check"
         )
@@ -4281,7 +4281,7 @@ fn unpublished_rows(
     path: &str,
     registered: &BTreeSet<String>,
 ) -> Result<crate::export::UnpublishedLabels, String> {
-    if !superloop_cli_common::public_set::safe_path(path) {
+    if !superloop_publication_profile::safe_path(path) {
         return Err("unpublished register path must stay under the repository root".to_owned());
     }
     let root = root.canonicalize().map_err(|error| error.to_string())?;

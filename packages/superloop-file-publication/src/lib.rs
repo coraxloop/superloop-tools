@@ -1,40 +1,117 @@
-//! Batch-staged publication of multi-output generated asset sets.
-//!
-//! Implements the T3 publication discipline: derive every output's
-//! bytes first, compare every destination, stage every changed member
-//! as a flushed sibling temporary, and only after **all** staging
-//! succeeds begin the final renames. A staging failure therefore
-//! changes no final destination, and unchanged destinations keep their
-//! bytes and mtimes (compare-if-changed).
-//!
-//! The final renames are still not one filesystem transaction: a
-//! failure during a later rename can leave a partial publication. The
-//! command fails in that case, and a subsequent successful invocation
-//! repairs the complete set (ADR-017 — no stronger atomicity is
-//! claimed).
-//!
-//! Staged temporaries are created owner-only (`0o600`), so every
-//! staging path sets the intended final mode with
-//! [`set_publication_mode`] *before* the rename; otherwise a public
-//! report, generated artifact, PDF mirror, or flattened source would
-//! silently become unreadable to other users, and Git — which records
-//! only the executable bit — would not notice.
-//!
-//! Publication freshness therefore has two components, not one
-//! (R2-N04). A destination is current when its bytes equal the derived
-//! bytes **and** its mode equals the mode the publication class
-//! requires. Comparing bytes alone left a byte-current destination
-//! stuck at a wrong mode forever: every subsequent run saw equal bytes
-//! and skipped the repair. A mode-only mismatch is now repaired in
-//! place — the bytes and their modification time are untouched — and
-//! the repair is reported separately from a byte rewrite through
-//! [`PublicationChange`], so a mode repair is never mistaken for new
-//! content. A run after the repair is a no-op.
+#![doc = include_str!("../README.md")]
 
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use crate::AliasedOutputs;
+/// Identity of one output destination for role-uniqueness validation.
+///
+/// One lexically normalized absolute path
+/// for role-uniqueness validation. Deliberately *not* filesystem
+/// canonicalization, symlink resolution, device/inode comparison,
+/// hard-link detection, or mount identity: those establish no boundary
+/// a caller can hold, because the host may replace or remount a
+/// path at any time.
+///
+/// This is a correctness guard against configuration mistakes — two
+/// roles spelled differently for one destination. Callers must not
+/// alias distinct output roles through symlinks, hard links, mounts,
+/// or namespaces; a hard link is not semantic identity, and
+/// output roles are identified by their caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DestinationIdentity(std::path::PathBuf);
+
+/// Compute the destination identity of a possibly not-yet-existing path.
+///
+/// A relative path is resolved against the process working directory,
+/// its documented base. Normalization then removes `.` components and
+/// resolves `..` components without consulting the filesystem, so the
+/// result is defined for a destination that does not exist yet and is
+/// unaffected by what the host has mounted beneath it.
+///
+/// # Errors
+///
+/// Returns the working-directory read failure for a relative path.
+fn destination_identity(path: &std::path::Path) -> io::Result<DestinationIdentity> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            // `pop` on a root leaves the root in place, so a `..`
+            // chain cannot escape above it.
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    Ok(DestinationIdentity(normalized))
+}
+
+/// Two output roles named one destination.
+#[derive(Debug, thiserror::Error)]
+#[error("output roles {first} and {second} name the same destination")]
+#[non_exhaustive]
+pub struct AliasedOutputs {
+    pub first: String,
+    pub second: String,
+}
+
+/// Failure to validate output destination identities.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum OutputValidationError {
+    /// Two output roles have the same lexical identity.
+    #[error(transparent)]
+    AliasedOutputs(#[from] AliasedOutputs),
+    /// The process working directory could not be read for a relative path.
+    #[error("resolving the working directory failed")]
+    WorkingDirectory(#[source] io::Error),
+}
+
+/// Reject duplicated destinations among a command's output roles
+/// before any semantic work or file mutation: a multi-output command
+/// must never exit success with one role's bytes overwriting
+/// another's.
+///
+/// The comparison is lexical. It catches two roles naming one
+/// destination — including through `.` and `..` spellings — and makes
+/// no claim about host-level aliasing or about the destination staying
+/// put afterwards.
+///
+/// # Errors
+///
+/// Returns an alias pair or a working-directory error before mutation.
+pub fn ensure_distinct_outputs(
+    roles: &[(&str, &std::path::Path)],
+) -> Result<(), OutputValidationError> {
+    let identities = roles
+        .iter()
+        .map(|(_, path)| destination_identity(path))
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(OutputValidationError::WorkingDirectory)?;
+
+    for (index, (first, _)) in roles.iter().enumerate() {
+        for (offset, (second, _)) in roles.iter().enumerate().skip(index + 1) {
+            if identities[index] == identities[offset] {
+                return Err(OutputValidationError::AliasedOutputs(AliasedOutputs {
+                    first: (*first).to_owned(),
+                    second: (*second).to_owned(),
+                }));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// Batch staging derives each output's bytes, stages every changed member,
+// then finalizes in input order. See the crate contract for failure limits.
 
 /// Intended final permission class of a published file.
 ///
@@ -42,8 +119,7 @@ use crate::AliasedOutputs;
 /// applied explicitly rather than inherited from the umask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublicationMode {
-    /// Public data: reports, generated text and data, PDF mirrors, and
-    /// flattened source.
+    /// Public data such as generated text and reports.
     Public,
     /// A published executable.
     Executable,
@@ -70,7 +146,7 @@ impl PublicationMode {
 /// # Errors
 ///
 /// Propagates the underlying `fchmod` failure.
-pub fn set_publication_mode(file: &std::fs::File, mode: PublicationMode) -> io::Result<()> {
+fn set_publication_mode(file: &std::fs::File, mode: PublicationMode) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -90,7 +166,7 @@ pub fn set_publication_mode(file: &std::fs::File, mode: PublicationMode) -> io::
 ///
 /// Read by the compare-if-changed paths before anything is staged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DestinationState {
+enum DestinationState {
     /// Absent, unreadable, or carrying different bytes: republish.
     StaleBytes,
     /// Bytes already current, mode wrong: repair the mode only.
@@ -105,7 +181,8 @@ pub enum DestinationState {
 /// An unreadable destination is reported as [`DestinationState::StaleBytes`]
 /// so the caller republishes it through the ordinary staged path and
 /// surfaces any real failure there.
-pub fn inspect_destination(path: &Path, bytes: &[u8], mode: PublicationMode) -> DestinationState {
+#[must_use]
+fn inspect_destination(path: &Path, bytes: &[u8], mode: PublicationMode) -> DestinationState {
     if !std::fs::read(path).is_ok_and(|current| current == bytes) {
         return DestinationState::StaleBytes;
     }
@@ -122,7 +199,7 @@ pub fn inspect_destination(path: &Path, bytes: &[u8], mode: PublicationMode) -> 
 fn destination_mode_matches(path: &Path, mode: PublicationMode) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::metadata(path)
-        .is_ok_and(|metadata| metadata.permissions().mode() & 0o777 == mode.octal())
+        .is_ok_and(|metadata| metadata.permissions().mode() & 0o7777 == mode.octal())
 }
 
 /// Non-Unix hosts carry no equivalent bits, so mode never differs.
@@ -135,13 +212,13 @@ fn destination_mode_matches(_path: &Path, _mode: PublicationMode) -> bool {
 ///
 /// Applied to the destination itself rather than through a staged
 /// rename: the published bytes and their modification time must not
-/// change, so downstream `restat` consumers stay clean.
+/// change.
 ///
 /// # Errors
 ///
 /// Propagates the underlying `chmod` failure.
 #[cfg(unix)]
-pub fn repair_publication_mode(path: &Path, mode: PublicationMode) -> io::Result<()> {
+fn repair_publication_mode(path: &Path, mode: PublicationMode) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode.octal()))
 }
@@ -152,7 +229,7 @@ pub fn repair_publication_mode(path: &Path, mode: PublicationMode) -> io::Result
 ///
 /// Never fails on these hosts.
 #[cfg(not(unix))]
-pub fn repair_publication_mode(_path: &Path, _mode: PublicationMode) -> io::Result<()> {
+fn repair_publication_mode(_path: &Path, _mode: PublicationMode) -> io::Result<()> {
     Ok(())
 }
 
@@ -167,8 +244,9 @@ pub struct PublicationAsset<'a> {
 /// What a compare-if-changed publication actually altered.
 ///
 /// The two components are reported separately so a mode repair is
-/// never read as new content (R2-N04).
+/// never read as new content.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PublicationChange {
     /// The destination received new bytes, staged with the required
     /// mode already applied.
@@ -188,6 +266,7 @@ impl PublicationChange {
 
 /// Publication outcome for one asset, in input order.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PublicationResult {
     pub role: String,
     pub path: PathBuf,
@@ -198,14 +277,19 @@ pub struct PublicationResult {
 
 /// Failure publishing a batch of generated outputs.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum BatchPublicationError {
     /// Two output roles resolve to one destination; refused before any
     /// derivation-visible effect.
     #[error(transparent)]
     AliasedOutputs(#[from] AliasedOutputs),
 
+    /// A relative destination could not be resolved against the working directory.
+    #[error("resolving the working directory failed")]
+    WorkingDirectory(#[source] io::Error),
+
     /// Comparing or staging one output failed; no final destination
-    /// was changed and every staged temporary was removed.
+    /// was changed and removal of staged temporaries was attempted.
     #[error("staging output {role} failed")]
     Stage {
         role: String,
@@ -224,13 +308,6 @@ pub enum BatchPublicationError {
     },
 }
 
-/// Publication class every batch asset carries.
-///
-/// Batch publication covers reports, generated text, and generated
-/// data only; published executables are synced by
-/// `scripts/cargo-bin-sync.sh`, not by this path.
-const ASSET_MODE: PublicationMode = PublicationMode::Public;
-
 /// What phase 2 decided to do with one destination.
 enum PlannedPublication {
     /// Bytes and mode already current: touch nothing.
@@ -241,20 +318,21 @@ enum PlannedPublication {
     Stage(tempfile::NamedTempFile),
 }
 
-/// Publish `assets` with all-staged-before-first-rename discipline.
+/// Publish `assets` with all-staged-before-first-rename discipline and caller-selected mode.
 ///
 /// Results are returned in input order; callers wanting deterministic
 /// publication order sort their asset list before calling.
 ///
 /// # Errors
 ///
-/// [`BatchPublicationError::AliasedOutputs`] before any filesystem
+/// [`BatchPublicationError::AliasedOutputs`] or [`BatchPublicationError::WorkingDirectory`] before any filesystem
 /// effect when two roles share one destination;
 /// [`BatchPublicationError::Stage`] with every final destination
 /// untouched; [`BatchPublicationError::Publish`] when a final rename
 /// fails after staging (earlier members may already be published).
 pub fn publish_batch(
     assets: &[PublicationAsset<'_>],
+    mode: PublicationMode,
 ) -> Result<Vec<PublicationResult>, BatchPublicationError> {
     // Phase 1 — validate: lexically distinct destinations and usable
     // parent directories before anything is derived on disk.
@@ -262,7 +340,14 @@ pub fn publish_batch(
         .iter()
         .map(|asset| (asset.role, asset.path))
         .collect::<Vec<_>>();
-    crate::ensure_distinct_outputs(&roles)?;
+    ensure_distinct_outputs(&roles).map_err(|error| match error {
+        OutputValidationError::AliasedOutputs(alias) => {
+            BatchPublicationError::AliasedOutputs(alias)
+        }
+        OutputValidationError::WorkingDirectory(source) => {
+            BatchPublicationError::WorkingDirectory(source)
+        }
+    })?;
 
     let stage_error = |role: &str, source: io::Error| BatchPublicationError::Stage {
         role: role.to_owned(),
@@ -282,7 +367,7 @@ pub fn publish_batch(
     let mut staged = Vec::new();
 
     for asset in assets {
-        match inspect_destination(asset.path, asset.bytes, ASSET_MODE) {
+        match inspect_destination(asset.path, asset.bytes, mode) {
             DestinationState::Current => {
                 staged.push(PlannedPublication::Current);
                 continue;
@@ -302,8 +387,8 @@ pub fn publish_batch(
         temporary
             .write_all(asset.bytes)
             .and_then(|()| temporary.flush())
+            .and_then(|()| set_publication_mode(temporary.as_file(), mode))
             .and_then(|()| temporary.as_file().sync_all())
-            .and_then(|()| set_publication_mode(temporary.as_file(), ASSET_MODE))
             .map_err(|error| stage_error(asset.role, error))?;
 
         staged.push(PlannedPublication::Stage(temporary));
@@ -322,7 +407,7 @@ pub fn publish_batch(
         let change = match planned {
             PlannedPublication::Current => PublicationChange::default(),
             PlannedPublication::ModeOnly => {
-                repair_publication_mode(asset.path, ASSET_MODE).map_err(publish_error)?;
+                repair_publication_mode(asset.path, mode).map_err(publish_error)?;
                 PublicationChange {
                     bytes_changed: false,
                     mode_changed: true,
@@ -348,3 +433,45 @@ pub fn publish_batch(
 
     Ok(results)
 }
+
+/// Stage and publish one file while preserving current bytes and mtime when possible.
+///
+/// Parent directories may be created before staging fails. A mode-only repair
+/// updates permissions in place without replacing file bytes.
+///
+/// # Errors
+/// Returns the underlying directory, staging, mode or final persistence error.
+pub fn publish_file(
+    path: &Path,
+    bytes: &[u8],
+    mode: PublicationMode,
+) -> io::Result<PublicationChange> {
+    match inspect_destination(path, bytes, mode) {
+        DestinationState::Current => return Ok(PublicationChange::default()),
+        DestinationState::ModeOnly => {
+            repair_publication_mode(path, mode)?;
+            return Ok(PublicationChange {
+                bytes_changed: false,
+                mode_changed: true,
+            });
+        }
+        DestinationState::StaleBytes => {}
+    }
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(directory)?;
+    let mut staged = tempfile::Builder::new()
+        .prefix(".publication-staged-")
+        .tempfile_in(directory)?;
+    staged.write_all(bytes)?;
+    staged.flush()?;
+    set_publication_mode(staged.as_file(), mode)?;
+    staged.as_file().sync_all()?;
+    staged.persist(path).map_err(|error| error.error)?;
+    Ok(PublicationChange {
+        bytes_changed: true,
+        mode_changed: false,
+    })
+}
+
+#[cfg(test)]
+mod tests;

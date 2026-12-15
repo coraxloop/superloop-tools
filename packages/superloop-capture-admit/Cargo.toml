@@ -16,6 +16,7 @@ release-group = "superloop-capture-admit"
 workspace = true
 
 [dependencies]
+superloop-machine-output.workspace = true
 superloop-cli-common.workspace = true
 lane-lifecycle.workspace = true
 sha2.workspace = true

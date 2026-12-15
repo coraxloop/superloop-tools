@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use superloop_byte_match::find_offsets;
-use superloop_cli_common::public_set::Manifest;
+use superloop_publication_profile::Manifest;
 
 use crate::cut::{self, Projection};
 
@@ -500,11 +500,7 @@ impl Policy {
         } else {
             path
         };
-        self.manifest
-            .select(&[source.to_owned()])
-            .included
-            .iter()
-            .any(|included| included == source)
+        self.manifest.classify_one(source) == Some(true)
     }
 }
 
@@ -599,7 +595,7 @@ fn read_policy(request: &ReplayRequest<'_>, tag: &str) -> Result<(Policy, String
     let manifest_path = request
         .manifest
         .to_str()
-        .filter(|path| superloop_cli_common::public_set::safe_path(path))
+        .filter(|path| superloop_publication_profile::safe_path(path))
         .ok_or_else(|| refuse("manifest must be source-relative"))?;
     let bytes = git(
         request.repository_root,

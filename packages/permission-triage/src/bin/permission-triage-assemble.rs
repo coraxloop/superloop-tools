@@ -34,7 +34,7 @@ const MAX_MODEL_DEADLINE_MS: u64 = 55_000;
 static NEXT_REGISTRY_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn main() -> ExitCode {
-    superloop_cli_common::version_or_exit(
+    superloop_machine_output::version_or_exit(
         "permission-triage-assemble",
         env!("CARGO_PKG_VERSION"),
         None,

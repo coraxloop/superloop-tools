@@ -7,7 +7,7 @@ use std::io::{self, IsTerminal as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
-use superloop_cli_common::{CommandExit, ControlPlaneRecord, emit_control_plane_record};
+use superloop_machine_output::{ControlPlaneRecord, ExitClass, emit_control_plane_record};
 
 const PROGRAM: &str = "superloop-credential-custody";
 
@@ -80,10 +80,10 @@ enum Command {
 pub fn main() -> ExitCode {
     std::panic::set_hook(Box::new(|_| {}));
     std::panic::catch_unwind(run)
-        .unwrap_or_else(|_| diagnostic("internal-error", CommandExit::Failure))
+        .unwrap_or_else(|_| diagnostic("internal-error", ExitClass::Failure))
 }
 
-fn diagnostic(class: &'static str, exit: CommandExit) -> ExitCode {
+fn diagnostic(class: &'static str, exit: ExitClass) -> ExitCode {
     let _ignored = emit_control_plane_record(&ControlPlaneRecord::diagnostic(
         PROGRAM,
         &entry::failure_message(class),
@@ -93,26 +93,26 @@ fn diagnostic(class: &'static str, exit: CommandExit) -> ExitCode {
 
 fn run() -> ExitCode {
     if let Err(class) = process::initialize() {
-        return diagnostic(class, CommandExit::Failure);
+        return diagnostic(class, ExitClass::Failure);
     }
     let start = Instant::now();
-    let cli = match superloop_cli_common::parse_args_from::<Cli, _, _>(std::env::args_os()) {
+    let cli = match superloop_machine_output::parse_args_from::<Cli, _, _>(std::env::args_os()) {
         Ok(cli) => cli,
         Err(control) => {
             return if emit_control_plane_record(&control.record).is_ok() {
                 control.exit_code()
             } else {
-                CommandExit::Failure.exit_code()
+                ExitClass::Failure.exit_code()
             };
         }
     };
     if io::stdout().is_terminal() {
         let _ignored = emit_control_plane_record(&ControlPlaneRecord::tty_refusal(PROGRAM));
-        return CommandExit::Usage.exit_code();
+        return ExitClass::Usage.exit_code();
     }
     match execute(&cli.command, start) {
-        Ok(()) => CommandExit::Success.exit_code(),
-        Err(class) => diagnostic(class, CommandExit::Failure),
+        Ok(()) => ExitClass::Success.exit_code(),
+        Err(class) => diagnostic(class, ExitClass::Failure),
     }
 }
 
@@ -151,7 +151,7 @@ fn execute(command: &Command, start: Instant) -> Result<()> {
             wall_us: start.elapsed().as_micros(),
             evidence,
         };
-        return superloop_cli_common::emit(&envelope).map_err(|_| "output-write");
+        return superloop_machine_output::emit_result(&envelope).map_err(|_| "output-write");
     }
     execute_observation(command, start)
 }
@@ -248,7 +248,7 @@ fn publish(
     let mut bytes = serde_json::to_vec(&envelope).map_err(|_| "result-encoding")?;
     bytes.push(b'\n');
     receipt::publish(root, receipt_name, &bytes)?;
-    superloop_cli_common::emit(&envelope).map_err(|_| "output-write")
+    superloop_machine_output::emit_result(&envelope).map_err(|_| "output-write")
 }
 
 #[cfg(test)]

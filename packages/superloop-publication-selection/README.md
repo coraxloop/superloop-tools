@@ -1,0 +1,9 @@
+# Publication selection · `guide:publicationselection:contract`
+
+`superloop-publication-selection` classifies caller-supplied relative paths and validates the destinations of selected files. A `Spec` supplies an optional scope, literal inputs, component-glob rules, `must_exist` paths, explicit relocations and generated destination reservations. `must_exist` requires presence in the supplied path set; it does not require inclusion, so a rule may exclude such a path. `Plan::new` checks the declaration; `Plan::select` checks one complete supplied path set. Either step returns typed issues on failure. A successful `Selection` contains source-to-destination mappings and classification counts.
+
+Patterns match path components case-sensitively: `*` matches zero or more bytes and `?` matches exactly one byte, including one byte of a multibyte character. A pattern ending in `/` matches all paths beneath that literal prefix. `Plan::new` refuses patterns containing `**`, `[`, `]` or `\`. `Rule::matches` itself does not validate its pattern; an invalid pattern such as `secret//` simply never matches a valid `RelPath`.
+
+Paths cannot be empty, absolute, contain empty, `.` or `..` components, backslashes, NUL or line breaks, or contain a case-insensitive `.git` component. Paths outside an explicit scope are ignored without an issue. Every scoped path needs one classification, except a named literal input, which is selected directly. Rules that match no scoped path are errors unless reserved. A relocation source must be selected. Destinations cannot collide with each other, with generated reservations or with a file-path prefix. A generated reservation may explicitly name the source that it replaces.
+
+The crate reads no files and has no Git, TOML, Cargo, repository-layout or ambient-setting semantics. The caller supplies the path set and all policy inputs. It has no dependencies.

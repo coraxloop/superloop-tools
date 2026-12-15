@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use superloop_cli_common::{
-    CommandExit, ControlPlaneRecord, emit_control_plane_record, parse_args_or_exit,
+use superloop_machine_output::{
+    ControlPlaneRecord, ExitClass, emit_control_plane_record, parse_args_or_exit,
 };
 
 const COMMAND: &str = "build-sync";
@@ -62,12 +62,12 @@ struct CensusArgs {
 }
 
 fn main() -> ExitCode {
-    superloop_cli_common::install_json_panic_hook(COMMAND);
+    superloop_machine_output::install_json_panic_hook(COMMAND);
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "census")
     {
-        let args = match superloop_cli_common::parse_args_from::<CensusArgs, _, _>(
+        let args = match superloop_machine_output::parse_args_from::<CensusArgs, _, _>(
             std::env::args_os().skip(1),
         ) {
             Ok(args) => args,
@@ -99,9 +99,9 @@ fn main() -> ExitCode {
     let args = parse_args_or_exit::<Args>();
     if let Some(stamp) = args.probe {
         return if build_sync::probe(&stamp) {
-            CommandExit::Success.exit_code()
+            ExitClass::Success.exit_code()
         } else {
-            CommandExit::Failure.exit_code()
+            ExitClass::Failure.exit_code()
         };
     }
 
@@ -147,12 +147,11 @@ fn main() -> ExitCode {
 
 fn finish(result: Result<(), String>) -> ExitCode {
     match result {
-        Ok(()) => CommandExit::Success.exit_code(),
+        Ok(()) => ExitClass::Success.exit_code(),
         Err(cause) => {
-            let safe = superloop_cli_common::redact_text(&cause);
-            let record = ControlPlaneRecord::diagnostic(COMMAND, &safe);
+            let record = ControlPlaneRecord::diagnostic(COMMAND, &cause);
             let _ignored = emit_control_plane_record(&record);
-            CommandExit::Failure.exit_code()
+            ExitClass::Failure.exit_code()
         }
     }
 }

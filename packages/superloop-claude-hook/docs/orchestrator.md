@@ -23,7 +23,7 @@ The adapter and public root share the declared state directory. Retire the forme
 
 The injection machine is a `petgraph::graph::DiGraph` whose node weights are the specification-named decision and terminal states. Transition guards and ordered effects are edge weights, and evaluation advances through the graph with `NodeIndex`. No graph wrapper or parallel decision tree selects a semantic result. Every fallible nonterminal state has an explicit internal-error edge to `FAIL_OPEN`; graph tests prove reachability of every named node and event-class totality at every nonterminal node.
 
-The neutral graph, decisions and persistence live in the internal tier 1 `session-core`. This compatibility package retains Claude input translation and harness-owned response rendering. Its `superloop-cli-common` dependency supplies the command version response; the machine-JSON adapter does not own the hook stream. The private `superloop-claude-hook` consumes the same core beside this retained entry point. Both toggles read `status` without creating the state directory; `on` and `off` continue to establish it.
+The neutral graph, decisions and persistence live in the internal tier 1 `session-core`. This compatibility package retains Claude input translation and harness-owned response rendering. Its `superloop-machine-output` dependency supplies the command version response; the machine-JSON adapter does not own the hook stream. The private `superloop-claude-hook` consumes the same core beside this retained entry point. Both toggles read `status` without creating the state directory; `on` and `off` continue to establish it.
 
 ## State shape · `sec:orchestratorhook:persistence-compatibility`
 

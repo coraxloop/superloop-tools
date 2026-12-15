@@ -14,11 +14,12 @@ tier = 2
 release-group = "superloop-pack"
 
 [dependencies]
+superloop-machine-output.workspace = true
 tracing = { workspace = true }
 clap = { workspace = true }
 nix = { workspace = true }
-superloop-cli-common = { workspace = true }
 superloop-byte-match = { workspace = true }
+superloop-publication-profile = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

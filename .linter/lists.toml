@@ -38,6 +38,18 @@ allowances = []
 [SUPERLOOPBYTEMATCH."labels.mints-well-formed"]
 allowances = []
 
+[SUPERLOOPFILEPUBLICATION."labels.mints-well-formed"]
+allowances = []
+
+[SUPERLOOPMACHINEOUTPUT."labels.mints-well-formed"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONSELECTION."labels.mints-well-formed"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONPROFILE."labels.mints-well-formed"]
+allowances = []
+
 [SUPERLOOPEXECWRAP."labels.mints-well-formed"]
 allowances = []
 
@@ -87,6 +99,18 @@ allowances = []
 allowances = []
 
 [SUPERLOOPBYTEMATCH."labels.mints-kind-conform"]
+allowances = []
+
+[SUPERLOOPFILEPUBLICATION."labels.mints-kind-conform"]
+allowances = []
+
+[SUPERLOOPMACHINEOUTPUT."labels.mints-kind-conform"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONSELECTION."labels.mints-kind-conform"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONPROFILE."labels.mints-kind-conform"]
 allowances = []
 
 [SUPERLOOPEXECWRAP."labels.mints-kind-conform"]
@@ -140,6 +164,18 @@ allowances = []
 [SUPERLOOPBYTEMATCH."labels.mints-unique"]
 allowances = []
 
+[SUPERLOOPFILEPUBLICATION."labels.mints-unique"]
+allowances = []
+
+[SUPERLOOPMACHINEOUTPUT."labels.mints-unique"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONSELECTION."labels.mints-unique"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONPROFILE."labels.mints-unique"]
+allowances = []
+
 [SUPERLOOPEXECWRAP."labels.mints-unique"]
 allowances = []
 
@@ -189,6 +225,18 @@ allowances = []
 allowances = []
 
 [SUPERLOOPBYTEMATCH."labels.heads-conform"]
+allowances = []
+
+[SUPERLOOPFILEPUBLICATION."labels.heads-conform"]
+allowances = []
+
+[SUPERLOOPMACHINEOUTPUT."labels.heads-conform"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONSELECTION."labels.heads-conform"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONPROFILE."labels.heads-conform"]
 allowances = []
 
 [SUPERLOOPEXECWRAP."labels.heads-conform"]
@@ -242,6 +290,18 @@ allowances = []
 [SUPERLOOPBYTEMATCH."labels.citations-local-resolve"]
 allowances = []
 
+[SUPERLOOPFILEPUBLICATION."labels.citations-local-resolve"]
+allowances = []
+
+[SUPERLOOPMACHINEOUTPUT."labels.citations-local-resolve"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONSELECTION."labels.citations-local-resolve"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONPROFILE."labels.citations-local-resolve"]
+allowances = []
+
 [SUPERLOOPEXECWRAP."labels.citations-local-resolve"]
 allowances = []
 
@@ -291,6 +351,18 @@ allowances = []
 allowances = []
 
 [SUPERLOOPBYTEMATCH."labels.citations-import-form"]
+allowances = []
+
+[SUPERLOOPFILEPUBLICATION."labels.citations-import-form"]
+allowances = []
+
+[SUPERLOOPMACHINEOUTPUT."labels.citations-import-form"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONSELECTION."labels.citations-import-form"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONPROFILE."labels.citations-import-form"]
 allowances = []
 
 [SUPERLOOPEXECWRAP."labels.citations-import-form"]
@@ -344,6 +416,18 @@ allowances = []
 [SUPERLOOPBYTEMATCH."labels.citations-imported-resolve"]
 allowances = []
 
+[SUPERLOOPFILEPUBLICATION."labels.citations-imported-resolve"]
+allowances = []
+
+[SUPERLOOPMACHINEOUTPUT."labels.citations-imported-resolve"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONSELECTION."labels.citations-imported-resolve"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONPROFILE."labels.citations-imported-resolve"]
+allowances = []
+
 [SUPERLOOPEXECWRAP."labels.citations-imported-resolve"]
 allowances = []
 
@@ -393,6 +477,18 @@ allowances = []
 allowances = []
 
 [SUPERLOOPBYTEMATCH."labels.citations-layer-conform"]
+allowances = []
+
+[SUPERLOOPFILEPUBLICATION."labels.citations-layer-conform"]
+allowances = []
+
+[SUPERLOOPMACHINEOUTPUT."labels.citations-layer-conform"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONSELECTION."labels.citations-layer-conform"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONPROFILE."labels.citations-layer-conform"]
 allowances = []
 
 [SUPERLOOPEXECWRAP."labels.citations-layer-conform"]
@@ -446,6 +542,18 @@ allowances = []
 [SUPERLOOPBYTEMATCH."labels.generated-regions-conform"]
 allowances = []
 
+[SUPERLOOPFILEPUBLICATION."labels.generated-regions-conform"]
+allowances = []
+
+[SUPERLOOPMACHINEOUTPUT."labels.generated-regions-conform"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONSELECTION."labels.generated-regions-conform"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONPROFILE."labels.generated-regions-conform"]
+allowances = []
+
 [SUPERLOOPEXECWRAP."labels.generated-regions-conform"]
 allowances = []
 
@@ -497,6 +605,18 @@ allowances = []
 [SUPERLOOPBYTEMATCH."labels.outlines-conform"]
 allowances = []
 
+[SUPERLOOPFILEPUBLICATION."labels.outlines-conform"]
+allowances = []
+
+[SUPERLOOPMACHINEOUTPUT."labels.outlines-conform"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONSELECTION."labels.outlines-conform"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONPROFILE."labels.outlines-conform"]
+allowances = []
+
 [SUPERLOOPEXECWRAP."labels.outlines-conform"]
 allowances = []
 
@@ -543,6 +663,18 @@ allowances = []
 allowances = []
 
 [SUPERLOOPBYTEMATCH."profile.tests-conform"]
+allowances = []
+
+[SUPERLOOPFILEPUBLICATION."profile.tests-conform"]
+allowances = []
+
+[SUPERLOOPMACHINEOUTPUT."profile.tests-conform"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONSELECTION."profile.tests-conform"]
+allowances = []
+
+[SUPERLOOPPUBLICATIONPROFILE."profile.tests-conform"]
 allowances = []
 
 [SUPERLOOPEXECWRAP."profile.tests-conform"]

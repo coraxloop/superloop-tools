@@ -18,7 +18,7 @@ use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 
 use crate::{resolve_tag, run_git, validate_checkout, validate_repository, write_terminal_report};
-use superloop_cli_common::public_set::{Manifest, safe_path};
+use superloop_publication_profile::{Manifest, safe_path};
 
 const SHARED_PROJECTION_DEFINITION: &str = "superloop-pack/shared-projection/1";
 
@@ -573,7 +573,7 @@ fn create_commit(
 pub fn select_source(
     request: &CutRequest<'_>,
     identity: &crate::SourceIdentity,
-) -> Result<(Manifest, superloop_cli_common::public_set::Selection), CutError> {
+) -> Result<(Manifest, superloop_publication_profile::Selection), CutError> {
     let manifest_path = request
         .manifest
         .to_str()
@@ -1779,12 +1779,42 @@ struct CitationSites {
     // The current citation protocol requires identity. A null artifact digest
     // remains valid: this reader consumes citations, not an artifact pin.
     #[serde(rename = "identity")]
-    _identity: superloop_cli_common::BuildIdentity,
+    _identity: CitationBuildIdentity,
     #[serde(rename = "runtime")]
-    _runtime: Option<superloop_cli_common::RuntimeEvidence>,
+    _runtime: Option<CitationRuntimeEvidence>,
     namespace: String,
     version: [u64; 3],
     sites: Vec<CitationSite>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)] // Deserializing all fields validates the existing wire shape.
+struct CitationBuildIdentity {
+    schema: u32,
+    repository: String,
+    version: String,
+    source_commit: Option<String>,
+    source_tree: Option<String>,
+    source_state: String,
+    release_tag: Option<String>,
+    artifact_sha256: Option<String>,
+    digest_absence: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)] // The reader validates the runtime evidence shape.
+struct CitationRuntimeEvidence {
+    python: CitationPythonRuntime,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)] // The reader validates the interpreter evidence shape.
+struct CitationPythonRuntime {
+    implementation: String,
+    version: String,
 }
 
 #[derive(Deserialize)]

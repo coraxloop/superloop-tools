@@ -2,7 +2,7 @@ namespace = "org.superloop-tools.public-set"
 version = [1, 0, 0]
 
 [scope]
-packages = ["packages/superloop-byte-match", "packages/superloop-execwrap", "packages/superloop-test-support"]
+packages = ["packages/superloop-byte-match", "packages/superloop-file-publication", "packages/superloop-machine-output", "packages/superloop-publication-selection", "packages/superloop-execwrap", "packages/superloop-test-support"]
 inputs = ["public-set.shared.toml", "docs/shared/README.md", "docs/shared/CHANGELOG.md", "LICENSE-CODE", "LICENSE-DOCS", "rust-toolchain.toml", "docs/shared/gitignore", ".linter/environments.toml", "docs/shared/linter/owners.toml", "docs/shared/linter/policies.toml", "docs/shared/linter/lists.toml", "docs/shared/linter/shape.toml"]
 
 [[relocations]]
@@ -48,6 +48,48 @@ pattern = "packages/superloop-byte-match/src/"
 
 [[exclude.rows]]
 pattern = "packages/superloop-byte-match/meson.build"
+reason = "Meson belongs to the tools build"
+
+[[include.rows]]
+pattern = "packages/superloop-file-publication/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-file-publication/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-file-publication/src/"
+
+[[exclude.rows]]
+pattern = "packages/superloop-file-publication/meson.build"
+reason = "Meson belongs to the tools build"
+
+[[include.rows]]
+pattern = "packages/superloop-machine-output/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-machine-output/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-machine-output/src/"
+
+[[include.rows]]
+pattern = "packages/superloop-machine-output/tests/"
+
+[[exclude.rows]]
+pattern = "packages/superloop-machine-output/meson.build"
+reason = "Meson belongs to the tools build"
+
+[[include.rows]]
+pattern = "packages/superloop-publication-selection/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-publication-selection/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-publication-selection/src/"
+
+[[exclude.rows]]
+pattern = "packages/superloop-publication-selection/meson.build"
 reason = "Meson belongs to the tools build"
 
 [[include.rows]]

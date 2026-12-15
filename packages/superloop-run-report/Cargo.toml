@@ -14,8 +14,8 @@ tier = 2
 release-group = "superloop-run-report"
 
 [dependencies]
+superloop-machine-output.workspace = true
 tracing = { workspace = true }
-superloop-cli-common.workspace = true
 superloop-execwrap = { workspace = true }
 
 [lints]

@@ -103,7 +103,7 @@ impl From<Finding> for ReportedFinding {
 pub struct CheckReport {
     /// Complete publication classification, absent where no manifest is declared.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub public_set: Option<superloop_cli_common::public_set::Selection>,
+    pub public_set: Option<superloop_publication_profile::Selection>,
     /// The root the carrier was taken from.
     pub root: String,
     /// Whether the command used the public-pack snapshot contract.

@@ -2692,6 +2692,8 @@ Diagnosed on 2026-10-30 by lane r002g13 for the two door_modes tests of ``entry:
 
 **OPEN.** (2026-11-28, test measurement) Two startup tests copy and strip their test executable, then hold it to the door’s 64 MiB file limit. The stripped copy measured 69–73 MiB under the default Cargo profile and the tests pass only under the selected verification profile. Their fixture and assertion need a size-independent form.
 
+(2026-12-14, gate-profile check) The stripped debug-profile fixture measured 71,779,656 bytes; the same stripped fixture in the selected gate profile measured 49,862,104 bytes. Both startup tests passed in that profile, leaving the default-profile fixture issue open.
+
 (2026-12-03, debug-profile package run at b2d1b197 with rustc 1.102.0-nightly) `door::startup_tests::service_startup_uses_show_only_registry_entry` and `door::startup_tests::service_startup_abandons_a_killed_services_pending_effect` refused a stripped executable copy as `protected-file`: the product limit is 67,108,864 bytes, and the copy was 70,333,832 bytes in debug, against 48,812,904 bytes in the selected verification profile. The outcome therefore depends on the test executable's size; the verification profile has about 18 MB of room. A builder suggested a dedicated smaller service test program with a deliberate seam, since a wrapper would not match the pinned running path. That is a suggestion, not a chosen fixture.
 
 **Problem (The pipe-and-file document test compares a scan wall that the node's load moves)** · `prob:gates:pipe-and-file-documents-differ-in-scan-wall`
@@ -4086,7 +4088,9 @@ Measured on 2026-11-05: the Meson layer installs only the public specification s
 
 **Problem (Shared CLI contracts resolve three boundary discrepancies)** · `prob:build:shared-cli-boundary-discrepancies`
 
-**OPEN.** (2026-12-08, design reading at 047b8e1b) ``packages/superloop-cli-common/README.md:208`` and the library's debug path at ``src/lib.rs:325`` permit panic payloads after `--debug`, while (`rule:output:panic-suppression`) forbids them even in debug mode. Remove that exception or reconcile the contract through the rule's owner. ``destination_identity`` promises an absolute lexical result at ``README.md:169`` but uses `current_dir().unwrap_or_default()` at ``src/lib.rs:1556``, which can leave a relative result when the directory lookup fails; return a typed failure or document and constrain the weaker result. ``packages/request-core/src/transaction.rs:12`` imports `COLLECTION_STORAGE_CAP` into general-looking transaction storage, a hidden policy dependency introduced at a807d86b; make the policy boundary explicit at the call or in the storage contract. These are three separate discrepancies in the shared-library design, grouped here because they arise at its public boundary.
+**OPEN.** (2026-12-08, design reading at 047b8e1b) Three boundary discrepancies were recorded. The machine-output panic path permitted payloads after `--debug`, contrary to (`rule:output:panic-suppression`). The file-publication `destination_identity` path could return a relative result when its working-directory lookup failed. ``packages/request-core/src/transaction.rs:12`` imports `COLLECTION_STORAGE_CAP` into general-looking transaction storage, a hidden policy dependency introduced at a807d86b; make the policy boundary explicit at the call or in the storage contract.
+
+(2026-12-14, focused extractions) The lexical destination helper now returns the working-directory read failure. The machine-output crate suppresses panic payloads in every mode. The linter's citation-sites and export finalizer callers return usage exit 2 for terminal refusal as a safeguard. The top-level CLI already refused terminal output before dispatch, so this does not repair a user-visible exit status; pseudo-terminal tests exercise that early refusal. The request-core policy boundary remains open.
 
 ### The linter · `sec:toolsbacklog:open-linter`
 

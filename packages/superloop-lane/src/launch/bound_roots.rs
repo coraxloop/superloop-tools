@@ -65,7 +65,7 @@ fn diagnostic(kind: &str, status: u8) -> ExitCode {
 
 /// Publish one clearance result, or a classed diagnostic, without changing runs.
 pub fn command(args: &[OsString]) -> ExitCode {
-    superloop_cli_common::install_json_panic_hook("superloop-lane bound-roots");
+    superloop_machine_output::install_json_panic_hook("superloop-lane bound-roots");
     if std::io::stdout().is_terminal() {
         return diagnostic("bound-roots-terminal", 2);
     }

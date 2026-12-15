@@ -1,0 +1,16 @@
+[package]
+name = "superloop-publication-selection"
+description = "Pure path classification and publication destination validation"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[package.metadata.superloop]
+tier = 0
+release-group = "superloop-publication-selection"
+
+[lints]
+workspace = true

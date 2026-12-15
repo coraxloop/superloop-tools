@@ -1004,7 +1004,7 @@ fn run(args: &[String]) -> Result<i32, LaneError> {
 }
 
 fn main() -> std::process::ExitCode {
-    superloop_cli_common::version_or_exit(
+    superloop_machine_output::version_or_exit(
         "superloop-lane",
         env!("CARGO_PKG_VERSION"),
         option_env!("SUPERLOOP_TOOLS_COMMIT"),

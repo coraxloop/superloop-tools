@@ -31,12 +31,11 @@ pub fn execute(command: ToggleCommand, global: bool) -> Result<Vec<u8>, ToggleEr
     let cwd = env::var("PWD")
         .ok()
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| {
-            env::current_dir().map_or_else(
-                |_| String::from("."),
-                |path| path.to_string_lossy().into_owned(),
-            )
-        });
+        .map_or_else(
+            || env::current_dir().map(|path| path.to_string_lossy().into_owned()),
+            Ok,
+        )
+        .map_err(|_| ToggleError)?;
     let (root, folded) = folded_cwd(&cwd);
     let root_text = root.to_string_lossy();
     if !matches!(command, ToggleCommand::Status) {
@@ -183,4 +182,45 @@ pub fn flags(state_dir: &Path, cwd: &str) -> (PathBuf, PathBuf) {
         state_dir.join("orchestrator-disabled-GLOBAL"),
         state_dir.join(format!("orchestrator-disabled{folded}")),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    /// ´test:unit:toggle-refuses-a-missing-working-directory-before-writing-a-flag´
+    #[cfg(unix)]
+    #[test]
+    fn toggle_refuses_a_missing_working_directory_before_writing_a_flag() {
+        const MARKER: &str = "SUPERLOOP_TEST_MISSING_CWD";
+        if let Some(state_dir) = std::env::var_os(MARKER) {
+            let result = super::execute(super::ToggleCommand::Off, false);
+            assert!(result.is_err());
+            assert!(!std::path::Path::new(&state_dir).exists());
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("toggle-missing-cwd-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("tempdir");
+        let removed = dir.join("removed");
+        let state_dir = dir.join("state");
+        std::fs::create_dir(&removed).expect("working directory");
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("cd \"$1\" && rmdir \"$1\" && unset PWD && exec \"$2\" --exact orchestrator_toggle::tests::toggle_refuses_a_missing_working_directory_before_writing_a_flag --nocapture")
+            .arg("sh")
+            .arg(&removed)
+            .arg(std::env::current_exe().expect("test executable"))
+            .env_remove("PWD")
+            .env("ORCHESTRATOR_STATE_DIR", &state_dir)
+            .env(MARKER, &state_dir)
+            .output()
+            .expect("child test");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("running 1 test"));
+        assert!(!state_dir.exists());
+        std::fs::remove_dir(dir).expect("remove tempdir");
+    }
 }

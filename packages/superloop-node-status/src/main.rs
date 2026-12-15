@@ -162,7 +162,11 @@ fn run(args: Args, out: &mut impl io::Write) -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
-    superloop_cli_common::version_or_exit(env!("CARGO_BIN_NAME"), env!("CARGO_PKG_VERSION"), None);
+    superloop_machine_output::version_or_exit(
+        env!("CARGO_BIN_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        None,
+    );
     let start = Instant::now();
     let args = match Args::try_parse() {
         Ok(args) => args,

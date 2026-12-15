@@ -119,6 +119,7 @@ mod meson_census;
 mod names;
 mod occurrence;
 mod outline;
+pub mod output_policy;
 mod partition;
 mod pattern;
 mod plan;

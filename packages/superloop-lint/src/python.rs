@@ -150,7 +150,7 @@ pub struct Test {
 pub struct Scan {
     pub documents: Vec<Document>,
     pub tests: Vec<Test>,
-    runtime: superloop_cli_common::PythonRuntime,
+    runtime: crate::output_policy::PythonRuntime,
     pub code_signature: Option<String>,
     error: Option<String>,
 }
@@ -158,7 +158,7 @@ pub struct Scan {
 #[derive(Deserialize)]
 struct Capabilities {
     ok: bool,
-    runtime: superloop_cli_common::PythonRuntime,
+    runtime: crate::output_policy::PythonRuntime,
 }
 
 const CAPABILITY_PROBE: &str = r#"
@@ -224,7 +224,7 @@ fn run_reader(source: &str, repair: bool) -> Result<Scan, String> {
     written.map_err(|error| format!("python-docstrings: cannot send source: {error}"))?;
     let scan: Scan = serde_json::from_slice(&output.stdout)
         .map_err(|error| format!("python-docstrings: invalid reader result: {error}"))?;
-    superloop_cli_common::observe_python_runtime(scan.runtime.clone())?;
+    crate::output_policy::observe_python_runtime(scan.runtime.clone())?;
     Ok(scan)
 }
 

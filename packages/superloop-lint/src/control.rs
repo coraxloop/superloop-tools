@@ -2393,7 +2393,7 @@ fn maintain_loaded(
             let anomalies: usize = audited.iter().map(|target| target.anomalies.len()).sum();
             let failures = anomalies + incoherent;
 
-            superloop_cli_common::publication_json(&AuditResponse {
+            crate::output_policy::publication_json(&AuditResponse {
                 operation: operation.as_str(),
                 root: root.display().to_string(),
                 input: String::from("stdin"),
@@ -2432,7 +2432,7 @@ fn maintain_loaded(
 
             let failures: usize = targets.iter().map(|target| target.refused.len()).sum();
 
-            superloop_cli_common::publication_json(&AppendResponse {
+            crate::output_policy::publication_json(&AppendResponse {
                 operation: operation.as_str(),
                 root: root.display().to_string(),
                 input: String::from("stdin"),

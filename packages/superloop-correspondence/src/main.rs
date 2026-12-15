@@ -357,7 +357,11 @@ fn run_core<C: Clock, R: Reader>(
 }
 
 fn main() -> ExitCode {
-    superloop_cli_common::version_or_exit(env!("CARGO_BIN_NAME"), env!("CARGO_PKG_VERSION"), None);
+    superloop_machine_output::version_or_exit(
+        env!("CARGO_BIN_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        None,
+    );
     let start = Instant::now();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,

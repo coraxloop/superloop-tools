@@ -1,6 +1,6 @@
 namespace = "org.superloop-tools.linter.owners"
 version = [1, 0, 0]
-owners = ["SUPERLOOPCREDENTIALCUSTODY", "SUPERLOOPCAPTUREADMIT", "SUPERLOOPCLAUDEDESKTOP", "SUPERLOOPNODESTATUS", "SUPERLOOPSTEWARD", "SUPERLOOPCORRESPONDENCE", "BUILDSYNC", "SUPERLOOPCHATEXPORT", "SUPERLOOPCLICOMMON", "SUPERLOOPBYTEMATCH", "SUPERLOOPTESTSUPPORT", "SUPERLOOPEXECWRAP", "LANEGATEWAY", "LANELIFECYCLE", "SUPERLOOPGATESUBMIT", "SUPERLOOPLINT", "LOOPHOME", "SUPERLOOP", "ORCHESTRATION", "PERMISSIONTRIAGE", "SUPERLOOPPACK", "PULLDOWNCMARKTOCMARK", "SUPERLOOPINSTALL", "SUPERLOOPRUNREPORT", "SUPERLOOPRUNTIME", "RUNWORKER", "SUPERLOOPCLAUDEHOOK", "REQUESTCORE", "EXECUTECOMMAND", "SESSIONCORE", "STAFFPROVISION", "SUPERLOOPLANE", "TOOLS"]
+owners = ["SUPERLOOPCREDENTIALCUSTODY", "SUPERLOOPCAPTUREADMIT", "SUPERLOOPCLAUDEDESKTOP", "SUPERLOOPNODESTATUS", "SUPERLOOPSTEWARD", "SUPERLOOPCORRESPONDENCE", "BUILDSYNC", "SUPERLOOPCHATEXPORT", "SUPERLOOPCLICOMMON", "SUPERLOOPBYTEMATCH", "SUPERLOOPFILEPUBLICATION", "SUPERLOOPMACHINEOUTPUT", "SUPERLOOPPUBLICATIONSELECTION", "SUPERLOOPPUBLICATIONPROFILE", "SUPERLOOPTESTSUPPORT", "SUPERLOOPEXECWRAP", "LANEGATEWAY", "LANELIFECYCLE", "SUPERLOOPGATESUBMIT", "SUPERLOOPLINT", "LOOPHOME", "SUPERLOOP", "ORCHESTRATION", "PERMISSIONTRIAGE", "SUPERLOOPPACK", "PULLDOWNCMARKTOCMARK", "SUPERLOOPINSTALL", "SUPERLOOPRUNREPORT", "SUPERLOOPRUNTIME", "RUNWORKER", "SUPERLOOPCLAUDEHOOK", "REQUESTCORE", "EXECUTECOMMAND", "SESSIONCORE", "STAFFPROVISION", "SUPERLOOPLANE", "TOOLS"]
 root_owner = "TOOLS"
 unpublished = "docs/public/unpublished-labels.toml"
 
@@ -122,7 +122,11 @@ target = "ORCHESTRATION"
 
 [[may_cite]]
 owner = "BUILDSYNC"
-target = "SUPERLOOPCLICOMMON"
+target = "SUPERLOOPPUBLICATIONPROFILE"
+
+[[may_cite]]
+owner = "SUPERLOOPPUBLICATIONPROFILE"
+target = "SUPERLOOPPUBLICATIONSELECTION"
 
 [[may_cite]]
 owner = "BUILDSYNC"
@@ -132,21 +136,9 @@ target = "ORCHESTRATION"
 owner = "SUPERLOOPCHATEXPORT"
 target = "ORCHESTRATION"
 
-[[may_cite]]
-owner = "SUPERLOOPCORRESPONDENCE"
-target = "SUPERLOOPCLICOMMON"
 
-[[may_cite]]
-owner = "SUPERLOOPSTEWARD"
-target = "SUPERLOOPCLICOMMON"
 
-[[may_cite]]
-owner = "SUPERLOOPNODESTATUS"
-target = "SUPERLOOPCLICOMMON"
 
-[[may_cite]]
-owner = "SUPERLOOPCLAUDEDESKTOP"
-target = "SUPERLOOPCLICOMMON"
 
 [[may_cite]]
 owner = "SUPERLOOPCLAUDEHOOK"
@@ -190,6 +182,14 @@ target = "SUPERLOOPBYTEMATCH"
 
 [[may_cite]]
 owner = "SUPERLOOPLINT"
+target = "SUPERLOOPFILEPUBLICATION"
+
+[[may_cite]]
+owner = "SUPERLOOPLINT"
+target = "SUPERLOOPPUBLICATIONPROFILE"
+
+[[may_cite]]
+owner = "SUPERLOOPLINT"
 target = "ORCHESTRATION"
 
 [[may_cite]]
@@ -206,11 +206,11 @@ target = "ORCHESTRATION"
 
 [[may_cite]]
 owner = "SUPERLOOPPACK"
-target = "SUPERLOOPCLICOMMON"
+target = "SUPERLOOPBYTEMATCH"
 
 [[may_cite]]
 owner = "SUPERLOOPPACK"
-target = "SUPERLOOPBYTEMATCH"
+target = "SUPERLOOPPUBLICATIONPROFILE"
 
 [[may_cite]]
 owner = "SUPERLOOPINSTALL"
@@ -241,15 +241,7 @@ owner = "SUPERLOOPLANE"
 target = "LOOPHOME"
 
 [[may_cite]]
-owner = "SUPERLOOPGATESUBMIT"
-target = "SUPERLOOPCLICOMMON"
-
-[[may_cite]]
 owner = "RUNWORKER"
-target = "SUPERLOOPCLICOMMON"
-
-[[may_cite]]
-owner = "STAFFPROVISION"
 target = "SUPERLOOPCLICOMMON"
 
 [[may_cite]]
@@ -263,10 +255,6 @@ target = "REQUESTCORE"
 [[may_cite]]
 owner = "SUPERLOOPLANE"
 target = "REQUESTCORE"
-
-[[may_cite]]
-owner = "SUPERLOOPRUNREPORT"
-target = "SUPERLOOPCLICOMMON"
 
 [[may_cite]]
 owner = "SUPERLOOPRUNTIME"
@@ -278,10 +266,6 @@ target = "SUPERLOOPTESTSUPPORT"
 
 [[may_cite]]
 owner = "SUPERLOOPLANE"
-target = "SUPERLOOPCLICOMMON"
-
-[[may_cite]]
-owner = "SUPERLOOPCHATEXPORT"
 target = "SUPERLOOPCLICOMMON"
 
 [[partitions]]
@@ -390,6 +374,26 @@ owner = "SUPERLOOPBYTEMATCH"
 pattern = '%s"packages/superloop-byte-match" [ "/" *VCHAR ]'
 
 [[partitions]]
+name = "file-publication-package"
+owner = "SUPERLOOPFILEPUBLICATION"
+pattern = '%s"packages/superloop-file-publication" [ "/" *VCHAR ]'
+
+[[partitions]]
+name = "machine-output-package"
+owner = "SUPERLOOPMACHINEOUTPUT"
+pattern = '%s"packages/superloop-machine-output" [ "/" *VCHAR ]'
+
+[[partitions]]
+name = "publication-selection-package"
+owner = "SUPERLOOPPUBLICATIONSELECTION"
+pattern = '%s"packages/superloop-publication-selection" [ "/" *VCHAR ]'
+
+[[partitions]]
+name = "publication-profile-package"
+owner = "SUPERLOOPPUBLICATIONPROFILE"
+pattern = '%s"packages/superloop-publication-profile" [ "/" *VCHAR ]'
+
+[[partitions]]
 name = "superloop-execwrap-package"
 owner = "SUPERLOOPEXECWRAP"
 pattern = '%s"packages/superloop-execwrap" [ "/" *VCHAR ]'
@@ -496,3 +500,91 @@ target = "SUPERLOOPCLICOMMON"
 [[may_cite]]
 owner = "SUPERLOOPCREDENTIALCUSTODY"
 target = "LOOPHOME"
+
+[[may_cite]]
+owner = "BUILDSYNC"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "LANEGATEWAY"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "PERMISSIONTRIAGE"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "RUNWORKER"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "STAFFPROVISION"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "SUPERLOOP"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "SUPERLOOPCAPTUREADMIT"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "SUPERLOOPCHATEXPORT"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "SUPERLOOPCLAUDEDESKTOP"
+target = "SUPERLOOPCLICOMMON"
+
+[[may_cite]]
+owner = "SUPERLOOPCLAUDEDESKTOP"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "SUPERLOOPCLAUDEHOOK"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "SUPERLOOPCORRESPONDENCE"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "SUPERLOOPCREDENTIALCUSTODY"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "SUPERLOOPGATESUBMIT"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "SUPERLOOPINSTALL"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "SUPERLOOPLANE"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "SUPERLOOPLINT"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "SUPERLOOPNODESTATUS"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "SUPERLOOPPACK"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "SUPERLOOPRUNREPORT"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "SUPERLOOPRUNTIME"
+target = "SUPERLOOPMACHINEOUTPUT"
+
+[[may_cite]]
+owner = "SUPERLOOPSTEWARD"
+target = "SUPERLOOPMACHINEOUTPUT"

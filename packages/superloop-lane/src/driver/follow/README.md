@@ -99,9 +99,9 @@ Failures keep their established class names and exit meanings. Their stdout reco
 
 Usage follows the same form with `kind` equal to `usage_error`. The retired `DELTA`, `FINISHED`, and `LAST-MESSAGE` framing tokens never appear on stdout.
 
-## superloop-cli-common control plane · `sec:workermonitor:cli-common-control-plane`
+## Machine output control plane · `sec:workermonitor:cli-common-control-plane`
 
-The binary uses superloop-cli-common's ADR-010 surfaces: `CommandExit` supplies status classes, invalid argv travels through `CliExit`, `ControlPlaneRecord` JSON is written to stderr, `redact_text` protects runtime diagnostics, and the shared JSON panic hook suppresses Rust's default panic output. Usage records omit raw arguments, offending values, and caller paths.
+The binary uses `superloop-machine-output`'s ADR-010 surfaces: `ExitClass` supplies status classes, invalid argv travels through `EarlyExit`, `ControlPlaneRecord` JSON is written to stderr, `redact_text` protects runtime diagnostics, and the shared JSON panic hook suppresses Rust's default panic output. Usage records omit raw arguments, offending values, and caller paths.
 
 Successful calls without unpublished event or budget evidence write nothing to stderr. Usage and runtime failures add one LF-terminated control-plane record on stderr while retaining the entry-47 failure envelope on stdout. The numeric exit mapping did not change during this migration: success remains 0, runtime/relay/internal failure remains 1, and usage remains 2.
 

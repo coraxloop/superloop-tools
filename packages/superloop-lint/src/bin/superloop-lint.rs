@@ -88,6 +88,9 @@
 //! keep their shared meanings, so a caller can still tell "the report is in your
 //! hands" from "the command did not run".
 
+#[path = "superloop-lint/checker_output.rs"]
+mod checker_output;
+
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -95,7 +98,7 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use serde::Serialize;
-use superloop_cli_common as cli;
+use superloop_lint::output_policy as policy;
 use superloop_lint::{
     AssemblyWritePlan, BurnWritePlan, Configuration, Control, ControlWritePlan, DEFAULT_HUBS,
     DEFAULT_UNCITED, ExecutionPlan, ExportReport, FixWritePlan, Label, Operation, PlanError,
@@ -105,6 +108,7 @@ use superloop_lint::{
     fix_with_write_plan, format_paths, is_tree_dirty, lower_lists_with_plan, maintain_with_plan,
     project_with_write_plan, report_with_plan, shape_with_plan, verify_write_guard, write_export,
 };
+use superloop_machine_output as output;
 
 /// The command name used in control-plane records.
 ///
@@ -167,7 +171,7 @@ struct Args {
     burn_input: Option<PathBuf>,
 
     #[command(flatten)]
-    base: cli::BaseArgs,
+    base: output::DebugArgs,
 }
 
 #[derive(Subcommand)]
@@ -177,7 +181,7 @@ enum Command {
         #[arg(long, default_value = ".")]
         root: PathBuf,
         #[command(flatten)]
-        output: cli::CheckOutputArgs,
+        output: checker_output::CheckOutputArgs,
     },
     /// Publish one local owner's labels and the corpus's kind relation as TOML.
     Export {
@@ -194,7 +198,7 @@ enum Command {
         out: PathBuf,
 
         #[command(flatten)]
-        output: cli::CheckOutputArgs,
+        output: checker_output::CheckOutputArgs,
     },
     /// Check every carrier source and report every finding.
     #[command(
@@ -210,7 +214,7 @@ enum Command {
         text: bool,
 
         #[command(flatten)]
-        output: cli::CheckOutputArgs,
+        output: checker_output::CheckOutputArgs,
     },
     /// Audit Meson's declared and excluded paths against the tracked checkout.
     Census {
@@ -230,7 +234,7 @@ enum Command {
         required: Option<PathBuf>,
 
         #[command(flatten)]
-        output: cli::CheckOutputArgs,
+        output: checker_output::CheckOutputArgs,
     },
     /// Report the reference graph: orphans, hubs, coverage, and reverse lookups.
     Report {
@@ -273,7 +277,7 @@ enum Command {
         write: bool,
 
         #[command(flatten)]
-        output: cli::CheckOutputArgs,
+        output: checker_output::CheckOutputArgs,
     },
     /// Census every burn list and judge it against its declared ceilings.
     ///
@@ -314,7 +318,7 @@ enum Command {
         write: bool,
 
         #[command(flatten)]
-        output: cli::CheckOutputArgs,
+        output: checker_output::CheckOutputArgs,
     },
     /// Sweep an inventory profile's labels at every standard place.
     #[command(
@@ -348,7 +352,7 @@ enum Command {
         paths: Vec<PathBuf>,
 
         #[command(flatten)]
-        output: cli::CheckOutputArgs,
+        output: checker_output::CheckOutputArgs,
     },
 }
 
@@ -386,15 +390,15 @@ enum Profile {
 }
 
 fn main() -> ExitCode {
-    let _registered = cli::register_build_identity(build_identity());
-    cli::install_json_panic_hook(COMMAND);
-    cli::version_or_exit("superloop-lint", env!("CARGO_PKG_VERSION"), None);
+    let identity = build_identity();
+    let _policy_registered = policy::register_build_identity(identity);
+    policy::install_json_panic_hook(COMMAND);
+    policy::version_or_exit("superloop-lint", env!("CARGO_PKG_VERSION"), None);
     let command_started = Instant::now();
-    let args = cli::parse_args_or_exit::<Args>();
+    let args = policy::parse_args_or_exit::<Args>();
 
-    cli::set_panic_payload_reporting_enabled(args.base.debug);
-    cli::install_json_panic_hook(COMMAND);
-    cli::init_json_tracing_with_debug(args.base.debug, tracing::Level::INFO);
+    policy::install_json_panic_hook(COMMAND);
+    policy::init_json_tracing_with_debug(args.base.debug, tracing::Level::INFO);
 
     let output = match &args.command {
         Command::CitationSites { output, .. }
@@ -407,9 +411,9 @@ fn main() -> ExitCode {
         _ => None,
     };
     let build_mode = output.is_some_and(|pair| pair.report.is_some());
-    if !build_mode && let Some(record) = cli::stdout_tty_refusal_record(COMMAND) {
-        let _ignored = cli::emit_control_plane_record(&record);
-        return cli::CommandExit::Usage.exit_code();
+    if !build_mode && let Some(record) = output::stdout_tty_refusal_record(COMMAND) {
+        let _ignored = policy::emit_control_plane_record(&record);
+        return output::ExitClass::Usage.exit_code();
     }
 
     if let Command::Fmt {
@@ -427,14 +431,14 @@ fn main() -> ExitCode {
     run_corpus_command(args, command_started)
 }
 
-fn build_identity() -> cli::BuildIdentity {
+fn build_identity() -> policy::BuildIdentity {
     let handle = if cfg!(target_os = "linux") {
         Some(std::path::Path::new("/proc/self/exe"))
     } else {
         None
     };
     let (artifact_sha256, digest_absence) = running_image_digest(handle);
-    cli::BuildIdentity {
+    policy::BuildIdentity {
         schema: 1,
         repository: "superloop-tools".to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -507,7 +511,7 @@ fn running_image_digest(handle: Option<&std::path::Path>) -> (Option<String>, Op
 
 fn run_corpus_command(args: Args, command_started: Instant) -> ExitCode {
     let Some(root) = args.command.root().cloned() else {
-        return cli::CommandExit::Failure.exit_code();
+        return output::ExitClass::Failure.exit_code();
     };
 
     // Every corpus subcommand reads one declared configuration snapshot before
@@ -549,7 +553,7 @@ fn run_corpus_command(args: Args, command_started: Instant) -> ExitCode {
                 Ok(report) => report,
                 Err(error) => {
                     tracing::error!(error = %error, "census could not run");
-                    return cli::CommandExit::Failure.exit_code();
+                    return output::ExitClass::Failure.exit_code();
                 }
             };
             for refusal in &report.refusals {
@@ -646,7 +650,7 @@ fn reader_preflight(plan: &ExecutionPlan, command: &Command) -> Result<(), ExitC
     };
     if reads_python && let Err(error) = check_reader_readiness(plan, &sources) {
         tracing::error!(error = %error, "Python reader refused the command");
-        return Err(cli::CommandExit::Failure.exit_code());
+        return Err(output::ExitClass::Failure.exit_code());
     }
     Ok(())
 }
@@ -670,7 +674,7 @@ fn read_execution_plan(
         Err(PlanError::Configuration(refusals)) => {
             emit_configuration_refusals(&refusals, text);
 
-            Err(cli::CommandExit::Failure.exit_code())
+            Err(output::ExitClass::Failure.exit_code())
         }
     }
 }
@@ -697,7 +701,7 @@ fn read_configuration(
 
     emit_configuration_refusals(refusals, text);
 
-    Err(cli::CommandExit::Failure.exit_code())
+    Err(output::ExitClass::Failure.exit_code())
 }
 
 /// Preserve the named refusal in the message readers see without field expansion.
@@ -716,9 +720,9 @@ fn emit_configuration_refusals(refusals: &[superloop_lint::Refusal], text: bool)
 }
 
 fn refuse_write_pair() -> ExitCode {
-    let record = cli::ControlPlaneRecord::usage_error(COMMAND, "argument_conflict");
-    let _ignored = cli::emit_control_plane_record(&record);
-    cli::CommandExit::Usage.exit_code()
+    let record = output::ControlPlaneRecord::usage_error(COMMAND, "argument_conflict");
+    let _ignored = policy::emit_control_plane_record(&record);
+    output::ExitClass::Usage.exit_code()
 }
 
 /// Publish a completed verdict. Build reports omit measured wall time so an
@@ -726,19 +730,23 @@ fn refuse_write_pair() -> ExitCode {
 fn finish_judgment<T: Serialize>(
     report: &T,
     clean: bool,
-    output: &cli::CheckOutputArgs,
+    output: &checker_output::CheckOutputArgs,
     debug: bool,
 ) -> ExitCode {
     if output.report.is_none() {
-        return cli::run_check_command(COMMAND, debug, tracing::Level::INFO, output, || {
-            Ok::<_, std::convert::Infallible>(cli::CheckOutcome { report, clean })
-        });
+        return checker_output::run_check_command(
+            COMMAND,
+            debug,
+            tracing::Level::INFO,
+            output,
+            || Ok::<_, std::convert::Infallible>(checker_output::CheckOutcome { report, clean }),
+        );
     }
     let mut value = match serde_json::to_value(report) {
         Ok(value) => value,
         Err(error) => {
             tracing::error!(error = %error, "failed to serialize check report");
-            return cli::CommandExit::Failure.exit_code();
+            return output::ExitClass::Failure.exit_code();
         }
     };
     if output.report.is_some()
@@ -746,8 +754,8 @@ fn finish_judgment<T: Serialize>(
     {
         object.remove("elapsed_micros");
     }
-    cli::run_check_command(COMMAND, debug, tracing::Level::INFO, output, || {
-        Ok::<_, std::convert::Infallible>(cli::CheckOutcome {
+    checker_output::run_check_command(COMMAND, debug, tracing::Level::INFO, output, || {
+        Ok::<_, std::convert::Infallible>(checker_output::CheckOutcome {
             report: value,
             clean,
         })
@@ -777,17 +785,17 @@ fn refuse_incoherent_write(plan: WriteGuardPlan<'_>, write: bool) -> Result<(), 
         tracing::error!(finding = %finding, "the declared configuration disagrees with the tree");
     }
 
-    Err(cli::CommandExit::Failure.exit_code())
+    Err(output::ExitClass::Failure.exit_code())
 }
 
 /// Publish the check recognizer's resolved-site protocol without document prose.
-fn run_citation_sites(plan: &ExecutionPlan, output: &cli::CheckOutputArgs) -> ExitCode {
+fn run_citation_sites(plan: &ExecutionPlan, output: &checker_output::CheckOutputArgs) -> ExitCode {
     let report = superloop_lint::citation_sites_with_plan(plan);
-    if let Err(error) = cli::finish_check_command(COMMAND, output, &report) {
+    if let Err(error) = checker_output::finish_check_command(COMMAND, output, &report) {
         tracing::error!(error = %error, "failed to publish citation sites");
-        return cli::CommandExit::Failure.exit_code();
+        return finalizer_error_exit(&error);
     }
-    cli::CommandExit::Success.exit_code()
+    output::ExitClass::Success.exit_code()
 }
 
 /// Write one local owner's portable registry and report its size.
@@ -795,35 +803,46 @@ fn run_export(
     plan: &ExecutionPlan,
     owner: &str,
     out: &std::path::Path,
-    output: &cli::CheckOutputArgs,
+    output: &checker_output::CheckOutputArgs,
 ) -> ExitCode {
     let document = match export_with_plan(plan, owner) {
         Ok(document) => document,
         Err(refusal) => {
             tracing::error!(refusal, "label export refused");
-            return cli::CommandExit::Failure.exit_code();
+            return output::ExitClass::Failure.exit_code();
         }
     };
+    if let Err(refusal) = policy::require_consistent_runtime() {
+        tracing::error!(%refusal, "label export refused");
+        return output::ExitClass::Failure.exit_code();
+    }
     if let Err(refusal) = write_export(&document, out) {
         tracing::error!(refusal, "label export refused");
-        return cli::CommandExit::Failure.exit_code();
+        return output::ExitClass::Failure.exit_code();
     }
     let report = ExportReport {
         owner: owner.to_owned(),
         out: out.to_string_lossy().into_owned(),
         labels: document.labels.len(),
     };
-    if let Err(error) = cli::finish_check_command(COMMAND, output, &report) {
+    if let Err(error) = checker_output::finish_check_command(COMMAND, output, &report) {
         tracing::error!(error = %error, "failed to publish export report");
-        return cli::CommandExit::Failure.exit_code();
+        return finalizer_error_exit(&error);
     }
-    cli::CommandExit::Success.exit_code()
+    output::ExitClass::Success.exit_code()
+}
+
+fn finalizer_error_exit(error: &checker_output::CheckResultError) -> ExitCode {
+    match error {
+        checker_output::CheckResultError::TtyRefusal => output::ExitClass::Usage.exit_code(),
+        _ => output::ExitClass::Failure.exit_code(),
+    }
 }
 
 /// Check every carrier source and emit the report.
 fn run_check(
     plan: &ExecutionPlan,
-    output: &cli::CheckOutputArgs,
+    output: &checker_output::CheckOutputArgs,
     debug: bool,
     command_started: Instant,
 ) -> ExitCode {
@@ -874,7 +893,7 @@ fn run_report(plan: &ExecutionPlan, cites: Option<&str>, hubs: usize) -> ExitCod
                 cites = cites.unwrap_or_default(),
                 "the label to look up is not well-formed"
             );
-            return cli::CommandExit::Usage.exit_code();
+            return output::ExitClass::Usage.exit_code();
         }
     };
 
@@ -889,12 +908,12 @@ fn run_report(plan: &ExecutionPlan, cites: Option<&str>, hubs: usize) -> ExitCod
         "graph report complete"
     );
 
-    if let Err(error) = cli::emit(&report) {
+    if let Err(error) = policy::emit(&report) {
         tracing::error!(error = %error, "failed to write JSON to stdout");
-        return cli::CommandExit::Failure.exit_code();
+        return output::ExitClass::Failure.exit_code();
     }
 
-    cli::CommandExit::Success.exit_code()
+    output::ExitClass::Success.exit_code()
 }
 
 /// Count the corpus's claims and emit the coverage report.
@@ -914,12 +933,12 @@ fn run_coverage(plan: &ExecutionPlan, uncited: usize) -> ExitCode {
         "coverage report complete"
     );
 
-    if let Err(error) = cli::emit(&report) {
+    if let Err(error) = policy::emit(&report) {
         tracing::error!(error = %error, "failed to write JSON to stdout");
-        return cli::CommandExit::Failure.exit_code();
+        return output::ExitClass::Failure.exit_code();
     }
 
-    cli::CommandExit::Success.exit_code()
+    output::ExitClass::Success.exit_code()
 }
 
 /// Measure the corpus's shape and emit the report.
@@ -937,19 +956,19 @@ fn run_shape(plan: &ExecutionPlan) -> ExitCode {
         "shape report complete"
     );
 
-    if let Err(error) = cli::emit(&report) {
+    if let Err(error) = policy::emit(&report) {
         tracing::error!(error = %error, "failed to write JSON to stdout");
-        return cli::CommandExit::Failure.exit_code();
+        return output::ExitClass::Failure.exit_code();
     }
 
-    cli::CommandExit::Success.exit_code()
+    output::ExitClass::Success.exit_code()
 }
 
 /// Verify or regenerate every assembled publication and emit the report.
 fn run_assemble(
     plan: AssemblyWritePlan<'_>,
     write: bool,
-    output: &cli::CheckOutputArgs,
+    output: &checker_output::CheckOutputArgs,
     debug: bool,
     command_started: Instant,
 ) -> ExitCode {
@@ -982,25 +1001,30 @@ fn run_assemble(
     if !write {
         return finish_judgment(&timed_report, report.failures == 0, output, debug);
     }
-    if let Err(error) = cli::emit(&timed_report) {
+    if let Err(error) = policy::emit(&timed_report) {
         tracing::error!(error = %error, "failed to write JSON to stdout");
-        return cli::CommandExit::Failure.exit_code();
+        return output::ExitClass::Failure.exit_code();
     }
 
     if report.failures == 0 {
-        cli::CommandExit::Success.exit_code()
+        output::ExitClass::Success.exit_code()
     } else {
         ExitCode::from(FINDINGS)
     }
 }
 
 /// Format Markdown paths and emit the result.
-fn run_fmt(paths: &[PathBuf], check: bool, output: &cli::CheckOutputArgs, debug: bool) -> ExitCode {
+fn run_fmt(
+    paths: &[PathBuf],
+    check: bool,
+    output: &checker_output::CheckOutputArgs,
+    debug: bool,
+) -> ExitCode {
     let report = match format_paths(paths, check) {
         Ok(report) => report,
         Err(error) => {
             tracing::error!(error = %error, check, "markdown formatting failed");
-            return cli::CommandExit::Failure.exit_code();
+            return output::ExitClass::Failure.exit_code();
         }
     };
 
@@ -1065,15 +1089,15 @@ fn run_fmt(paths: &[PathBuf], check: bool, output: &cli::CheckOutputArgs, debug:
             debug,
         );
     }
-    if let Err(error) = cli::emit(&report) {
+    if let Err(error) = policy::emit(&report) {
         tracing::error!(error = %error, "failed to write JSON to stdout");
-        return cli::CommandExit::Failure.exit_code();
+        return output::ExitClass::Failure.exit_code();
     }
 
     if report.files_rejected != 0 || (check && report.has_changes()) {
         ExitCode::from(FINDINGS)
     } else {
-        cli::CommandExit::Success.exit_code()
+        output::ExitClass::Success.exit_code()
     }
 }
 
@@ -1093,7 +1117,7 @@ fn run_burn_command(
 ) -> ExitCode {
     if let Some((operation, output)) = maintenance {
         let Some(output) = output else {
-            return cli::CommandExit::Usage.exit_code();
+            return output::ExitClass::Usage.exit_code();
         };
 
         return run_maintenance(plan.control_write(), operation, &output);
@@ -1110,7 +1134,7 @@ fn run_burn_command(
         Err(error) => {
             tracing::error!(error = %error, "could not lower the declared lists");
 
-            return cli::CommandExit::Failure.exit_code();
+            return output::ExitClass::Failure.exit_code();
         }
     };
 
@@ -1153,14 +1177,14 @@ fn run_maintenance(
     if let Err(error) = read {
         tracing::error!(error = %error, "failed to read the maintenance request from stdin");
 
-        return cli::CommandExit::Failure.exit_code();
+        return output::ExitClass::Failure.exit_code();
     }
 
     match maintain_with_plan(plan, operation, &request, output) {
         Control::Refused { message } => {
             tracing::error!(operation = operation.as_str(), message = %message, "the maintenance mode refused to run");
 
-            cli::CommandExit::Failure.exit_code()
+            output::ExitClass::Failure.exit_code()
         }
         Control::Completed { bytes, failures } => {
             use std::io::Write as _;
@@ -1174,11 +1198,11 @@ fn run_maintenance(
             if let Err(error) = std::io::stdout().write_all(&bytes) {
                 tracing::error!(error = %error, "failed to write JSON to stdout");
 
-                return cli::CommandExit::Failure.exit_code();
+                return output::ExitClass::Failure.exit_code();
             }
 
             if failures == 0 {
-                cli::CommandExit::Success.exit_code()
+                output::ExitClass::Success.exit_code()
             } else {
                 ExitCode::from(FINDINGS)
             }
@@ -1229,13 +1253,13 @@ fn run_burn(
         elapsed_micros,
     };
 
-    if let Err(error) = cli::emit(&timed_report) {
+    if let Err(error) = policy::emit(&timed_report) {
         tracing::error!(error = %error, "failed to write JSON to stdout");
-        return cli::CommandExit::Failure.exit_code();
+        return output::ExitClass::Failure.exit_code();
     }
 
     if report.failures == 0 {
-        cli::CommandExit::Success.exit_code()
+        output::ExitClass::Success.exit_code()
     } else {
         ExitCode::from(FINDINGS)
     }
@@ -1246,7 +1270,7 @@ fn run_burn(
 fn run_project(
     plan: &ProjectionWritePlan<'_>,
     write: bool,
-    output: &cli::CheckOutputArgs,
+    output: &checker_output::CheckOutputArgs,
     debug: bool,
     command_started: Instant,
 ) -> ExitCode {
@@ -1276,13 +1300,13 @@ fn run_project(
     if !write {
         return finish_judgment(&timed_report, report.failures == 0, output, debug);
     }
-    if let Err(error) = cli::emit(&timed_report) {
+    if let Err(error) = policy::emit(&timed_report) {
         tracing::error!(error = %error, "failed to write JSON to stdout");
-        return cli::CommandExit::Failure.exit_code();
+        return output::ExitClass::Failure.exit_code();
     }
 
     if report.failures == 0 {
-        cli::CommandExit::Success.exit_code()
+        output::ExitClass::Success.exit_code()
     } else {
         ExitCode::from(FINDINGS)
     }
@@ -1298,12 +1322,12 @@ fn run_fix(plan: FixWritePlan<'_>, profile: Profile, write: bool, allow_dirty: b
                 tracing::error!(
                     "the working tree has uncommitted changes; pass --allow-dirty to sweep anyway"
                 );
-                return cli::CommandExit::Failure.exit_code();
+                return output::ExitClass::Failure.exit_code();
             }
             Ok(false) => {}
             Err(error) => {
                 tracing::error!(error = %error, "could not establish whether the working tree is clean");
-                return cli::CommandExit::Failure.exit_code();
+                return output::ExitClass::Failure.exit_code();
             }
         }
     }
@@ -1325,13 +1349,13 @@ fn run_fix(plan: FixWritePlan<'_>, profile: Profile, write: bool, allow_dirty: b
         "label sweep complete"
     );
 
-    if let Err(error) = cli::emit(&report) {
+    if let Err(error) = policy::emit(&report) {
         tracing::error!(error = %error, "failed to write JSON to stdout");
-        return cli::CommandExit::Failure.exit_code();
+        return output::ExitClass::Failure.exit_code();
     }
 
     if report.failures == 0 {
-        cli::CommandExit::Success.exit_code()
+        output::ExitClass::Success.exit_code()
     } else {
         ExitCode::from(FINDINGS)
     }
@@ -1350,14 +1374,15 @@ mod identity_tests {
     fn panic_and_terminal_records_keep_identity() {
         const CHILD: &str = "SUPERLOOP_IDENTITY_TEST_CHILD";
         if let Ok(mode) = std::env::var(CHILD) {
-            let _registered = super::cli::register_build_identity(super::build_identity());
+            let identity = super::build_identity();
+            let _policy_registered = super::policy::register_build_identity(identity);
             if mode == "panic" {
-                super::cli::install_json_panic_hook(super::COMMAND);
+                super::policy::install_json_panic_hook(super::COMMAND);
                 panic!("private fixture payload");
             }
-            super::cli::emit_control_plane_record(&super::cli::ControlPlaneRecord::tty_refusal(
-                super::COMMAND,
-            ))
+            super::policy::emit_control_plane_record(
+                &super::output::ControlPlaneRecord::tty_refusal(super::COMMAND),
+            )
             .unwrap();
             return;
         }
@@ -1375,6 +1400,7 @@ mod identity_tests {
             assert_eq!(record["identity"]["repository"], "superloop-tools");
             assert!(record["identity"]["artifact_sha256"].is_string());
             assert!(record["fields"].get("payload").is_none());
+            assert!(record["fields"].get("location").is_none());
         }
     }
 

@@ -3,11 +3,7 @@ pkg_superloop_cli_common_rust = files(
   'src/driver_arguments.rs',
   'src/host_priority.rs',
   'src/lib.rs',
-  'src/public_set.rs',
-  'src/publication.rs',
   'src/source_identity.rs',
-  'src/tests/mod.rs',
-  'tests/public_api.rs',
 )
 
 pkg_superloop_cli_common_prose = files(
@@ -29,11 +25,6 @@ pkg_superloop_cli_common_sync_outputs = []
 # Machine-readable Meson ledger rows; build-sync checks their measured identities.
 dependency_ledger += ['''
 {"kind":"package","name":"superloop-cli-common","manifest":"packages/superloop-cli-common/Cargo.toml","tier":0,"release_group":"superloop-cli-common","version_authority":"packages/superloop-cli-common/Cargo.toml"}
-''']
-
-# Publication command dependencies.
-dependency_ledger += ['''
-{"kind":"call","site":"packages/superloop-cli-common/src/public_set.rs:\"git\"#1","caller":"superloop-cli-common","owner":"SUPERLOOPCLICOMMON","selector":"\"git\"","callee":"external:git","lookup":"public-command","contract":"Enumerate the complete tracked publication set without ignore-policy filtering"}
 ''']
 
 # Compiled source evidence and the installer share the release predicate.

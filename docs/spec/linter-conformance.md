@@ -46,15 +46,48 @@ Anti-vacuity bounds are derived from the committed current-workspace census in t
 
 **Table (Test census)** · `tab:conformance:test-census`
 
-This is the committed basis derived from the current member manifests and their live `src/` and `tests/` Rust sources. All live test attributes use the plain `#[test]` form. The recount excludes lookalike text in string literals, counts each attributed function once, and classifies by the package-relative file rules above.
+This is the committed basis derived from the current member manifests and their live `src/` and `tests/` Rust sources. Rust test attributes use the plain `#[test]` form. The recount excludes lookalike text in string literals, counts each attributed function once, and also includes six Python integration tests under `superloop-lane/tests/`. Classification follows each source's package-relative path.
 
 |Package|Unit|Crate|Integration|Total|
 |-------|---:|----:|----------:|----:|
-|`superloop-cli-common`|0|69|5|74|
+|`build-sync`|3|5|67|75|
+|`execute-command`|113|0|72|185|
+|`lane-gateway`|143|0|7|150|
+|`lane-lifecycle`|69|0|0|69|
+|`loop-home`|293|117|10|420|
+|`permission-triage`|104|310|350|764|
+|`pulldown-cmark-to-cmark`|28|0|0|28|
+|`request-core`|113|0|15|128|
+|`run-worker`|1|44|5|50|
+|`session-core`|15|0|0|15|
+|`staff-provision`|7|38|1|46|
 |`superloop-byte-match`|5|0|0|5|
-|`superloop-execwrap`|0|25|18|43|
-|`superloop-lint`|408|0|35|443|
-|**Workspace**|**413**|**94**|**58**|**565**|
+|`superloop-capture-admit`|2|0|13|15|
+|`superloop-chat-export`|0|100|26|126|
+|`superloop-claude-desktop`|1|0|4|5|
+|`superloop-claude-hook`|11|0|132|143|
+|`superloop-cli-common`|12|0|0|12|
+|`superloop-correspondence`|5|0|12|17|
+|`superloop-credential-custody`|172|0|58|230|
+|`superloop-execwrap`|0|25|10|35|
+|`superloop-file-publication`|25|0|0|25|
+|`superloop-gate-submit`|1|0|37|38|
+|`superloop-install`|84|0|26|110|
+|`superloop-lane`|1755|133|382|2270|
+|`superloop-lint`|686|204|132|1022|
+|`superloop-machine-output`|47|0|5|52|
+|`superloop-node-status`|6|0|3|9|
+|`superloop-pack`|32|0|85|117|
+|`superloop-publication-profile`|0|0|9|9|
+|`superloop-publication-selection`|2|0|0|2|
+|`superloop-run-report`|0|5|7|12|
+|`superloop-runtime`|0|0|16|16|
+|`superloop-steward`|2|0|7|9|
+|`superloop-test-support`|2|0|0|2|
+|`superloop`|31|0|69|100|
+|**Workspace**|**3770**|**981**|**1560**|**6311**|
+
+The earlier table listed only five packages and its 568-test total did not cover the current workspace. This recount includes every current member and reconciles exactly with the linter's live profile: 3,770 unit, 981 crate and 1,560 integration tests. Extracted output, publication and selector tests appear under their new owners; removed duplicate common tests account for the decrease in `superloop-cli-common`. The six Python integration tests under `superloop-lane/tests/` are included in the live profile and the table. The output crate also has one compiled documentation test outside this labelled-test census.
 
 **Verification (Live and dead test citations)** · `verif:conformance:live-and-dead-test-citations`
 

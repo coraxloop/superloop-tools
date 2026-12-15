@@ -6,10 +6,14 @@ This records changes to the projected shared distribution. The tools repository'
 
 ### Added
 
+- Select `superloop-file-publication` for staged file and batch publication with an explicit mode, link and replacement contract and an independent Git consumer. Compatibility: no prior shared contract exists for this crate.
+- Select `superloop-machine-output` for machine JSON results and control records, with `ExitClass`, `EarlyExit`, `DebugArgs`, `emit_result`, diagnostic redaction and bounded panic publication. An independent Git consumer exercises it. Compatibility: no prior shared contract exists for this crate.
+- Select `superloop-publication-selection` for pure path selection with `must_exist` presence, relocation-source collision diagnostics and `MustExistMissing` issues. An independent Git consumer exercises it. Compatibility: no prior shared contract exists for this crate.
 - Select `superloop-byte-match` as a Git-consumable library with an independent consumer acceptance test. Its literal byte offsets, ASCII-letter boundary rule and non-overlapping accepted matches are specified in the package contract. Compatibility: no prior shared matcher contract exists.
 
 ### Changed
 
+- Exercise the projected workspace and each independent Git consumer on Rust 1.90.0, matching the package manifests' minimum compiler version. Compatibility: shared release acceptance requires that toolchain in addition to nightly and stable.
 - Remove unused `tracing` dependencies from `superloop-byte-match` and `superloop-test-support`. Compatibility: neither crate now brings `tracing` into a consumer's dependency closure; `superloop-execwrap` continues to use it for emitted events.
 
 ## [0.20.0] - 2026-12-11

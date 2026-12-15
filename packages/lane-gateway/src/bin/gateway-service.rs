@@ -4,20 +4,20 @@ use serde::Serialize;
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
-use superloop_cli_common::{CommandExit, ControlPlaneRecord, emit_control_plane_record};
+use superloop_machine_output::{ControlPlaneRecord, ExitClass, emit_control_plane_record};
 
 const COMMAND_NAME: &str = "gateway-service";
 const HELP: &str = "gateway-service register TOML_PATH | deregister LANE | status | check-request LANE JSON_PATH | migrate-proposals | serve";
 
 fn main() -> ExitCode {
-    superloop_cli_common::version_or_exit(COMMAND_NAME, env!("CARGO_PKG_VERSION"), None);
-    superloop_cli_common::install_json_panic_hook(COMMAND_NAME);
+    superloop_machine_output::version_or_exit(COMMAND_NAME, env!("CARGO_PKG_VERSION"), None);
+    superloop_machine_output::install_json_panic_hook(COMMAND_NAME);
     let arguments: Vec<_> = env::args().skip(1).collect();
     let words: Vec<_> = arguments.iter().map(String::as_str).collect();
     if matches!(words.as_slice(), ["--help" | "-h"]) {
         return emit_control(
             &ControlPlaneRecord::help(COMMAND_NAME, HELP),
-            CommandExit::Success,
+            ExitClass::Success,
         );
     }
     if !matches!(
@@ -28,7 +28,7 @@ fn main() -> ExitCode {
     ) {
         return emit_control(
             &ControlPlaneRecord::usage_error(COMMAND_NAME, "invalid_subcommand_arguments"),
-            CommandExit::Usage,
+            ExitClass::Usage,
         );
     }
     let gateway = match Gateway::from_environment() {
@@ -81,9 +81,9 @@ fn main() -> ExitCode {
 }
 
 fn refuse_terminal_stdout() -> Option<ExitCode> {
-    superloop_cli_common::stdout_tty_refusal_record(COMMAND_NAME).map(|record| {
+    superloop_machine_output::stdout_tty_refusal_record(COMMAND_NAME).map(|record| {
         emit_control_plane_record(&record)
-            .map_or(CommandExit::Failure, |()| CommandExit::Usage)
+            .map_or(ExitClass::Failure, |()| ExitClass::Usage)
             .exit_code()
     })
 }
@@ -93,8 +93,8 @@ where
     T: Serialize,
 {
     match result {
-        Ok(result) => match superloop_cli_common::emit(&result) {
-            Ok(()) => CommandExit::Success.exit_code(),
+        Ok(result) => match superloop_machine_output::emit_result(&result) {
+            Ok(()) => ExitClass::Success.exit_code(),
             Err(_error) => emit_fixed_failure("failed to write JSON result"),
         },
         Err(error) => emit_failure(&error),
@@ -105,7 +105,7 @@ fn emit_failure(error: &GatewayError) -> ExitCode {
     if let GatewayError::CrashReportWriteFailed { failure, .. } = error {
         let original = ControlPlaneRecord::diagnostic(COMMAND_NAME, &failure.to_string());
         if emit_control_plane_record(&original).is_err() {
-            return CommandExit::Failure.exit_code();
+            return ExitClass::Failure.exit_code();
         }
         return emit_fixed_failure("serve crash report write failed");
     }
@@ -115,12 +115,12 @@ fn emit_failure(error: &GatewayError) -> ExitCode {
 fn emit_fixed_failure(message: &str) -> ExitCode {
     emit_control(
         &ControlPlaneRecord::diagnostic(COMMAND_NAME, message),
-        CommandExit::Failure,
+        ExitClass::Failure,
     )
 }
 
-fn emit_control(record: &ControlPlaneRecord, intended: CommandExit) -> ExitCode {
+fn emit_control(record: &ControlPlaneRecord, intended: ExitClass) -> ExitCode {
     emit_control_plane_record(record)
-        .map_or(CommandExit::Failure, |()| intended)
+        .map_or(ExitClass::Failure, |()| intended)
         .exit_code()
 }
