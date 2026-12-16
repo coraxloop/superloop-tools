@@ -20,7 +20,7 @@ fn session_status_does_not_create_absent_state() {
     let home = tempfile::tempdir().expect("fixture");
     for subject in ["heartbeat", "orchestrator"] {
         let output = command(home.path())
-            .args([subject, "status"])
+            .args([subject, "status", "--harness", "claude"])
             .output()
             .expect("status");
         assert!(
@@ -30,6 +30,124 @@ fn session_status_does_not_create_absent_state() {
         );
         assert!(!home.path().join(".local").exists());
     }
+}
+
+/// Harness selection isolates flags and labels every status.
+/// ´claim:session:harness-selection-isolates-flags´
+/// ´test:integration:session-harness-selection-isolates-flags´
+#[test]
+fn session_harness_selection_isolates_flags() {
+    let home = tempfile::tempdir().expect("fixture");
+    let on = command(home.path())
+        .args(["heartbeat", "on", "--harness", "antigravity"])
+        .output()
+        .expect("enable");
+    assert!(on.status.success());
+    assert!(String::from_utf8_lossy(&on.stdout).contains("ON [antigravity]"));
+    let all = command(home.path())
+        .args(["heartbeat", "status", "--all"])
+        .output()
+        .expect("both statuses");
+    assert!(all.status.success());
+    let text = String::from_utf8(all.stdout).expect("UTF-8");
+    assert!(text.contains("OFF [claude]"));
+    assert!(text.contains("ON [antigravity]"));
+    let invalid = command(home.path())
+        .args(["heartbeat", "off", "--all"])
+        .output()
+        .expect("invalid combination");
+    assert_eq!(invalid.status.code(), Some(2));
+}
+
+/// Ambiguous automatic mutation refuses before creating state.
+/// ´claim:session:ambiguous-auto-refuses-mutation´
+/// ´test:integration:session-ambiguous-auto-refuses-mutation´
+#[test]
+fn session_ambiguous_auto_refuses_mutation() {
+    let home = tempfile::tempdir().expect("fixture");
+    for action in ["on", "off"] {
+        let output = command(home.path())
+            .args(["heartbeat", action])
+            .output()
+            .expect("ambiguous toggle");
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--harness claude"));
+        assert!(!home.path().join(".local").exists());
+    }
+    let selected = command(home.path())
+        .args(["heartbeat", "on"])
+        .env("ANTIGRAVITY_AGENT", "agent")
+        .output()
+        .expect("automatic selection");
+    assert!(selected.status.success());
+    assert!(String::from_utf8_lossy(&selected.stdout).contains("[antigravity]"));
+}
+
+/// Conflicting harness markers remain ambiguous even with a Claude state override.
+/// ´claim:session:conflicting-auto-refuses-override´
+/// ´test:integration:session-conflicting-auto-refuses-override´
+#[test]
+fn session_conflicting_auto_refuses_override() {
+    let home = tempfile::tempdir().expect("fixture");
+    let custom = home.path().join("configured-state");
+    for action in ["on", "off"] {
+        let output = command(home.path())
+            .args(["orchestrator", action])
+            .env("ANTIGRAVITY_AGENT", "agent")
+            .env("CLAUDECODE", "active")
+            .env("ORCHESTRATOR_STATE_DIR", &custom)
+            .output()
+            .expect("conflicting toggle");
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--harness claude"));
+        assert!(!custom.exists());
+        assert!(!home.path().join(".local").exists());
+    }
+}
+
+/// Orchestrator selection respects its explicit Claude directory and Antigravity root.
+/// ´claim:session:orchestrator-harness-state-is-isolated´
+/// ´test:integration:orchestrator-harness-state-is-isolated´
+#[test]
+fn orchestrator_harness_state_is_isolated() {
+    let home = tempfile::tempdir().expect("fixture");
+    let custom = home.path().join("configured-state");
+    let explicit = command(home.path())
+        .args(["orchestrator", "off", "--harness", "antigravity"])
+        .env("ORCHESTRATOR_STATE_DIR", &custom)
+        .output()
+        .expect("Antigravity toggle");
+    assert!(explicit.status.success());
+    assert!(String::from_utf8_lossy(&explicit.stdout).contains("[antigravity]"));
+    assert!(!custom.exists());
+    assert!(
+        home.path()
+            .join(".local/state/superloop-tools/hook/antigravity")
+            .exists()
+    );
+    let all = command(home.path())
+        .args(["orchestrator", "status", "--all"])
+        .env("ORCHESTRATOR_STATE_DIR", &custom)
+        .output()
+        .expect("both statuses");
+    assert!(all.status.success());
+    let text = String::from_utf8(all.stdout).expect("UTF-8");
+    assert!(text.contains("ON [claude]"));
+    assert!(text.contains("harness: claude"));
+    assert!(text.contains("OFF [antigravity]"));
+    assert!(text.contains("harness: antigravity"));
+    let auto = command(home.path())
+        .args(["orchestrator", "on"])
+        .env("ORCHESTRATOR_STATE_DIR", &custom)
+        .output()
+        .expect("configured Claude selection");
+    assert!(auto.status.success());
+    assert!(custom.exists());
+    let invalid = command(home.path())
+        .args(["orchestrator", "status", "--all", "--harness", "auto"])
+        .output()
+        .expect("invalid all selection");
+    assert_eq!(invalid.status.code(), Some(2));
 }
 
 /// Equivalent neutral and harness observations reach the same heartbeat verdict.
@@ -46,7 +164,7 @@ fn neutral_heartbeat_decisions_agree_with_adapter_verdicts() {
         if enabled {
             assert!(
                 command(home.path())
-                    .args(["heartbeat", "on"])
+                    .args(["heartbeat", "on", "--harness", "claude"])
                     .output()
                     .expect("toggle")
                     .status

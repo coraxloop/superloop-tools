@@ -343,6 +343,6 @@ pub fn event_command(input: &[u8]) -> &'static str {
 pub fn toggle_command() -> Command {
     let mut command =
         Command::new(std::env::var_os("SUPERLOOP_TEST_BINARY").expect("SUPERLOOP_TEST_BINARY"));
-    command.arg("heartbeat");
+    command.args(["heartbeat", "--harness", "claude"]);
     command
 }

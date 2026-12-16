@@ -312,33 +312,33 @@ fn scenario_09_project_and_global_toggle_status_control_injection() {
 
     assert_eq!(
         project_off.stdout,
-        format!("orchestrator OFF for {}\n", project.display()).into_bytes()
+        format!("orchestrator OFF [claude] for {}\n", project.display()).into_bytes()
     );
     assert_eq!(blocked.stdout, [] as [u8; 0]);
     assert!(
         String::from_utf8(project_status.stdout)
             .expect("status UTF-8")
             .starts_with(&format!(
-                "OFF ({})\nglobal: on\nproject: off\n",
+                "OFF [claude] ({})\nharness: claude\nglobal: on\nproject: off\n",
                 project.display()
             ))
     );
     assert_eq!(
         project_on.stdout,
-        format!("orchestrator ON for {}\n", project.display()).into_bytes()
+        format!("orchestrator ON [claude] for {}\n", project.display()).into_bytes()
     );
     assert_ne!(enabled.stdout, [] as [u8; 0]);
-    assert_eq!(global_off.stdout, b"orchestrator OFF globally\n");
+    assert_eq!(global_off.stdout, b"orchestrator OFF [claude] globally\n");
     assert_eq!(globally_blocked.stdout, [] as [u8; 0]);
     assert!(
         String::from_utf8(global_status.stdout)
             .expect("global status UTF-8")
             .starts_with(&format!(
-                "OFF ({})\nglobal: off\nproject: on\n",
+                "OFF [claude] ({})\nharness: claude\nglobal: off\nproject: on\n",
                 project.display()
             ))
     );
-    assert_eq!(global_on.stdout, b"orchestrator ON globally\n");
+    assert_eq!(global_on.stdout, b"orchestrator ON [claude] globally\n");
 }
 
 /// ´test:integration:scenario-10-oversized-and-missing-rulebooks-are-silent-and-logged´
