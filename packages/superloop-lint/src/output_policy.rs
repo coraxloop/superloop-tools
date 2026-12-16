@@ -218,6 +218,12 @@ fn prepared_record(record: &output::ControlPlaneRecord) -> output::ControlPlaneR
 /// Returns a serialization or stderr write error.
 pub fn emit_control_plane_record(record: &output::ControlPlaneRecord) -> io::Result<()> {
     let record = prepared_record(record);
+    if let Some(output::ControlPlaneFields::Observation { observation, .. }) = &record.fields {
+        let payload: crate::observation::OperationObservation =
+            serde_json::from_value(observation.clone())?;
+        payload.validate()?;
+        return output::observation::emit_observation_line(&identified(&record));
+    }
     if record.kind == output::ControlPlaneRecordKind::Version
         && let Some(identity) = BUILD_IDENTITY.get()
     {

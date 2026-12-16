@@ -1,3 +1,21 @@
+//! # Test index
+//!
+//! | Test | Area | Claim |
+//! |------|------|-------|
+//! | [`touch_stamp_creates_empty_and_redates_an_empty_stamp`] | checkeroutput | — |
+//! | [`touch_stamp_refuses_a_nonempty_stamp_without_destroying_it`] | checkeroutput | — |
+//! | [`build_mode_writes_report_then_touches_stamp`] | checkeroutput | — |
+//! | [`build_mode_leaves_an_unchanged_report_untouched_on_rerun`] | checkeroutput | — |
+//! | [`build_mode_publishes_a_publicly_readable_report`] | checkeroutput | — |
+//! | [`a_half_specified_output_mode_is_invalid`] | checkeroutput | — |
+//! | [`a_failed_report_write_leaves_the_stamp_untouched`] | checkeroutput | — |
+//! | [`build_mode_rejects_aliased_report_and_stamp`] | checkeroutput | — |
+//! | [`an_absent_report_is_published_publicly_readable`] | checkeroutput | — |
+//! | [`a_current_report_with_a_correct_mode_is_untouched`] | checkeroutput | — |
+//! | [`a_stale_report_is_rewritten`] | checkeroutput | — |
+//! | [`an_owner_only_current_report_is_mode_repaired_without_rewriting`] | checkeroutput | — |
+//! | [`missing_working_directory_is_an_io_error`] | checkeroutput | — |
+
 /// ´claim:checkeroutput:touch-stamp-creates-empty-and-redates-an-empty-stamp´
 /// ´test:unit:touch-stamp-creates-empty-and-redates-an-empty-stamp´
 #[test]

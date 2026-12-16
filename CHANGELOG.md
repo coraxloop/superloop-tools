@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Check now reports bounded stage timings and actual-work counters in an identified JSON stderr observation, including refusals and tracing-disabled executions. The separation is governed by (`inv:output:observation-never-judges`) and (`inv:output:observation-stays-out-of-build-artifacts`). Compatibility: the new `observation` control kind has envelope schema 2 and a separate payload schema 1; existing kinds retain schema 1 and their bytes. Default INFO adds `stage_complete` diagnostics. Every command's usage error now ends with a second, `unadmitted` observation record. With `RUST_LOG=off`, a refused configuration now prints no refusal diagnostic after retirement of `--text`. Semantic reports and build stamps are unchanged; stderr readers must select JSON record kinds.
+
+### Changed
+
+- Retire `superloop-lint check --text` so configuration refusals use the JSON stderr contract. Compatibility: a caller passing `--text` now gets the usage error for an unknown argument.
+
 ## [0.21.0] - 2026-12-15
 
 ### Added

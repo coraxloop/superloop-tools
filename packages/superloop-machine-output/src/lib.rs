@@ -15,8 +15,12 @@ use tracing_subscriber::fmt::MakeWriter;
 #[cfg(test)]
 mod tests;
 
+pub mod observation;
+
 /// Current JSON control-record schema number.
 pub const CONTROL_PLANE_SCHEMA: u32 = 1;
+/// Control-record schema for the added observation kind.
+pub const OBSERVATION_CONTROL_SCHEMA: u32 = 2;
 /// Replacement for a secret value in free-text diagnostics.
 pub const REDACTED: &str = "[redacted]";
 
@@ -73,6 +77,8 @@ pub enum ControlPlaneRecordKind {
     Status,
     /// Runtime diagnostic or error.
     Diagnostic,
+    /// Bounded operation measurement.
+    Observation,
 }
 
 /// Standard streams referenced by control-plane records.
@@ -115,6 +121,9 @@ pub enum ControlPlaneFields {
         exit_code: u8,
         thread: Option<String>,
     },
+    /// Opaque operation measurement, separate from semantic output.
+    #[non_exhaustive]
+    Observation { observation: serde_json::Value },
 }
 
 /// Shared JSON control-plane record written to stderr.
@@ -246,6 +255,19 @@ impl ControlPlaneRecord {
             &redact_text(message),
             None,
         )
+    }
+
+    /// Build an observation record with a caller-defined JSON payload.
+    #[must_use]
+    pub fn observation(command: &str, observation: serde_json::Value) -> Self {
+        let mut record = Self::new(
+            command,
+            ControlPlaneRecordKind::Observation,
+            "operation observation",
+            Some(ControlPlaneFields::Observation { observation }),
+        );
+        record.schema = OBSERVATION_CONTROL_SCHEMA;
+        record
     }
 }
 

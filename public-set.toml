@@ -1412,6 +1412,9 @@ pattern = "packages/superloop-machine-output/meson.build"
 pattern = "packages/superloop-machine-output/src/lib.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-machine-output/src/observation.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-machine-output/src/tests.rs"
 
 [[include.rows]]
@@ -2993,7 +2996,13 @@ pattern = "packages/superloop-lint/src/bin/README.md"
 pattern = "packages/superloop-lint/src/bin/superloop-lint.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lint/src/bin/superloop-lint/README.md"
+
+[[include.rows]]
 pattern = "packages/superloop-lint/src/bin/superloop-lint/checker_output.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lint/src/bin/superloop-lint/checker_output/README.md"
 
 [[include.rows]]
 pattern = "packages/superloop-lint/src/bin/superloop-lint/checker_output/tests.rs"
@@ -3098,6 +3107,9 @@ pattern = "packages/superloop-lint/src/meson_census.rs"
 pattern = "packages/superloop-lint/src/names.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lint/src/observation.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lint/src/occurrence.rs"
 
 [[include.rows]]
@@ -3195,6 +3207,9 @@ pattern = "packages/superloop-lint/src/tests/label_calculus.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lint/src/tests/mod.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lint/src/tests/observation.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lint/src/tests/owner_reach.rs"

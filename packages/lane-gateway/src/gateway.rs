@@ -1,3 +1,11 @@
+//! # Test index
+//!
+//! | Test | Area | Claim |
+//! |------|------|-------|
+//! | [`unknown_holder_startup_notice_names_remedy`] |  | — |
+//! | [`unknown_action_lock_keeps_one_lane_busy`] |  | — |
+//! | [`gateway_action_lock_process_evidence_has_three_verdicts`] |  | — |
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::error::Error;

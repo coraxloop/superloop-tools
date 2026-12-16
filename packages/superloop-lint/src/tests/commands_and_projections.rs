@@ -7,6 +7,7 @@
 //!
 //! | Test | Area | Claim |
 //! |------|------|-------|
+//! | [`library_capture_covers_only_supplied_preparation`] | observation | Library capture includes only preparation the library invocation owns. |
 //! | [`reports_a_clean_carrier`] | report | A corpus in good standing reports itself as clean, carrying the counts a reader wants — sources scanned, mints, citations resolved — and no findings at all. A tree of prose alone covers no assets, which is a count of zero rather than a defect. |
 //! | [`carries_the_profile_counts_beside_the_prose_counts`] | report | The report carries the inventory profile's counts beside the prose ones, in the structure and in the serialised form alike: how many tests are covered, how many labelled, how many missing, and the split by area. A covered test carrying no label fails the run when its declared owner activates the test profile. |
 //! | [`counts_both_projections_without_writing_anything`] | projection | Projecting without asking for a write counts what would change and touches nothing: both projections are considered, the work each needs is reported, and the sources on disk are byte-for-byte what they were. |
@@ -25,8 +26,67 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::observation::Entry;
+use crate::observation::record_operation;
 use crate::report::{check, project_with};
 use crate::test_support::{declare_label_surface, initialise_and_track};
+
+/// Library capture includes only preparation the library invocation owns.
+///
+/// # Panics
+/// Panics only if the fixture or semantic report comparison fails.
+/// Witnesses (´[TOOLS-inv:output:observation-never-judges]´).
+/// ´claim:observation:library-capture-covers-supplied-work´
+/// ´test:crate:library-capture-covers-only-supplied-preparation´
+#[test]
+fn library_capture_covers_only_supplied_preparation() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    fs::create_dir_all(root.path().join("adr")).expect("create");
+    fs::write(
+        root.path().join("adr/001-one.md"),
+        "## Head · `sec:demo:head`\n",
+    )
+    .expect("write");
+    declare_label_surface(root.path());
+    initialise_and_track(root.path());
+
+    let plain = check(root.path());
+    let captured = record_operation(Entry::LibraryRoot, |_| check(root.path()));
+    assert_eq!(
+        serde_json::to_value(&plain).expect("plain report"),
+        serde_json::to_value(&captured.value).expect("captured report")
+    );
+    assert_eq!(captured.observation.coverage.entry, Entry::LibraryRoot);
+    assert!(
+        captured
+            .observation
+            .stages
+            .iter()
+            .any(|row| row.name == "configuration.load")
+    );
+    assert!(
+        !captured
+            .observation
+            .stages
+            .iter()
+            .any(|row| row.name == "startup.identity")
+    );
+
+    let configuration = record_operation(Entry::LibraryConfiguration, |_| {
+        crate::snapshot::configuration(root.path())
+    });
+    assert_eq!(configuration.observation.stages.len(), 2);
+    assert_eq!(
+        configuration.observation.stages[1].name,
+        "configuration.load"
+    );
+    let compiled = record_operation(Entry::LibraryPlan, |_| {
+        crate::plan::ExecutionPlan::compile(root.path(), configuration.value)
+    });
+    assert!(compiled.value.is_ok());
+    assert_eq!(compiled.observation.stages.len(), 2);
+    assert_eq!(compiled.observation.stages[1].name, "plan.compile");
+}
 
 /// A corpus in good standing reports itself as clean, carrying the counts a
 /// reader wants — sources scanned, mints, citations resolved — and no

@@ -4,6 +4,10 @@ This records changes to the projected shared distribution. The tools repository'
 
 ## [Unreleased]
 
+### Added
+
+- Add the `observation` control kind and a bounded complete-line JSON writer to `superloop-machine-output`. Compatibility: the new kind uses envelope schema 2 with caller-owned payload fields; existing kinds retain schema 1 and their bytes. The shared crate does not define a tool's observation vocabulary.
+
 ## [0.21.0] - 2026-12-15
 
 ### Added

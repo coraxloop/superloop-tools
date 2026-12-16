@@ -89,6 +89,8 @@
 //! | [`the_burn_command_reports_elapsed_micros`] | cli | The burn command reports its wall time in the result object, matching the judging commands that decide a corpus verdict. |
 //! | [`the_external_document_in_public_pack_mode_is_honored_and_its_path_reported`] | burn | Public-pack mode reads the outside-tree document when the declared local document is absent, reports the supplied path and external source kind, and uses its modes to find public occurrences with their file and line while preserving the policy-local exclusion. |
 //! | [`two_runs_over_the_same_tree_produce_payload_identical_reports`] | report | Two superloop-pack checks over the same immutable tree and verifier input emit identical JSON payloads after eliding the wall-time field, so neither filesystem order nor value matching introduces report drift. |
+//! | [`check_observation_covers_admission_and_publication`] | observation | A completed direct check records entry, work, publication and wire-form progress. |
+//! | [`check_observation_survives_filters_and_configuration_refusal`] | observation | Tracing filters cannot hide the final observation on configuration refusal. |
 //! | [`a_clean_build_check_publishes_stable_report_bytes`] | cli | A clean build check publishes stable report bytes and an empty, refreshed stamp. |
 //! | [`a_failing_build_check_never_stamps_success`] | cli | A completed check with findings writes a report but never a success stamp. |
 //! | [`a_nonempty_build_stamp_is_preserved_and_refused`] | cli | A stamp carrying foreign bytes is preserved and refused. |
@@ -566,7 +568,7 @@ fn programme_fixture(policy: &str, programme: Option<&str>, list: &str) -> tempf
 }
 
 fn assert_programme_refusal(root: &Path, message: &str) {
-    let output = programme_command(root, &["check", "--text"]);
+    let output = programme_command(root, &["check"]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(output.stdout, [] as [u8; 0]);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1923,7 +1925,7 @@ fn format_namespaces_refuse_foreign_identities_before_checking() {
             message.contains(&format!("{file}: {expected}")),
             "{message}"
         );
-        assert_named_refusal(root.path(), &message, &format!("{file}: {expected}"));
+        assert_named_refusal(&message, &format!("{file}: {expected}"));
         write(root.path(), file, &original);
     }
 
@@ -1942,7 +1944,7 @@ fn format_namespaces_refuse_foreign_identities_before_checking() {
     );
 }
 
-fn assert_named_refusal(root: &Path, message: &str, expected: &str) {
+fn assert_named_refusal(message: &str, expected: &str) {
     let records: Vec<serde_json::Value> = message
         .lines()
         .map(|line| serde_json::from_str(line).expect("JSON diagnostic"))
@@ -1955,18 +1957,6 @@ fn assert_named_refusal(root: &Path, message: &str, expected: &str) {
     assert_eq!(
         records[0]["fields"]["kind"],
         "the declared configuration is not a snapshot"
-    );
-    let text = Command::new(env!("CARGO_BIN_EXE_superloop-lint"))
-        .env("RUST_LOG", "off")
-        .args(["check", "--text", "--root"])
-        .arg(root)
-        .output()
-        .expect("text refusal");
-    assert_eq!(text.status.code(), Some(1));
-    assert_eq!(text.stdout, [] as [u8; 0]);
-    assert_eq!(
-        String::from_utf8(text.stderr).expect("text diagnostics"),
-        format!("{expected}\n")
     );
 }
 
@@ -4975,7 +4965,22 @@ fn build_mode_fixture(source: &str) -> tempfile::TempDir {
 }
 
 fn run_build_check(root: &Path, report: &Path, stamp: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_superloop-lint"))
+    run_build_check_with_filter(root, report, stamp, None)
+}
+
+fn run_build_check_with_filter(
+    root: &Path,
+    report: &Path,
+    stamp: &Path,
+    filter: Option<&str>,
+) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_superloop-lint"));
+    if let Some(filter) = filter {
+        command.env("RUST_LOG", filter);
+    } else {
+        command.env_remove("RUST_LOG");
+    }
+    command
         .args(["check", "--root"])
         .arg(root)
         .arg("--write-report")
@@ -4986,12 +4991,131 @@ fn run_build_check(root: &Path, report: &Path, stamp: &Path) -> std::process::Ou
         .expect("run build-mode check")
 }
 
+fn stderr_records(output: &std::process::Output) -> Vec<serde_json::Value> {
+    output
+        .stderr
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).expect("JSON stderr record"))
+        .collect()
+}
+
+fn final_observation(output: &std::process::Output) -> serde_json::Value {
+    let records = stderr_records(output);
+    let observations: Vec<_> = records
+        .iter()
+        .filter(|record| record["kind"] == "observation")
+        .collect();
+    assert_eq!(observations.len(), 1, "{:?}", output.stderr);
+    assert_eq!(records.last(), Some(observations[0]));
+    observations[0]["fields"]["observation"].clone()
+}
+
+/// A completed direct check records entry, work, publication and wire-form progress.
+///
+/// # Panics
+/// Panics only if the fixture or executable fails its output contract.
+/// ´claim:observation:check-covers-admission-and-publication´
+/// ´test:integration:check-observation-covers-admission-and-publication´
+#[test]
+fn check_observation_covers_admission_and_publication() {
+    let root = build_mode_fixture("## Head · `sec:fixture:head`\n\nCites (`sec:fixture:head`).\n");
+    let output = Command::new(env!("CARGO_BIN_EXE_superloop-lint"))
+        .env("RUST_LOG", "info")
+        .args(["check", "--root"])
+        .arg(root.path())
+        .output()
+        .expect("direct check");
+    assert_eq!(output.status.code(), Some(0), "{:?}", output.stderr);
+    let observation = final_observation(&output);
+    assert_eq!(observation["operation"], "check");
+    assert_eq!(observation["coverage"]["entry"], "cli");
+    assert_eq!(observation["coverage"]["end"], "semantic-publication");
+    assert_eq!(observation["output"], "direct");
+    assert_eq!(observation["publication"], "complete");
+    assert_eq!(observation["exit_code"], 0);
+    let stages = observation["stages"].as_array().expect("stages");
+    assert_eq!(stages[0]["name"], "check");
+    for name in [
+        "startup.identity",
+        "admission.arguments",
+        "configuration.load",
+        "plan.compile",
+        "reader.prepare",
+        "check.evaluate",
+        "result.publish",
+    ] {
+        assert!(stages.iter().any(|stage| stage["name"] == name), "{name}");
+    }
+    let checks_run: u64 = stages
+        .iter()
+        .map(|stage| stage["counts"]["checks_run"].as_u64().unwrap_or(0))
+        .sum();
+    assert_eq!(checks_run, 17);
+    assert_eq!(
+        observation["unmeasured"]
+            .as_array()
+            .expect("unmeasured")
+            .len(),
+        12
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report");
+    assert!(report["elapsed_micros"].is_number());
+
+    let progress = stderr_records(&output);
+    let admission = progress
+        .iter()
+        .find(|record| record["fields"]["stage"] == "admission.output")
+        .expect("admission progress");
+    let fields = admission["fields"].as_object().expect("progress fields");
+    assert!(!fields.contains_key("policy"));
+    assert!(!fields.contains_key("owner"));
+    assert_eq!(fields["outcome"], "completed");
+    let profile = progress
+        .iter()
+        .find(|record| record["fields"]["stage"] == "inventory.tests")
+        .expect("profile progress");
+    assert_eq!(profile["fields"]["policy"], "profile.tests-conform");
+}
+
+/// Tracing filters cannot hide the final observation on configuration refusal.
+///
+/// # Panics
+/// Panics only if the fixture or executable fails its output contract.
+/// ´claim:observation:check-observes-filters-and-configuration-refusal´
+/// ´test:integration:check-observation-survives-filters-and-configuration-refusal´
+#[test]
+fn check_observation_survives_filters_and_configuration_refusal() {
+    let root = tempfile::tempdir().expect("fixture");
+    for filter in ["off", "debug"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_superloop-lint"))
+            .env("RUST_LOG", filter)
+            .args(["check", "--root"])
+            .arg(root.path())
+            .output()
+            .expect("refused check");
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, b"");
+        let observation = final_observation(&output);
+        assert_eq!(observation["publication"], "not-attempted");
+        assert_eq!(
+            observation["stages"]
+                .as_array()
+                .expect("stages")
+                .last()
+                .expect("last")["outcome"],
+            "refused"
+        );
+    }
+}
+
 /// A clean build check publishes stable report bytes and an empty, refreshed stamp.
 ///
 /// # Panics
 ///
 /// Panics only if the fixture cannot be written or the linter violates the stamp contract.
 ///
+/// Witnesses (´[TOOLS-inv:output:observation-stays-out-of-build-artifacts]´).
 /// ´claim:cli:a-clean-build-check-publishes-stable-report-bytes´
 /// ´test:integration:a-clean-build-check-publishes-stable-report-bytes´
 #[test]
@@ -5003,6 +5127,9 @@ fn a_clean_build_check_publishes_stable_report_bytes() {
     let first = run_build_check(root.path(), &report, &stamp);
     assert_eq!(first.status.code(), Some(0), "{:?}", first.stderr);
     assert_eq!(first.stdout, b"");
+    let first_observation = final_observation(&first);
+    assert_eq!(first_observation["output"], "build");
+    assert_eq!(first_observation["publication"], "complete");
     assert_eq!(fs::metadata(&stamp).expect("stamp").len(), 0);
     let bytes = fs::read(&report).expect("report");
     let modified = fs::metadata(&report)
@@ -5010,9 +5137,12 @@ fn a_clean_build_check_publishes_stable_report_bytes() {
         .modified()
         .expect("mtime");
     std::thread::sleep(std::time::Duration::from_millis(20));
-    let second = run_build_check(root.path(), &report, &stamp);
+    let second = run_build_check_with_filter(root.path(), &report, &stamp, Some("off"));
     assert_eq!(second.status.code(), Some(0), "{:?}", second.stderr);
     assert_eq!(second.stdout, b"");
+    let second_observation = final_observation(&second);
+    assert_eq!(second_observation["output"], "build");
+    assert_eq!(second_observation["publication"], "complete");
     assert_eq!(fs::read(&report).expect("second report"), bytes);
     assert_eq!(
         fs::metadata(&report)
@@ -5029,6 +5159,7 @@ fn a_clean_build_check_publishes_stable_report_bytes() {
 ///
 /// Panics only if the fixture cannot be written or a failing check stamps success.
 ///
+/// Witnesses (´[TOOLS-inv:output:observation-stays-out-of-build-artifacts]´).
 /// ´claim:cli:a-failing-build-check-never-stamps-success´
 /// ´test:integration:a-failing-build-check-never-stamps-success´
 #[test]
@@ -5042,6 +5173,9 @@ fn a_failing_build_check_never_stamps_success() {
     assert_eq!(result.status.code(), Some(3), "{:?}", result.stderr);
     assert!(report.exists());
     assert!(!stamp.exists());
+    let observation = final_observation(&result);
+    assert_eq!(observation["exit_code"], 3);
+    assert_eq!(observation["publication"], "complete");
 }
 
 /// A stamp carrying foreign bytes is preserved and refused.
@@ -5090,6 +5224,19 @@ fn incomplete_and_writing_output_pairs_are_usage_errors() {
         .output()
         .expect("writing pair");
     assert_eq!(write.status.code(), Some(2));
+    let retired_text = Command::new(env!("CARGO_BIN_EXE_superloop-lint"))
+        .args(["check", "--text"])
+        .output()
+        .expect("retired argument");
+    assert_eq!(retired_text.status.code(), Some(2));
+    assert_eq!(retired_text.stdout, [] as [u8; 0]);
+    let usage = stderr_records(&retired_text)
+        .into_iter()
+        .find(|record| record["kind"] == "usage_error")
+        .expect("JSON usage record");
+    assert_eq!(usage["kind"], "usage_error");
+    assert_eq!(usage["fields"]["clap_error_kind"], "unknown_argument");
+    assert_eq!(final_observation(&retired_text)["operation"], "unadmitted");
     assert!(!report.exists());
 }
 
@@ -5110,6 +5257,7 @@ fn an_absent_declaration_refuses_without_running_the_command() {
     track(root.path());
 
     let output = Command::new(env!("CARGO_BIN_EXE_superloop-lint"))
+        .env_remove("RUST_LOG")
         .args(["check", "--root"])
         .arg(root.path())
         .output()
@@ -5118,10 +5266,22 @@ fn an_absent_declaration_refuses_without_running_the_command() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(output.stdout, b"");
 
-    let refusals: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stderr)
-        .into_iter()
-        .collect::<Result<_, _>>()
-        .expect("five refusal records on stderr");
+    let records = stderr_records(&output);
+    let refusals: Vec<_> = records
+        .iter()
+        .filter(|record| record["fields"]["kind"] == "the declared configuration is not a snapshot")
+        .collect();
+    let observation = final_observation(&output);
+    assert_eq!(observation["operation"], "check");
+    assert_eq!(observation["publication"], "not-attempted");
+    assert_eq!(
+        observation["stages"]
+            .as_array()
+            .expect("stages")
+            .last()
+            .expect("last")["name"],
+        "configuration.load"
+    );
 
     assert_eq!(refusals.len(), 5);
 
@@ -5544,6 +5704,26 @@ fn frozen_observable(
     expected_len: usize,
     expected_digest: &str,
 ) {
+    frozen_observable_with_observation(
+        name,
+        output,
+        elide_elapsed,
+        expected_status,
+        expected_len,
+        expected_digest,
+        false,
+    );
+}
+
+fn frozen_observable_with_observation(
+    name: &str,
+    output: &std::process::Output,
+    elide_elapsed: bool,
+    expected_status: i32,
+    expected_len: usize,
+    expected_digest: &str,
+    expected_observation: bool,
+) {
     assert_eq!(
         output.status.code(),
         Some(expected_status),
@@ -5551,7 +5731,13 @@ fn frozen_observable(
         output.stdout,
         output.stderr
     );
-    assert_eq!(output.stderr, b"", "{name} stderr");
+    if expected_observation {
+        let records = stderr_records(output);
+        assert_eq!(records.len(), 1, "{name} stderr");
+        assert_eq!(final_observation(output)["operation"], "check");
+    } else {
+        assert_eq!(output.stderr, b"", "{name} stderr");
+    }
 
     let stdout = if elide_elapsed {
         Cow::Owned(report_without_elapsed_suffix(&output.stdout))
@@ -5616,13 +5802,14 @@ fn characterizes_no_surface_bytes() {
         ("no-surface-fix-todo", &["fix", "--profile", "todo"][..]),
     ] {
         let output = observable(root.path(), arguments);
-        frozen_observable(
+        frozen_observable_with_observation(
             name,
             &output,
             false,
             1,
             0,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            name == "no-surface-check",
         );
     }
 }
@@ -5749,13 +5936,14 @@ fn characterization_projection_fixture() -> tempfile::TempDir {
 fn characterizes_check_bytes() {
     let root = characterization_prose_fixture();
     let output = observable(root.path(), &["check"]);
-    frozen_observable(
+    frozen_observable_with_observation(
         "check",
         &output,
         false,
         1,
         0,
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        true,
     );
 }
 
@@ -6719,14 +6907,20 @@ fn expected_list_rewrite(name: &str) -> &'static str {
 fn programme_outside_checkout_names_tracked_directory_requirement() {
     let root = programme_fixture(LOCAL_POLICY, Some(LOCAL_PROGRAMME), "allowances = []");
     fs::remove_dir_all(root.path().join(".git")).expect("remove checkout metadata");
-    let output = programme_command(root.path(), &["check", "--text"]);
+    let output = programme_command(root.path(), &["check"]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(output.stdout, [] as [u8; 0]);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let records: Vec<serde_json::Value> = stderr
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("JSON refusal"))
+        .collect();
     assert!(
-        stderr.contains(&format!(
-            "PROJECTA : {LOCAL_POLICY}: programme package \"packages/local-lint\": cannot enumerate the repository's tracked paths required by the tracked-directory check"
-        )),
+        records.iter().any(|record| record["fields"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(&format!(
+                "PROJECTA : {LOCAL_POLICY}: programme package \"packages/local-lint\": cannot enumerate the repository's tracked paths required by the tracked-directory check"
+            )))),
         "{stderr}"
     );
     assert!(!stderr.contains("public-set"), "{stderr}");

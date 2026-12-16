@@ -44,6 +44,7 @@ pkg_superloop_lint_rust = files(
   'src/meson_census.rs',
   'src/output_policy.rs',
   'src/names.rs',
+  'src/observation.rs',
   'src/occurrence.rs',
   'src/outline.rs',
   'src/partition.rs',
@@ -74,6 +75,7 @@ pkg_superloop_lint_rust = files(
   'src/tests/graph_reporting.rs',
   'src/tests/label_calculus.rs',
   'src/tests/mod.rs',
+  'src/tests/observation.rs',
   'src/tests/owner_reach.rs',
   'src/tests/partition_and_universe.rs',
   'src/tests/profile_writers.rs',
@@ -96,6 +98,8 @@ pkg_superloop_lint_prose = files(
   'docs/adrs.md',
   'src/README.md',
   'src/bin/README.md',
+  'src/bin/superloop-lint/README.md',
+  'src/bin/superloop-lint/checker_output/README.md',
   'src/tests/README.md',
   'tests/README.md',
   'tests/fixtures/fmt/blockquotes.md',
@@ -233,13 +237,13 @@ dependency_ledger += ['''
 ''']
 
 dependency_ledger += ['''
-{"kind":"meson-call","site":"packages/superloop-lint/meson.build:custom_target#1","sha256":"5d58c2a0c06db241bdc59317f8835ada6178fe82df36e415a7caf5c97866d81a","caller":"meson:superloop-lint","owner":"superloop-lint","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"8a730c47e2ea45681fbcf73b52f4c5c6dfa05914ec9f0eabf78eb5cfbe2dac3d"}
-{"kind":"meson-call","site":"packages/superloop-lint/meson.build:custom_target#2","sha256":"71814269cf68d9111e5f2c4a7c3b227c4fa1f87c0842cf5a87f34510a96edfd3","caller":"meson:superloop-lint","owner":"superloop-lint","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage a release-tagged regular copy and its own build record from the same compiled linter image","scope_sha256":"8a730c47e2ea45681fbcf73b52f4c5c6dfa05914ec9f0eabf78eb5cfbe2dac3d"}
+{"kind":"meson-call","site":"packages/superloop-lint/meson.build:custom_target#1","sha256":"5d58c2a0c06db241bdc59317f8835ada6178fe82df36e415a7caf5c97866d81a","caller":"meson:superloop-lint","owner":"superloop-lint","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage the declared binary from the shared workspace artifact without compilation; validate its installed identity and publish changed bytes with the owning version, release group, repository and full source commit","scope_sha256":"dc1d84d1c864fd47163a04df7bfb686af896e73f952a5179790f6d4260279501"}
+{"kind":"meson-call","site":"packages/superloop-lint/meson.build:custom_target#2","sha256":"71814269cf68d9111e5f2c4a7c3b227c4fa1f87c0842cf5a87f34510a96edfd3","caller":"meson:superloop-lint","owner":"superloop-lint","callees":["external:env","libexec/build-sync"],"lookup":"build-artifact","contract":"Stage a release-tagged regular copy and its own build record from the same compiled linter image","scope_sha256":"dc1d84d1c864fd47163a04df7bfb686af896e73f952a5179790f6d4260279501"}
 ''']
 
 dependency_ledger += ['''
-{"kind":"meson-call","site":"packages/superloop-lint/meson.build:find_program#1","caller":"meson:superloop-lint","owner":"superloop-lint","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"8a730c47e2ea45681fbcf73b52f4c5c6dfa05914ec9f0eabf78eb5cfbe2dac3d"}
-{"kind":"meson-call","site":"packages/superloop-lint/meson.build:find_program#2","caller":"meson:superloop-lint","owner":"superloop-lint","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env for the tagged copy's build-sync stage","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"8a730c47e2ea45681fbcf73b52f4c5c6dfa05914ec9f0eabf78eb5cfbe2dac3d"}
+{"kind":"meson-call","site":"packages/superloop-lint/meson.build:find_program#1","caller":"meson:superloop-lint","owner":"superloop-lint","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env to invoke the shared artifact staging helper","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"dc1d84d1c864fd47163a04df7bfb686af896e73f952a5179790f6d4260279501"}
+{"kind":"meson-call","site":"packages/superloop-lint/meson.build:find_program#2","caller":"meson:superloop-lint","owner":"superloop-lint","callees":["external:env"],"lookup":"build-artifact","contract":"Resolve env for the tagged copy's build-sync stage","sha256":"b62d20523b3020eda924514b28e44088ad53c63f5119c0cbe311ef37a405f3ac","scope_sha256":"dc1d84d1c864fd47163a04df7bfb686af896e73f952a5179790f6d4260279501"}
 ''']
 
 # Publication command dependencies.
@@ -272,5 +276,7 @@ dependency_ledger += ['''
 {"kind":"call","site":"packages/superloop-lint/tests/corpus.rs:env ! (\"CARGO_BIN_EXE_superloop-lint\")#34","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"env ! (\"CARGO_BIN_EXE_superloop-lint\")","callee":"bin/superloop-lint","lookup":"test-executable","binding":"CARGO_BIN_EXE_superloop-lint","contract":"Verify export refuses a head with no words, names its label, file and empty head, and writes no output"}
 {"kind":"call","site":"packages/superloop-lint/tests/corpus.rs:env ! (\"CARGO_BIN_EXE_superloop-lint\")#35","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"env ! (\"CARGO_BIN_EXE_superloop-lint\")","callee":"bin/superloop-lint","lookup":"test-executable","binding":"CARGO_BIN_EXE_superloop-lint","contract":"Verify incapable and malformed Python readers refuse before report or stamp publication"}
 {"kind":"call","site":"packages/superloop-lint/tests/corpus.rs:env ! (\"CARGO_BIN_EXE_superloop-lint\")#36","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"env ! (\"CARGO_BIN_EXE_superloop-lint\")","callee":"bin/superloop-lint","lookup":"test-executable","binding":"CARGO_BIN_EXE_superloop-lint","contract":"Verify Python fix repairs safe docstrings, preserves correct spellings and refuses unsafe sites"}
+{"kind":"call","site":"packages/superloop-lint/tests/corpus.rs:env ! (\"CARGO_BIN_EXE_superloop-lint\")#37","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"env ! (\"CARGO_BIN_EXE_superloop-lint\")","callee":"bin/superloop-lint","lookup":"test-executable","binding":"CARGO_BIN_EXE_superloop-lint","contract":"Witness command observation stages, counters, refusals and build artifact equivalence"}
+{"kind":"call","site":"packages/superloop-lint/tests/corpus.rs:env ! (\"CARGO_BIN_EXE_superloop-lint\")#38","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"env ! (\"CARGO_BIN_EXE_superloop-lint\")","callee":"bin/superloop-lint","lookup":"test-executable","binding":"CARGO_BIN_EXE_superloop-lint","contract":"Witness direct command observation admission, terminal output and tracing-disabled paths"}
 {"kind":"call","site":"packages/superloop-lint/src/bin/superloop-lint/checker_output/tests.rs:\"sh\"#1","caller":"superloop-lint","owner":"SUPERLOOPLINT","selector":"\"sh\"","callee":"external:sh","lookup":"public-command","contract":"Exercise the removed-working-directory checker fixture through the POSIX shell"}
 ''']

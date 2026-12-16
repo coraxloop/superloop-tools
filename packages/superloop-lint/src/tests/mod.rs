@@ -10,6 +10,7 @@ mod coverage_reporting;
 mod future_plan;
 mod graph_reporting;
 mod label_calculus;
+mod observation;
 mod owner_reach;
 mod partition_and_universe;
 mod profile_writers;

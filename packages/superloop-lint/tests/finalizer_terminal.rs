@@ -1,3 +1,10 @@
+//! # Test index
+//!
+//! | Test | Area | Claim |
+//! |------|------|-------|
+//! | [`citation_sites_terminal_refusal_exits_usage`] | checkeroutput | The CLI refuses terminal stdout before a citation-sites run starts. |
+//! | [`export_terminal_refusal_exits_usage`] | checkeroutput | The CLI refuses terminal stdout before an export run starts. |
+
 use std::process::{Command, Stdio};
 
 fn root() -> std::path::PathBuf {

@@ -75,6 +75,8 @@
 |(`test:integration:the-burn-command-reports-elapsed-micros`)|cli|The burn command reports its wall time in the result object, matching the judging commands that decide a corpus verdict.|
 |(`test:integration:the-external-document-in-public-pack-mode-is-honored-and-its-path-reported`)|burn|Public-pack mode reads the outside-tree document when the declared local document is absent, reports the supplied path and external source kind, and uses its modes to find public occurrences with their file and line while preserving the policy-local exclusion.|
 |(`test:integration:two-runs-over-the-same-tree-produce-payload-identical-reports`)|report|Two superloop-pack checks over the same immutable tree and verifier input emit identical JSON payloads after eliding the wall-time field, so neither filesystem order nor value matching introduces report drift.|
+|(`test:integration:check-observation-covers-admission-and-publication`)|observation|A completed direct check records entry, work, publication and wire-form progress.|
+|(`test:integration:check-observation-survives-filters-and-configuration-refusal`)|observation|Tracing filters cannot hide the final observation on configuration refusal.|
 |(`test:integration:a-clean-build-check-publishes-stable-report-bytes`)|cli|A clean build check publishes stable report bytes and an empty, refreshed stamp.|
 |(`test:integration:a-failing-build-check-never-stamps-success`)|cli|A completed check with findings writes a report but never a success stamp.|
 |(`test:integration:a-nonempty-build-stamp-is-preserved-and-refused`)|cli|A stamp carrying foreign bytes is preserved and refused.|

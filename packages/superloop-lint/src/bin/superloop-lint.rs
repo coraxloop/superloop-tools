@@ -5,6 +5,9 @@
 //!
 //! | Test | Area | Claim |
 //! |------|------|-------|
+//! | [`selected_exit_codes_match_the_command_contract`] | observation | CLI exit mapping is limited to the four established statuses. |
+//! | [`terminal_help_and_version_keep_their_contracts`] | observation | Help and version parse to successful control records; terminal refusal has its declared kind. |
+//! | [`failed_observation_delivery_keeps_the_selected_exit`] | observation | Secondary stderr delivery does not change the selected semantic exit. |
 //! | [`panic_and_terminal_records_keep_identity`] | identity | Panic and terminal refusal records retain the process identity without exposing a panic payload. |
 //! | [`unavailable_running_image_is_named_without_refusing`] | identity | A missing running-image handle is a named absence, never an execution prerequisite. |
 
@@ -14,8 +17,7 @@
 //!
 //! This command follows the global JSON-only output contract of (´[TOOLS-spec:output:machine-json-streams]´).
 //! Stdout carries exactly one JSON result object followed by one newline, stderr
-//! carries JSON control-plane and diagnostic records (or configuration refusal
-//! lines with `check --text`), and stdout is refused when
+//! carries JSON control-plane and diagnostic records, and stdout is refused when
 //! it is attached to a terminal.
 //!
 //! # Documented exit-code exception
@@ -91,13 +93,16 @@
 #[path = "superloop-lint/checker_output.rs"]
 mod checker_output;
 
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use serde::Serialize;
+use superloop_lint::observation::{self, Attribution, StageId, within_stage};
+use superloop_lint::observation::{
+    Entry, FailureClass, Operation as ObservedOperation, Output, Publication, WorkCounter,
+};
 use superloop_lint::output_policy as policy;
 use superloop_lint::{
     AssemblyWritePlan, BurnWritePlan, Configuration, Control, ControlWritePlan, DEFAULT_HUBS,
@@ -208,10 +213,6 @@ enum Command {
         /// Repository root whose carrier is checked.
         #[arg(long, default_value = ".")]
         root: PathBuf,
-
-        /// Print configuration refusals as plain text on stderr.
-        #[arg(long)]
-        text: bool,
 
         #[command(flatten)]
         output: checker_output::CheckOutputArgs,
@@ -390,17 +391,113 @@ enum Profile {
 }
 
 fn main() -> ExitCode {
-    let identity = build_identity();
-    let _policy_registered = policy::register_build_identity(identity);
-    policy::install_json_panic_hook(COMMAND);
-    policy::version_or_exit("superloop-lint", env!("CARGO_PKG_VERSION"), None);
-    let command_started = Instant::now();
-    let args = policy::parse_args_or_exit::<Args>();
+    enum Admitted {
+        Final(ExitCode, bool),
+        Other(Box<Args>, Instant),
+    }
+    let started = Instant::now();
+    let recorded = observation::record_operation_at(Entry::Cli, started, |scope| {
+        within_stage(StageId::StartupIdentity, Attribution::clear(), |_| {
+            let _registered = policy::register_build_identity(build_identity());
+        });
+        policy::install_json_panic_hook(COMMAND);
+        policy::version_or_exit("superloop-lint", env!("CARGO_PKG_VERSION"), None);
+        let command_started = Instant::now();
+        let args = match within_stage(StageId::AdmissionArguments, Attribution::clear(), |stage| {
+            let parsed =
+                output::parse_args_from::<Args, _, _>(std::env::args_os()).map_err(Box::new);
+            if parsed
+                .as_ref()
+                .is_err_and(|exit| exit.exit == output::ExitClass::Usage)
+            {
+                stage.refuse(FailureClass::Usage);
+            }
+            parsed
+        }) {
+            Ok(args) => args,
+            Err(exit) => {
+                let _ignored = policy::emit_control_plane_record(&exit.record);
+                let usage = exit.exit == output::ExitClass::Usage;
+                if usage {
+                    scope.refuse(FailureClass::Usage);
+                    scope.finish_cli(2, Publication::NotAttempted);
+                }
+                return Admitted::Final(exit.exit.exit_code(), usage);
+            }
+        };
 
-    policy::install_json_panic_hook(COMMAND);
-    policy::init_json_tracing_with_debug(args.base.debug, tracing::Level::INFO);
+        within_stage(StageId::AdmissionSetup, Attribution::clear(), |_| {
+            policy::install_json_panic_hook(COMMAND);
+            policy::init_json_tracing_with_debug(args.base.debug, tracing::Level::INFO);
+        });
+        let check_output = if let Command::Check { output, .. } = &args.command {
+            scope.admitted(
+                ObservedOperation::Check,
+                if output.report.is_some() {
+                    Output::Build
+                } else {
+                    Output::Direct
+                },
+            );
+            scope.enable_progress();
+            true
+        } else {
+            false
+        };
+        let refused = within_stage(StageId::AdmissionOutput, Attribution::clear(), |stage| {
+            let output = output_pair(&args.command);
+            let build_mode = output.is_some_and(|pair| pair.report.is_some());
+            if !build_mode && let Some(record) = output::stdout_tty_refusal_record(COMMAND) {
+                let _ignored = policy::emit_control_plane_record(&record);
+                stage.refuse(FailureClass::Terminal);
+                return true;
+            }
+            false
+        });
+        if refused {
+            if check_output {
+                scope.refuse(FailureClass::Terminal);
+                scope.finish_cli(2, Publication::NotAttempted);
+            }
+            return Admitted::Final(output::ExitClass::Usage.exit_code(), check_output);
+        }
+        if !check_output {
+            return Admitted::Other(Box::new(args), command_started);
+        }
+        let code = dispatch_admitted(args, command_started);
+        scope.finish_check(selected_exit_code(code));
+        Admitted::Final(code, true)
+    });
+    match recorded.value {
+        Admitted::Final(code, publish) => {
+            if publish {
+                return finish_observation(
+                    code,
+                    recorded.observation,
+                    policy::emit_control_plane_record,
+                );
+            }
+            code
+        }
+        Admitted::Other(args, command_started) => dispatch_admitted(*args, command_started),
+    }
+}
 
-    let output = match &args.command {
+fn finish_observation(
+    code: ExitCode,
+    observation: observation::OperationObservation,
+    emit: impl FnOnce(&output::ControlPlaneRecord) -> std::io::Result<()>,
+) -> ExitCode {
+    let Ok(payload) = serde_json::to_value(observation) else {
+        return code;
+    };
+    let record = output::ControlPlaneRecord::observation(COMMAND, payload);
+    let _ignored = emit(&record);
+    code
+}
+
+const fn output_pair(command: &Command) -> Option<&checker_output::CheckOutputArgs> {
+    match command {
         Command::CitationSites { output, .. }
         | Command::Export { output, .. }
         | Command::Check { output, .. }
@@ -409,13 +506,10 @@ fn main() -> ExitCode {
         | Command::Project { output, .. }
         | Command::Fmt { output, .. } => Some(output),
         _ => None,
-    };
-    let build_mode = output.is_some_and(|pair| pair.report.is_some());
-    if !build_mode && let Some(record) = output::stdout_tty_refusal_record(COMMAND) {
-        let _ignored = policy::emit_control_plane_record(&record);
-        return output::ExitClass::Usage.exit_code();
     }
+}
 
+fn dispatch_admitted(args: Args, command_started: Instant) -> ExitCode {
     if let Command::Fmt {
         check,
         paths,
@@ -429,6 +523,15 @@ fn main() -> ExitCode {
     }
 
     run_corpus_command(args, command_started)
+}
+
+fn selected_exit_code(code: ExitCode) -> u8 {
+    for selected in [0, 1, 2, 3] {
+        if code == ExitCode::from(selected) {
+            return selected;
+        }
+    }
+    1
 }
 
 fn build_identity() -> policy::BuildIdentity {
@@ -468,6 +571,7 @@ fn running_image_digest(handle: Option<&std::path::Path>) -> (Option<String>, Op
         return (None, Some("no-running-image-handle".to_owned()));
     };
     let measured = (|| {
+        observation::add_work(WorkCounter::ArtifactReadAttempts, 1);
         let mut image = std::fs::File::open(handle)?;
         let mut hash = Sha256::new();
         let mut buffer = [0_u8; 8192];
@@ -476,6 +580,10 @@ fn running_image_digest(handle: Option<&std::path::Path>) -> (Option<String>, Op
             if count == 0 {
                 break;
             }
+            observation::add_work(
+                WorkCounter::ArtifactBytesRead,
+                u64::try_from(count).unwrap_or(u64::MAX),
+            );
             hash.update(&buffer[..count]);
         }
         // Full measurement permits comparison against an independently retained
@@ -509,6 +617,10 @@ fn running_image_digest(handle: Option<&std::path::Path>) -> (Option<String>, Op
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the dispatch retains each existing command path"
+)]
 fn run_corpus_command(args: Args, command_started: Instant) -> ExitCode {
     let Some(root) = args.command.root().cloned() else {
         return output::ExitClass::Failure.exit_code();
@@ -518,17 +630,21 @@ fn run_corpus_command(args: Args, command_started: Instant) -> ExitCode {
     // it does anything else, and a snapshot that is not one refuses the command
     // entire (´[TOOLS-rule:lintcontracts:snapshot]´).
     let mode = snapshot_mode(&args);
-    let text = matches!(&args.command, Command::Check { text: true, .. });
-    let declared = match read_configuration(&root, mode, text) {
+    let declared = match read_configuration(&root, mode) {
         Ok(declared) => declared,
         Err(code) => return code,
     };
-    let plan = match read_execution_plan(&root, declared, text) {
+    let plan = match read_execution_plan(&root, declared) {
         Ok(plan) => plan,
         Err(code) => return code,
     };
 
-    if let Err(code) = reader_preflight(&plan, &args.command) {
+    if let Err(code) = observation::within_result(
+        StageId::ReaderPrepare,
+        Attribution::clear(),
+        FailureClass::Reader,
+        || reader_preflight(&plan, &args.command),
+    ) {
         return code;
     }
 
@@ -667,12 +783,11 @@ fn snapshot_mode(args: &Args) -> SnapshotMode {
 fn read_execution_plan(
     root: &std::path::Path,
     declared: Configuration,
-    text: bool,
 ) -> Result<ExecutionPlan, ExitCode> {
     match ExecutionPlan::compile(root, declared) {
         Ok(plan) => Ok(plan),
         Err(PlanError::Configuration(refusals)) => {
-            emit_configuration_refusals(&refusals, text);
+            emit_configuration_refusals(&refusals);
 
             Err(output::ExitClass::Failure.exit_code())
         }
@@ -690,7 +805,6 @@ fn read_execution_plan(
 fn read_configuration(
     root: &std::path::Path,
     mode: SnapshotMode,
-    text: bool,
 ) -> Result<Configuration, ExitCode> {
     let declared = configuration_with_mode(root, mode);
     let refusals = declared.refusals();
@@ -699,23 +813,19 @@ fn read_configuration(
         return Ok(declared);
     }
 
-    emit_configuration_refusals(refusals, text);
+    emit_configuration_refusals(refusals);
 
     Err(output::ExitClass::Failure.exit_code())
 }
 
 /// Preserve the named refusal in the message readers see without field expansion.
-fn emit_configuration_refusals(refusals: &[superloop_lint::Refusal], text: bool) {
+fn emit_configuration_refusals(refusals: &[superloop_lint::Refusal]) {
     for refusal in refusals {
-        if text {
-            let _ignored = writeln!(std::io::stderr().lock(), "{refusal}");
-        } else {
-            tracing::error!(
-                kind = "the declared configuration is not a snapshot",
-                refusal = %refusal,
-                "{refusal}"
-            );
-        }
+        tracing::error!(
+            kind = "the declared configuration is not a snapshot",
+            refusal = %refusal,
+            "{refusal}"
+        );
     }
 }
 
@@ -876,7 +986,17 @@ fn run_check(
         elapsed_micros,
     };
 
-    finish_judgment(&timed_report, clean, output, debug)
+    // Keep the observation outside the build value and stamp decision
+    // (´[TOOLS-inv:output:observation-stays-out-of-build-artifacts]´).
+    within_stage(StageId::ResultPublish, Attribution::clear(), |scope| {
+        let code = finish_judgment(&timed_report, clean, output, debug);
+        if code == ExitCode::from(1) {
+            scope.refuse(FailureClass::Publication);
+        } else if code == ExitCode::from(2) {
+            scope.refuse(FailureClass::Terminal);
+        }
+        code
+    })
 }
 
 /// Report the reference graph and emit the result.
@@ -1363,6 +1483,63 @@ fn run_fix(plan: FixWritePlan<'_>, profile: Profile, write: bool, allow_dirty: b
 
 #[cfg(test)]
 mod identity_tests {
+    /// CLI exit mapping is limited to the four established statuses.
+    /// ´claim:observation:selected-exit-codes-stay-stable´
+    /// ´test:unit:selected-exit-codes-match-the-command-contract´
+    #[test]
+    fn selected_exit_codes_match_the_command_contract() {
+        for value in [0, 1, 2, 3] {
+            assert_eq!(
+                super::selected_exit_code(std::process::ExitCode::from(value)),
+                value
+            );
+        }
+    }
+
+    /// Help and version parse to successful control records; terminal refusal has its declared kind.
+    ///
+    /// # Panics
+    /// Panics only if clap changes the declared command contract.
+    /// ´claim:observation:terminal-control-paths-stay-stable´
+    /// ´test:unit:terminal-help-and-version-keep-their-contracts´
+    #[test]
+    fn terminal_help_and_version_keep_their_contracts() {
+        for (argument, kind) in [
+            ("--help", super::output::ControlPlaneRecordKind::Help),
+            ("-V", super::output::ControlPlaneRecordKind::Version),
+        ] {
+            let result =
+                super::output::parse_args_from::<super::Args, _, _>(["superloop-lint", argument]);
+            let Err(exit) = result else {
+                panic!("control argument was admitted");
+            };
+            assert_eq!(exit.record.kind, kind);
+            assert_eq!(exit.exit, super::output::ExitClass::Success);
+        }
+        let terminal = super::output::ControlPlaneRecord::tty_refusal(super::COMMAND);
+        assert_eq!(
+            terminal.kind,
+            super::output::ControlPlaneRecordKind::TtyRefusal
+        );
+    }
+
+    /// Secondary stderr delivery does not change the selected semantic exit.
+    ///
+    /// # Panics
+    /// Panics only if the selected exit changes.
+    /// Witnesses (´[TOOLS-inv:output:observation-never-judges]´).
+    /// ´claim:observation:delivery-error-keeps-selected-exit´
+    /// ´test:unit:failed-observation-delivery-keeps-the-selected-exit´
+    #[test]
+    fn failed_observation_delivery_keeps_the_selected_exit() {
+        let observation =
+            super::observation::record_operation(super::Entry::LibraryRoot, |_| ()).observation;
+        let code = std::process::ExitCode::from(3);
+        let retained = super::finish_observation(code, observation, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        });
+        assert_eq!(retained, code);
+    }
     /// Panic and terminal refusal records retain the process identity without exposing a panic payload.
     ///
     /// # Panics

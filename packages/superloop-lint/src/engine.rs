@@ -376,12 +376,24 @@ pub fn analyze_with_policy<'a>(
     engine.seed_unpublished();
     engine.seed(code);
 
-    let scanned = engine.harvest(sources);
+    let scanned = crate::observation::within_stage(
+        crate::observation::StageId::LabelsHarvest,
+        crate::observation::Attribution::clear(),
+        |_| engine.harvest(sources),
+    );
 
     engine.hold_code_citations(code);
-    engine.resolve();
+    crate::observation::within_stage(
+        crate::observation::StageId::LabelsResolve,
+        crate::observation::Attribution::clear(),
+        |_| engine.resolve(),
+    );
     engine.check_unpublished();
-    engine.track();
+    crate::observation::within_stage(
+        crate::observation::StageId::LabelsTrack,
+        crate::observation::Attribution::clear(),
+        |_| engine.track(),
+    );
     engine.finish(scanned)
 }
 

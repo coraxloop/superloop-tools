@@ -15,5 +15,8 @@ The `superloop-lint` binary accepts these commands; each corpus command reads on
 
 |Test|Area|Claim|
 |----|----|-----|
+|(`test:unit:selected-exit-codes-match-the-command-contract`)|observation|CLI exit mapping is limited to the four established statuses.|
+|(`test:unit:terminal-help-and-version-keep-their-contracts`)|observation|Help and version parse to successful control records; terminal refusal has its declared kind.|
+|(`test:unit:failed-observation-delivery-keeps-the-selected-exit`)|observation|Secondary stderr delivery does not change the selected semantic exit.|
 |(`test:unit:panic-and-terminal-records-keep-identity`)|identity|Panic and terminal refusal records retain the process identity without exposing a panic payload.|
 |(`test:unit:unavailable-running-image-is-named-without-refusing`)|identity|A missing running-image handle is a named absence, never an execution prerequisite.|
