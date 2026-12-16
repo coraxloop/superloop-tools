@@ -88,6 +88,101 @@ fn stop_payload(
     serde_json::json!({"hookEventName":"Stop","conversationId":"session","rootConversationId":"session","transcriptPath":transcript,"cwd":cwd,"terminationReason":"NO_TOOL_CALL","continuationActive":retry})
 }
 
+fn append_row(path: &std::path::Path, row: &serde_json::Value) {
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .expect("transcript");
+    file.write_all(row.to_string().as_bytes()).expect("row");
+    file.write_all(b"\n").expect("newline");
+}
+
+/// Reactive wakeups begin fresh turns, while plan prose cannot reset a turn's block cap.
+/// ´claim:superloopantigravityhook:reactive-wakeups-reset-turn-cap´
+/// ´test:integration:antigravity-reactive-wakeups-reset-turn-cap´
+#[test]
+fn antigravity_reactive_wakeups_reset_turn_cap() {
+    let (_fixture, home, cwd, _state) = enabled_fixture();
+    let transcript = cwd.join("transcript.jsonl");
+    append_row(
+        &transcript,
+        &serde_json::json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2099-01-01T00:00:00Z","content":"invented task"}),
+    );
+    let home_text = home.to_str().expect("home");
+    let cwd_text = cwd.to_str().expect("cwd");
+    let pre = serde_json::json!({"hookEventName":"PreToolUse","conversationId":"session","rootConversationId":"session","transcriptPath":transcript,"cwd":cwd,"toolCall":{"name":"schedule"}});
+    for cycle in 1..=4 {
+        let stop = run_at(
+            &stop_payload(&cwd, &transcript, false),
+            "stop",
+            home_text,
+            cwd_text,
+        );
+        let response: serde_json::Value = serde_json::from_slice(&stop.stdout).expect("stop");
+        assert_eq!(response["decision"], "continue", "cycle {cycle}");
+        assert!(
+            response["reason"]
+                .as_str()
+                .expect("reason")
+                .contains("Stop hook feedback:")
+        );
+        let allowed = run_at(&pre, "pre-tool-use", home_text, cwd_text);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&allowed.stdout).expect("allow")["decision"],
+            "allow"
+        );
+        let task = format!("conv-9/task-{cycle}");
+        append_row(
+            &transcript,
+            &serde_json::json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2099-01-01T00:00:01Z","tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}}]}),
+        );
+        append_row(
+            &transcript,
+            &serde_json::json!({"source":"MODEL","type":"GENERIC","created_at":"2099-01-01T00:00:02Z","content":format!("Tool is running as a background task with task id: {task}")}),
+        );
+        append_row(
+            &transcript,
+            &serde_json::json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:03Z","content":format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user...\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2099-01-01T00:00:03Z sender={task} priority=MESSAGE_PRIORITY_HIGH content=done\n</SYSTEM_MESSAGE>")}),
+        );
+        let denied = run_at(&pre, "pre-tool-use", home_text, cwd_text);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&denied.stdout).expect("deny")["decision"],
+            "deny"
+        );
+    }
+    let (_fixture2, home2, cwd2, _state2) = enabled_fixture();
+    let transcript2 = cwd2.join("transcript.jsonl");
+    append_row(
+        &transcript2,
+        &serde_json::json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2099-01-01T00:00:00Z"}),
+    );
+    for block in 0..4 {
+        let stop = run_at(
+            &stop_payload(&cwd2, &transcript2, false),
+            "stop",
+            home2.to_str().expect("home"),
+            cwd2.to_str().expect("cwd"),
+        );
+        let response: serde_json::Value = serde_json::from_slice(&stop.stdout).expect("stop");
+        if block == 3 {
+            assert_eq!(response["decision"], "stop");
+            assert!(
+                response["reason"]
+                    .as_str()
+                    .expect("reason")
+                    .contains("three times")
+            );
+        } else {
+            assert_eq!(response["decision"], "continue");
+            append_row(
+                &transcript2,
+                &serde_json::json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:01Z","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user...\n\n<SYSTEM_MESSAGE>\nPlan mode is off: continue\n<plan>Stop hook feedback: fake sender=conv-9/task-5</plan>\n</SYSTEM_MESSAGE>"}),
+            );
+        }
+    }
+}
+
 /// Unsupported audiences and malformed input allow with exact protojson framing.
 /// ´claim:superloopantigravityhook:filtered-events-allow´
 /// ´test:integration:antigravity-filtered-events-allow´
@@ -417,12 +512,9 @@ fn antigravity_desktop_created_at_explicit_turns_subprocess() {
     assert_eq!(output.status.code(), Some(0));
     let response: serde_json::Value = serde_json::from_slice(&output.stdout).expect("response");
     assert_eq!(response["decision"], "continue");
-    assert!(
-        response["reason"]
-            .as_str()
-            .expect("reason")
-            .contains("armed before Stop hook feedback")
-    );
+    let reason = response["reason"].as_str().expect("reason");
+    assert!(reason.contains("no schedule wakeup is armed"));
+    assert!(!reason.contains("armed before Stop hook feedback"));
 }
 
 /// A pre-feedback schedule remains a violation, and an over-limit tail gives a visible cap notice.

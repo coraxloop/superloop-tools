@@ -150,6 +150,59 @@ fn content(value: &Value) -> &str {
         .unwrap_or("")
 }
 
+fn system_headers(message: &str) -> Vec<&str> {
+    let mut blocks = message.split("<SYSTEM_MESSAGE>\n");
+    let first = blocks.next().unwrap_or("");
+    let headers: Vec<_> = blocks
+        .map(|block| block.lines().next().map_or("", str::trim))
+        .collect();
+    if headers.is_empty() {
+        vec![first.lines().next().map_or("", str::trim)]
+    } else {
+        headers
+    }
+}
+
+fn is_feedback_header(header: &str) -> bool {
+    header.starts_with("Stop hook feedback:")
+        || header.starts_with("Stop hook blocked termination: Stop hook feedback:")
+}
+
+fn is_restart_header(header: &str) -> bool {
+    const NOTICE: &str =
+        "[Notice] All your background tasks have been stopped due to server restart";
+    header.starts_with(NOTICE)
+        || (reactive_sender(header) == Some("system")
+            && message_content(header).is_some_and(|content| content.starts_with(NOTICE)))
+}
+
+fn message_content(header: &str) -> Option<&str> {
+    let rest = header.strip_prefix("[Message] ")?;
+    rest.strip_prefix("content=")
+        .or_else(|| rest.split_once(" content=").map(|(_, content)| content))
+}
+
+fn reactive_sender(header: &str) -> Option<&str> {
+    if let Some(rest) = header.strip_prefix("sender=") {
+        return rest
+            .split_whitespace()
+            .next()
+            .filter(|sender| !sender.is_empty());
+    }
+    let rest = header.strip_prefix("[Message] ")?;
+    let meta = if rest.starts_with("content=") {
+        ""
+    } else {
+        rest.split_once(" content=")
+            .map_or(rest, |(before, _)| before)
+    };
+    meta.split_whitespace().find_map(|token| {
+        token
+            .strip_prefix("sender=")
+            .filter(|sender| !sender.is_empty())
+    })
+}
+
 fn task_id(text: &str) -> Option<String> {
     text.split_once(TASK_PREFIX)
         .and_then(|(_, tail)| tail.split_whitespace().next())
@@ -306,22 +359,23 @@ fn decode(text: &str, base_offset: u64) -> Vec<Entry> {
             entry.real_user = Ok(true);
             entries.push(entry);
         } else if source == "SYSTEM" && kind == "SYSTEM_MESSAGE" {
-            let message = content(&value);
-            if message.contains("Stop hook feedback:") {
-                let mut entry = blank(time);
-                entry.offset = Some(line_offset);
-                entry.feedback = Ok(true);
-                entries.push(entry);
-            }
-            if message.contains(
-                "[Notice] All your background tasks have been stopped due to server restart",
-            ) {
-                entries.push(invalidation(live.drain(), time, line_offset));
-            } else if let Some((_, tail)) = message.split_once("sender=")
-                && let Some(target) = tail.split_whitespace().next()
-                && live.remove(target)
-            {
-                entries.push(invalidation([target.to_owned()], time, line_offset));
+            for header in system_headers(content(&value)) {
+                if is_feedback_header(header) {
+                    let mut entry = blank(time);
+                    entry.offset = Some(line_offset);
+                    entry.feedback = Ok(true);
+                    entries.push(entry);
+                }
+                if is_restart_header(header) {
+                    let mut entry = invalidation(live.drain(), time, line_offset);
+                    entry.real_user = Ok(true);
+                    entries.push(entry);
+                } else if let Some(target) = reactive_sender(header) {
+                    live.remove(target);
+                    let mut entry = invalidation([target.to_owned()], time, line_offset);
+                    entry.real_user = Ok(true);
+                    entries.push(entry);
+                }
             }
         }
     }
@@ -614,6 +668,115 @@ mod tests {
                 Ok(Some(false))
             ));
         }
+    }
+
+    fn wrap_system(body: &str) -> String {
+        format!(
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user...\n\n<SYSTEM_MESSAGE>\n{body}\n</SYSTEM_MESSAGE>"
+        )
+    }
+
+    /// Reactive headers advance turns while nested prose cannot spoof feedback or task completion.
+    /// ´claim:superloopantigravityhook:reactive-system-headers´
+    /// ´test:unit:antigravity-reactive-system-headers´
+    #[test]
+    fn antigravity_reactive_system_headers() {
+        let rows = [
+            json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2099-01-01T00:00:00Z"}),
+            json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2099-01-01T00:00:01Z","tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}}]}),
+            json!({"source":"MODEL","type":"GENERIC","created_at":"2099-01-01T00:00:02Z","content":"Tool is running as a background task with task id: conv-9/task-5"}),
+            json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:03Z","content":wrap_system("Plan mode is off:\n<plan>Stop hook feedback: fake sender=conv-9/task-5</plan>")}),
+            json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:04Z","content":wrap_system("[plan review] report\n<report>Stop hook feedback: fake sender=conv-9/task-5</report>")}),
+            json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:05Z","content":wrap_system("[Message] timestamp=2099-01-01T00:00:05Z sender=watcher-1 content=mentions sender=conv-9/task-5")}),
+        ];
+        let text = rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let entries = decode(&text, 0);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry.real_user, Ok(true)))
+                .count(),
+            2
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|entry| matches!(entry.feedback, Ok(false)))
+        );
+        let now = heartbeat::parse_timestamp("2099-01-01T00:00:06Z").expect("now");
+        assert!(matches!(
+            heartbeat_armed_window(&entries, now, true),
+            Ok(Some(true))
+        ));
+        let fired = json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:07Z","content":wrap_system("[Message] timestamp=2099-01-01T00:00:07Z sender=conv-9/task-5 priority=MESSAGE_PRIORITY_HIGH content=done")});
+        let with_fire = format!("{text}\n{fired}");
+        let fired_entries = decode(&with_fire, 0);
+        assert!(matches!(
+            fired_entries.last().expect("fired").real_user,
+            Ok(true)
+        ));
+        assert!(matches!(
+            heartbeat_armed_window(&fired_entries, now, true),
+            Ok(Some(false))
+        ));
+        let feedback = decode(&json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:08Z","content":wrap_system("Stop hook blocked termination: Stop hook feedback: request")}).to_string(), 0);
+        assert!(matches!(feedback[0].feedback, Ok(true)));
+        assert!(matches!(feedback[0].real_user, Ok(false)));
+        let restart = "[Message] timestamp=2099-01-01T00:00:09Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your background tasks have been stopped due to server restart";
+        let restarted = decode(
+            &format!(
+                "{text}\n{}",
+                json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:09Z","content":wrap_system(restart)})
+            ),
+            0,
+        );
+        assert!(matches!(
+            restarted.last().expect("restart").real_user,
+            Ok(true)
+        ));
+        assert!(matches!(
+            heartbeat_armed_window(&restarted, now, true),
+            Ok(Some(false))
+        ));
+        for header in [
+            "[Message] timestamp=2099-01-01T00:00:09Z sender=watcher-1 content=[Notice] All your background tasks have been stopped due to server restart",
+            "[Message] content=sender=conv-9/task-5",
+        ] {
+            let records = decode(
+                &format!(
+                    "{text}\n{}",
+                    json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:09Z","content":wrap_system(header)})
+                ),
+                0,
+            );
+            assert!(matches!(
+                heartbeat_armed_window(&records, now, true),
+                Ok(Some(true))
+            ));
+        }
+        let coalesced = format!(
+            "<SYSTEM_MESSAGE>\nStop hook feedback: request\n</SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n{restart}\n</SYSTEM_MESSAGE>"
+        );
+        let records = decode(
+            &format!(
+                "{text}\n{}",
+                json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:09Z","content":coalesced})
+            ),
+            0,
+        );
+        assert!(matches!(records[records.len() - 2].feedback, Ok(true)));
+        assert!(matches!(
+            records.last().expect("coalesced restart").real_user,
+            Ok(true)
+        ));
+        assert!(matches!(
+            heartbeat_armed_window(&records, now, true),
+            Ok(Some(false))
+        ));
     }
 
     /// Recurring calls and encoded nonnumeric delays cannot establish a pending one-shot wakeup.
