@@ -373,6 +373,7 @@ pub(in crate::launch) fn locks_bound(
     let mut measured = Vec::new();
     let mut uncertain = None;
     let mut busy = None;
+    // Protected boxed runs select only Codex or Claude; Agy is host-only.
     for name in [".codex-lane.lock", ".claude-lane.lock"] {
         let result = measure_host_lock(&directory, name, how, &mut busy);
         match result {
@@ -480,6 +481,7 @@ pub(in crate::launch) fn decode_locks(output: &str, owner: u32) -> Result<Value,
         if rows.len() != 2 {
             return Err(invalid());
         }
+        // Agy never owns a protected boxed run or a protected retirement lock row.
         for (row, name) in rows.iter().zip([".codex-lane.lock", ".claude-lane.lock"]) {
             let size = if row.get("pids").is_some() { 3 } else { 2 };
             if row.as_object().is_none_or(|object| object.len() != size)

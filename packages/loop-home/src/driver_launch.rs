@@ -53,7 +53,7 @@ pub fn select_driver_backend(
     argv: &[String],
     backend: DriverBackend,
 ) -> Result<Vec<String>, LoopError> {
-    select_backend(argv, backend, false)
+    select_backend(argv, backend)
 }
 
 /// Bind the host driver's selector to the requested backend.
@@ -64,14 +64,10 @@ pub fn select_host_driver_backend(
     argv: &[String],
     backend: DriverBackend,
 ) -> Result<Vec<String>, LoopError> {
-    select_backend(argv, backend, true)
+    select_backend(argv, backend)
 }
 
-fn select_backend(
-    argv: &[String],
-    backend: DriverBackend,
-    host: bool,
-) -> Result<Vec<String>, LoopError> {
+fn select_backend(argv: &[String], backend: DriverBackend) -> Result<Vec<String>, LoopError> {
     let selectors = argv
         .iter()
         .enumerate()
@@ -90,20 +86,40 @@ fn select_backend(
     let configured = argv
         .get(index + 1)
         .ok_or_else(|| LoopError::refusal("driver_argv backend selector has no value"))?;
-    if DriverBackend::parse(configured).is_err() || (!host && configured == "agy") {
-        let allowed = if host {
-            "codex, claude, or agy"
-        } else {
-            "codex or claude"
-        };
+    if DriverBackend::parse(configured).is_err() || configured == "agy" {
         return Err(LoopError::refusal(format!(
-            "driver_argv backend selector must be {allowed}, not {}",
+            "driver_argv backend selector must be codex or claude, not {}",
             configured.escape_debug()
         )));
     }
     let mut selected = argv.to_vec();
     backend.name().clone_into(&mut selected[index + 1]);
     Ok(selected)
+}
+
+#[cfg(test)]
+mod selector_tests {
+    use super::{DriverBackend, select_driver_backend, select_host_driver_backend};
+
+    /// # Panics
+    /// Panics if a configured Agy selector is accepted by boxed or host dispatch.
+    /// ´claim:loophome:configured-agy-selector-refuses-on-both-driver-paths´
+    /// ´test:unit:configured-agy-selector-refuses-on-both-driver-paths´
+    #[test]
+    fn configured_agy_selector_refuses_on_both_driver_paths() {
+        let configured = vec!["/synthetic/driver".into(), "--backend".into(), "agy".into()];
+        assert!(select_driver_backend(&configured, DriverBackend::Agy).is_err());
+        assert!(select_host_driver_backend(&configured, DriverBackend::Agy).is_err());
+        let codex = vec![
+            "/synthetic/driver".into(),
+            "--backend".into(),
+            "codex".into(),
+        ];
+        assert_eq!(
+            select_host_driver_backend(&codex, DriverBackend::Agy).expect("host replacement")[2],
+            "agy"
+        );
+    }
 }
 
 pub fn one_line_path(path: &Path) -> String {

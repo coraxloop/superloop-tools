@@ -2,25 +2,36 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 const MOCK: &[u8] = br#"#!/bin/sh
+MOCK_ROOT=${0%/*}
 if [ "$1" = login ] && [ "$2" = --status ]; then
-  printf '%s\n' "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$BROWSER" "$SUPERLOOP_HEADLESS_LANE" "${ANTIGRAVITY_CSRF_TOKEN:-}" "${ANTIGRAVITY_OTHER:-}" > "$MOCK_AUTH_ENV"
-  exit "${MOCK_LOGIN_STATUS:-0}"
+  printf '%s\n' "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$BROWSER" "$SUPERLOOP_HEADLESS_LANE" "${ANTIGRAVITY_CSRF_TOKEN:-}" "${ANTIGRAVITY_OTHER:-}" "$XDG_RUNTIME_DIR" "$TMPDIR" "${DBUS_SESSION_BUS_ADDRESS:-}" "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "${GOOGLE_APPLICATION_CREDENTIALS:-}" "${GEMINI_API_KEY:-}" "${AGY_ADC_AUTH:-}" > "$MOCK_ROOT/auth-environment"
+  if [ -f "$MOCK_ROOT/login-delay" ]; then sleep 10; fi
+  if [ -f "$MOCK_ROOT/login-fail" ]; then printf '%s\n' 'synthetic sign-in absent' >&2; exit 1; fi
+  exit 0
 fi
-printf '%s\n' "$@" > "$MOCK_ARGV"
-printf '%s\n' "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$BROWSER" "$SUPERLOOP_HEADLESS_LANE" "${ANTIGRAVITY_CSRF_TOKEN:-}" "${ANTIGRAVITY_OTHER:-}" > "$MOCK_ENV"
-cat > "$MOCK_INPUT"
-case "${MOCK_INIT_CASE:-none}" in
+printf '%s\n' "$@" > "$MOCK_ROOT/argv"
+if [ -f "$HOME/.gemini/antigravity-cli/jetski_state.pbtxt" ]; then
+  stat -c '%i %a' "$HOME/.gemini/antigravity-cli/jetski_state.pbtxt" > "$MOCK_ROOT/copy-metadata"
+  cat "$HOME/.gemini/antigravity-cli/jetski_state.pbtxt" > "$MOCK_ROOT/copy-bytes"
+fi
+printf '%s\n' "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$BROWSER" "$SUPERLOOP_HEADLESS_LANE" "${ANTIGRAVITY_CSRF_TOKEN:-}" "${ANTIGRAVITY_OTHER:-}" "$XDG_RUNTIME_DIR" "$TMPDIR" "${DBUS_SESSION_BUS_ADDRESS:-}" "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "${GOOGLE_APPLICATION_CREDENTIALS:-}" "${GEMINI_API_KEY:-}" "${AGY_ADC_AUTH:-}" > "$MOCK_ROOT/environment"
+cat > "$MOCK_ROOT/input"
+MOCK_INIT_CASE=none
+if [ -f "$MOCK_ROOT/init-case" ]; then MOCK_INIT_CASE=$(cat "$MOCK_ROOT/init-case"); fi
+case "$MOCK_INIT_CASE" in
   plan) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"request-review","expanded_commands":[{"name":"plan","type":"system"}]}}' ;;
   compact) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"request-review","expanded_commands":[{"name":"compact","type":"system"}]}}' ;;
   always) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"always-proceed"}}' ;;
   *) printf '%s\n' '{"event":"init","conversation_id":"session-1"}' ;;
 esac
 printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","text_delta":"delta answer"}}'
+MOCK_RESULT=success
+if [ -f "$MOCK_ROOT/result-case" ]; then MOCK_RESULT=$(cat "$MOCK_ROOT/result-case"); fi
 case "$MOCK_RESULT" in
   success) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer\n","duration_seconds":1.25}}' ;;
   error) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"ERROR","response":"failure","duration_seconds":0.5}}' ;;
@@ -77,11 +88,6 @@ impl Fixture {
             .env("LANE_DRIVER_ARGV", serde_json::json!([driver]).to_string())
             .env("LANE_BACKEND_ARGV", serde_json::json!({"agy":[self.program]}).to_string())
             .env("LANE_SETTINGS_EVIDENCE", serde_json::json!({"path":self.root.path().join("workers.toml"),"driver_argv":[driver],"backend_argv":{"agy":[self.program]}}).to_string())
-            .env("MOCK_ARGV", self.root.path().join("argv"))
-            .env("MOCK_ENV", self.root.path().join("environment"))
-            .env("MOCK_AUTH_ENV", self.root.path().join("auth-environment"))
-            .env("MOCK_INPUT", self.root.path().join("input"))
-            .env("MOCK_RESULT", "success")
             .env("ANTIGRAVITY_CSRF_TOKEN", "desktop")
             .env("ANTIGRAVITY_OTHER", "desktop");
         command
@@ -124,6 +130,14 @@ impl Fixture {
     fn argv(&self) -> String {
         fs::read_to_string(self.root.path().join("argv")).expect("argv")
     }
+
+    fn seed_pure_authority(&self) {
+        let cli = self.agy_home.join(".gemini/antigravity-cli");
+        fs::create_dir_all(&cli).expect("synthetic authority directory");
+        for name in ["installation_id", "jetski_state.pbtxt"] {
+            fs::write(cli.join(name), format!("synthetic-{name}")).expect("source authority");
+        }
+    }
 }
 
 /// # Panics
@@ -133,7 +147,6 @@ impl Fixture {
 #[test]
 fn host_argv_prompt_and_environment() {
     for (mode, flags) in [
-        ("read-only", "--mode\nplan\n--sandbox\n"),
         (
             "workspace-write",
             "--mode\naccept-edits\n--sandbox\n--disable-slash-commands\n",
@@ -183,9 +196,6 @@ fn host_argv_prompt_and_environment() {
         assert!(argv.ends_with("--model\nmodel\n--effort\nhigh\n"), "{argv}");
         assert!(!argv.contains("prompt from stdin"));
         assert!(!argv.lines().any(|word| word == "-p" || word == "--print"));
-        if mode == "read-only" {
-            assert!(!argv.contains("--disable-slash-commands"));
-        }
         assert_eq!(
             fs::read_to_string(fixture.root.path().join("input")).expect("input"),
             "{\"event\":\"user\",\"message\":{\"content\":\"prompt from stdin\"}}\n"
@@ -218,7 +228,10 @@ fn host_argv_prompt_and_environment() {
             lines[4],
             fixture.agy_home.join(".cache").to_str().expect("cache")
         );
-        assert_eq!(&lines[5..], ["/usr/bin/false", "1", "", ""]);
+        assert_eq!(&lines[5..9], ["/usr/bin/false", "1", "", ""]);
+        assert!(Path::new(lines[9]).starts_with(&run_dir));
+        assert!(Path::new(lines[10]).starts_with(&run_dir));
+        assert_eq!(&lines[11..], ["", "", "", "", "", ""]);
         assert_eq!(
             fs::read_to_string(fixture.root.path().join("auth-environment"))
                 .expect("auth environment"),
@@ -241,6 +254,75 @@ fn host_argv_prompt_and_environment() {
         assert!(report.contains(" backend_program="), "{report}");
         assert!(report.contains(" settings_sha256="), "{report}");
     }
+}
+
+/// # Panics
+/// Panics if a desktop credential channel reaches the child or its private runtime is not private.
+/// ´test:integration:agy-child-environment-excludes-desktop-credentials´
+#[test]
+fn agy_child_environment_excludes_desktop_credentials() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command("start")
+        .args(["-t60", "-nstep", "hello"])
+        .env("DBUS_SESSION_BUS_ADDRESS", "desktop")
+        .env("DISPLAY", ":0")
+        .env("WAYLAND_DISPLAY", "desktop")
+        .env("GOOGLE_APPLICATION_CREDENTIALS", "desktop")
+        .env("GEMINI_API_KEY", "desktop")
+        .env("AGY_ADC_AUTH", "desktop")
+        .env("ANTIGRAVITY_AGENT", "desktop")
+        .env("XDG_RUNTIME_DIR", fixture.root.path().join("outer-runtime"))
+        .env("TMPDIR", fixture.root.path().join("outer-tmp"))
+        .output()
+        .expect("isolated step");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let environment =
+        fs::read_to_string(fixture.root.path().join("environment")).expect("environment");
+    let lines = environment.lines().collect::<Vec<_>>();
+    assert_eq!(&lines[11..], ["", "", "", "", "", ""]);
+    for path in [&lines[9], &lines[10]] {
+        assert!(Path::new(path).starts_with(fixture.fresh_run_dir("step")));
+        assert!(!Path::new(path).exists());
+    }
+}
+
+/// # Panics
+/// Panics if a non-pure read-only request allocates a run before refusal.
+/// ´test:integration:agy-non-pure-read-only-refuses-before-allocation´
+#[test]
+fn agy_non_pure_read_only_refuses_before_allocation() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command("start")
+        .args(["-t60", "-nstep", "-s", "read-only", "hello"])
+        .output()
+        .expect("read-only refusal");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(!fixture.runs.exists());
+}
+
+/// # Panics
+/// Panics if a stalled preflight runs past its bound or starts an Agy step.
+/// ´test:integration:agy-auth-preflight-timeout-is-bounded´
+#[test]
+fn agy_auth_preflight_timeout_is_bounded() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join("login-delay"), b"").expect("delay marker");
+    let started = std::time::Instant::now();
+    let output = fixture
+        .command("start")
+        .args(["-t60", "-nstep", "hello"])
+        .output()
+        .expect("preflight timeout");
+    assert!(started.elapsed().as_secs() < 9, "{output:?}");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!fixture.root.path().join("argv").exists());
+    assert!(
+        fs::read_to_string(fixture.fresh_run_dir("step").join("run-report.txt"))
+            .expect("report")
+            .contains(" refusal=agy-auth-absent\n")
+    );
 }
 
 /// # Panics
@@ -268,10 +350,10 @@ fn positional_and_non_utf8_prompts() {
 #[test]
 fn agy_auth_preflight_refuses_before_child_step() {
     let fixture = Fixture::new();
+    fs::write(fixture.root.path().join("login-fail"), b"").expect("login failure marker");
     let output = fixture
         .command("start")
         .args(["-t60", "-nstep", "hello"])
-        .env("MOCK_LOGIN_STATUS", "1")
         .output()
         .expect("auth refusal");
     assert_ne!(output.status.code(), Some(0), "{output:?}");
@@ -283,6 +365,7 @@ fn agy_auth_preflight_refuses_before_child_step() {
         String::from_utf8_lossy(&output.stdout).contains("agy-auth-absent"),
         "{output:?}"
     );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("synthetic sign-in absent"));
     assert!(
         fs::read_to_string(fixture.fresh_run_dir("step").join("run-report.txt"))
             .expect("durable report")
@@ -293,7 +376,7 @@ fn agy_auth_preflight_refuses_before_child_step() {
 }
 
 /// # Panics
-/// Panics if a read-only Agy step accepts an unexpected expanded command or loses its refusal.
+/// Panics if a pure Agy step accepts an unexpected permission mode or loses its refusal.
 /// ´claim:superlooplane:agy-stream-policy-refusal-reaches-durable-report´
 /// ´test:integration:agy-stream-policy-refusal-reaches-durable-report´
 #[test]
@@ -301,14 +384,15 @@ fn agy_stream_policy_refusal_reaches_durable_report() {
     for (case, expected) in [
         ("none", None),
         ("plan", None),
-        ("compact", Some("agy-unexpected-command-expansion")),
+        ("compact", None),
         ("always", Some("agy-unexpected-permission-mode")),
     ] {
         let fixture = Fixture::new();
+        fixture.seed_pure_authority();
+        fs::write(fixture.root.path().join("init-case"), case).expect("init marker");
         let output = fixture
             .command("start")
-            .args(["-t60", "-nstep", "-s", "read-only", "hello"])
-            .env("MOCK_INIT_CASE", case)
+            .args(["-t60", "-nstep", "-P", "hello"])
             .output()
             .expect("synthetic step");
         let report = fs::read_to_string(fixture.fresh_run_dir("step").join("run-report.txt"))
@@ -395,6 +479,7 @@ fn resume_and_terminal_states() {
     let first = fixture.run("start", &["-t60", "-nstep", "-"], b"first");
     assert_eq!(first.status.code(), Some(0), "{first:?}");
     let run_dir = fixture.fresh_run_dir("step");
+    fs::write(fixture.root.path().join("result-case"), b"error").expect("result marker");
     let mut resumed = fixture.command("resume");
     let output = resumed
         .args([
@@ -406,7 +491,6 @@ fn resume_and_terminal_states() {
             "-nnext",
             "second",
         ])
-        .env("MOCK_RESULT", "error")
         .output()
         .expect("resume");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -450,27 +534,37 @@ fn pure_home_and_unfinished_result() {
         b"",
     );
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert!(fixture.argv().contains("--mode\nplan\n--sandbox\n"));
+    assert!(
+        fixture
+            .argv()
+            .contains("--mode\nplan\n--sandbox\n--disable-slash-commands\n")
+    );
     let run_dir = fixture.fresh_run_dir("step");
     let pure = run_dir.join("agy-pure-home");
     assert!(!fixture.agy_home.join(".agy-pure").exists());
+    assert!(!pure.exists());
+    let copy_metadata = fs::read_to_string(fixture.root.path().join("copy-metadata"))
+        .expect("copy metadata captured by child");
+    let fields = copy_metadata.split_whitespace().collect::<Vec<_>>();
+    assert_eq!(fields[1], "400");
+    assert_ne!(
+        fields[0],
+        fs::metadata(
+            fixture
+                .agy_home
+                .join(".gemini/antigravity-cli/jetski_state.pbtxt")
+        )
+        .expect("source metadata")
+        .ino()
+        .to_string()
+    );
     assert_eq!(
-        fs::metadata(&pure).expect("pure home").permissions().mode() & 0o777,
-        0o700
+        fs::read(fixture.root.path().join("copy-bytes")).expect("copied bytes"),
+        b"synthetic-jetski_state.pbtxt"
     );
     for name in ["installation_id", "jetski_state.pbtxt"] {
         let source = fixture.agy_home.join(".gemini/antigravity-cli").join(name);
-        let copy = pure.join(".gemini/antigravity-cli").join(name);
         let source_before = fs::metadata(&source).expect("source metadata");
-        let copy_metadata = fs::symlink_metadata(&copy).expect("copy metadata");
-        assert!(copy_metadata.is_file());
-        assert!(!copy_metadata.file_type().is_symlink());
-        assert_ne!(copy_metadata.ino(), source_before.ino());
-        assert_eq!(copy_metadata.permissions().mode() & 0o777, 0o400);
-        assert_eq!(
-            fs::read(&copy).expect("copied authority"),
-            fs::read(&source).expect("source authority")
-        );
         let source_after = fs::metadata(&source).expect("unchanged source metadata");
         assert_eq!(source_before.ino(), source_after.ino());
         assert_eq!(
@@ -478,8 +572,9 @@ fn pure_home_and_unfinished_result() {
             source_after.modified().expect("after mtime")
         );
     }
-    assert!(!pure.join(".gemini/antigravity-cli/conversations").exists());
+    assert!(!pure.exists());
     let argv_before = fixture.argv();
+    fs::create_dir_all(&pure).expect("pure home for refusal");
     fs::write(pure.join("AGENTS.md"), b"synthetic instruction").expect("instruction");
     let output = fixture.run(
         "resume",
@@ -503,11 +598,12 @@ fn pure_home_and_unfinished_result() {
             .contains(" refusal=agy-pure-custody-incomplete\n")
     );
     assert_eq!(fixture.argv(), argv_before);
+    assert!(!pure.exists());
     let fixture = Fixture::new();
+    fs::write(fixture.root.path().join("result-case"), b"truncated").expect("result marker");
     let output = fixture
         .command("start")
         .args(["-t60", "-nstep", "hello"])
-        .env("MOCK_RESULT", "truncated")
         .output()
         .expect("unfinished result");
     assert!(!output.stdout.is_empty(), "{output:?}");
@@ -555,6 +651,25 @@ fn pure_authority_refuses_missing_and_linked_sources_before_spawn() {
             "{report}"
         );
     }
+    for linked in [".gemini", "antigravity-cli"] {
+        let fixture = Fixture::new();
+        let gemini = fixture.agy_home.join(".gemini");
+        if linked == ".gemini" {
+            symlink(fixture.root.path(), &gemini).expect("linked gemini");
+        } else {
+            fs::create_dir(&gemini).expect("gemini");
+            symlink(fixture.root.path(), gemini.join("antigravity-cli")).expect("linked cli");
+        }
+        let output = fixture.run("start", &["-t60", "-nstep", "-P", "hello"], b"");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(!fixture.root.path().join("argv").exists());
+        assert!(
+            fs::read_to_string(fixture.fresh_run_dir("step").join("run-report.txt"))
+                .expect("report")
+                .contains(" refusal=agy-pure-custody-incomplete\n")
+        );
+        assert!(!fixture.fresh_run_dir("step").join("agy-pure-home").exists());
+    }
 }
 
 /// # Panics
@@ -569,6 +684,25 @@ fn boxed_contract_is_unavailable() {
         .expect("runtime query");
     assert_ne!(output.status.code(), Some(0), "{output:?}");
     assert_ne!(output.stdout, b"boxed-runtime 1\n");
+}
+
+/// # Panics
+/// Panics if a boxed marker reaches run allocation through a registered Agy home.
+/// ´test:integration:agy-boxed-markers-refuse-before-run-allocation´
+#[test]
+fn agy_boxed_markers_refuse_before_run_allocation() {
+    for key in ["LANE_RUN_DIR", "LANE_BOXED_RUNTIME"] {
+        let fixture = Fixture::new();
+        let output = fixture
+            .command("start")
+            .args(["-t60", "-nstep", "hello"])
+            .env(key, "synthetic-box")
+            .output()
+            .expect("boxed refusal");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("backend-unavailable"));
+        assert!(!fixture.runs.exists());
+    }
 }
 
 /// # Panics

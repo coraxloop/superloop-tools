@@ -4,12 +4,17 @@ mod home;
 
 use std::ffi::OsString;
 use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt as _;
+use std::io::Read as _;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use nix::fcntl::{FcntlArg, OFlag, OpenHow, ResolveFlag, fcntl, openat2};
+use nix::sys::stat::Mode;
 use serde_json::{Value, json};
 
 pub use lane_lifecycle::Backend;
@@ -21,9 +26,20 @@ pub use lane_lifecycle::{
 use lane_lifecycle::{last_complete_line, validate_resume};
 
 /// A host Antigravity CLI step using the common durable lifecycle.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct AgyBackend {
     home: Option<PathBuf>,
+    cleanup: Mutex<Vec<PathBuf>>,
+}
+
+impl Drop for AgyBackend {
+    fn drop(&mut self) {
+        if let Ok(paths) = self.cleanup.get_mut() {
+            for path in paths.iter().rev() {
+                let _ignored = fs::remove_dir_all(path);
+            }
+        }
+    }
 }
 
 /// Shared usage failures and host-home refusals.
@@ -70,55 +86,102 @@ fn pure_directory(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
-fn pure_authority(source: &Path, destination: &Path) -> Result<(), String> {
+fn authority_directory(home: &Path) -> Result<OwnedFd, String> {
+    let root = nix::fcntl::open(
+        home,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| format!("AGY_HOME: {error}"))?;
+    let how = OpenHow::new()
+        .flags(OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+        .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS);
+    let gemini =
+        openat2(&root, ".gemini", how).map_err(|error| format!("AGY_HOME/.gemini: {error}"))?;
+    openat2(&gemini, "antigravity-cli", how)
+        .map_err(|error| format!("AGY_HOME/.gemini/antigravity-cli: {error}"))
+}
+
+fn pure_authority(
+    source_dir: &OwnedFd,
+    name: &str,
+    destination: &Path,
+    required: bool,
+) -> Result<(), String> {
     match fs::symlink_metadata(destination) {
         Ok(metadata) if metadata.is_file() => fs::remove_file(destination)
             .map_err(|error| format!("{}: {error}", destination.display()))?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Ok(_) | Err(_) => return Err(format!("{} is not a regular file", destination.display())),
     }
-    match fs::symlink_metadata(source) {
-        Ok(metadata) if metadata.is_file() => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    let how = OpenHow::new()
+        .flags(OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)
+        .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS);
+    let fd = match openat2(source_dir, name, how) {
+        Ok(fd) => fd,
+        Err(nix::errno::Errno::ENOENT) if !required => return Ok(()),
+        Err(nix::errno::Errno::ENOENT) => {
             return Err(format!(
-                "source {} is absent in AGY_HOME/.gemini/antigravity-cli",
-                source
-                    .file_name()
-                    .and_then(std::ffi::OsStr::to_str)
-                    .unwrap_or("authority")
+                "source {name} is absent in AGY_HOME/.gemini/antigravity-cli"
             ));
         }
-        Ok(_) | Err(_) => return Err(format!("source {} is not a regular file", source.display())),
-    }
-    if fs::copy(source, destination).is_err()
-        || fs::set_permissions(destination, Permissions::from_mode(0o400)).is_err()
+        Err(error) => return Err(format!("source {name} is not a regular file: {error}")),
+    };
+    let mut source = fs::File::from(fd);
+    if !source
+        .metadata()
+        .map_err(|error| format!("source {name}: {error}"))?
+        .is_file()
     {
+        return Err(format!("source {name} is not a regular file"));
+    }
+    let copied = (|| -> Result<(), std::io::Error> {
+        let mut target = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(destination)?;
+        std::io::copy(&mut source, &mut target)?;
+        target.set_permissions(Permissions::from_mode(0o400))
+    })();
+    if copied.is_err() {
         let _ignored = fs::remove_file(destination);
-        return Err(format!(
-            "could not copy {} into pure home",
-            source.display()
-        ));
+        return Err(format!("could not copy {name} into pure home"));
     }
     Ok(())
 }
 
-fn isolated_environment(command: &mut Command, selected: &Path) {
+fn isolated_environment(
+    command: &mut Command,
+    selected: &Path,
+    run_dir: &Path,
+) -> Result<(), String> {
+    let runtime = run_dir.join("agy-runtime");
+    let tmp = run_dir.join("agy-tmp");
+    pure_directory(&runtime)?;
+    pure_directory(&tmp)?;
+    command.env_clear();
+    for (name, value) in std::env::vars_os() {
+        if matches!(name.to_str(), Some("PATH" | "LANG" | "TERM" | "TZ"))
+            || name.as_encoded_bytes().starts_with(b"LC_")
+        {
+            command.env(name, value);
+        }
+    }
     command
         .env("HOME", selected)
         .env("XDG_CONFIG_HOME", selected.join(".config"))
         .env("XDG_DATA_HOME", selected.join(".local/share"))
         .env("XDG_STATE_HOME", selected.join(".local/state"))
         .env("XDG_CACHE_HOME", selected.join(".cache"))
+        .env("XDG_RUNTIME_DIR", runtime)
+        .env("TMPDIR", tmp)
         .env("BROWSER", "/usr/bin/false")
         .env("SUPERLOOP_HEADLESS_LANE", "1");
-    for (name, _) in std::env::vars_os() {
-        if name.as_encoded_bytes().starts_with(b"ANTIGRAVITY_") {
-            command.env_remove(name);
-        }
-    }
+    Ok(())
 }
 
-fn auth_status(selected: &Path, cwd: &Path) -> Result<(), String> {
+fn auth_status(selected: &Path, cwd: &Path, run_dir: &Path) -> Result<(), String> {
     const REFUSAL: &str =
         "agy-auth-absent: agy login --status reported not signed in for selected home";
     let mut command = lane_lifecycle::execution_settings::command("agy")?;
@@ -127,18 +190,31 @@ fn auth_status(selected: &Path, cwd: &Path) -> Result<(), String> {
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .process_group(0);
-    isolated_environment(&mut command, selected);
-    let mut child = command.spawn().map_err(|_| REFUSAL.to_owned())?;
+    isolated_environment(&mut command, selected, run_dir)?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("agy-auth-preflight-spawn: {error}"))?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                return status
-                    .success()
-                    .then_some(())
-                    .ok_or_else(|| REFUSAL.to_owned());
+                if status.success() {
+                    return Ok(());
+                }
+                let mut bytes = Vec::new();
+                if let Some(stderr) = child.stderr.take()
+                    && let Ok(flags) = fcntl(&stderr, FcntlArg::F_GETFL)
+                {
+                    let _ignored = fcntl(
+                        &stderr,
+                        FcntlArg::F_SETFL(OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK),
+                    );
+                    let _ignored = stderr.take(4096).read_to_end(&mut bytes);
+                }
+                let detail = String::from_utf8_lossy(&bytes).escape_debug().to_string();
+                return Err(format!("{REFUSAL}: {detail}"));
             }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
             Ok(None) | Err(_) => {
@@ -178,6 +254,10 @@ impl Backend for AgyBackend {
 
     fn command(&self, config: &Config, run_dir: &Path) -> Result<Command, String> {
         let home = self.home.as_ref().ok_or("agy-home-unregistered-loop")?;
+        self.cleanup
+            .lock()
+            .map_err(|error| error.to_string())?
+            .extend([run_dir.join("agy-runtime"), run_dir.join("agy-tmp")]);
         let selected = if config.pure() {
             run_dir.join("agy-pure-home")
         } else {
@@ -186,7 +266,7 @@ impl Backend for AgyBackend {
         let session_settings = run_dir.join("agy-session-settings.json");
         lane_lifecycle::atomic_write(&session_settings, b"{}\n")
             .map_err(|error| format!("agy session settings: {error}"))?;
-        auth_status(&selected, config.workdir())?;
+        auth_status(&selected, config.workdir(), run_dir)?;
         let mut command = lane_lifecycle::execution_settings::command("agy")?;
         command
             .args([
@@ -198,10 +278,10 @@ impl Backend for AgyBackend {
             ])
             .arg(&session_settings)
             .current_dir(config.workdir());
-        isolated_environment(&mut command, &selected);
+        isolated_environment(&mut command, &selected, run_dir)?;
         match (config.pure(), config.sandbox().to_str()) {
-            (true, _) | (false, Some("read-only")) => {
-                command.args(["--mode", "plan", "--sandbox"]);
+            (true, _) => {
+                command.args(["--mode", "plan", "--sandbox", "--disable-slash-commands"]);
             }
             (false, Some("workspace-write")) => {
                 command.args([
@@ -314,7 +394,7 @@ impl Backend for AgyBackend {
     }
 
     fn stream_policy_refusal(&self, config: &Config, events: &[u8]) -> Option<String> {
-        if !config.pure() && config.sandbox().to_str() != Some("read-only") {
+        if !config.pure() {
             return None;
         }
         for line in events.split(|byte| *byte == b'\n') {
@@ -322,20 +402,10 @@ impl Backend for AgyBackend {
                 continue;
             };
             let init = &value["init"];
-            if init["permission_mode"].as_str() == Some("always-proceed") {
-                return Some("agy-unexpected-permission-mode: pure or read-only run initialized always-proceed".into());
-            }
-            if let Some(expanded) = init.get("expanded_commands") {
-                let expected = expanded.as_array().is_some_and(|commands| {
-                    commands.iter().all(|command| {
-                        command.as_object().is_some()
-                            && command["name"] == "plan"
-                            && command["type"] == "system"
-                    })
-                });
-                if !expected {
-                    return Some("agy-unexpected-command-expansion: unexpected expanded_commands on read-only/pure agy step".into());
-                }
+            if let Some(mode) = init["permission_mode"].as_str()
+                && !matches!(mode, "plan" | "request-review")
+            {
+                return Some("agy-unexpected-permission-mode: pure run initialized outside plan or request-review".into());
             }
         }
         None
@@ -364,6 +434,10 @@ impl Backend for AgyBackend {
                 .as_ref()
                 .ok_or_else(|| "AGY_HOME is absent".to_string())?;
             let pure = run_dir.join("agy-pure-home");
+            self.cleanup
+                .lock()
+                .map_err(|error| error.to_string())?
+                .push(pure.clone());
             pure_directory(&pure)?;
             let gemini = pure.join(".gemini");
             pure_directory(&gemini)?;
@@ -379,9 +453,16 @@ impl Backend for AgyBackend {
             pure_directory(&cli)?;
             lane_lifecycle::atomic_write(&cli.join("settings.json"), b"{}\n")
                 .map_err(|error| format!("pure settings: {error}"))?;
-            let source = home.join(".gemini/antigravity-cli");
+            let source = authority_directory(home)?;
             for name in ["jetski_state.pbtxt", "installation_id"] {
-                pure_authority(&source.join(name), &cli.join(name))?;
+                pure_authority(&source, name, &cli.join(name), true)?;
+            }
+            for name in [
+                "antigravity-oauth-token",
+                "antigravity-oauth-token-unified",
+                "antigravity-oauth-token-unified-session",
+            ] {
+                pure_authority(&source, name, &cli.join(name), false)?;
             }
             let cwd = run_dir.join("cwd");
             fs::create_dir_all(&cwd).map_err(|error| format!("pure cwd: {error}"))?;
@@ -418,8 +499,17 @@ where
         .and_then(|value| value.to_str()?.parse().ok())
         .unwrap_or(0);
     let home = home::resolve(&arguments).map_err(|error| AgyUsageError::Home(error, budget))?;
-    let backend = AgyBackend { home: Some(home) };
+    let backend = AgyBackend {
+        home: Some(home),
+        cleanup: Mutex::default(),
+    };
     let mut config = lane_lifecycle::parse_args(arguments).map_err(AgyUsageError::Shared)?;
+    if !config.pure() && config.sandbox().to_str() == Some("read-only") {
+        return Err(AgyUsageError::Home(
+            "agy-read-only-unavailable: non-pure read-only steps are unavailable".into(),
+            budget,
+        ));
+    }
     validate_resume(&backend, &mut config).map_err(AgyUsageError::Shared)?;
     Ok((config, backend))
 }
@@ -469,10 +559,13 @@ mod tests {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 
         let directory = tempfile::tempdir().expect("synthetic root");
-        let source = directory.path().join("source");
+        let cli = directory.path().join(".gemini/antigravity-cli");
+        fs::create_dir_all(&cli).expect("synthetic authority directory");
+        let source = cli.join("source");
         let destination = directory.path().join("copy");
         fs::write(&source, b"synthetic-auth").expect("source");
-        super::pure_authority(&source, &destination).expect("pure copy");
+        let source_dir = super::authority_directory(directory.path()).expect("authority directory");
+        super::pure_authority(&source_dir, "source", &destination, true).expect("pure copy");
         let metadata = fs::symlink_metadata(&destination).expect("copy metadata");
         assert!(metadata.is_file());
         assert_ne!(
@@ -482,18 +575,18 @@ mod tests {
         assert_eq!(metadata.permissions().mode() & 0o777, 0o400);
         assert_eq!(fs::read(&destination).expect("copy"), b"synthetic-auth");
         fs::remove_file(&source).expect("remove source");
-        assert!(super::pure_authority(&source, &destination).is_err());
+        assert!(super::pure_authority(&source_dir, "source", &destination, true).is_err());
         assert!(!destination.exists());
         symlink(directory.path().join("elsewhere"), &source).expect("linked source");
-        assert!(super::pure_authority(&source, &destination).is_err());
+        assert!(super::pure_authority(&source_dir, "source", &destination, true).is_err());
         fs::remove_file(&source).expect("remove linked source");
         fs::write(&source, b"synthetic-auth").expect("restore source");
         symlink(&source, &destination).expect("linked destination");
-        assert!(super::pure_authority(&source, &destination).is_err());
+        assert!(super::pure_authority(&source_dir, "source", &destination, true).is_err());
     }
 
     /// # Panics
-    /// Panics if a read-only Agy init accepts an unexpected permission or command expansion.
+    /// Panics if a pure Agy init accepts an unexpected permission mode.
     /// ´claim:superlooplane:agy-read-only-init-policy-refuses-unexpected-expansion´
     /// ´test:unit:agy-read-only-init-policy-refuses-unexpected-expansion´
     #[test]
@@ -501,53 +594,39 @@ mod tests {
         let backend = AgyBackend::default();
         let directory = tempfile::tempdir().expect("synthetic resume directory");
         let resume = directory.path().to_str().expect("UTF-8 resume directory");
-        for arguments in [
-            vec![
-                "-r",
-                "session",
-                "-d",
-                resume,
-                "-s",
-                "read-only",
-                "-t60",
-                "synthetic",
-            ],
-            vec!["-r", "session", "-d", resume, "-P", "-t60", "synthetic"],
-        ] {
-            let config = lane_lifecycle::parse_args(arguments).expect("synthetic configuration");
-            assert_eq!(
-                backend.stream_policy_refusal(
+        let config = lane_lifecycle::parse_args(vec![
+            "-r",
+            "session",
+            "-d",
+            resume,
+            "-P",
+            "-t60",
+            "synthetic",
+        ])
+        .expect("synthetic configuration");
+        assert_eq!(
+            backend.stream_policy_refusal(
+                &config,
+                b"{\"event\":\"init\",\"init\":{\"permission_mode\":\"request-review\"}}\n"
+            ),
+            None
+        );
+        assert_eq!(
+            backend.stream_policy_refusal(
+                &config,
+                b"{\"event\":\"init\",\"init\":{\"expanded_commands\":[{\"name\":\"plan\",\"type\":\"system\"}]}}\n"
+            ),
+            None
+        );
+        assert!(
+            backend
+                .stream_policy_refusal(
                     &config,
-                    b"{\"event\":\"init\",\"init\":{\"permission_mode\":\"request-review\"}}\n"
-                ),
-                None
-            );
-            assert_eq!(
-                backend.stream_policy_refusal(
-                    &config,
-                    b"{\"event\":\"init\",\"init\":{\"expanded_commands\":[{\"name\":\"plan\",\"type\":\"system\"}]}}\n"
-                ),
-                None
-            );
-            assert!(
-                backend
-                    .stream_policy_refusal(
-                        &config,
-                        b"{\"event\":\"init\",\"init\":{\"expanded_commands\":[{\"name\":\"compact\",\"type\":\"system\"}]}}\n"
-                    )
-                    .expect("unexpected command")
-                    .starts_with("agy-unexpected-command-expansion:")
-            );
-            assert!(
-                backend
-                    .stream_policy_refusal(
-                        &config,
-                        b"{\"event\":\"init\",\"init\":{\"permission_mode\":\"always-proceed\"}}\n"
-                    )
-                    .expect("unexpected permission")
-                    .starts_with("agy-unexpected-permission-mode:")
-            );
-        }
+                    b"{\"event\":\"init\",\"init\":{\"permission_mode\":\"always-proceed\"}}\n"
+                )
+                .expect("unexpected permission")
+                .starts_with("agy-unexpected-permission-mode:")
+        );
     }
 
     /// # Panics

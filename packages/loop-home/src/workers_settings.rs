@@ -753,4 +753,20 @@ mod workspace_policy_tests {
             assert!(validate_workers_settings(&bad, Path::new("/fixture/workers.toml")).is_err());
         }
     }
+
+    /// # Panics
+    /// Panics if boxed workers settings admit an Agy backend or vendor host.
+    /// ´claim:loophome:boxed-workers-settings-reject-agy-vendor´
+    /// ´test:unit:boxed-workers-settings-reject-agy-vendor´
+    #[test]
+    fn boxed_workers_settings_reject_agy_vendor() {
+        for source in [
+            "backend_argv = { agy = [\"/usr/bin/agy\"] }",
+            "vendor_hosts = { agy = [\"example.invalid\"] }",
+        ] {
+            let error = validate_workers_settings(source, Path::new("/fixture/workers.toml"))
+                .expect_err("boxed Agy must refuse");
+            assert!(error.message().contains("unknown vendor agy"));
+        }
+    }
 }

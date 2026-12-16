@@ -2030,7 +2030,11 @@ pub(crate) fn check_mount_roots(
             .ok_or_else(|| LaneError::operation("plan-json", "mount source is absent"))?;
         let source = Path::new(source);
         let loop_config = owner_home.join(".config/loops").join(loop_name);
-        let sign_ins = [loop_config.join("claude"), loop_config.join("lanes/codex")];
+        let sign_ins = [
+            loop_config.join("claude"),
+            loop_config.join("lanes/codex"),
+            loop_config.join("agy"),
+        ];
         if source == owner_home
             || sign_ins
                 .iter()
@@ -8017,6 +8021,8 @@ mod tests {
             owner.to_path_buf(),
             owner.join(".config/loops/alpha/claude"),
             owner.join(".config/loops/alpha/lanes/codex"),
+            owner.join(".config/loops/alpha/agy"),
+            owner.join(".config/loops/alpha/agy/.gemini/antigravity-cli"),
             owner.join(".config/loops/alpha"),
         ] {
             let plan = crate::plan::Plan {

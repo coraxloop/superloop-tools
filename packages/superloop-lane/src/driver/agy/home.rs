@@ -11,11 +11,13 @@ fn previous(selected: &Path) -> bool {
 
 pub(super) fn resolve(arguments: &[OsString]) -> Result<PathBuf, String> {
     let explicit = std::env::var_os("AGY_HOME").map(PathBuf::from);
+    if std::env::var_os("LANE_RUN_DIR").is_some()
+        || std::env::var_os("LANE_BOXED_RUNTIME").is_some()
+    {
+        return Err("backend-unavailable: agy boxed driver is not available".into());
+    }
     if explicit.as_ref().is_some_and(|path| previous(path)) {
         return Err("agy-home-previous-layout".into());
-    }
-    if std::env::var_os("LANE_RUN_DIR").is_some() {
-        return Err("backend-unavailable: agy boxed driver is not available".into());
     }
     let runs = std::env::var_os("LANE_RUNS_ROOT").map(PathBuf::from);
     if superloop_cli_common::driver_arguments::option_value(arguments, b'r').is_none()

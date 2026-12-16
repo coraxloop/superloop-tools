@@ -14,17 +14,12 @@ use serde_json::Value;
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// # Panics
-/// Panics if boxed and host selector admission become identical.
+/// Panics if a host Agy request requires an Agy selector in workers settings.
 /// ´claim:loophome:host-selector-preserves-boxed-two-vendor-boundary´
-/// ´test:integration:host-selector-admits-agy-while-boxed-selector-refuses-it´
+/// ´test:integration:host-selector-replaces-only-two-vendor-configured-values´
 #[test]
-fn host_selector_admits_agy_while_boxed_selector_refuses_it() {
+fn host_selector_replaces_only_two_vendor_configured_values() {
     let fixture = Fixture::new();
-    fixture.write_settings(
-        &fixture
-            .standard_settings()
-            .replace("--backend\", \"codex", "--backend\", \"agy"),
-    );
     let accepted = fixture.run("agy", &[OsString::from("-nstep")]);
     assert_eq!(accepted.status.code(), Some(37), "{accepted:?}");
     assert!(
@@ -37,11 +32,22 @@ fn host_selector_admits_agy_while_boxed_selector_refuses_it() {
     fixture.write_settings(
         &fixture
             .standard_settings()
+            .replace("--backend\", \"codex", "--backend\", \"agy"),
+    );
+    fixture.refused(
+        fixture.command("agy", &[OsString::from("-nstep")]),
+        "driver_argv backend selector must be codex or claude, not agy",
+    );
+
+    let fixture = Fixture::new();
+    fixture.write_settings(
+        &fixture
+            .standard_settings()
             .replace("--backend\", \"codex", "--backend\", \"other"),
     );
     fixture.refused(
         fixture.command("agy", &[OsString::from("-nstep")]),
-        "driver_argv backend selector must be codex, claude, or agy, not other",
+        "driver_argv backend selector must be codex or claude, not other",
     );
 }
 
