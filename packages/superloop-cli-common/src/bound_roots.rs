@@ -13,6 +13,11 @@ use nix::sys::signal::kill;
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 
+/// Driver monitor locks recognized by run evidence and read-only monitors.
+pub const DRIVER_LOCK_FILES: [&str; 2] = [CODEX_LOCK_FILE, CLAUDE_LOCK_FILE];
+pub const CODEX_LOCK_FILE: &str = ".codex-lane.lock";
+pub const CLAUDE_LOCK_FILE: &str = ".claude-lane.lock";
+
 // Two decimal PIDs and their separators fit in far less than 4 KiB. This bound
 // limits memory and read time if a loop replaces a driver lock.
 const LOCK_MAX_BYTES: u64 = 4 * 1024;
@@ -219,7 +224,7 @@ fn run_evidence(
 ) -> (Value, Vec<Value>) {
     let mut failures = Vec::new();
     let mut locks = Vec::new();
-    for name in [".codex-lane.lock", ".claude-lane.lock"] {
+    for name in DRIVER_LOCK_FILES {
         match read_child(directory, name, LOCK_MAX_BYTES) {
             Ok(None) => {}
             Err(()) => failures.push(json!({"kind": "bound-roots-lock", "run": run})),

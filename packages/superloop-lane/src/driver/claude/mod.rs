@@ -252,7 +252,7 @@ impl Backend for ClaudeBackend {
     }
 
     fn lock_file(&self) -> &'static str {
-        ".claude-lane.lock"
+        crate::driver::monitor_lock::CLAUDE_LOCK_FILE
     }
 
     fn configure_pure(&self, config: &mut Config, run_dir: &Path) -> Result<(), ()> {
