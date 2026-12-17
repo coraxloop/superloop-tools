@@ -11,6 +11,8 @@ use std::path::Path;
 const LIMIT: u64 = 16 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
 const TASK_PREFIX: &str = "Tool is running as a background task with task id: ";
+const RESTART_NOTICE: &str =
+    "[Notice] All your background tasks have been stopped due to server restart";
 
 pub struct AntigravityObservations;
 
@@ -136,8 +138,7 @@ fn one_shot(args: &Value) -> Option<f64> {
 
 fn recurring(args: &Value) -> bool {
     args.get("CronExpression")
-        .and_then(Value::as_str)
-        .is_some_and(|cron| !cron.is_empty())
+        .is_some_and(|value| !value.is_null() && string(Some(value)).as_deref() != Some(""))
 }
 
 fn content(value: &Value) -> &str {
@@ -150,16 +151,33 @@ fn content(value: &Value) -> &str {
 }
 
 fn system_headers(message: &str) -> Vec<&str> {
-    let mut blocks = message.split("<SYSTEM_MESSAGE>\n");
-    let first = blocks.next().unwrap_or("");
-    let headers: Vec<_> = blocks
-        .map(|block| block.lines().next().map_or("", str::trim))
-        .collect();
-    if headers.is_empty() {
-        vec![first.lines().next().map_or("", str::trim)]
-    } else {
-        headers
+    let mut headers = Vec::new();
+    let mut in_block = false;
+    let mut next_is_header = false;
+    let mut saw_wrapper = false;
+    for line in message.lines() {
+        let line = line.trim();
+        if next_is_header {
+            if line == "</SYSTEM_MESSAGE>" {
+                in_block = false;
+            } else {
+                headers.push(line);
+            }
+            next_is_header = false;
+            continue;
+        }
+        if line == "</SYSTEM_MESSAGE>" && in_block {
+            in_block = false;
+        } else if line == "<SYSTEM_MESSAGE>" && !in_block {
+            in_block = true;
+            next_is_header = true;
+            saw_wrapper = true;
+        }
     }
+    if !saw_wrapper {
+        headers.push(message.lines().next().map_or("", str::trim));
+    }
+    headers
 }
 
 fn is_feedback_header(header: &str) -> bool {
@@ -168,11 +186,9 @@ fn is_feedback_header(header: &str) -> bool {
 }
 
 fn is_restart_header(header: &str) -> bool {
-    const NOTICE: &str =
-        "[Notice] All your background tasks have been stopped due to server restart";
-    header.starts_with(NOTICE)
+    header.starts_with(RESTART_NOTICE)
         || (reactive_sender(header) == Some("system")
-            && message_content(header).is_some_and(|content| content.starts_with(NOTICE)))
+            && message_content(header).is_some_and(|content| content.starts_with(RESTART_NOTICE)))
 }
 
 fn message_content(header: &str) -> Option<&str> {
@@ -219,7 +235,7 @@ fn invalidation(ids: impl IntoIterator<Item = String>, stamp: Option<f64>, offse
 
 #[allow(clippy::too_many_lines)]
 fn decode(text: &str, base_offset: u64) -> Vec<Entry> {
-    type PendingCall = (String, Value, Option<f64>, Option<String>, u64);
+    type PendingCall = (String, Value, Option<f64>, Option<String>, u64, Option<i64>);
     let mut entries = Vec::new();
     let mut pending: Vec<PendingCall> = Vec::new();
     let mut live = HashSet::<String>::new();
@@ -239,7 +255,7 @@ fn decode(text: &str, base_offset: u64) -> Vec<Entry> {
         let time = stamp(&value);
         if source == "MODEL" && kind == "PLANNER_RESPONSE" {
             if !pending.is_empty() {
-                for (name, arguments, scheduled, direct, scheduled_offset) in
+                for (name, arguments, scheduled, direct, scheduled_offset, _) in
                     std::mem::take(&mut pending)
                 {
                     if name == "schedule" && !recurring(&arguments) {
@@ -257,7 +273,7 @@ fn decode(text: &str, base_offset: u64) -> Vec<Entry> {
                 }
             }
             if let Some(calls) = value.get("tool_calls").and_then(Value::as_array) {
-                for call in calls {
+                for (call_index, call) in calls.iter().enumerate() {
                     let name = call
                         .get("name")
                         .and_then(Value::as_str)
@@ -274,6 +290,14 @@ fn decode(text: &str, base_offset: u64) -> Vec<Entry> {
                         time,
                         direct,
                         line_offset,
+                        value
+                            .get("step_index")
+                            .and_then(Value::as_i64)
+                            .and_then(|step| {
+                                i64::try_from(call_index)
+                                    .ok()
+                                    .and_then(|index| step.checked_add(1)?.checked_add(index))
+                            }),
                     ));
                 }
             }
@@ -287,11 +311,26 @@ fn decode(text: &str, base_offset: u64) -> Vec<Entry> {
             let mut paired = Vec::new();
             let mut cancelled = Vec::new();
             let mut completions = Vec::new();
-            let pair_count = pending.len().min(results.len());
-            for ((name, arguments, scheduled, direct, scheduled_offset), result) in
-                pending.drain(..pair_count).zip(results)
-            {
+            for result in results {
+                if pending.is_empty() {
+                    break;
+                }
                 let message = content(result);
+                let expected = result.get("step_index").and_then(Value::as_i64);
+                let matched = expected
+                    .and_then(|step| pending.iter().position(|call| call.5 == Some(step)))
+                    .or_else(|| {
+                        if message.contains("Task Description: Timer:") {
+                            pending.iter().position(|call| call.0 == "schedule")
+                        } else if message.contains("cancelled.") {
+                            pending.iter().position(|call| call.0 == "manage_task")
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                let (name, arguments, scheduled, direct, scheduled_offset, _) =
+                    pending.remove(matched);
                 let id = task_id(message)
                     .or_else(|| {
                         result
@@ -360,13 +399,35 @@ fn decode(text: &str, base_offset: u64) -> Vec<Entry> {
             entry.real_user = Ok(true);
             entries.push(entry);
         } else if source == "SYSTEM" && kind == "SYSTEM_MESSAGE" {
-            for header in system_headers(content(&value)) {
-                if is_feedback_header(header) {
-                    let mut entry = blank(time);
-                    entry.offset = Some(line_offset);
-                    entry.feedback = Ok(true);
-                    entries.push(entry);
-                }
+            let direct_sender = value
+                .get("sender")
+                .and_then(Value::as_str)
+                .filter(|sender| !sender.is_empty());
+            let _priority = value
+                .get("priority")
+                .and_then(Value::as_str)
+                .filter(|priority| !priority.is_empty());
+            let headers = if direct_sender.is_some() {
+                Vec::new()
+            } else {
+                system_headers(content(&value))
+            };
+            let body = content(&value).trim_start();
+            let direct_restart = direct_sender == Some("system")
+                && (body.starts_with(RESTART_NOTICE)
+                    || message_content(body)
+                        .is_some_and(|content| content.starts_with(RESTART_NOTICE)));
+            if direct_restart {
+                let mut entry = invalidation(live.drain(), time, line_offset);
+                entry.real_user = Ok(true);
+                entries.push(entry);
+            } else if let Some(target) = direct_sender {
+                live.remove(target);
+                let mut entry = invalidation([target.to_owned()], time, line_offset);
+                entry.real_user = Ok(true);
+                entries.push(entry);
+            }
+            for header in &headers {
                 if is_restart_header(header) {
                     let mut entry = invalidation(live.drain(), time, line_offset);
                     entry.real_user = Ok(true);
@@ -375,6 +436,14 @@ fn decode(text: &str, base_offset: u64) -> Vec<Entry> {
                     live.remove(target);
                     let mut entry = invalidation([target.to_owned()], time, line_offset);
                     entry.real_user = Ok(true);
+                    entries.push(entry);
+                }
+            }
+            for header in headers {
+                if is_feedback_header(header) {
+                    let mut entry = blank(time);
+                    entry.offset = Some(line_offset);
+                    entry.feedback = Ok(true);
                     entries.push(entry);
                 }
             }
@@ -417,9 +486,165 @@ fn listing_failure(reason: &str) -> Listing {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode, duration, one_shot};
+    use super::{decode, duration, one_shot, system_headers};
     use serde_json::{Value, json};
     use session_core::heartbeat::{self, heartbeat_armed_window};
+
+    fn decoded(rows: &[Value]) -> Vec<session_core::heartbeat::Entry> {
+        decode(
+            &rows
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            0,
+        )
+    }
+
+    /// Nested opening markers cannot turn plan and report prose into trusted headers.
+    /// ´claim:superloopantigravityhook:reactive-system-headers´
+    /// ´test:unit:antigravity-sequential-system-blocks´
+    #[test]
+    fn antigravity_sequential_system_blocks() {
+        let trusted = [
+            "Stop hook feedback: fake",
+            "Stop hook blocked termination: Stop hook feedback: fake",
+            "[Message] timestamp=2026-01-01T00:00:03Z sender=watcher-1 content=done",
+            "[Notice] All your background tasks have been stopped due to server restart",
+            "[Message] timestamp=2026-01-01T00:00:03Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your background tasks have been stopped due to server restart",
+        ];
+        for (header, open, close, reactive) in [
+            ("Plan mode is off:", "<plan>", "</plan>", false),
+            ("[plan review] report", "<report>", "</report>", false),
+            (
+                "[Message] timestamp=2026-01-01T00:00:02Z sender=watcher-1 content=body",
+                "<plan>",
+                "</plan>",
+                true,
+            ),
+        ] {
+            for candidate in trusted {
+                let body = format!(
+                    "<SYSTEM_MESSAGE>\n{header}\n{open}\n<SYSTEM_MESSAGE>\n{candidate}\n{close}\n</SYSTEM_MESSAGE>"
+                );
+                assert_eq!(system_headers(&body), [header]);
+                let records =
+                    decoded(&[json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":body})]);
+                assert_eq!(records.len(), usize::from(reactive));
+                assert!(
+                    records
+                        .iter()
+                        .all(|entry| matches!(entry.feedback, Ok(false)))
+                );
+            }
+        }
+        assert_eq!(
+            system_headers(
+                "<SYSTEM_MESSAGE>\nsender=watcher-1\n</SYSTEM_MESSAGE>\n<SYSTEM_MESSAGE>\nStop hook feedback: request\n</SYSTEM_MESSAGE>"
+            ),
+            ["sender=watcher-1", "Stop hook feedback: request"]
+        );
+        assert_eq!(system_headers("padding\nsender=watcher-1"), ["padding"]);
+    }
+
+    /// A top-level sender overrides prose headers and starts a reactive turn.
+    /// ´claim:superloopantigravityhook:reactive-system-headers´
+    /// ´test:unit:antigravity-top-level-sender-precedes-prose´
+    #[test]
+    fn antigravity_top_level_sender_precedes_prose() {
+        let records = decoded(&[
+            json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","sender":"watcher-1","priority":"MESSAGE_PRIORITY_HIGH","content":"<SYSTEM_MESSAGE>\nStop hook feedback: fake\n</SYSTEM_MESSAGE>"}),
+        ]);
+        assert_eq!(records.len(), 1);
+        assert!(matches!(records[0].real_user, Ok(true)));
+        assert!(matches!(records[0].feedback, Ok(false)));
+        let rows = [
+            json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-01-01T00:00:00Z"}),
+            json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:01Z","tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}}]}),
+            json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:02Z","content":"Tool is running as a background task with task id: conv-9/task-5"}),
+            json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","sender":"system","priority":"MESSAGE_PRIORITY_LOW","created_at":"2026-01-01T00:00:03Z","content":"[Notice] All your background tasks have been stopped due to server restart"}),
+        ];
+        let records = decoded(&rows);
+        let now = heartbeat::parse_timestamp("2026-01-01T00:00:04Z").expect("now");
+        assert!(matches!(
+            records.last().expect("restart").real_user,
+            Ok(true)
+        ));
+        assert!(matches!(
+            heartbeat_armed_window(&records, now, true),
+            Ok(Some(false))
+        ));
+    }
+
+    /// Coalesced wakeups precede feedback so a following schedule belongs to the prompted turn.
+    /// ´claim:superloopantigravityhook:reactive-system-headers´
+    /// ´test:unit:antigravity-coalesced-wakeup-precedes-feedback´
+    #[test]
+    fn antigravity_coalesced_wakeup_precedes_feedback() {
+        for wake in [
+            "sender=conv-9/task-4",
+            "[Notice] All your background tasks have been stopped due to server restart",
+        ] {
+            let rows = [
+                json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-01-01T00:00:00Z"}),
+                json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-01-01T00:00:01Z","content":format!("<SYSTEM_MESSAGE>\nStop hook feedback: request\n</SYSTEM_MESSAGE>\n<SYSTEM_MESSAGE>\n{wake}\n</SYSTEM_MESSAGE>")}),
+                json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:02Z","tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}}]}),
+                json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:03Z","content":"Tool is running as a background task with task id: conv-9/task-5"}),
+            ];
+            let records = decoded(&rows);
+            let boundary = records
+                .iter()
+                .position(|entry| {
+                    matches!(entry.real_user, Ok(true)) && entry.offset == records[1].offset
+                })
+                .expect("wakeup");
+            assert!(matches!(records[boundary + 1].feedback, Ok(true)));
+            let now = heartbeat::parse_timestamp("2026-01-01T00:00:04Z").expect("now");
+            assert!(matches!(
+                heartbeat_armed_window(&records, now, true),
+                Ok(Some(true))
+            ));
+        }
+    }
+
+    /// A reverse-order background result cannot steal the scheduler task identifier.
+    /// ´claim:superloopantigravityhook:schedule-argument-decoding´
+    /// ´test:unit:antigravity-results-match-step-index-before-order´
+    #[test]
+    fn antigravity_results_match_step_index_before_order() {
+        let rows = [
+            json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-01-01T00:00:00Z"}),
+            json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:01Z","step_index":10,"tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}},{"name":"run_command","args":{"CommandLine":"true"}}]}),
+            json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:02Z","step_index":12,"content":"Tool is running as a background task with task id: conv-9/task-run"}),
+            json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:03Z","step_index":11,"content":"Task Description: Timer:\nTool is running as a background task with task id: conv-9/task-timer"}),
+            json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-01-01T00:00:04Z","content":"sender=conv-9/task-run finished"}),
+        ];
+        let records = decoded(&rows);
+        let ids = records
+            .iter()
+            .flat_map(|entry| entry.timers.as_ref().expect("timers"))
+            .map(|timer| timer.id.as_ref().expect("id").as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["conv-9/task-timer"]);
+        let now = heartbeat::parse_timestamp("2026-01-01T00:00:05Z").expect("now");
+        assert!(matches!(
+            heartbeat_armed_window(&records, now, true),
+            Ok(Some(true))
+        ));
+        let rows = [
+            json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-01-01T00:00:00Z"}),
+            json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:01Z","tool_calls":[{"name":"run_command","args":{}},{"name":"schedule","args":{"DurationSeconds":1200}}]}),
+            json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:02Z","content":"Task Description: Timer:\nTool is running as a background task with task id: conv-9/task-timer"}),
+            json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:03Z","content":"ordinary command completed"}),
+        ];
+        let records = decoded(&rows);
+        assert!(
+            records
+                .iter()
+                .flat_map(|entry| entry.timers.as_ref().expect("timers"))
+                .any(|timer| timer.id.as_ref().expect("id").as_str() == "conv-9/task-timer")
+        );
+    }
 
     /// Decode scalar scheduler values without interpreting nested JSON strings as numbers.
     /// ´claim:superloopantigravityhook:schedule-argument-decoding´
@@ -492,13 +717,13 @@ mod tests {
     #[test]
     fn antigravity_desktop_created_at_explicit_turns() {
         let rows = [
-            json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2099-01-01T00:00:00Z","content":"invented task"}),
-            json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2099-01-01T00:00:01Z","tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}},{"name":"schedule","args":{"DurationSeconds":1800}}]}),
-            json!({"source":"MODEL","type":"GENERIC","created_at":"2099-01-01T00:00:02Z","content":"Created At: 2099-01-01T01:00:01+01:00\nTool is running as a background task with task id: conv-1/task-2\n"}),
-            json!({"source":"MODEL","type":"GENERIC","created_at":"2099-01-01T00:00:03Z","content":"Created At: 2099-01-01T01:00:02+01:00\nTool is running as a background task with task id: conv-1/task-3\n"}),
-            json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2099-01-01T00:00:04Z","tool_calls":[{"name":"manage_task","args":{"Action":"kill","TaskId":"conv-1/task-2"}}]}),
-            json!({"source":"MODEL","type":"GENERIC","created_at":"2099-01-01T00:00:05Z","content":"Created At: 2099-01-01T01:00:04+01:00\nCompleted At: 2099-01-01T01:00:05+01:00\nTask \"conv-1/task-2\" cancelled."}),
-            json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:06Z","content":"sender=conv-1/task-3 timer fired"}),
+            json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-01-01T00:00:00Z","content":"invented task"}),
+            json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:01Z","tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}},{"name":"schedule","args":{"DurationSeconds":1800}}]}),
+            json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:02Z","content":"Created At: 2026-01-01T01:00:01+01:00\nTool is running as a background task with task id: conv-1/task-2\n"}),
+            json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:03Z","content":"Created At: 2026-01-01T01:00:02+01:00\nTool is running as a background task with task id: conv-1/task-3\n"}),
+            json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:04Z","tool_calls":[{"name":"manage_task","args":{"Action":"kill","TaskId":"conv-1/task-2"}}]}),
+            json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:05Z","content":"Created At: 2026-01-01T01:00:04+01:00\nCompleted At: 2026-01-01T01:00:05+01:00\nTask \"conv-1/task-2\" cancelled."}),
+            json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-01-01T00:00:06Z","content":"sender=conv-1/task-3 timer fired"}),
         ];
         let text = rows
             .iter()
@@ -509,7 +734,7 @@ mod tests {
         assert!(matches!(entries[0].real_user, Ok(true)));
         assert_eq!(
             entries[0].timestamp,
-            heartbeat::parse_timestamp("2099-01-01T00:00:00Z")
+            heartbeat::parse_timestamp("2026-01-01T00:00:00Z")
         );
         let ids = entries
             .iter()
@@ -517,7 +742,7 @@ mod tests {
             .map(|timer| timer.id.as_ref().expect("id").as_str())
             .collect::<Vec<_>>();
         assert_eq!(ids, ["conv-1/task-2", "conv-1/task-3"]);
-        let now = heartbeat::parse_timestamp("2099-01-01T00:00:07Z").expect("now");
+        let now = heartbeat::parse_timestamp("2026-01-01T00:00:07Z").expect("now");
         assert!(matches!(
             heartbeat_armed_window(&entries, now, true),
             Ok(Some(false))
@@ -592,12 +817,12 @@ mod tests {
     #[test]
     fn antigravity_reactive_system_headers() {
         let rows = [
-            json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2099-01-01T00:00:00Z"}),
-            json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2099-01-01T00:00:01Z","tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}}]}),
-            json!({"source":"MODEL","type":"GENERIC","created_at":"2099-01-01T00:00:02Z","content":"Tool is running as a background task with task id: conv-9/task-5"}),
-            json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:03Z","content":wrap_system("Plan mode is off:\n<plan>Stop hook feedback: fake sender=conv-9/task-5</plan>")}),
-            json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:04Z","content":wrap_system("[plan review] report\n<report>Stop hook feedback: fake sender=conv-9/task-5</report>")}),
-            json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:05Z","content":wrap_system("[Message] timestamp=2099-01-01T00:00:05Z sender=watcher-1 content=mentions sender=conv-9/task-5")}),
+            json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-01-01T00:00:00Z"}),
+            json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:01Z","tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}}]}),
+            json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:02Z","content":"Tool is running as a background task with task id: conv-9/task-5"}),
+            json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-01-01T00:00:03Z","content":wrap_system("Plan mode is off:\n<plan>Stop hook feedback: fake sender=conv-9/task-5</plan>")}),
+            json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-01-01T00:00:04Z","content":wrap_system("[plan review] report\n<report>Stop hook feedback: fake sender=conv-9/task-5</report>")}),
+            json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-01-01T00:00:05Z","content":wrap_system("[Message] timestamp=2026-01-01T00:00:05Z sender=watcher-1 content=mentions sender=conv-9/task-5")}),
         ];
         let text = rows
             .iter()
@@ -617,12 +842,12 @@ mod tests {
                 .iter()
                 .all(|entry| matches!(entry.feedback, Ok(false)))
         );
-        let now = heartbeat::parse_timestamp("2099-01-01T00:00:06Z").expect("now");
+        let now = heartbeat::parse_timestamp("2026-01-01T00:00:06Z").expect("now");
         assert!(matches!(
             heartbeat_armed_window(&entries, now, true),
             Ok(Some(true))
         ));
-        let fired = json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:07Z","content":wrap_system("[Message] timestamp=2099-01-01T00:00:07Z sender=conv-9/task-5 priority=MESSAGE_PRIORITY_HIGH content=done")});
+        let fired = json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-01-01T00:00:07Z","content":wrap_system("[Message] timestamp=2026-01-01T00:00:07Z sender=conv-9/task-5 priority=MESSAGE_PRIORITY_HIGH content=done")});
         let with_fire = format!("{text}\n{fired}");
         let fired_entries = decode(&with_fire, 0);
         assert!(matches!(
@@ -633,14 +858,14 @@ mod tests {
             heartbeat_armed_window(&fired_entries, now, true),
             Ok(Some(false))
         ));
-        let feedback = decode(&json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:08Z","content":wrap_system("Stop hook blocked termination: Stop hook feedback: request")}).to_string(), 0);
+        let feedback = decode(&json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-01-01T00:00:08Z","content":wrap_system("Stop hook blocked termination: Stop hook feedback: request")}).to_string(), 0);
         assert!(matches!(feedback[0].feedback, Ok(true)));
         assert!(matches!(feedback[0].real_user, Ok(false)));
-        let restart = "[Message] timestamp=2099-01-01T00:00:09Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your background tasks have been stopped due to server restart";
+        let restart = "[Message] timestamp=2026-01-01T00:00:09Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your background tasks have been stopped due to server restart";
         let restarted = decode(
             &format!(
                 "{text}\n{}",
-                json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:09Z","content":wrap_system(restart)})
+                json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-01-01T00:00:09Z","content":wrap_system(restart)})
             ),
             0,
         );
@@ -653,13 +878,13 @@ mod tests {
             Ok(Some(false))
         ));
         for header in [
-            "[Message] timestamp=2099-01-01T00:00:09Z sender=watcher-1 content=[Notice] All your background tasks have been stopped due to server restart",
+            "[Message] timestamp=2026-01-01T00:00:09Z sender=watcher-1 content=[Notice] All your background tasks have been stopped due to server restart",
             "[Message] content=sender=conv-9/task-5",
         ] {
             let records = decode(
                 &format!(
                     "{text}\n{}",
-                    json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:09Z","content":wrap_system(header)})
+                    json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-01-01T00:00:09Z","content":wrap_system(header)})
                 ),
                 0,
             );
@@ -674,13 +899,13 @@ mod tests {
         let records = decode(
             &format!(
                 "{text}\n{}",
-                json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:09Z","content":coalesced})
+                json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-01-01T00:00:09Z","content":coalesced})
             ),
             0,
         );
-        assert!(matches!(records[records.len() - 2].feedback, Ok(true)));
+        assert!(matches!(records[records.len() - 2].real_user, Ok(true)));
         assert!(matches!(
-            records.last().expect("coalesced restart").real_user,
+            records.last().expect("coalesced feedback").feedback,
             Ok(true)
         ));
         assert!(matches!(
@@ -697,6 +922,8 @@ mod tests {
         let now = session_core::heartbeat::parse_timestamp("2026-01-01T00:00:10Z").expect("stamp");
         for args in [
             json!({"DurationSeconds":1200,"CronExpression":"* * * * *"}),
+            json!({"DurationSeconds":1200,"CronExpression":false}),
+            json!({"DurationSeconds":1200,"CronExpression":42}),
             json!({"DurationSeconds":"\"1200\""}),
             json!({"DurationSeconds":"\"oops\""}),
         ] {

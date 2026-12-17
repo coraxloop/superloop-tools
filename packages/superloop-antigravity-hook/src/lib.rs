@@ -7,7 +7,7 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use session_core::heartbeat::{self, State, StopFields, StopInput};
+use session_core::heartbeat::{self, FailureClass, State, StopFields, StopInput, Timing};
 use session_core::pre_tool::{self, ScheduleDecision};
 
 const INPUT_LIMIT: u64 = 1024 * 1024;
@@ -130,14 +130,104 @@ fn stop(payload: &serde_json::Map<String, Value>, session: &str, path: &str) -> 
         }),
     };
     let observations = observations::AntigravityObservations;
+    #[cfg(debug_assertions)]
+    let timing = std::env::var("SUPERLOOP_ANTIGRAVITY_HOOK_TEST_NOW")
+        .ok()
+        .map_or_else(Timing::system, |now| {
+            let retry = std::env::var("SUPERLOOP_ANTIGRAVITY_HOOK_TEST_RETRY_NOW")
+                .unwrap_or_else(|_| now.clone());
+            Timing::fixed(&now, &retry)
+        });
+    #[cfg(not(debug_assertions))]
+    let timing = Timing::system();
     let letters = heartbeat::run(
         &input,
         &state,
-        heartbeat::Timing::system(),
+        timing,
         &observations,
         session_core::letters::Listing::Empty,
     );
     render(letters.state, &letters.feedback)
+}
+
+fn fixture_input(input: &[u8]) -> StopInput {
+    let value = serde_json::from_slice::<Value>(input).ok();
+    let cwd = value
+        .as_ref()
+        .and_then(|value| value.get("cwd"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let fields = value
+        .as_ref()
+        .and_then(|value| {
+            Some(StopFields {
+                transcript_path: PathBuf::from(value.get("transcriptPath")?.as_str()?),
+                session: value.get("conversationId")?.as_str().map(str::to_owned),
+                retry: value.get("continuationActive")?.as_bool()?,
+            })
+        })
+        .ok_or(FailureClass::Payload);
+    StopInput { cwd, fields }
+}
+
+/// Evaluate a synthetic Stop event at fixed initial and retry times.
+#[doc(hidden)]
+#[must_use]
+pub fn fixture_evaluate(
+    input: &[u8],
+    state_dir: &Path,
+    initial_now: &str,
+    retry_now: &str,
+) -> heartbeat::Evaluation {
+    heartbeat::run(
+        &fixture_input(input),
+        state_dir,
+        Timing::fixed(initial_now, retry_now),
+        &observations::AntigravityObservations,
+        session_core::letters::Listing::Empty,
+    )
+}
+
+/// Evaluate a synthetic Stop event with a fixed inbox listing.
+#[doc(hidden)]
+#[must_use]
+pub fn fixture_evaluate_with_letters(
+    input: &[u8],
+    state_dir: &Path,
+    now: &str,
+    listing: &[u8],
+) -> heartbeat::Evaluation {
+    let listing = match listing {
+        b"1\n" => session_core::letters::Listing::Notice,
+        b"" => session_core::letters::Listing::Empty,
+        _ => session_core::letters::Listing::Failed("synthetic listing failure".to_owned()),
+    };
+    heartbeat::run(
+        &fixture_input(input),
+        state_dir,
+        Timing::fixed(now, now),
+        &observations::AntigravityObservations,
+        listing,
+    )
+}
+
+/// Evaluate a synthetic Stop event while replacing its transcript at retry.
+#[doc(hidden)]
+#[must_use]
+pub fn fixture_evaluate_with_reload(
+    input: &[u8],
+    state_dir: &Path,
+    initial_now: &str,
+    retry_now: &str,
+    replacement_transcript: &[u8],
+) -> heartbeat::Evaluation {
+    heartbeat::run(
+        &fixture_input(input),
+        state_dir,
+        Timing::fixed_with_reload(initial_now, retry_now, replacement_transcript),
+        &observations::AntigravityObservations,
+        session_core::letters::Listing::Empty,
+    )
 }
 
 fn render(state: State, feedback: &str) -> String {
@@ -178,6 +268,13 @@ fn render(state: State, feedback: &str) -> String {
         || allow("Stop"),
         |reason| format!("{}\n", json!({"decision":"stop", "reason":reason})),
     )
+}
+
+/// Encode a shared terminal verdict for graph contract fixtures.
+#[doc(hidden)]
+#[must_use]
+pub fn fixture_encode_verdict(state: State, feedback: &str) -> String {
+    render(state, feedback)
 }
 
 fn pre_tool(payload: &serde_json::Map<String, Value>, session: &str) -> String {
