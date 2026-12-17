@@ -614,18 +614,7 @@ pub fn install(request: InstallRequest<'_>) -> Result<InstallReport, InstallErro
     } else {
         None
     };
-    if let (Some(expected), Some(observed)) = (request.release_commit, source_identity.as_ref())
-        && observed.commit != expected
-    {
-        return Err(InstallError::preflight(
-            RefusalClass::Source,
-            RefusalReason::ReleaseIdentity,
-            None,
-            map.targets.len(),
-            request.dry_run,
-            "identity_checked",
-        ));
-    }
+    check_provenance_commit(request, &map, source_identity.as_ref())?;
     let shape_root = validated_shape_root(&request, map.targets.len())?;
     let request = InstallRequest {
         shape_root: shape_root.as_deref(),
@@ -1453,6 +1442,26 @@ fn git_identity(repository_root: &Path) -> Result<GitIdentity, RefusalReason> {
     )?
     .is_empty();
     Ok(GitIdentity { commit, dirty })
+}
+
+fn check_provenance_commit(
+    request: InstallRequest<'_>,
+    map: &InstallMap,
+    observed: Option<&GitIdentity>,
+) -> Result<(), InstallError> {
+    if let (Some(expected), Some(observed)) = (request.release_commit, observed)
+        && observed.commit != expected
+    {
+        return Err(InstallError::preflight(
+            RefusalClass::Source,
+            RefusalReason::ReleaseIdentity,
+            None,
+            map.targets.len(),
+            request.dry_run,
+            "identity_checked",
+        ));
+    }
+    Ok(())
 }
 
 fn verify_release(
