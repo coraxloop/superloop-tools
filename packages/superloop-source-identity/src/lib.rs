@@ -143,9 +143,10 @@ fn git_process(
     if let Some(root) = root {
         command.arg("-C").arg(root);
     }
-    command.args(arguments).output().map_err(|error| {
-        IdentityError::Git(format!("cannot inspect build source: {error}"))
-    })
+    command
+        .args(arguments)
+        .output()
+        .map_err(|error| IdentityError::Git(format!("cannot inspect build source: {error}")))
 }
 
 fn git(root: &Path, arguments: &[&str]) -> Result<Vec<u8>, IdentityError> {

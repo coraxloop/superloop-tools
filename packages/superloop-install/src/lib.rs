@@ -1405,7 +1405,10 @@ fn git_process(
     if let Some(root) = repository_root {
         command.arg("-C").arg(root);
     }
-    command.args(arguments).output().map_err(|_| RefusalReason::GitIdentity)
+    command
+        .args(arguments)
+        .output()
+        .map_err(|_| RefusalReason::GitIdentity)
 }
 
 fn git_output(repository_root: &Path, arguments: &[&str]) -> Result<String, RefusalReason> {
