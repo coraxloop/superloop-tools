@@ -554,13 +554,13 @@ mod tests {
     #[test]
     fn caller_declares_a_different_overlay() {
         let (root, public) = repository();
-        let policy = OverlayPolicy::new(&["local.inputs"], &["README.md"]).unwrap();
+        let other_policy = OverlayPolicy::new(&["local.inputs"], &["README.md"]).unwrap();
         std::fs::write(root.path().join("local.inputs"), "local\n").unwrap();
         std::fs::write(root.path().join("README.md"), "overlay\n").unwrap();
         let private = commit(root.path(), "declared overlay");
-        assert_eq!(observe(root.path(), None, None, policy).unwrap().state, SourceState::Unknown);
-        assert!(observe(root.path(), Some(&private), None, policy).is_err());
-        let observed = observe(root.path(), Some(&public), None, policy).unwrap();
+        assert_eq!(observe(root.path(), None, None, other_policy).unwrap().state, SourceState::Unknown);
+        assert!(observe(root.path(), Some(&private), None, other_policy).is_err());
+        let observed = observe(root.path(), Some(&public), None, other_policy).unwrap();
         assert_eq!(observed.commit.as_deref(), Some(public.as_str()));
         assert_eq!(observed.state, SourceState::Candidate);
         assert!(observe(root.path(), Some(&public), None, policy()).is_err());
