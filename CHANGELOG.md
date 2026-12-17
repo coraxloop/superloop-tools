@@ -15,6 +15,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Retire `superloop-lint check --text` so configuration refusals use the JSON stderr contract. Compatibility: a caller passing `--text` now gets the usage error for an unknown argument.
 
+### Fixed
+
+- Refuse release tag expressions in Meson and install, and bind installed provenance to the verified checkout commit. Compatibility: an expression that resolves to a commit without naming an exact tag ref now refuses.
+
 ## [0.21.0] - 2026-12-15
 
 ### Added

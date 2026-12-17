@@ -5,11 +5,8 @@ release_tag = get_option('release_tag')
 release_linter_tag = release_tag == 'v' + meson.project_version()
 release_commit = ''
 if release_tag != ''
-  foreach invalid : ['~', '^', ':', '?', '*', '[', ']', '@', '{', '}', ' ', '\\']
-    assert(not release_tag.contains(invalid), 'release_tag must name an exact tag ref')
-  endforeach
-  assert(not release_tag.startswith('-'), 'release_tag must name an exact tag ref')
-  tagged = run_command(git, '-C', meson.project_source_root(), 'rev-parse', '--verify', 'refs/tags/' + release_tag + '^{commit}', check: true).stdout().strip()
+  tag_lines = run_command(git, '-C', meson.project_source_root(), 'show-ref', '--verify', '-d', 'refs/tags/' + release_tag, check: true).stdout().strip().split('\n')
+  tagged = tag_lines[tag_lines.length() - 1].split(' ')[0]
   release_commit = run_command(git, '-C', meson.project_source_root(), 'rev-parse', 'HEAD', check: true).stdout().strip()
   dirty = run_command(git, '-C', meson.project_source_root(), 'status', '--porcelain', '--untracked-files=all', check: true).stdout().strip()
   assert(tagged == release_commit and dirty == '', 'release_tag must name the clean checkout HEAD')

@@ -29,11 +29,22 @@ pub enum IdentityError {
     Git(String),
     InvalidPath(String),
     InvalidCommit,
+    MissingCommit,
     InvalidTag(String),
     ForbiddenPublicPath(String),
-    OverlayChange { path: String, change: String },
+    OverlayChange { path: String, change: OverlayChangeKind },
     ReleaseMismatch,
     InvalidUtf8,
+}
+
+/// Kind of an undeclared overlay change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayChangeKind { Added, Modified, Other }
+
+impl std::fmt::Display for OverlayChangeKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self { Self::Added => "added", Self::Modified => "modified", Self::Other => "other" })
+    }
 }
 
 impl std::fmt::Display for IdentityError {
@@ -45,6 +56,7 @@ impl std::fmt::Display for IdentityError {
                 "overlay path is not a literal root-relative file: {path}"
             ),
             Self::InvalidCommit => f.write_str("public source commit must be a full Git object ID"),
+            Self::MissingCommit => f.write_str("release commit must be explicit"),
             Self::InvalidTag(tag) => write!(f, "release tag is not an exact tag ref: {tag}"),
             Self::ForbiddenPublicPath(path) => write!(
                 f,
@@ -109,13 +121,17 @@ impl<'a> OverlayPolicy<'a> {
 }
 
 fn git(root: &Path, arguments: &[&str]) -> Result<Vec<u8>, IdentityError> {
-    let output = Command::new("git")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .env_remove("GIT_COMMON_DIR")
+    static LOCAL_VARS: std::sync::OnceLock<Result<Vec<String>, IdentityError>> = std::sync::OnceLock::new();
+    let names = LOCAL_VARS.get_or_init(|| {
+        let output = Command::new("git").args(["rev-parse", "--local-env-vars"])
+            .output().map_err(|error| IdentityError::Git(format!("cannot list local Git variables: {error}")))?;
+        if !output.status.success() { return Err(IdentityError::Git("cannot list local Git variables".to_owned())); }
+        String::from_utf8(output.stdout).map(|value| value.lines().map(str::to_owned).collect())
+            .map_err(|_| IdentityError::InvalidUtf8)
+    }).as_ref().map_err(Clone::clone)?;
+    let mut command = Command::new("git");
+    for name in names { command.env_remove(name); }
+    let output = command
         .arg("-C")
         .arg(root)
         .args(arguments)
@@ -140,7 +156,8 @@ fn text(root: &Path, arguments: &[&str]) -> Result<String, IdentityError> {
 /// # Errors
 /// Refuses absent, mismatched or dirty release identity.
 pub fn verify_release(root: &Path, tag: &str, commit: &str) -> Result<(), IdentityError> {
-    if tag.is_empty() || commit.is_empty() {
+    if commit.is_empty() { return Err(IdentityError::MissingCommit); }
+    if tag.is_empty() {
         return Err(IdentityError::InvalidTag(tag.to_owned()));
     }
     let refname = format!("refs/tags/{tag}");
@@ -249,7 +266,7 @@ fn verify_overlay(
         if !allowed.iter().any(|item| item.as_bytes() == path) {
             return Err(IdentityError::OverlayChange {
                 path: String::from_utf8_lossy(path).into_owned(),
-                change: String::from_utf8_lossy(status).into_owned(),
+                change: match status { b"A" => OverlayChangeKind::Added, b"M" => OverlayChangeKind::Modified, _ => OverlayChangeKind::Other },
             });
         }
     }
@@ -643,5 +660,32 @@ mod tests {
             assert!(OverlayPolicy::new(&[path], &[]).is_err(), "{path}");
             assert!(OverlayPolicy::new(&[], &[path]).is_err(), "{path}");
         }
+    }
+
+    /// A caller's Git directory cannot lend another checkout its source identity.
+    ///
+    /// # Panics
+    /// Panics only if the fixture subprocess or source observation fails.
+    /// ´test:unit:inherited-git-dir-is-ignored´
+    #[test]
+    fn inherited_git_dir_is_ignored() {
+        if let Ok(root) = std::env::var("SOURCE_IDENTITY_CHILD_ROOT") {
+            let expected = std::env::var("SOURCE_IDENTITY_CHILD_COMMIT").unwrap();
+            let observed = observe(Path::new(&root), None, None, policy()).unwrap();
+            assert_eq!(observed.commit.as_deref(), Some(expected.as_str()));
+            return;
+        }
+        let (root, expected) = repository();
+        let (foreign, _) = repository();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("tests::inherited_git_dir_is_ignored")
+            .arg("--exact")
+            .env("SOURCE_IDENTITY_CHILD_ROOT", root.path())
+            .env("SOURCE_IDENTITY_CHILD_COMMIT", expected)
+            .env("GIT_DIR", foreign.path().join(".git"))
+            .env("GIT_WORK_TREE", foreign.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 }

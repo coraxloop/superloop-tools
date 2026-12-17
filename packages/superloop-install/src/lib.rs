@@ -614,6 +614,11 @@ pub fn install(request: InstallRequest<'_>) -> Result<InstallReport, InstallErro
     } else {
         None
     };
+    if let (Some(expected), Some(observed)) = (request.release_commit, source_identity.as_ref()) {
+        if observed.commit != expected {
+            return Err(release_identity_refusal(request, &map));
+        }
+    }
     let shape_root = validated_shape_root(&request, map.targets.len())?;
     let request = InstallRequest {
         shape_root: shape_root.as_deref(),
@@ -1389,7 +1394,18 @@ struct GitIdentity {
 }
 
 fn git_output(repository_root: &Path, arguments: &[&str]) -> Result<String, RefusalReason> {
-    let output = Command::new("git")
+    static LOCAL_VARS: std::sync::OnceLock<Result<Vec<String>, RefusalReason>> = std::sync::OnceLock::new();
+    let names = LOCAL_VARS.get_or_init(|| {
+        let output = Command::new("git").args(["rev-parse", "--local-env-vars"])
+            .output().map_err(|_| RefusalReason::GitIdentity)?;
+        if !output.status.success() { return Err(RefusalReason::GitIdentity); }
+        String::from_utf8(output.stdout)
+            .map(|value| value.lines().map(str::to_owned).collect())
+            .map_err(|_| RefusalReason::GitIdentity)
+    }).as_ref().map_err(Clone::clone)?;
+    let mut command = Command::new("git");
+    for name in names { command.env_remove(name); }
+    let output = command
         .arg("-C")
         .arg(repository_root)
         .args(arguments)
