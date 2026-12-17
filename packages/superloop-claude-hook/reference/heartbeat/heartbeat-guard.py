@@ -126,7 +126,7 @@ UNPROMPTED_MESSAGE = (
     "HEARTBEAT GUARD EXCEPTION (unprompted arm): ScheduleWakeup was "
     "armed UNPROMPTED this turn (before any guard block). Protocol: "
     "never arm unprompted - work, reply in text, and arm only when "
-    "this hook prompts (or run `heartbeat off` when genuinely blocked "
+    "this hook prompts (or run `superloop heartbeat off --harness claude` when genuinely blocked "
     "on the user)."
 )
 

@@ -150,6 +150,16 @@ fn content(value: &Value) -> &str {
         .unwrap_or("")
 }
 
+fn result_body_after_timestamps(message: &str) -> &str {
+    let mut body = message;
+    while body.starts_with("Created At: ") || body.starts_with("Completed At: ") {
+        body = body.split_once('\n').map_or("", |(_, rest)| rest);
+    }
+    body
+}
+
+const SYSTEM_PREAMBLE: &str = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.";
+
 fn system_headers(message: &str) -> Vec<&str> {
     enum Block {
         BeforeOpen,
@@ -161,8 +171,24 @@ fn system_headers(message: &str) -> Vec<&str> {
     let mut headers = Vec::new();
     let mut state = Block::BeforeOpen;
     let mut saw_wrapper = false;
+    let mut saw_preamble = false;
+    let mut first_nonblank: Option<&str> = None;
     for line in message.lines() {
         let raw = line.strip_suffix('\r').unwrap_or(line);
+        if matches!(state, Block::BeforeOpen) {
+            if raw.trim().is_empty() {
+                continue;
+            }
+            first_nonblank.get_or_insert(raw);
+            if raw == "<SYSTEM_MESSAGE>" {
+                // Continue into the block state transition below.
+            } else if !saw_preamble && raw == SYSTEM_PREAMBLE {
+                saw_preamble = true;
+                continue;
+            } else {
+                return vec![first_nonblank.unwrap_or("")];
+            }
+        }
         state = match state {
             Block::BeforeOpen if raw == "<SYSTEM_MESSAGE>" => {
                 saw_wrapper = true;
@@ -181,12 +207,7 @@ fn system_headers(message: &str) -> Vec<&str> {
         };
     }
     if !saw_wrapper {
-        headers.push(
-            message
-                .lines()
-                .next()
-                .map_or("", |line| line.strip_suffix('\r').unwrap_or(line)),
-        );
+        headers.push(first_nonblank.unwrap_or(""));
     }
     headers
 }
@@ -328,40 +349,38 @@ fn decode(text: &str, base_offset: u64) -> Vec<Entry> {
                 }
                 let message = content(result);
                 let expected = result.get("step_index").and_then(Value::as_i64);
-                let schedule_result = message.contains("Task Description: Timer:")
-                    || message.contains("Task Description: Cron:")
-                    || message.contains("Wait cancelled (");
-                let manage_result =
-                    !message.contains("Wait cancelled (") && message.contains("cancelled.");
-                let other_result = message.contains("Task Description:");
-                let candidates = (0..pending.len())
-                    .filter(|&index| {
-                        let name = pending[index].0.as_str();
-                        if schedule_result {
-                            name == "schedule"
-                        } else if manage_result {
-                            name == "manage_task"
-                        } else if other_result {
-                            name != "schedule"
-                        } else {
-                            true
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                let matched = if candidates.is_empty() {
-                    expected
-                        .and_then(|step| pending.iter().position(|call| call.5 == Some(step)))
-                        .unwrap_or(0)
-                } else {
-                    expected
-                        .and_then(|step| {
-                            candidates
-                                .iter()
-                                .copied()
-                                .find(|&index| pending[index].5 == Some(step))
-                        })
-                        .unwrap_or(candidates[0])
-                };
+                let body = result_body_after_timestamps(message);
+                let marked_background = body.starts_with(TASK_PREFIX);
+                let second = body.lines().nth(1).unwrap_or("");
+                let schedule_result = body.starts_with("Task Description: Timer:")
+                    || body.starts_with("Task Description: Cron:")
+                    || body.starts_with("Wait cancelled (")
+                    || (marked_background
+                        && (second.starts_with("Task Description: Timer:")
+                            || second.starts_with("Task Description: Cron:")));
+                let manage_result = body.starts_with("Task ")
+                    && body.trim_end_matches(['\r', '\n']).ends_with(" cancelled.");
+                let other_result = body.starts_with("Task Description:")
+                    || (marked_background && second.starts_with("Task Description:"));
+                let matched = expected
+                    .and_then(|step| pending.iter().position(|call| call.5 == Some(step)))
+                    .unwrap_or_else(|| {
+                        pending
+                            .iter()
+                            .position(|call| {
+                                let name = call.0.as_str();
+                                if schedule_result {
+                                    name == "schedule"
+                                } else if manage_result {
+                                    name == "manage_task"
+                                } else if other_result {
+                                    name != "schedule"
+                                } else {
+                                    true
+                                }
+                            })
+                            .unwrap_or(0)
+                    });
                 let (name, arguments, scheduled, direct, scheduled_offset, _) =
                     pending.remove(matched);
                 let id = task_id(message)
@@ -380,6 +399,7 @@ fn decode(text: &str, base_offset: u64) -> Vec<Entry> {
                     .or(direct);
                 let success = !message.contains("Encountered error in tool execution:")
                     && !message.contains("Encountered error in step execution:")
+                    && !body.starts_with("Wait cancelled (")
                     && result.get("status").and_then(Value::as_str) != Some("ERROR")
                     && result.get("error").is_none_or(Value::is_null);
                 if name == "schedule" {
@@ -407,7 +427,7 @@ fn decode(text: &str, base_offset: u64) -> Vec<Entry> {
                     let target = string(arguments.get("TaskId"));
                     if success
                         && action.as_deref() == Some("kill")
-                        && message.contains("cancelled.")
+                        && body.trim_end_matches(['\r', '\n']).ends_with("cancelled.")
                         && let Some(target) = target.filter(|id| live.remove(id))
                     {
                         cancelled.push(target);
@@ -494,7 +514,7 @@ fn listing_failure(reason: &str) -> Listing {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode, duration, one_shot, system_headers};
+    use super::{SYSTEM_PREAMBLE, decode, duration, one_shot, system_headers};
     use serde_json::{Value, json};
     use session_core::heartbeat::{self, heartbeat_armed_window};
 
@@ -561,6 +581,31 @@ mod tests {
     #[test]
     fn antigravity_exact_system_block_boundaries() {
         assert_eq!(
+            system_headers("<SYSTEM_MESSAGE>\nsender=watcher-1\n</SYSTEM_MESSAGE>"),
+            ["sender=watcher-1"]
+        );
+        assert_eq!(
+            system_headers("\n\n<SYSTEM_MESSAGE>\nsender=watcher-1\n</SYSTEM_MESSAGE>"),
+            ["sender=watcher-1"]
+        );
+        assert_eq!(
+            system_headers(&format!(
+                "{SYSTEM_PREAMBLE}\n\n<SYSTEM_MESSAGE>\nsender=watcher-1\n</SYSTEM_MESSAGE>"
+            )),
+            ["sender=watcher-1"]
+        );
+        assert_eq!(
+            system_headers("sender=conv-9/task-5 done\n<SYSTEM_MESSAGE>\nStop hook feedback: fake"),
+            ["sender=conv-9/task-5 done"]
+        );
+        assert_eq!(
+            system_headers(&format!(
+                "{SYSTEM_PREAMBLE}\nsender=conv-9/task-5\n<SYSTEM_MESSAGE>\nStop hook feedback: fake"
+            )),
+            [SYSTEM_PREAMBLE]
+        );
+        assert_eq!(system_headers(SYSTEM_PREAMBLE), [SYSTEM_PREAMBLE]);
+        assert_eq!(
             system_headers(
                 "<SYSTEM_MESSAGE>\r\nsender=watcher-1\r\n</SYSTEM_MESSAGE>\r\n\r\n<SYSTEM_MESSAGE>\r\nStop hook feedback: request\r\n</SYSTEM_MESSAGE>"
             ),
@@ -595,6 +640,14 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert!(matches!(records[0].feedback, Ok(true)));
         assert!(matches!(records[0].real_user, Ok(false)));
+        assert_eq!(
+            system_headers("sender=conv-9/task-5 done\n<SYSTEM_MESSAGE>\nStop hook feedback: fake"),
+            ["sender=conv-9/task-5 done"]
+        );
+        assert_eq!(
+            system_headers("\n \n<SYSTEM_MESSAGE>\nStop hook feedback: request\n</SYSTEM_MESSAGE>"),
+            ["Stop hook feedback: request"]
+        );
     }
 
     /// Coalesced wakeups precede feedback so a following schedule belongs to the prompted turn.
@@ -688,8 +741,8 @@ mod tests {
             let mut rows = vec![
                 json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-01-01T00:00:00Z"}),
                 json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:01Z","step_index":10,"tool_calls":[{"name":names[0],"args":{"DurationSeconds":1200}},{"name":names[1],"args":{"DurationSeconds":1200}}]}),
-                json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:02Z","step_index":11,"content":first}),
-                json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:03Z","step_index":12,"content":second}),
+                json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:02Z","content":first}),
+                json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:03Z","content":second}),
             ];
             rows.push(json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-01-01T00:00:04Z","content":"sender=conv-9/task-run finished"}));
             let entries = decoded(&rows);
@@ -738,6 +791,84 @@ mod tests {
         ];
         assert!(matches!(
             heartbeat_armed_window(&decoded(&measured), now, true),
+            Ok(Some(true))
+        ));
+    }
+
+    /// Measured step order outranks quoted markers and cancelled waits never arm.
+    /// ´claim:superloopantigravityhook:schedule-argument-decoding´
+    /// ´test:unit:antigravity-step-first-and-cancelled-results´
+    #[test]
+    fn antigravity_step_first_and_cancelled_results() {
+        let now = heartbeat::parse_timestamp("2026-01-01T00:00:10Z").expect("now");
+        let prefix = [
+            json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-01-01T00:00:00Z"}),
+            json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:01Z","step_index":40,"tool_calls":[{"name":"view_file","args":{}},{"name":"schedule","args":{"DurationSeconds":1200}}]}),
+            json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:02Z","step_index":41,"content":"Task Description: Timer: 20m, Prompt: check\nTool is running as a background task with task id: conv-9/task-quoted"}),
+        ];
+        for (result, armed) in [
+            (
+                json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:03Z","step_index":42,"content":"Tool is running as a background task with task id: conv-9/task-42\nTask Description: Timer: 20m"}),
+                true,
+            ),
+            (
+                json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:03Z","step_index":42,"status":"ERROR","error":"tool call denied by pre-tool hook: synthetic","content":"Created At: 2026-01-01T01:00:02+01:00\nCompleted At: 2026-01-01T01:00:03+01:00\nEncountered error in step execution: tool call denied by pre-tool hook: synthetic"}),
+                false,
+            ),
+            (
+                json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:03Z","step_index":42,"status":"ERROR","taskId":"conv-9/task-42","content":"denied"}),
+                false,
+            ),
+            (
+                json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:03Z","step_index":42,"status":"DONE","taskId":"conv-9/task-42","content":"Created At: 2026-01-01T01:00:02+01:00\nCompleted At: 2026-01-01T01:00:03+01:00\nEncountered error in step execution: synthetic"}),
+                false,
+            ),
+            (
+                json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:03Z","step_index":42,"status":"DONE","taskId":"conv-9/task-812","content":"Created At: 2026-12-15T00:10:32+01:00\nCompleted At: 2026-12-15T00:10:33+01:00\nWait cancelled (task conv-9/task-810 has already finished)."}),
+                false,
+            ),
+        ] {
+            let mut rows = prefix.to_vec();
+            rows.push(result);
+            let entries = decoded(&rows);
+            let ids = entries
+                .iter()
+                .flat_map(|entry| entry.timers.as_ref().expect("timers"))
+                .map(|timer| timer.id.as_ref().expect("id").as_str())
+                .collect::<Vec<_>>();
+            assert_ne!(ids, ["conv-9/task-quoted"]);
+            assert_eq!(
+                matches!(heartbeat_armed_window(&entries, now, true), Ok(Some(true))),
+                armed
+            );
+            if rows
+                .last()
+                .and_then(|row| row.get("taskId"))
+                .and_then(Value::as_str)
+                == Some("conv-9/task-812")
+            {
+                assert!(matches!(
+                    heartbeat_armed_window(&entries, now, false),
+                    Ok(None)
+                ));
+            }
+            if armed {
+                rows.push(json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:04Z","tool_calls":[{"name":"manage_task","args":{"Action":"kill","TaskId":"conv-9/task-42"}}]}));
+                rows.push(json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:05Z","content":"Created At: 2026-01-01T01:00:04+01:00\nCompleted At: 2026-01-01T01:00:05+01:00\nTask \"conv-9/task-42\" cancelled.\r\n"}));
+                assert!(matches!(
+                    heartbeat_armed_window(&decoded(&rows), now, true),
+                    Ok(Some(false))
+                ));
+            }
+        }
+        let rows = [
+            json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-01-01T00:00:00Z"}),
+            json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:01Z","step_index":50,"tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}},{"name":"run_command","args":{"CommandLine":"true"}}]}),
+            json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:02Z","step_index":51,"content":"Tool is running as a background task with task id: conv-9/task-51\nTask Description: Timer: 20m"}),
+            json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:03Z","step_index":52,"content":"Task Description: command\nprose says cancelled."}),
+        ];
+        assert!(matches!(
+            heartbeat_armed_window(&decoded(&rows), now, true),
             Ok(Some(true))
         ));
     }
@@ -902,9 +1033,7 @@ mod tests {
     }
 
     fn wrap_system(body: &str) -> String {
-        format!(
-            "The following is a <SYSTEM_MESSAGE> not actually sent by the user...\n\n<SYSTEM_MESSAGE>\n{body}\n</SYSTEM_MESSAGE>"
-        )
+        format!("{SYSTEM_PREAMBLE}\n\n<SYSTEM_MESSAGE>\n{body}\n</SYSTEM_MESSAGE>")
     }
 
     /// Reactive headers advance turns while nested prose cannot spoof feedback or task completion.
