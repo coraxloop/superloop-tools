@@ -126,8 +126,8 @@ fn the_repository_snapshot_loads_as_one_exact_surface() {
         "public contracts must resolve without private labels"
     );
 
-    assert_eq!(snapshot.owners().len(), 36 + snapshot.imports().len());
-    assert_eq!(snapshot.partitions().len(), 42);
+    assert_eq!(snapshot.owners().len(), 37 + snapshot.imports().len());
+    assert_eq!(snapshot.partitions().len(), 43);
     assert_eq!(snapshot.may_cite().len(), 92);
     assert_eq!(snapshot.environments().len(), 349);
     assert_eq!(snapshot.environment_extensions().len(), 9);
@@ -137,8 +137,8 @@ fn the_repository_snapshot_loads_as_one_exact_surface() {
         Pair::singleton("LANEGATEWAY", "projection.test-matrices-current"),
     ];
 
-    assert_eq!(snapshot.policies().len(), 388);
-    assert_eq!(list_keys.len(), 388);
+    assert_eq!(snapshot.policies().len(), 399);
+    assert_eq!(list_keys.len(), 399);
     for pair in gateway_projections {
         assert!(snapshot.policies().contains(&pair));
         assert!(list_keys.contains(&pair));

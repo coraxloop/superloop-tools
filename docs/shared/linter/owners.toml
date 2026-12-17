@@ -1,6 +1,6 @@
 namespace = "org.superloop-tools.linter.owners"
 version = [1, 0, 0]
-owners = ["TOOLS", "SUPERLOOPBYTEMATCH", "SUPERLOOPFILEPUBLICATION", "SUPERLOOPMACHINEOUTPUT", "SUPERLOOPPUBLICATIONSELECTION", "SUPERLOOPEXECWRAP", "SUPERLOOPTESTSUPPORT"]
+owners = ["TOOLS", "SUPERLOOPBYTEMATCH", "SUPERLOOPSOURCEIDENTITY", "SUPERLOOPFILEPUBLICATION", "SUPERLOOPMACHINEOUTPUT", "SUPERLOOPPUBLICATIONSELECTION", "SUPERLOOPEXECWRAP", "SUPERLOOPTESTSUPPORT"]
 root_owner = "TOOLS"
 may_cite = []
 
@@ -23,6 +23,11 @@ pattern = '%s"docs" [ "/" *VCHAR ]'
 name = "byte-match-package"
 owner = "SUPERLOOPBYTEMATCH"
 pattern = '%s"packages/superloop-byte-match" [ "/" *VCHAR ]'
+
+[[partitions]]
+name = "source-identity-package"
+owner = "SUPERLOOPSOURCEIDENTITY"
+pattern = '%s"packages/superloop-source-identity" [ "/" *VCHAR ]'
 
 [[partitions]]
 name = "machine-output-package"

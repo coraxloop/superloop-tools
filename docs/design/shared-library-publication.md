@@ -4,7 +4,7 @@ This record binds the shared projection and its acceptance. The projection, publ
 
 ## Purpose and boundary · `sec:sharedpublication:purpose`
 
-The `superloop-tools-shared` repository is a generated source distribution of independently usable `superloop-byte-match`, `superloop-file-publication`, `superloop-machine-output`, `superloop-publication-selection`, `superloop-execwrap` and `superloop-test-support` crates. An outside project selects a crate, pins a Git revision or release tag, reads its contract and licences, builds with its own toolchain and environment, tests its use and chooses when to update. The tools tree remains the sole authoring location for implementations, tests, contracts and publication inputs, so its maintainers can change a crate and its tools callers in one commit. The generated repository has independent publication history but no independently authored implementation.
+The `superloop-tools-shared` repository is a generated source distribution of independently usable `superloop-byte-match`, `superloop-source-identity`, `superloop-file-publication`, `superloop-machine-output`, `superloop-publication-selection`, `superloop-execwrap` and `superloop-test-support` crates. An outside project selects a crate, pins a Git revision or release tag, reads its contract and licences, builds with its own toolchain and environment, tests its use and chooses when to update. The tools tree remains the sole authoring location for implementations, tests, contracts and publication inputs, so its maintainers can change a crate and its tools callers in one commit. The generated repository has independent publication history but no independently authored implementation.
 
 The design seeks source fidelity, declared-path closure, reproducible provenance, truthful support claims, change-driven publication and stable published names. Eligibility is judged by (`crit:buildcontracts:shared-library-eligibility`); planned manifest checks alone would not establish runtime prerequisites or arbitrary source-level reads, so review and isolated tests would remain necessary. A shared signed release tag would identify a verified release; outsiders could still fetch other public commits.
 
@@ -16,15 +16,15 @@ The criterion (`crit:buildcontracts:shared-library-eligibility`) judges an indep
 
 **Decision (Foundational tier placement)** · `dec:sharedpublication:foundational-tier-placement`
 
-Focused shared mechanisms reside at tier 0. Higher-tier consumers depend on them directly: lint and pack use `superloop-byte-match`, and checker composition belongs to lint. The tools manifest reader is tier 1 and depends on the tier-0 selector. These edges follow (`rule:buildcontracts:tiers`); `superloop-cli-common` has no edge to the extracted mechanisms.
+Focused shared mechanisms reside at tier 0. Higher-tier consumers depend on them directly: lint and pack use `superloop-byte-match`, lint and install use `superloop-source-identity`, and checker composition belongs to lint. The tools manifest reader is tier 1 and depends on the tier-0 selector. These edges follow (`rule:buildcontracts:tiers`); `superloop-cli-common` has no edge to the extracted mechanisms.
 
 **Decision (Focused package shape)** · `dec:sharedpublication:focused-package-shape`
 
-Publish focused mechanism crates, including a cohesive machine-output package. The remaining `superloop-cli-common` groups tools-only source, argument, host-priority and bound-root helpers. Tools-specific bindings stay with their callers. A package's admissible dependencies and migration sites are recorded with each extraction.
+Publish focused mechanism crates, including a cohesive machine-output package. The remaining `superloop-cli-common` groups tools-only argument, host-priority and bound-root helpers. Tools-specific bindings stay with their callers. A package's admissible dependencies and migration sites are recorded with each extraction.
 
 **Decision (Working package names)** · `dec:sharedpublication:working-package-names`
 
-The selected extraction names are `superloop-byte-match`, `superloop-file-publication`, `superloop-machine-output` and `superloop-publication-selection`. They name operations rather than tools policy. The prefix carries provenance without defining the operations' semantics.
+The selected extraction names are `superloop-byte-match`, `superloop-source-identity`, `superloop-file-publication`, `superloop-machine-output` and `superloop-publication-selection`. They name operations rather than tools policy. The prefix carries provenance without defining the operations' semantics.
 
 **Decision (Candidate selection and value)** · `dec:sharedpublication:candidate-selection`
 

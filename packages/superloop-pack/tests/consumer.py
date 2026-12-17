@@ -118,7 +118,7 @@ def report_battery(name, before):
           + ' '.join(words), flush=True)
 
 
-SHARED_PACKAGES = ('superloop-byte-match', 'superloop-file-publication',
+SHARED_PACKAGES = ('superloop-byte-match', 'superloop-source-identity', 'superloop-file-publication',
                    'superloop-machine-output', 'superloop-publication-selection',
                    'superloop-execwrap', 'superloop-test-support')
 
@@ -323,6 +323,7 @@ def git_consumer(proof, published, name, dependency_kind, rust_source, toolchain
     (project / 'src').mkdir(parents=True)
     commit = run(['git', 'rev-parse', 'HEAD'], published).strip()
     dependency = {'byte-match-consumer': 'superloop-byte-match',
+                  'source-identity-consumer': 'superloop-source-identity',
                   'file-publication-consumer': 'superloop-file-publication',
                   'machine-output-consumer': 'superloop-machine-output',
                   'publication-selection-consumer': 'superloop-publication-selection',
@@ -372,6 +373,16 @@ def shared_acceptance(proof):
          '#[test] fn overlapping_boundary() { '
          'assert_eq!(superloop_byte_match::find_offsets('
          'b"xab-ab-ab", b"ab-ab", true).collect::<Vec<_>>(), vec![4]); }\n'
+         'fn main() {}\n'),
+        ('source-identity-consumer', 'dependencies',
+         '#[test] fn caller_owned_overlay() { '
+         'let policy = superloop_source_identity::OverlayPolicy { '
+         'added: &["local.inputs"], modified: &["selection.txt"], '
+         'forbidden_public: &["local.inputs"] }; '
+         'let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")); '
+         'let observed = superloop_source_identity::observe(root, None, None, policy).unwrap(); '
+         'assert_eq!(observed.state, "unknown"); '
+         'assert!(!superloop_source_identity::watch_paths(root).is_empty()); }\n'
          'fn main() {}\n'),
         ('file-publication-consumer', 'dependencies',
          '#[test] fn publishes_bytes_and_mode() { '

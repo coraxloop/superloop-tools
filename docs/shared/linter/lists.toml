@@ -7,6 +7,9 @@ allowances = []
 [SUPERLOOPBYTEMATCH."labels.mints-well-formed"]
 allowances = []
 
+[SUPERLOOPSOURCEIDENTITY."labels.mints-well-formed"]
+allowances = []
+
 [SUPERLOOPFILEPUBLICATION."labels.mints-well-formed"]
 allowances = []
 

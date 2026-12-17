@@ -1429,7 +1429,7 @@ fn verify_release(
             "identity_checked",
         )
     };
-    superloop_cli_common::source_identity::verify_release(repository_root, tag, commit)
+    superloop_source_identity::verify_release(repository_root, tag, commit)
         .map_err(|_| refuse())
 }
 

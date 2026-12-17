@@ -1468,8 +1468,6 @@ pattern = "packages/superloop-cli-common/src/host_priority.rs"
 [[include.rows]]
 pattern = "packages/superloop-cli-common/src/lib.rs"
 
-[[include.rows]]
-pattern = "packages/superloop-cli-common/src/source_identity.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-correspondence/Cargo.toml"
@@ -4102,3 +4100,15 @@ pattern = "packages/superloop-credential-custody/src/launch/lifecycle.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-credential-custody/src/launch/stop.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-source-identity/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-source-identity/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-source-identity/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-source-identity/src/lib.rs"

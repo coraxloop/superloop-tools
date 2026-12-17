@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Extract `superloop-source-identity` for Git checkout observation and explicit release verification with caller-declared overlay paths. The linter and installer consume it directly, and the shared projection tests an independent Git consumer. Compatibility: `superloop-cli-common::source_identity` is removed without a re-export; callers pass their overlay policy to the new crate.
 - Check now reports bounded stage timings and actual-work counters in an identified JSON stderr observation, including refusals and tracing-disabled executions. The separation is governed by (`inv:output:observation-never-judges`) and (`inv:output:observation-stays-out-of-build-artifacts`). Compatibility: the new `observation` control kind has envelope schema 2 and a separate payload schema 1; existing kinds retain schema 1 and their bytes. Default INFO adds `stage_complete` diagnostics. Every command's usage error now ends with a second, `unadmitted` observation record. With `RUST_LOG=off`, a refused configuration now prints no refusal diagnostic after retirement of `--text`. Semantic reports and build stamps are unchanged; stderr readers must select JSON record kinds.
 
 ### Changed

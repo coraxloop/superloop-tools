@@ -17,7 +17,7 @@ release-group = "superloop-install"
 superloop-machine-output.workspace = true
 tracing = { workspace = true }
 clap = { workspace = true }
-superloop-cli-common = { workspace = true }
+superloop-source-identity = { workspace = true }
 loop-home = { workspace = true }
 nix = { workspace = true }
 serde = { workspace = true }

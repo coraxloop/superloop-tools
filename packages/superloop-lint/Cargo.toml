@@ -34,7 +34,7 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 
 [build-dependencies]
-superloop-cli-common = { workspace = true }
+superloop-source-identity = { workspace = true }
 
 [dev-dependencies]
 superloop-test-support = { workspace = true }
