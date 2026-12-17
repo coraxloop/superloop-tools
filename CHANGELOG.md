@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-17
+
 ### Added
 
 - Extract `superloop-source-identity` for Git checkout observation and explicit release verification with caller-declared overlay paths. The linter and installer consume it directly, and the shared projection tests an independent Git consumer. Compatibility: `superloop-cli-common::source_identity` is removed without a re-export; callers pass their overlay policy to the new crate.
@@ -1509,7 +1511,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/coraxloop/superloop-tools/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/coraxloop/superloop-tools/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/coraxloop/superloop-tools/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/coraxloop/superloop-tools/compare/v0.19.0...v0.19.1
