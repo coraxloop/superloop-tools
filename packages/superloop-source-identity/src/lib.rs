@@ -5,31 +5,54 @@ use std::process::Command;
 
 /// A checked source state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SourceState { Candidate, Release, Dirty, Unknown }
+pub enum SourceState {
+    Candidate,
+    Release,
+    Dirty,
+    Unknown,
+}
 
 impl std::fmt::Display for SourceState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self { Self::Candidate => "candidate", Self::Release => "release", Self::Dirty => "dirty", Self::Unknown => "unknown" })
+        f.write_str(match self {
+            Self::Candidate => "candidate",
+            Self::Release => "release",
+            Self::Dirty => "dirty",
+            Self::Unknown => "unknown",
+        })
     }
 }
 
 /// Source observation or release verification refusal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdentityError {
-    Git(String), InvalidPath(String), InvalidCommit, InvalidTag(String),
-    ForbiddenPublicPath(String), OverlayChange { path: String, change: String },
-    ReleaseMismatch, InvalidUtf8,
+    Git(String),
+    InvalidPath(String),
+    InvalidCommit,
+    InvalidTag(String),
+    ForbiddenPublicPath(String),
+    OverlayChange { path: String, change: String },
+    ReleaseMismatch,
+    InvalidUtf8,
 }
 
 impl std::fmt::Display for IdentityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Git(message) => f.write_str(message),
-            Self::InvalidPath(path) => write!(f, "overlay path is not a literal root-relative file: {path}"),
+            Self::InvalidPath(path) => write!(
+                f,
+                "overlay path is not a literal root-relative file: {path}"
+            ),
             Self::InvalidCommit => f.write_str("public source commit must be a full Git object ID"),
             Self::InvalidTag(tag) => write!(f, "release tag is not an exact tag ref: {tag}"),
-            Self::ForbiddenPublicPath(path) => write!(f, "public source commit contains forbidden added path: {path}"),
-            Self::OverlayChange { path, change } => write!(f, "checkout overlay has undeclared {change} path: {path}"),
+            Self::ForbiddenPublicPath(path) => write!(
+                f,
+                "public source commit contains forbidden added path: {path}"
+            ),
+            Self::OverlayChange { path, change } => {
+                write!(f, "checkout overlay has undeclared {change} path: {path}")
+            }
             Self::ReleaseMismatch => f.write_str("release tag must name the clean checkout HEAD"),
             Self::InvalidUtf8 => f.write_str("build source identity is not UTF-8"),
         }
@@ -68,10 +91,18 @@ impl<'a> OverlayPolicy<'a> {
     pub fn new(added: &'a [&'a str], modified: &'a [&'a str]) -> Result<Self, IdentityError> {
         for path in added.iter().chain(modified.iter()) {
             let parts: Vec<_> = path.split('/').collect();
-            if path.is_empty() || path.starts_with('/') || path.ends_with('/')
-                || parts.iter().any(|part| part.is_empty() || *part == "." || *part == "..")
-                || path.bytes().any(|byte| matches!(byte, b'*' | b'?' | b'[' | b']' | b'\\' | b':' | 0))
-            { return Err(IdentityError::InvalidPath((*path).to_owned())); }
+            if path.is_empty()
+                || path.starts_with('/')
+                || path.ends_with('/')
+                || parts
+                    .iter()
+                    .any(|part| part.is_empty() || *part == "." || *part == "..")
+                || path
+                    .bytes()
+                    .any(|byte| matches!(byte, b'*' | b'?' | b'[' | b']' | b'\\' | b':' | 0))
+            {
+                return Err(IdentityError::InvalidPath((*path).to_owned()));
+            }
         }
         Ok(Self { added, modified })
     }
@@ -91,7 +122,9 @@ fn git(root: &Path, arguments: &[&str]) -> Result<Vec<u8>, IdentityError> {
         .output()
         .map_err(|error| IdentityError::Git(format!("cannot inspect build source: {error}")))?;
     if !output.status.success() {
-        return Err(IdentityError::Git("cannot inspect build source with Git".to_owned()));
+        return Err(IdentityError::Git(
+            "cannot inspect build source with Git".to_owned(),
+        ));
     }
     Ok(output.stdout)
 }
@@ -111,17 +144,18 @@ pub fn verify_release(root: &Path, tag: &str, commit: &str) -> Result<(), Identi
         return Err(IdentityError::InvalidTag(tag.to_owned()));
     }
     let refname = format!("refs/tags/{tag}");
-    if tag.chars().any(|ch| matches!(ch, '~' | '^' | ':' | '?' | '*' | '[' | ' ' | '\\')) || tag.starts_with('-')
+    if tag
+        .chars()
+        .any(|ch| matches!(ch, '~' | '^' | ':' | '?' | '*' | '[' | ' ' | '\\'))
+        || tag.starts_with('-')
         || text(root, &["show-ref", "--verify", "--hash", &refname]).is_err()
-    { return Err(IdentityError::InvalidTag(tag.to_owned())); }
+    {
+        return Err(IdentityError::InvalidTag(tag.to_owned()));
+    }
     let head = text(root, &["rev-parse", "HEAD"])?;
     let tagged = text(
         root,
-        &[
-            "rev-parse",
-            "--verify",
-            &format!("{refname}^{{commit}}"),
-        ],
+        &["rev-parse", "--verify", &format!("{refname}^{{commit}}")],
     )?;
     let dirty = git(root, &["status", "--porcelain", "--untracked-files=all"])?;
     if head != commit || tagged != commit || !dirty.is_empty() {
@@ -201,7 +235,9 @@ fn verify_overlay(
         .filter(|part| !part.is_empty())
         .collect();
     if !entries.len().is_multiple_of(2) {
-        return Err(IdentityError::Git("malformed Git name-status output".to_owned()));
+        return Err(IdentityError::Git(
+            "malformed Git name-status output".to_owned(),
+        ));
     }
     for entry in entries.as_chunks::<2>().0 {
         let [status, path] = *entry;
@@ -251,7 +287,11 @@ pub fn observe(
         let dirty = git(root, &["status", "--porcelain", "--untracked-files=all"])
             .is_ok_and(|status| !status.is_empty());
         return Ok(SourceIdentity {
-            state: if dirty { SourceState::Dirty } else { SourceState::Unknown },
+            state: if dirty {
+                SourceState::Dirty
+            } else {
+                SourceState::Unknown
+            },
             ..unknown()
         });
     };
@@ -273,12 +313,23 @@ pub fn observe(
             return if public_commit.is_some() {
                 Err(IdentityError::ForbiddenPublicPath((*path).to_owned()))
             } else {
-                Ok(SourceIdentity { state: if dirty { SourceState::Dirty } else { SourceState::Unknown }, ..unknown() })
+                Ok(SourceIdentity {
+                    state: if dirty {
+                        SourceState::Dirty
+                    } else {
+                        SourceState::Unknown
+                    },
+                    ..unknown()
+                })
             };
         }
     }
     verify_overlay(root, &commit, &head, policy)?;
-    let mut state = if dirty { SourceState::Dirty } else { SourceState::Candidate };
+    let mut state = if dirty {
+        SourceState::Dirty
+    } else {
+        SourceState::Candidate
+    };
     let tag = if let Some(release) = release_tag
         && commit == head
     {
@@ -528,7 +579,9 @@ mod tests {
         assert_eq!(source.state, SourceState::Unknown);
         assert!(source.commit.is_none());
         assert_eq!(
-            observe(&archive, Some(&head), None, policy()).unwrap().state,
+            observe(&archive, Some(&head), None, policy())
+                .unwrap()
+                .state,
             SourceState::Unknown
         );
         assert!(
@@ -558,7 +611,12 @@ mod tests {
         std::fs::write(root.path().join("local.inputs"), "local\n").unwrap();
         std::fs::write(root.path().join("README.md"), "overlay\n").unwrap();
         let private = commit(root.path(), "declared overlay");
-        assert_eq!(observe(root.path(), None, None, other_policy).unwrap().state, SourceState::Unknown);
+        assert_eq!(
+            observe(root.path(), None, None, other_policy)
+                .unwrap()
+                .state,
+            SourceState::Unknown
+        );
         assert!(observe(root.path(), Some(&private), None, other_policy).is_err());
         let observed = observe(root.path(), Some(&public), None, other_policy).unwrap();
         assert_eq!(observed.commit.as_deref(), Some(public.as_str()));
@@ -573,7 +631,15 @@ mod tests {
     /// ´test:unit:overlay-paths-are-literal-and-root-relative´
     #[test]
     fn overlay_paths_are_literal_and_root_relative() {
-        for path in ["", "/absolute", "../parent", "sub/../parent", "sub/", "Cargo.*", ":(glob)x"] {
+        for path in [
+            "",
+            "/absolute",
+            "../parent",
+            "sub/../parent",
+            "sub/",
+            "Cargo.*",
+            ":(glob)x",
+        ] {
             assert!(OverlayPolicy::new(&[path], &[]).is_err(), "{path}");
             assert!(OverlayPolicy::new(&[], &[path]).is_err(), "{path}");
         }
