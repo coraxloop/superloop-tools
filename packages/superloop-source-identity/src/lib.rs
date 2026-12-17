@@ -713,7 +713,8 @@ mod tests {
         }
         let (root, expected) = repository();
         let (foreign, _) = repository();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let current_exe = std::env::current_exe().unwrap();
+        let status = std::process::Command::new(current_exe)
             .arg("tests::inherited_git_dir_is_ignored")
             .arg("--exact")
             .env("SOURCE_IDENTITY_CHILD_ROOT", root.path())
