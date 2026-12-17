@@ -375,15 +375,24 @@ def shared_acceptance(proof):
          'b"xab-ab-ab", b"ab-ab", true).collect::<Vec<_>>(), vec![4]); }\n'
          'fn main() {}\n'),
         ('source-identity-consumer', 'dependencies',
-         '#[test] fn caller_owned_overlay() { '
-         'let policy = superloop_source_identity::OverlayPolicy { '
-         'added: &["local.inputs"], modified: &["selection.txt"], '
-         'forbidden_public: &["local.inputs"] }; '
-         'let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")); '
-         'let observed = superloop_source_identity::observe(root, None, None, policy).unwrap(); '
-         'assert_eq!(observed.state, "unknown"); '
-         'assert!(!superloop_source_identity::watch_paths(root).is_empty()); }\n'
-         'fn main() {}\n'),
+         '''#[test] fn caller_owned_overlay() {
+let root = std::env::temp_dir().join(format!("source-consumer-{}", std::process::id()));
+std::fs::create_dir_all(&root).unwrap();
+let git = |args: &[&str]| { assert!(std::process::Command::new("git").arg("-C").arg(&root).args(args).status().unwrap().success()); };
+git(&["init", "-b", "public"]);
+std::fs::write(root.join("selection.txt"), "public").unwrap();
+git(&["add", "."]);
+git(&["-c", "commit.gpgsign=false", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "public"]);
+let policy = superloop_source_identity::OverlayPolicy::new(&["local.inputs"], &["selection.txt"]).unwrap();
+assert_eq!(superloop_source_identity::observe(&root, None, None, policy).unwrap().state, superloop_source_identity::SourceState::Candidate);
+std::fs::write(root.join("local.inputs"), "private").unwrap();
+git(&["add", "."]);
+git(&["-c", "commit.gpgsign=false", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "private"]);
+assert_eq!(superloop_source_identity::observe(&root, None, None, policy).unwrap().state, superloop_source_identity::SourceState::Unknown);
+std::fs::remove_dir_all(&root).unwrap();
+}
+fn main() {}
+'''),
         ('file-publication-consumer', 'dependencies',
          '#[test] fn publishes_bytes_and_mode() { '
          'let dir = std::env::temp_dir().join(format!("file-publication-{}", std::process::id())); '

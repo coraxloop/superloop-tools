@@ -5,6 +5,7 @@ release_tag = get_option('release_tag')
 release_linter_tag = release_tag == 'v' + meson.project_version()
 release_commit = ''
 if release_tag != ''
+  run_command(git, '-C', meson.project_source_root(), 'show-ref', '--verify', '--hash', 'refs/tags/' + release_tag, check: true)
   tagged = run_command(git, '-C', meson.project_source_root(), 'rev-parse', '--verify', 'refs/tags/' + release_tag + '^{commit}', check: true).stdout().strip()
   release_commit = run_command(git, '-C', meson.project_source_root(), 'rev-parse', 'HEAD', check: true).stdout().strip()
   dirty = run_command(git, '-C', meson.project_source_root(), 'status', '--porcelain', '--untracked-files=all', check: true).stdout().strip()

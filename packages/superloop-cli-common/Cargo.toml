@@ -1,6 +1,6 @@
 [package]
 name = "superloop-cli-common"
-description = "Shared source, argument, host priority, and bound-root helpers"
+description = "Tools argument, host priority, and bound-root helpers"
 
 authors = ["Orchestration helpers authors"]
 edition.workspace = true

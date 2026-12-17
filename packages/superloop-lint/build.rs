@@ -31,11 +31,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tag = std::env::var("SUPERLOOP_TOOLS_RELEASE_TAG")
         .ok()
         .filter(|value| !value.is_empty());
-    let policy = superloop_source_identity::OverlayPolicy {
-        added: &["Cargo.lock"],
-        modified: &["public-set.toml"],
-        forbidden_public: &["Cargo.lock"],
-    };
+    let policy = superloop_source_identity::OverlayPolicy::new(
+        &["Cargo.lock"], &["public-set.toml"],
+    )?;
     let identity =
         superloop_source_identity::observe(root, public.as_deref(), tag.as_deref(), policy)
             .map_err(|reason| format!("linter source identity refused: {reason}"))?;

@@ -4910,7 +4910,7 @@ Two client-identity questions remain deferred. A system-root executable spelling
 
 **Problem (Installation verifies the release tag's signature and publishing key)** · `prob:build:installation-verifies-release-tag-signature`
 
-**OPEN.** Meson's `release_tag` preflight checks that the tag resolves to clean `HEAD`, and `superloop-cli-common::source_identity::verify_release` checks the same correspondence; neither verifies the tag's signature or publishing key. The tools installation rule requires operations to verify both before configuration (`rule:deployment:tag-before-install`). The installing programs need a check of that signature and key at their shared admission boundary, with a refusal before configuration when either fails; this problem is distinct from pack's verification of signatures before its ref transaction (`prob:pack:release-verifies-the-signatures-it-publishes`).
+**OPEN.** Meson's `release_tag` preflight checks that the tag resolves to clean `HEAD`, and `superloop-source-identity::verify_release` checks the same correspondence; neither verifies the tag's signature or publishing key. The tools installation rule requires operations to verify both before configuration (`rule:deployment:tag-before-install`). The installing programs need a check of that signature and key at their shared admission boundary, with a refusal before configuration when either fails; this problem is distinct from pack's verification of signatures before its ref transaction (`prob:pack:release-verifies-the-signatures-it-publishes`).
 
 **Problem (The tag marker refusal has an end-to-end test)** · `prob:pack:tag-marker-refusal-end-to-end-test`
 

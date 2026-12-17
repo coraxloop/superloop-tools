@@ -62,7 +62,7 @@ This is the committed basis derived from the current member manifests and their 
 |`session-core`|15|0|0|15|
 |`staff-provision`|7|38|1|46|
 |`superloop-byte-match`|5|0|0|5|
-|`superloop-source-identity`|6|0|0|6|
+|`superloop-source-identity`|7|0|0|7|
 |`superloop-capture-admit`|2|0|13|15|
 |`superloop-chat-export`|0|100|26|126|
 |`superloop-claude-desktop`|1|0|4|5|
@@ -86,9 +86,9 @@ This is the committed basis derived from the current member manifests and their 
 |`superloop-steward`|2|0|7|9|
 |`superloop-test-support`|2|0|0|2|
 |`superloop`|31|0|69|100|
-|**Workspace**|**3771**|**981**|**1560**|**6312**|
+|**Workspace**|**3772**|**981**|**1560**|**6313**|
 
-The earlier table listed only five packages and its 568-test total did not cover the current workspace. This recount includes every current member and reconciles exactly with the linter's live profile: 3,771 unit, 981 crate and 1,560 integration tests. Extracted output, publication and selector tests appear under their new owners; removed duplicate common tests account for the decrease in `superloop-cli-common`. The six Python integration tests under `superloop-lane/tests/` are included in the live profile and the table. The output crate also has one compiled documentation test outside this labelled-test census.
+The earlier table listed only five packages and its 568-test total did not cover the current workspace. This recount includes every current member and reconciles exactly with the linter's live profile: 3,772 unit, 981 crate and 1,560 integration tests. Extracted output, publication, selector and source-identity tests appear under their new owners; removed duplicate common tests account for the decrease in `superloop-cli-common`. The six Python integration tests under `superloop-lane/tests/` are included in the live profile and the table. The output crate also has one compiled documentation test outside this labelled-test census.
 
 **Verification (Live and dead test citations)** · `verif:conformance:live-and-dead-test-citations`
 
