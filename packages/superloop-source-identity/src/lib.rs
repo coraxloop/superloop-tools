@@ -487,7 +487,7 @@ mod tests {
             observe(root.path(), Some(&private), None, policy())
                 .unwrap_err()
                 .to_string()
-                .contains("forbidden path")
+                .contains("forbidden added path")
         );
         assert_eq!(
             observe(root.path(), None, None, policy()).unwrap().state,
