@@ -1393,24 +1393,37 @@ struct GitIdentity {
     dirty: bool,
 }
 
-fn git_output(repository_root: &Path, arguments: &[&str]) -> Result<String, RefusalReason> {
-    static LOCAL_VARS: std::sync::OnceLock<Result<Vec<String>, RefusalReason>> = std::sync::OnceLock::new();
-    let names = LOCAL_VARS.get_or_init(|| {
-        let output = Command::new("git").args(["rev-parse", "--local-env-vars"])
-            .output().map_err(|_| RefusalReason::GitIdentity)?;
-        if !output.status.success() { return Err(RefusalReason::GitIdentity); }
-        String::from_utf8(output.stdout)
-            .map(|value| value.lines().map(str::to_owned).collect())
-            .map_err(|_| RefusalReason::GitIdentity)
-    }).as_ref().map_err(Clone::clone)?;
+fn git_process(
+    repository_root: Option<&Path>,
+    arguments: &[&str],
+    local_vars: &[String],
+) -> Result<std::process::Output, RefusalReason> {
     let mut command = Command::new("git");
-    for name in names { command.env_remove(name); }
-    let output = command
-        .arg("-C")
-        .arg(repository_root)
-        .args(arguments)
-        .output()
-        .map_err(|_| RefusalReason::GitIdentity)?;
+    for name in local_vars {
+        command.env_remove(name);
+    }
+    if let Some(root) = repository_root {
+        command.arg("-C").arg(root);
+    }
+    command.args(arguments).output().map_err(|_| RefusalReason::GitIdentity)
+}
+
+fn git_output(repository_root: &Path, arguments: &[&str]) -> Result<String, RefusalReason> {
+    static LOCAL_VARS: std::sync::OnceLock<Result<Vec<String>, RefusalReason>> =
+        std::sync::OnceLock::new();
+    let names = LOCAL_VARS
+        .get_or_init(|| {
+            let output = git_process(None, &["rev-parse", "--local-env-vars"], &[])?;
+            if !output.status.success() {
+                return Err(RefusalReason::GitIdentity);
+            }
+            String::from_utf8(output.stdout)
+                .map(|value| value.lines().map(str::to_owned).collect())
+                .map_err(|_| RefusalReason::GitIdentity)
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let output = git_process(Some(repository_root), arguments, names)?;
     if !output.status.success() {
         return Err(RefusalReason::GitIdentity);
     }

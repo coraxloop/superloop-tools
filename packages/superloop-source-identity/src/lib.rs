@@ -32,18 +32,29 @@ pub enum IdentityError {
     MissingCommit,
     InvalidTag(String),
     ForbiddenPublicPath(String),
-    OverlayChange { path: String, change: OverlayChangeKind },
+    OverlayChange {
+        path: String,
+        change: OverlayChangeKind,
+    },
     ReleaseMismatch,
     InvalidUtf8,
 }
 
 /// Kind of an undeclared overlay change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OverlayChangeKind { Added, Modified, Other }
+pub enum OverlayChangeKind {
+    Added,
+    Modified,
+    Other,
+}
 
 impl std::fmt::Display for OverlayChangeKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self { Self::Added => "added", Self::Modified => "modified", Self::Other => "other" })
+        f.write_str(match self {
+            Self::Added => "added",
+            Self::Modified => "modified",
+            Self::Other => "other",
+        })
     }
 }
 
@@ -120,23 +131,41 @@ impl<'a> OverlayPolicy<'a> {
     }
 }
 
-fn git(root: &Path, arguments: &[&str]) -> Result<Vec<u8>, IdentityError> {
-    static LOCAL_VARS: std::sync::OnceLock<Result<Vec<String>, IdentityError>> = std::sync::OnceLock::new();
-    let names = LOCAL_VARS.get_or_init(|| {
-        let output = Command::new("git").args(["rev-parse", "--local-env-vars"])
-            .output().map_err(|error| IdentityError::Git(format!("cannot list local Git variables: {error}")))?;
-        if !output.status.success() { return Err(IdentityError::Git("cannot list local Git variables".to_owned())); }
-        String::from_utf8(output.stdout).map(|value| value.lines().map(str::to_owned).collect())
-            .map_err(|_| IdentityError::InvalidUtf8)
-    }).as_ref().map_err(Clone::clone)?;
+fn git_process(
+    root: Option<&Path>,
+    arguments: &[&str],
+    local_vars: &[String],
+) -> Result<std::process::Output, IdentityError> {
     let mut command = Command::new("git");
-    for name in names { command.env_remove(name); }
-    let output = command
-        .arg("-C")
-        .arg(root)
-        .args(arguments)
-        .output()
-        .map_err(|error| IdentityError::Git(format!("cannot inspect build source: {error}")))?;
+    for name in local_vars {
+        command.env_remove(name);
+    }
+    if let Some(root) = root {
+        command.arg("-C").arg(root);
+    }
+    command.args(arguments).output().map_err(|error| {
+        IdentityError::Git(format!("cannot inspect build source: {error}"))
+    })
+}
+
+fn git(root: &Path, arguments: &[&str]) -> Result<Vec<u8>, IdentityError> {
+    static LOCAL_VARS: std::sync::OnceLock<Result<Vec<String>, IdentityError>> =
+        std::sync::OnceLock::new();
+    let names = LOCAL_VARS
+        .get_or_init(|| {
+            let output = git_process(None, &["rev-parse", "--local-env-vars"], &[])?;
+            if !output.status.success() {
+                return Err(IdentityError::Git(
+                    "cannot list local Git variables".to_owned(),
+                ));
+            }
+            String::from_utf8(output.stdout)
+                .map(|value| value.lines().map(str::to_owned).collect())
+                .map_err(|_| IdentityError::InvalidUtf8)
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let output = git_process(Some(root), arguments, names)?;
     if !output.status.success() {
         return Err(IdentityError::Git(
             "cannot inspect build source with Git".to_owned(),
@@ -156,7 +185,9 @@ fn text(root: &Path, arguments: &[&str]) -> Result<String, IdentityError> {
 /// # Errors
 /// Refuses absent, mismatched or dirty release identity.
 pub fn verify_release(root: &Path, tag: &str, commit: &str) -> Result<(), IdentityError> {
-    if commit.is_empty() { return Err(IdentityError::MissingCommit); }
+    if commit.is_empty() {
+        return Err(IdentityError::MissingCommit);
+    }
     if tag.is_empty() {
         return Err(IdentityError::InvalidTag(tag.to_owned()));
     }
@@ -266,7 +297,11 @@ fn verify_overlay(
         if !allowed.iter().any(|item| item.as_bytes() == path) {
             return Err(IdentityError::OverlayChange {
                 path: String::from_utf8_lossy(path).into_owned(),
-                change: match status { b"A" => OverlayChangeKind::Added, b"M" => OverlayChangeKind::Modified, _ => OverlayChangeKind::Other },
+                change: match status {
+                    b"A" => OverlayChangeKind::Added,
+                    b"M" => OverlayChangeKind::Modified,
+                    _ => OverlayChangeKind::Other,
+                },
             });
         }
     }
