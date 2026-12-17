@@ -6,7 +6,7 @@
 //! | Preflight boundaries | 12 | Escape, duplicate, missing input, destination symlinks, backup identity, mode, schema exclusivity and root normalization |
 //! | Rendering | 10 | Determinism, order, section bijection, uniqueness, base conflict, leftovers, overlay shape, and cap |
 //! | Dry-run and reporting | 4 | Zero mutation, stable statuses, terminal framing, and refusal summaries |
-//! | Build, provenance and registry | 9 | Build records and refusals, staged and live domains, commit-sensitive provenance, release identity, registry roots and collisions |
+//! | Build, provenance and registry | 10 | Build records and refusals, staged and live domains, commit-sensitive provenance, inherited Git isolation, release identity, registry roots and collisions |
 
 use std::fs::{self, File, FileTimes};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -1088,4 +1088,54 @@ fn provenance_sibling_is_reserved_from_map_destinations() {
     );
     let error = fixture.run(&map, false).expect_err("provenance collision");
     assert_eq!(error.reason(), RefusalReason::ProvenanceCollision);
+}
+
+/// An inherited Git directory cannot supply the installer's recorded provenance.
+///
+/// # Panics
+/// Panics only if fixture Git operations or the isolated test image fail.
+/// ´test:unit:inherited-git-dir-does-not-change-provenance´
+#[test]
+fn inherited_git_dir_does_not_change_provenance() {
+    if let Ok(root) = std::env::var("INSTALL_GIT_CHILD_ROOT") {
+        let expected = std::env::var("INSTALL_GIT_CHILD_COMMIT").expect("expected commit");
+        let root = Path::new(&root);
+        let observed = super::git_identity(root).expect("isolated checkout identity");
+        assert_eq!(observed.commit, expected);
+        assert!(!observed.dirty);
+        let evidence = super::provenance_bytes(root, &observed, "stamp", "build", b"bytes");
+        let evidence = String::from_utf8(evidence).expect("provenance text");
+        assert!(evidence.contains("source-repo: right\n"));
+        assert!(evidence.contains(&format!("source-commit: {expected}\n")));
+        return;
+    }
+    let right = Fixture::new();
+    right.source("source.md", b"right\n");
+    let expected = right.commit();
+    right.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://example.invalid/right.git",
+    ]);
+    let wrong = Fixture::new();
+    wrong.source("source.md", b"wrong\n");
+    wrong.commit();
+    wrong.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://example.invalid/wrong.git",
+    ]);
+    let current_exe = std::env::current_exe().expect("test image");
+    let status = Command::new(current_exe)
+        .arg("tests::inherited_git_dir_does_not_change_provenance")
+        .arg("--exact")
+        .env("INSTALL_GIT_CHILD_ROOT", &right.repository)
+        .env("INSTALL_GIT_CHILD_COMMIT", expected)
+        .env("GIT_DIR", wrong.repository.join(".git"))
+        .env("GIT_WORK_TREE", &wrong.repository)
+        .status()
+        .expect("isolated test process");
+    assert!(status.success());
 }

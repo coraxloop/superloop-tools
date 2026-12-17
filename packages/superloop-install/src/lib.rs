@@ -617,7 +617,14 @@ pub fn install(request: InstallRequest<'_>) -> Result<InstallReport, InstallErro
     if let (Some(expected), Some(observed)) = (request.release_commit, source_identity.as_ref())
         && observed.commit != expected
     {
-        return Err(release_identity_refusal(request, &map));
+        return Err(InstallError::preflight(
+            RefusalClass::Source,
+            RefusalReason::ReleaseIdentity,
+            None,
+            map.targets.len(),
+            request.dry_run,
+            "identity_checked",
+        ));
     }
     let shape_root = validated_shape_root(&request, map.targets.len())?;
     let request = InstallRequest {
@@ -1400,7 +1407,10 @@ fn git_process(
 ) -> Result<std::process::Output, RefusalReason> {
     let mut command = Command::new("git");
     for name in local_vars {
-        command.env_remove(name);
+        // Keep caller configuration such as safe.directory, but not repository selectors.
+        if !name.starts_with("GIT_CONFIG") {
+            command.env_remove(name);
+        }
     }
     if let Some(root) = repository_root {
         command.arg("-C").arg(root);

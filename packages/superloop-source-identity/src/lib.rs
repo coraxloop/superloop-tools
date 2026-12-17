@@ -45,6 +45,8 @@ pub enum IdentityError {
 pub enum OverlayChangeKind {
     Added,
     Modified,
+    Deleted,
+    TypeChanged,
     Other,
 }
 
@@ -53,6 +55,8 @@ impl std::fmt::Display for OverlayChangeKind {
         f.write_str(match self {
             Self::Added => "added",
             Self::Modified => "modified",
+            Self::Deleted => "deleted",
+            Self::TypeChanged => "type-changed",
             Self::Other => "other",
         })
     }
@@ -138,7 +142,10 @@ fn git_process(
 ) -> Result<std::process::Output, IdentityError> {
     let mut command = Command::new("git");
     for name in local_vars {
-        command.env_remove(name);
+        // Git configuration may be supplied by the caller; repository selectors may not.
+        if !name.starts_with("GIT_CONFIG") {
+            command.env_remove(name);
+        }
     }
     if let Some(root) = root {
         command.arg("-C").arg(root);
@@ -301,6 +308,8 @@ fn verify_overlay(
                 change: match status {
                     b"A" => OverlayChangeKind::Added,
                     b"M" => OverlayChangeKind::Modified,
+                    b"D" => OverlayChangeKind::Deleted,
+                    b"T" => OverlayChangeKind::TypeChanged,
                     _ => OverlayChangeKind::Other,
                 },
             });

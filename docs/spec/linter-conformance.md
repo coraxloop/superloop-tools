@@ -73,7 +73,7 @@ This is the committed basis derived from the current member manifests and their 
 |`superloop-execwrap`|0|25|10|35|
 |`superloop-file-publication`|25|0|0|25|
 |`superloop-gate-submit`|1|0|37|38|
-|`superloop-install`|84|0|26|110|
+|`superloop-install`|85|0|26|111|
 |`superloop-lane`|1755|133|382|2270|
 |`superloop-lint`|686|204|132|1022|
 |`superloop-machine-output`|47|0|5|52|
@@ -86,9 +86,9 @@ This is the committed basis derived from the current member manifests and their 
 |`superloop-steward`|2|0|7|9|
 |`superloop-test-support`|2|0|0|2|
 |`superloop`|31|0|69|100|
-|**Workspace**|**3773**|**981**|**1560**|**6314**|
+|**Workspace**|**3774**|**981**|**1560**|**6315**|
 
-The earlier table listed only five packages and its 568-test total did not cover the current workspace. This recount includes every current member and reconciles exactly with the linter's live profile: 3,773 unit, 981 crate and 1,560 integration tests. Extracted output, publication, selector and source-identity tests appear under their new owners; removed duplicate common tests account for the decrease in `superloop-cli-common`. The six Python integration tests under `superloop-lane/tests/` are included in the live profile and the table. The output crate also has one compiled documentation test outside this labelled-test census.
+The earlier table listed only five packages and its 568-test total did not cover the current workspace. This recount includes every current member and reconciles exactly with the linter's live profile: 3,774 unit, 981 crate and 1,560 integration tests. Extracted output, publication, selector and source-identity tests appear under their new owners; removed duplicate common tests account for the decrease in `superloop-cli-common`. The six Python integration tests under `superloop-lane/tests/` are included in the live profile and the table. The output crate also has one compiled documentation test outside this labelled-test census.
 
 **Verification (Live and dead test citations)** · `verif:conformance:live-and-dead-test-citations`
 
