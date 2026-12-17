@@ -1429,8 +1429,7 @@ fn verify_release(
             "identity_checked",
         )
     };
-    superloop_source_identity::verify_release(repository_root, tag, commit)
-        .map_err(|_| refuse())
+    superloop_source_identity::verify_release(repository_root, tag, commit).map_err(|_| refuse())
 }
 
 fn provenance_bytes(
