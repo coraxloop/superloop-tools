@@ -4344,6 +4344,10 @@ The requirement is the generic specification's (``prob:docs:documentation-graph-
 
 **OPEN.** (2026-11-08, from feldlerche's letter) The deployed host linter, 0.4.1, refuses the `root_owner` field that a current ``.linter/owners.toml`` carries, so a loop that checks with the host's copy reads a refusal the repository's own linter does not give. The repository's named linter is the one of record until the next tools deploy installs a host linter that reads the field (`prob:linter:root-owner-declaration-names-the-documents-owner-shape`).
 
+**Problem (The check observation has no file-publication refusal witness)** · `prob:linter:observation-file-publication-refusal-witness`
+
+**OPEN.** The observation tests cover a clean build report, a finding that prevents a success stamp, and a configuration refusal. A test still needs to refuse the report file's publication and check that the observation names that refusal while the report and stamp retain their existing contract.
+
 **Problem (A removed section heading raises a finding)** · `prob:linter:removed-section-heading-raises-a-finding`
 
 **OPEN.** (2026-11-11, from review-at's L1) A section heading whose label nothing cites can be deleted with no finding: a closure that removed an item's block from this backlog also removed the section heading after it, `### Loop entry and sign-in homes` with its mint ``sec:toolsbacklog:open-homes``, so that the homes items would have stood under the section before, and the headings the linter validated fell from 983 to 982 with nothing raised. A reading of the diff caught it, and the reviewer's heading counts, 17, 16 and 17. The linter raises a finding when an item stands under an open section whose area its label does not share, a check that needs no base: of 244 items under this backlog's 18 open sections at 7f3f3726, 243 share their section's area and one door item stands under the box section, so the check lands with that item moved or its exception declared. A paragraph orphaned by a closure is the same family (`prob:docs:backlog-landing-finds-paragraphs-orphaned-by-a-closure`).
@@ -4906,7 +4910,7 @@ Two client-identity questions remain deferred. A system-root executable spelling
 
 **Problem (Installation verifies the release tag's signature and publishing key)** · `prob:build:installation-verifies-release-tag-signature`
 
-**OPEN.** Meson's `release_tag` preflight checks that the tag resolves to clean `HEAD`, and `superloop-cli-common::source_identity::verify_release` checks the same correspondence; neither verifies the tag's signature or publishing key. The tools installation rule requires operations to verify both before configuration (`rule:deployment:tag-before-install`). The installing programs need a check of that signature and key at their shared admission boundary, with a refusal before configuration when either fails; this problem is distinct from pack's verification of signatures before its ref transaction (`prob:pack:release-verifies-the-signatures-it-publishes`).
+**OPEN.** Meson's `release_tag` preflight checks that the tag resolves to clean `HEAD`, and `superloop-source-identity::verify_release` checks the same correspondence; neither verifies the tag's signature or publishing key. The tools installation rule requires operations to verify both before configuration (`rule:deployment:tag-before-install`). The installing programs need a check of that signature and key at their shared admission boundary, with a refusal before configuration when either fails; this problem is distinct from pack's verification of signatures before its ref transaction (`prob:pack:release-verifies-the-signatures-it-publishes`).
 
 **Problem (The tag marker refusal has an end-to-end test)** · `prob:pack:tag-marker-refusal-end-to-end-test`
 

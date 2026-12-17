@@ -38,6 +38,7 @@ use crate::legacy_profile::{analyze_legacy, cover_legacy, take_planned_legacy_ce
 use crate::matrix::{
     MatrixFolder, assets_by_folder, planned_folders, verify_planned_matrices, write_matrix,
 };
+use crate::observation::{Attribution, Dimension, StageId, within_stage};
 use crate::plan::{
     AssemblyWritePlan, BurnWritePlan, CorpusPlan, ExecutionPlan, FixWritePlan, PartitionPlan,
     ProjectionWritePlan, WriteGuardPlan,
@@ -66,151 +67,242 @@ pub fn check_with(root: &Path, declared: &Configuration) -> CheckReport {
     check_with_plan(&plan)
 }
 
+pub fn check_with_plan(plan: &ExecutionPlan) -> CheckReport {
+    within_stage(StageId::CheckEvaluate, Attribution::clear(), |_| {
+        check_with_plan_unobserved(plan)
+    })
+}
+
+const fn policy_attribution(policy: &str) -> Attribution<'_> {
+    Attribution {
+        policy: Dimension::Name(policy),
+        owner: Dimension::Clear,
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the report assembles all passes in finding order"
 )]
-pub fn check_with_plan(plan: &ExecutionPlan) -> CheckReport {
+fn check_with_plan_unobserved(plan: &ExecutionPlan) -> CheckReport {
     let root = plan.root();
     let declared = plan.snapshot();
     let packages = plan.workspace().packages().to_vec();
     let workspace_findings = plan.workspace().findings().to_vec();
     let names = declared.declared_owner_names();
     let adoption = plan.labels().adoption();
-    let test_sources =
-        plan.profiles()
-            .sources_for("profile.tests-conform", plan.activations(), adoption);
-    let todo_sources =
-        plan.profiles()
-            .sources_for("profile.todos-conform", plan.activations(), adoption);
-    let (test_census, _census_findings) = take_planned_census(root, &test_sources);
-    let (profile, assets, profile_findings) = analyze_profile(&packages, &test_census);
+    let (test_sources, todo_sources) =
+        within_stage(StageId::InventorySelect, Attribution::clear(), |_| {
+            let test_sources =
+                plan.profiles()
+                    .sources_for("profile.tests-conform", plan.activations(), adoption);
+            let todo_sources =
+                plan.profiles()
+                    .sources_for("profile.todos-conform", plan.activations(), adoption);
+            (test_sources, todo_sources)
+        });
+    let (profile, assets, profile_findings) = within_stage(
+        StageId::InventoryTests,
+        policy_attribution("profile.tests-conform"),
+        |_| {
+            let (test_census, _census_findings) = take_planned_census(root, &test_sources);
+            analyze_profile(&packages, &test_census)
+        },
+    );
 
-    let (todo_census, todo_census_findings) = take_planned_todo_census(root, &todo_sources);
-    let (todo, todo_findings) = analyze_todos(&packages, &todo_census);
-    let (legacy_census, legacy_census_findings) =
-        take_planned_legacy_census(root, plan.profiles().sources());
-    let (legacy, legacy_findings) = analyze_legacy(&legacy_census);
-    let (legacy_sites, _legacy_cover_findings) = cover_legacy(&legacy_census);
-    let claim_assets = selected_claim_assets(plan, &assets);
-    let closed: Vec<_> = claim_assets
-        .iter()
-        .map(|asset| asset.test().package().to_owned())
-        .collect();
-    let (claim, claims, claim_findings) = analyze_claims(&claim_assets, &closed);
+    let (todo, todo_census_findings, todo_findings) = within_stage(
+        StageId::InventoryTodos,
+        policy_attribution("profile.todos-conform"),
+        |_| {
+            let (todo_census, todo_census_findings) = take_planned_todo_census(root, &todo_sources);
+            let (todo, todo_findings) = analyze_todos(&packages, &todo_census);
+            (todo, todo_census_findings, todo_findings)
+        },
+    );
+    let (legacy, legacy_sites, legacy_census_findings, legacy_findings) = within_stage(
+        StageId::InventoryLegacy,
+        policy_attribution("profile.legacy-conform"),
+        |_| {
+            let (legacy_census, legacy_census_findings) =
+                take_planned_legacy_census(root, plan.profiles().sources());
+            let (legacy, legacy_findings) = analyze_legacy(&legacy_census);
+            let (legacy_sites, _legacy_cover_findings) = cover_legacy(&legacy_census);
+            (
+                legacy,
+                legacy_sites,
+                legacy_census_findings,
+                legacy_findings,
+            )
+        },
+    );
+    let (claim, claims, claim_findings) = within_stage(
+        StageId::InventoryClaims,
+        policy_attribution("profile.claims-conform"),
+        |_| {
+            let claim_assets = selected_claim_assets(plan, &assets);
+            let closed: Vec<_> = claim_assets
+                .iter()
+                .map(|asset| asset.test().package().to_owned())
+                .collect();
+            analyze_claims(&claim_assets, &closed)
+        },
+    );
     let pins = plan
         .activations()
         .subscription(crate::subscribe::CONSTANT_PINS_POLICY);
-    let (constant_census, constant_census_findings) =
-        take_planned_constant_census(root, plan.profiles().constant_sources());
-    let (constant, constants, constant_findings) = analyze_constants(&constant_census, &pins);
+    let (constant, constants, constant_census_findings, constant_findings) = within_stage(
+        StageId::InventoryConstants,
+        policy_attribution(crate::subscribe::CONSTANT_PINS_POLICY),
+        |_| {
+            let (constant_census, constant_census_findings) =
+                take_planned_constant_census(root, plan.profiles().constant_sources());
+            let (constant, constants, constant_findings) =
+                analyze_constants(&constant_census, &pins);
+            (
+                constant,
+                constants,
+                constant_census_findings,
+                constant_findings,
+            )
+        },
+    );
     let (code, code_findings) = label_code_surface(plan);
     let code = code.with_legacy(&legacy_sites).with_constants(&constants);
 
     let (sources, carrier_findings) = plan.labels().read(root);
     let analysis = analyze_for_plan(plan, &sources, &code);
 
-    let coverage =
-        summarise_coverage(&analysis, adoption, &claims, claim.covered, DEFAULT_UNCITED).counts();
+    let coverage = within_stage(StageId::CoverageEvaluate, Attribution::clear(), |_| {
+        summarise_coverage(&analysis, adoption, &claims, claim.covered, DEFAULT_UNCITED).counts()
+    });
     let indexes = plan
         .activations()
         .subscription(crate::subscribe::TEST_INDEXES_POLICY);
     let matrices = plan
         .activations()
         .subscription(crate::subscribe::TEST_MATRICES_POLICY);
-    let (index, index_findings) = verify_indexes(root, &assets, &indexes);
+    let (index, index_findings) = within_stage(
+        StageId::IndexesCheck,
+        policy_attribution(crate::subscribe::TEST_INDEXES_POLICY),
+        |_| verify_indexes(root, &assets, &indexes),
+    );
     let (matrix_folders, matrix_walk_findings) =
-        planned_folders(plan.profiles().sources(), names.as_ref(), &matrices);
-    let (matrix, matrix_findings) = verify_planned_matrices(root, &matrix_folders, &assets);
-    let (assembly, assembly_findings) = verify_assemblies(root, plan.publications());
-    let (censused, burn_findings) = verify_migrations(root, plan);
-    let (layers, layer_findings) =
-        verify_layers(root, &packages, adoption, &analysis, declared.may_cite());
+        within_stage(StageId::MatricesPlan, Attribution::clear(), |_| {
+            planned_folders(plan.profiles().sources(), names.as_ref(), &matrices)
+        });
+    let (matrix, matrix_findings) = within_stage(
+        StageId::MatricesCheck,
+        policy_attribution(crate::subscribe::TEST_MATRICES_POLICY),
+        |_| verify_planned_matrices(root, &matrix_folders, &assets),
+    );
+    let (assembly, assembly_findings) =
+        within_stage(StageId::AssembliesCheck, Attribution::clear(), |_| {
+            verify_assemblies(root, plan.publications())
+        });
+    let (censused, burn_findings) =
+        within_stage(StageId::MigrationsCheck, Attribution::clear(), |_| {
+            verify_migrations(root, plan)
+        });
+    let (layers, layer_findings) = within_stage(StageId::LayersCheck, Attribution::clear(), |_| {
+        verify_layers(root, &packages, adoption, &analysis, declared.may_cite())
+    });
     let (mut configuration, configuration_findings) =
-        verify_configuration_with_plan(plan, &cited_edges(adoption, &analysis));
+        within_stage(StageId::ConfigurationCheck, Attribution::clear(), |_| {
+            verify_configuration_with_plan(plan, &cited_edges(adoption, &analysis))
+        });
 
-    let mut before = Vec::new();
-    let mut producers = Vec::new();
-    extend_findings(&mut before, &mut producers, workspace_findings, None);
-    extend_findings(&mut before, &mut producers, carrier_findings, None);
-    extend_findings(
-        &mut before,
-        &mut producers,
-        profile_findings,
-        Some("profile.tests-conform"),
-    );
-    extend_findings(&mut before, &mut producers, todo_census_findings, None);
-    extend_findings(
-        &mut before,
-        &mut producers,
-        todo_findings,
-        Some("profile.todos-conform"),
-    );
-    extend_findings(&mut before, &mut producers, legacy_census_findings, None);
-    extend_findings(
-        &mut before,
-        &mut producers,
-        legacy_findings,
-        Some("profile.legacy-conform"),
-    );
-    extend_findings(&mut before, &mut producers, code_findings, None);
-    extend_findings(&mut before, &mut producers, claim_findings, None);
-    extend_findings(&mut before, &mut producers, constant_census_findings, None);
-    extend_findings(&mut before, &mut producers, constant_findings, None);
-    extend_findings(&mut before, &mut producers, index_findings, None);
-    extend_findings(&mut before, &mut producers, matrix_walk_findings, None);
-    extend_findings(&mut before, &mut producers, matrix_findings, None);
-    extend_findings(&mut before, &mut producers, assembly_findings, None);
-    extend_findings(&mut before, &mut producers, burn_findings, None);
-    extend_findings(&mut before, &mut producers, layer_findings, None);
-    extend_findings(&mut before, &mut producers, configuration_findings, None);
-    // The vacuity reports are raised here rather than where the configuration
-    // is verified, because a writing mode's guard refuses on any finding at
-    // all and an advisory that stopped a writer would be a warning deciding
-    // an exit code.
-    extend_findings(
-        &mut before,
-        &mut producers,
-        ungoverned_findings(configuration.as_ref()),
-        None,
-    );
+    let (mut before, mut producers) =
+        within_stage(StageId::FindingsCollect, Attribution::clear(), |_| {
+            let mut before = Vec::new();
+            let mut producers = Vec::new();
+            extend_findings(&mut before, &mut producers, workspace_findings, None);
+            extend_findings(&mut before, &mut producers, carrier_findings, None);
+            extend_findings(
+                &mut before,
+                &mut producers,
+                profile_findings,
+                Some("profile.tests-conform"),
+            );
+            extend_findings(&mut before, &mut producers, todo_census_findings, None);
+            extend_findings(
+                &mut before,
+                &mut producers,
+                todo_findings,
+                Some("profile.todos-conform"),
+            );
+            extend_findings(&mut before, &mut producers, legacy_census_findings, None);
+            extend_findings(
+                &mut before,
+                &mut producers,
+                legacy_findings,
+                Some("profile.legacy-conform"),
+            );
+            extend_findings(&mut before, &mut producers, code_findings, None);
+            extend_findings(&mut before, &mut producers, claim_findings, None);
+            extend_findings(&mut before, &mut producers, constant_census_findings, None);
+            extend_findings(&mut before, &mut producers, constant_findings, None);
+            extend_findings(&mut before, &mut producers, index_findings, None);
+            extend_findings(&mut before, &mut producers, matrix_walk_findings, None);
+            extend_findings(&mut before, &mut producers, matrix_findings, None);
+            extend_findings(&mut before, &mut producers, assembly_findings, None);
+            extend_findings(&mut before, &mut producers, burn_findings, None);
+            extend_findings(&mut before, &mut producers, layer_findings, None);
+            extend_findings(&mut before, &mut producers, configuration_findings, None);
+            // The vacuity reports are raised here rather than where the configuration
+            // is verified, because a writing mode's guard refuses on any finding at
+            // all and an advisory that stopped a writer would be a warning deciding
+            // an exit code.
+            extend_findings(
+                &mut before,
+                &mut producers,
+                ungoverned_findings(configuration.as_ref()),
+                None,
+            );
+            (before, producers)
+        });
 
-    let (public_set, public_set_findings) = crate::public_set::check(root);
-    extend_findings(&mut before, &mut producers, public_set_findings, None);
-    attribute_profile_owners(&mut before, &packages, adoption);
+    let (public_set, public_set_findings) =
+        within_stage(StageId::PublicSetCheck, Attribution::clear(), |_| {
+            crate::public_set::check(root)
+        });
+    let tolerated = within_stage(StageId::FindingsAttribute, Attribution::clear(), |_| {
+        extend_findings(&mut before, &mut producers, public_set_findings, None);
+        attribute_profile_owners(&mut before, &packages, adoption);
 
-    // The pairs are counted here rather than where the configuration is
-    // verified, because the verification runs before the passes it shares a
-    // report with: what a pair produced is only known once every finding is in.
-    debug_assert_eq!(before.len(), producers.len());
-    let tolerated =
-        attribute_findings(plan, &analysis, &before, &producers, configuration.as_mut());
+        // The pairs are counted here rather than where the configuration is
+        // verified, because the verification runs before the passes it shares a
+        // report with: what a pair produced is only known once every finding is in.
+        debug_assert_eq!(before.len(), producers.len());
+        attribute_findings(plan, &analysis, &before, &producers, configuration.as_mut())
+    });
 
-    let passes = Passes {
-        profile,
-        todo,
-        legacy,
-        claim,
-        constant,
-        coverage,
-        index,
-        matrix,
-    };
+    within_stage(StageId::ResultConstruct, Attribution::clear(), |_| {
+        let passes = Passes {
+            profile,
+            todo,
+            legacy,
+            claim,
+            constant,
+            coverage,
+            index,
+            matrix,
+        };
 
-    let verdicts = Verdicts {
-        public_pack: declared.public_pack(),
-        assembly,
-        burn: burn_counts(plan, &censused),
-        layers,
-        configuration,
-    };
+        let verdicts = Verdicts {
+            public_pack: declared.public_pack(),
+            assembly,
+            burn: burn_counts(plan, &censused),
+            layers,
+            configuration,
+        };
 
-    let mut report = CheckReport::new(root, &analysis, passes, verdicts, before, &tolerated);
-    for (reported, producer) in report.findings.iter_mut().zip(producers) {
-        reported.producer = producer;
-    }
-    report.public_set = public_set;
-    report.with_deferred(declared.deferred_policies())
+        let mut report = CheckReport::new(root, &analysis, passes, verdicts, before, &tolerated);
+        for (reported, producer) in report.findings.iter_mut().zip(producers) {
+            reported.producer = producer;
+        }
+        report.public_set = public_set;
+        report.with_deferred(declared.deferred_policies())
+    })
 }
 
 /// Keep source attribution beside each finding without adding it to its hash or JSON.
@@ -228,6 +320,12 @@ fn extend_findings(
 // outside an activated inventory profile. Covering supplies that vocabulary;
 // only the selected profile runs above judge or count inventory conformance.
 fn label_code_surface(plan: &ExecutionPlan) -> (CodeSurface, Vec<Finding>) {
+    within_stage(StageId::CodeHarvest, Attribution::clear(), |_| {
+        label_code_surface_unobserved(plan)
+    })
+}
+
+fn label_code_surface_unobserved(plan: &ExecutionPlan) -> (CodeSurface, Vec<Finding>) {
     let packages = plan.workspace().packages();
     let (tests, mut findings) = take_planned_census(plan.root(), plan.profiles().sources());
     let (assets, _) = cover(packages, &tests);
@@ -325,6 +423,10 @@ pub fn verify_configuration_with_plan(
     verify_configuration_with_guard(plan.write_guard(), citations)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the configuration checks retain their execution order"
+)]
 pub fn verify_configuration_with_guard(
     plan: WriteGuardPlan<'_>,
     citations: &[CitedEdge],
@@ -348,7 +450,10 @@ pub fn verify_configuration_with_guard(
     let partition_plan = plan.topology().partition();
     let partition = partition_plan.counts().clone();
     let partition_findings = partition_plan.findings();
-    let dependency_findings = plan.dependencies().verify(citations);
+    let dependency_findings =
+        within_stage(StageId::DependenciesCheck, Attribution::clear(), |_| {
+            plan.dependencies().verify(citations)
+        });
 
     let counts = ConfigurationCounts {
         non_participating: snapshot.non_participating().to_vec(),
@@ -365,11 +470,6 @@ pub fn verify_configuration_with_guard(
         unattributed_findings: 0,
     };
 
-    let spdx_selection = plan.content().spdx();
-    let governed = spdx_selection.governed();
-    let section_findings = spdx_selection.findings();
-    let carrier_findings = carriers(root, governed);
-
     let tolerated = |policy: &str| -> BTreeSet<&crate::pattern::BytePath> {
         snapshot
             .lists()
@@ -383,47 +483,83 @@ pub fn verify_configuration_with_guard(
             .collect()
     };
 
-    let header_findings = conform(root, snapshot.spdx(), governed, &tolerated(SPDX_POLICY));
+    let (section_findings, carrier_findings, header_findings) =
+        within_stage(StageId::SpdxCheck, policy_attribution(SPDX_POLICY), |_| {
+            let spdx_selection = plan.content().spdx();
+            let governed = spdx_selection.governed();
+            let section_findings = spdx_selection.findings();
+            let carrier_findings = carriers(root, governed);
+            let header_findings = conform(root, snapshot.spdx(), governed, &tolerated(SPDX_POLICY));
+            (section_findings, carrier_findings, header_findings)
+        });
 
-    let interchange_selection = plan.content().interchange();
-    let enveloped = interchange_selection.governed();
-    let envelope_section_findings = interchange_selection.findings();
-    let envelope_carrier_findings = crate::interchange::carriers(root, enveloped);
-    let envelope_findings =
-        crate::interchange::conform(root, enveloped, &tolerated(INTERCHANGE_POLICY));
-
-    let names_findings = crate::names::conform(
-        corpus.participating(),
-        &partition_plan.attribution_view(),
-        &snapshot
-            .policies()
-            .iter()
-            .filter(|pair| pair.policy == NAMES_POLICY)
-            .map(|pair| pair.owner.clone())
-            .collect(),
-        snapshot.names(),
-        &tolerated(NAMES_POLICY),
+    let (envelope_section_findings, envelope_carrier_findings, envelope_findings) = within_stage(
+        StageId::InterchangeCheck,
+        policy_attribution(INTERCHANGE_POLICY),
+        |_| {
+            let interchange_selection = plan.content().interchange();
+            let enveloped = interchange_selection.governed();
+            let envelope_section_findings = interchange_selection.findings();
+            let envelope_carrier_findings = crate::interchange::carriers(root, enveloped);
+            let envelope_findings =
+                crate::interchange::conform(root, enveloped, &tolerated(INTERCHANGE_POLICY));
+            (
+                envelope_section_findings,
+                envelope_carrier_findings,
+                envelope_findings,
+            )
+        },
     );
 
-    let ceilings: BTreeMap<&crate::pattern::BytePath, u64> = snapshot
-        .lists()
-        .iter()
-        .filter(|(pair, _)| pair.policy == REFERENCES_POLICY)
-        .filter_map(|(_, rows)| match rows {
-            Rows::PathCounts(rows) => Some(rows.iter()),
-            Rows::Allowances(_) | Rows::Paths(_) => None,
-        })
-        .flatten()
-        .map(|row| (&row.path, row.maximum))
-        .collect();
+    let names_findings = within_stage(
+        StageId::NamesCheck,
+        policy_attribution(NAMES_POLICY),
+        |_| {
+            crate::names::conform(
+                corpus.participating(),
+                &partition_plan.attribution_view(),
+                &snapshot
+                    .policies()
+                    .iter()
+                    .filter(|pair| pair.policy == NAMES_POLICY)
+                    .map(|pair| pair.owner.clone())
+                    .collect(),
+                snapshot.names(),
+                &tolerated(NAMES_POLICY),
+            )
+        },
+    );
 
-    let reference_selection = plan.content().references();
-    let governed = reference_selection.governed();
-    let reference_gloss_findings = reference_selection.findings();
-    let lexicon = crate::reference::Lexicon::from_tracked(universe);
-    let censused = crate::reference::census(root, &lexicon, governed);
-    let carrier_kind_findings = crate::reference::carriers(&censused);
-    let citation_findings = crate::reference::conform(&censused, &ceilings);
+    let (reference_gloss_findings, carrier_kind_findings, citation_findings) = within_stage(
+        StageId::ReferencesCheck,
+        policy_attribution(REFERENCES_POLICY),
+        |_| {
+            let ceilings: BTreeMap<&crate::pattern::BytePath, u64> = snapshot
+                .lists()
+                .iter()
+                .filter(|(pair, _)| pair.policy == REFERENCES_POLICY)
+                .filter_map(|(_, rows)| match rows {
+                    Rows::PathCounts(rows) => Some(rows.iter()),
+                    Rows::Allowances(_) | Rows::Paths(_) => None,
+                })
+                .flatten()
+                .map(|row| (&row.path, row.maximum))
+                .collect();
+
+            let reference_selection = plan.content().references();
+            let governed = reference_selection.governed();
+            let reference_gloss_findings = reference_selection.findings();
+            let lexicon = crate::reference::Lexicon::from_tracked(universe);
+            let censused = crate::reference::census(root, &lexicon, governed);
+            let carrier_kind_findings = crate::reference::carriers(&censused);
+            let citation_findings = crate::reference::conform(&censused, &ceilings);
+            (
+                reference_gloss_findings,
+                carrier_kind_findings,
+                citation_findings,
+            )
+        },
+    );
 
     findings.extend_from_slice(partition_findings);
     findings.extend(dependency_findings);
@@ -1114,8 +1250,20 @@ fn analyze_for_plan(
     sources: &[crate::carrier::Source],
     code: &CodeSurface,
 ) -> Analysis {
+    within_stage(StageId::LabelsAnalyze, Attribution::clear(), |_| {
+        analyze_for_plan_unobserved(plan, sources, code)
+    })
+}
+
+fn analyze_for_plan_unobserved(
+    plan: &ExecutionPlan,
+    sources: &[crate::carrier::Source],
+    code: &CodeSurface,
+) -> Analysis {
     let adoption = plan.labels().adoption();
-    let reach = crate::layers::derive_reach(plan.root(), plan.workspace().packages(), adoption);
+    let reach = within_stage(StageId::LabelsReach, Attribution::clear(), |_| {
+        crate::layers::derive_reach(plan.root(), plan.workspace().packages(), adoption)
+    });
     crate::engine::analyze_with_policy(
         adoption,
         sources,

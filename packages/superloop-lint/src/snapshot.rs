@@ -1637,6 +1637,20 @@ pub fn configuration(root: &Path) -> Configuration {
 /// absent: that one document is then supplied by the outside-tree burn input.
 #[must_use]
 pub fn configuration_with_mode(root: &Path, mode: SnapshotMode) -> Configuration {
+    crate::observation::within_stage(
+        crate::observation::StageId::ConfigurationLoad,
+        crate::observation::Attribution::clear(),
+        |scope| {
+            let configuration = configuration_with_mode_unobserved(root, mode);
+            if matches!(&configuration, Configuration::Refused(_)) {
+                scope.refuse(crate::observation::FailureClass::Configuration);
+            }
+            configuration
+        },
+    )
+}
+
+fn configuration_with_mode_unobserved(root: &Path, mode: SnapshotMode) -> Configuration {
     let directory = root.join(DIRECTORY);
 
     let entries = match std::fs::read_dir(&directory) {

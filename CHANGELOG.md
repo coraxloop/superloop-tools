@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-17
+
+### Added
+
+- Extract `superloop-source-identity` for Git checkout observation and explicit release verification with caller-declared overlay paths. The linter and installer consume it directly, and the shared projection tests an independent Git consumer. Compatibility: `superloop-cli-common::source_identity` is removed without a re-export; callers pass their overlay policy to the new crate.
+- Check now reports bounded stage timings and actual-work counters in an identified JSON stderr observation, including refusals and tracing-disabled executions. The separation is governed by (`inv:output:observation-never-judges`) and (`inv:output:observation-stays-out-of-build-artifacts`). Compatibility: the new `observation` control kind has envelope schema 2 and a separate payload schema 1; existing kinds retain schema 1 and their bytes. Default INFO adds `stage_complete` diagnostics. Every command's usage error now ends with a second, `unadmitted` observation record. With `RUST_LOG=off`, a refused configuration now prints no refusal diagnostic after retirement of `--text`. Semantic reports and build stamps are unchanged; stderr readers must select JSON record kinds.
+
+### Changed
+
+- Retire `superloop-lint check --text` so configuration refusals use the JSON stderr contract. Compatibility: a caller passing `--text` now gets the usage error for an unknown argument.
+
+### Fixed
+
+- Refuse release tag expressions in Meson and install, and bind installed provenance to the verified checkout commit. Compatibility: an expression that resolves to a commit without naming an exact tag ref now refuses.
+
 ## [0.21.0] - 2026-12-15
 
 ### Added
@@ -1496,7 +1511,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/coraxloop/superloop-tools/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/coraxloop/superloop-tools/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/coraxloop/superloop-tools/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/coraxloop/superloop-tools/compare/v0.19.0...v0.19.1

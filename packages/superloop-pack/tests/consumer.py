@@ -118,7 +118,7 @@ def report_battery(name, before):
           + ' '.join(words), flush=True)
 
 
-SHARED_PACKAGES = ('superloop-byte-match', 'superloop-file-publication',
+SHARED_PACKAGES = ('superloop-byte-match', 'superloop-source-identity', 'superloop-file-publication',
                    'superloop-machine-output', 'superloop-publication-selection',
                    'superloop-execwrap', 'superloop-test-support')
 
@@ -323,6 +323,7 @@ def git_consumer(proof, published, name, dependency_kind, rust_source, toolchain
     (project / 'src').mkdir(parents=True)
     commit = run(['git', 'rev-parse', 'HEAD'], published).strip()
     dependency = {'byte-match-consumer': 'superloop-byte-match',
+                  'source-identity-consumer': 'superloop-source-identity',
                   'file-publication-consumer': 'superloop-file-publication',
                   'machine-output-consumer': 'superloop-machine-output',
                   'publication-selection-consumer': 'superloop-publication-selection',
@@ -373,6 +374,25 @@ def shared_acceptance(proof):
          'assert_eq!(superloop_byte_match::find_offsets('
          'b"xab-ab-ab", b"ab-ab", true).collect::<Vec<_>>(), vec![4]); }\n'
          'fn main() {}\n'),
+        ('source-identity-consumer', 'dependencies',
+         '''#[test] fn caller_owned_overlay() {
+let root = std::env::temp_dir().join(format!("source-consumer-{}", std::process::id()));
+std::fs::create_dir_all(&root).unwrap();
+let git = |args: &[&str]| { assert!(std::process::Command::new("git").arg("-C").arg(&root).args(args).status().unwrap().success()); };
+git(&["init", "-b", "public"]);
+std::fs::write(root.join("selection.txt"), "public").unwrap();
+git(&["add", "."]);
+git(&["-c", "commit.gpgsign=false", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "public"]);
+let policy = superloop_source_identity::OverlayPolicy::new(&["local.inputs"], &["selection.txt"]).unwrap();
+assert_eq!(superloop_source_identity::observe(&root, None, None, policy).unwrap().state, superloop_source_identity::SourceState::Candidate);
+std::fs::write(root.join("local.inputs"), "private").unwrap();
+git(&["add", "."]);
+git(&["-c", "commit.gpgsign=false", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "private"]);
+assert_eq!(superloop_source_identity::observe(&root, None, None, policy).unwrap().state, superloop_source_identity::SourceState::Unknown);
+std::fs::remove_dir_all(&root).unwrap();
+}
+fn main() {}
+'''),
         ('file-publication-consumer', 'dependencies',
          '#[test] fn publishes_bytes_and_mode() { '
          'let dir = std::env::temp_dir().join(format!("file-publication-{}", std::process::id())); '

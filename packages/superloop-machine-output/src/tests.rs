@@ -68,6 +68,60 @@ use crate::{
     redact_field_value, redact_url, tracing_filter_from_rust_log, write_json_line,
 };
 
+use crate::observation::{MAX_OBSERVATION_LINE, write_observation_line};
+
+/// A bounded observation is a single identified JSON control record.
+///
+/// # Panics
+/// Panics only if the fixed record violates its wire contract.
+/// ´test:unit:observation-records-are-bounded-identified-and-classified´
+#[test]
+fn observation_records_are_bounded_identified_and_classified() {
+    let record = ControlPlaneRecord::observation("example", json!({"value": 3}));
+    let mut bytes = Vec::new();
+    write_observation_line(&mut bytes, &record).expect("bounded observation");
+    let value: serde_json::Value = serde_json::from_slice(&bytes).expect("one JSON record");
+    assert_eq!(value["kind"], "observation");
+    assert_eq!(value["schema"], super::OBSERVATION_CONTROL_SCHEMA);
+    assert_eq!(value["fields"]["type"], "observation");
+    assert_eq!(value["fields"]["observation"]["value"], 3);
+    assert_eq!(bytes.last(), Some(&b'\n'));
+    let too_large = ControlPlaneRecord::observation(
+        "example",
+        json!({"value": "x".repeat(MAX_OBSERVATION_LINE)}),
+    );
+    let mut refused = Vec::new();
+    assert_eq!(
+        write_observation_line(&mut refused, &too_large)
+            .expect_err("oversized record")
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(refused, Vec::<u8>::new());
+}
+
+/// A failed observation write leaves its already emitted bytes intact.
+///
+/// # Panics
+/// Panics only if the fixed writer violates its delivery contract.
+/// ´test:unit:observation-delivery-failure-does-not-repair-a-partial-record´
+#[test]
+fn observation_delivery_failure_does_not_repair_a_partial_record() {
+    let record = ControlPlaneRecord::observation("example", json!({"value": 3}));
+    let mut writer = PrefixThenFailWriter {
+        written: Vec::new(),
+        limit: 17,
+    };
+    assert_eq!(
+        write_observation_line(&mut writer, &record)
+            .expect_err("broken writer")
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    assert_eq!(writer.written.len(), 17);
+    assert_ne!(writer.written.last(), Some(&b'\n'));
+}
+
 /// A `Write` that fails every call with `BrokenPipe`.
 ///
 /// Used to cover the `emit_result` error branch without actually

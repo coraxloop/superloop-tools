@@ -34,7 +34,7 @@ The adopted contract sources below carry the repository's Invariant-kind stateme
 |``docs/design/shared-library-publication.md``|(`inv:buildcontracts:shared-source-projection`), (`inv:buildcontracts:shared-dependency-closure`), (`inv:publictools:signed-release-is-verified`)|
 |``docs/spec/deployment.md``|(`sec:deployment:installation`)|
 |``docs/spec/linter-conformance.md``|(`sec:conformance:linter-frontier`)|
-|``docs/spec/output.md``|(`sec:output:agent-text-mode`)|
+|``docs/spec/output.md``|(`sec:output:agent-text-mode`), (`inv:output:observation-never-judges`), (`inv:output:observation-stays-out-of-build-artifacts`)|
 |``packages/superloop-lane/README.md``|``inv:superlooplane:reply-designation-association``, ``inv:superlooplane:recorded-backend-selects-vendor-metadata``, ``inv:superlooplane:run-authority-separation``, ``inv:superlooplane:one-claude-source-refresher``, ``inv:superlooplane:box-inputs-exclude-recognized-credentials``, ``inv:superlooplane:door-agent-input-has-no-learned-history``, ``inv:superlooplane:stored-workspace-agent-input-reads-from-its-record``, ``inv:superlooplane:workspace-execution-follows-its-own-claim``, ``sec:readme:commands``, ``sec:readme:settings``|
 
 The lane package is a separate label owner. Its row gives the document and its local mint and section labels as literal locators; search within that document. It does not invent a TOOLS-to-SUPERLOOPLANE citation edge. The package's Commands and Settings sections contain the remaining invariant heads.

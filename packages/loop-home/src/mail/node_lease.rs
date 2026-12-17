@@ -108,8 +108,16 @@ mod tests {
             LeaseAttempt::Waiting
         ));
         drop(other_open);
-        let LeaseAttempt::Acquired(lease) = try_acquire(&source).expect("retry") else {
-            panic!("closed source should admit lease");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let lease = loop {
+            match try_acquire(&source).expect("retry lease after closing second open") {
+                LeaseAttempt::Acquired(lease) => break lease,
+                LeaseAttempt::Waiting if std::time::Instant::now() < deadline => {
+                    // A concurrent test fork can briefly inherit the closed open.
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                LeaseAttempt::Waiting => panic!("closed source did not admit lease within 5 s"),
+            }
         };
         assert!(lease.intact().expect("lease query"));
         lease.release().expect("release");

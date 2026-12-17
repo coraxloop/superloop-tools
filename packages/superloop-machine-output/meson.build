@@ -1,4 +1,4 @@
-pkg_superloop_machine_output_rust = files('src/lib.rs', 'src/tests.rs', 'tests/public_api.rs')
+pkg_superloop_machine_output_rust = files('src/lib.rs', 'src/observation.rs', 'src/tests.rs', 'tests/public_api.rs')
 pkg_superloop_machine_output_prose = files('README.md')
 pkg_superloop_machine_output_toml = []
 pkg_superloop_machine_output_install = []

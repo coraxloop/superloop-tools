@@ -113,6 +113,15 @@ impl ExecutionPlan {
     /// Returns declaration refusals without reading the corpus. Every
     /// materialized path enters the corpus over its bytes.
     pub fn compile(root: &Path, configuration: Configuration) -> Result<Self, PlanError> {
+        crate::observation::within_result(
+            crate::observation::StageId::PlanCompile,
+            crate::observation::Attribution::clear(),
+            crate::observation::FailureClass::Plan,
+            || Self::compile_unobserved(root, configuration),
+        )
+    }
+
+    fn compile_unobserved(root: &Path, configuration: Configuration) -> Result<Self, PlanError> {
         let snapshot = match configuration {
             Configuration::Refused(refusals) => return Err(PlanError::Configuration(refusals)),
             Configuration::Present(snapshot) => snapshot,
@@ -1336,23 +1345,49 @@ impl LabelPlan {
     /// Read the finite prose surface without performing discovery; return only its read failures, since configuration verification reports the corpus plan's findings once.
     #[must_use]
     pub fn read(&self, root: &Path) -> (Vec<Source>, Vec<Finding>) {
-        let mut findings = Vec::new();
-        let sources = self
-            .sources
-            .iter()
-            .filter_map(|path| match fs::read_to_string(root.join(path)) {
-                Ok(text) => Some(Source::new(path.clone(), text)),
-                Err(error) => {
-                    findings.push(Finding::TraversalFailure {
-                        path: crate::pattern::display_path(path),
-                        message: error.to_string(),
-                    });
-                    None
-                }
-            })
-            .collect();
+        crate::observation::within_stage(
+            crate::observation::StageId::LabelsRead,
+            crate::observation::Attribution::clear(),
+            |_| {
+                let mut findings = Vec::new();
+                let sources = self
+                    .sources
+                    .iter()
+                    .filter_map(|path| {
+                        crate::observation::add_work(
+                            crate::observation::WorkCounter::ReadAttempts,
+                            1,
+                        );
+                        match fs::read_to_string(root.join(path)) {
+                            Ok(text) => {
+                                crate::observation::add_work(
+                                    crate::observation::WorkCounter::FilesRead,
+                                    1,
+                                );
+                                crate::observation::add_work(
+                                    crate::observation::WorkCounter::BytesRead,
+                                    u64::try_from(text.len()).unwrap_or(u64::MAX),
+                                );
+                                Some(Source::new(path.clone(), text))
+                            }
+                            Err(error) => {
+                                crate::observation::add_work(
+                                    crate::observation::WorkCounter::ReadFailures,
+                                    1,
+                                );
+                                findings.push(Finding::TraversalFailure {
+                                    path: crate::pattern::display_path(path),
+                                    message: error.to_string(),
+                                });
+                                None
+                            }
+                        }
+                    })
+                    .collect();
 
-        (sources, findings)
+                (sources, findings)
+            },
+        )
     }
 }
 

@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("linter source identity requires the workspace package layout")?;
     // Observe Git metadata explicitly, including worktree indirection, so a
     // commit, staging change or release-tag change invalidates a warm build.
-    for path in superloop_cli_common::source_identity::watch_paths(root) {
+    for path in superloop_source_identity::watch_paths(root) {
         writeln!(output, "cargo:rerun-if-changed={}", path.display())?;
     }
     let public = std::env::var("SUPERLOOP_TOOLS_PUBLIC_COMMIT")
@@ -31,8 +31,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tag = std::env::var("SUPERLOOP_TOOLS_RELEASE_TAG")
         .ok()
         .filter(|value| !value.is_empty());
+    let policy =
+        superloop_source_identity::OverlayPolicy::new(&["Cargo.lock"], &["public-set.toml"])?;
     let identity =
-        superloop_cli_common::source_identity::observe(root, public.as_deref(), tag.as_deref())
+        superloop_source_identity::observe(root, public.as_deref(), tag.as_deref(), policy)
             .map_err(|reason| format!("linter source identity refused: {reason}"))?;
     // Compile only the checked public source digest, never a guessed merge parent.
     writeln!(

@@ -117,6 +117,7 @@ mod macro_carrier;
 mod matrix;
 mod meson_census;
 mod names;
+pub mod observation;
 mod occurrence;
 mod outline;
 pub mod output_policy;

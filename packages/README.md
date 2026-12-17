@@ -9,6 +9,7 @@ The manifest census checks this complete member table against the package rows i
 |`superloop-chat-export`|2|`superloop-chat-export`|
 |`superloop-cli-common`|0|`superloop-cli-common`|
 |`superloop-byte-match`|0|`superloop-byte-match`|
+|`superloop-source-identity`|0|`superloop-source-identity`|
 |`superloop-file-publication`|0|`superloop-file-publication`|
 |`superloop-machine-output`|0|`superloop-machine-output`|
 |`superloop-publication-selection`|0|`superloop-publication-selection`|

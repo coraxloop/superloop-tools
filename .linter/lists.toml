@@ -1179,3 +1179,36 @@ allowances = []
 
 [SUPERLOOPCREDENTIALCUSTODY."profile.tests-conform"]
 allowances = []
+
+[SUPERLOOPSOURCEIDENTITY."labels.mints-well-formed"]
+allowances = []
+
+[SUPERLOOPSOURCEIDENTITY."labels.mints-kind-conform"]
+allowances = []
+
+[SUPERLOOPSOURCEIDENTITY."labels.mints-unique"]
+allowances = []
+
+[SUPERLOOPSOURCEIDENTITY."labels.heads-conform"]
+allowances = []
+
+[SUPERLOOPSOURCEIDENTITY."labels.citations-local-resolve"]
+allowances = []
+
+[SUPERLOOPSOURCEIDENTITY."labels.citations-import-form"]
+allowances = []
+
+[SUPERLOOPSOURCEIDENTITY."labels.citations-imported-resolve"]
+allowances = []
+
+[SUPERLOOPSOURCEIDENTITY."labels.citations-layer-conform"]
+allowances = []
+
+[SUPERLOOPSOURCEIDENTITY."labels.generated-regions-conform"]
+allowances = []
+
+[SUPERLOOPSOURCEIDENTITY."labels.outlines-conform"]
+allowances = []
+
+[SUPERLOOPSOURCEIDENTITY."profile.tests-conform"]
+allowances = []

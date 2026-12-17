@@ -614,6 +614,7 @@ pub fn install(request: InstallRequest<'_>) -> Result<InstallReport, InstallErro
     } else {
         None
     };
+    check_provenance_commit(request, &map, source_identity.as_ref())?;
     let shape_root = validated_shape_root(&request, map.targets.len())?;
     let request = InstallRequest {
         shape_root: shape_root.as_deref(),
@@ -1388,13 +1389,43 @@ struct GitIdentity {
     dirty: bool,
 }
 
-fn git_output(repository_root: &Path, arguments: &[&str]) -> Result<String, RefusalReason> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repository_root)
+fn git_process(
+    repository_root: Option<&Path>,
+    arguments: &[&str],
+    local_vars: &[String],
+) -> Result<std::process::Output, RefusalReason> {
+    let mut command = Command::new("git");
+    for name in local_vars {
+        // Keep caller configuration such as safe.directory, but not repository selectors.
+        if !name.starts_with("GIT_CONFIG") {
+            command.env_remove(name);
+        }
+    }
+    if let Some(root) = repository_root {
+        command.arg("-C").arg(root);
+    }
+    command
         .args(arguments)
         .output()
-        .map_err(|_| RefusalReason::GitIdentity)?;
+        .map_err(|_| RefusalReason::GitIdentity)
+}
+
+fn git_output(repository_root: &Path, arguments: &[&str]) -> Result<String, RefusalReason> {
+    static LOCAL_VARS: std::sync::OnceLock<Result<Vec<String>, RefusalReason>> =
+        std::sync::OnceLock::new();
+    let names = LOCAL_VARS
+        .get_or_init(|| {
+            let output = git_process(None, &["rev-parse", "--local-env-vars"], &[])?;
+            if !output.status.success() {
+                return Err(RefusalReason::GitIdentity);
+            }
+            String::from_utf8(output.stdout)
+                .map(|value| value.lines().map(str::to_owned).collect())
+                .map_err(|_| RefusalReason::GitIdentity)
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let output = git_process(Some(repository_root), arguments, names)?;
     if !output.status.success() {
         return Err(RefusalReason::GitIdentity);
     }
@@ -1413,6 +1444,26 @@ fn git_identity(repository_root: &Path) -> Result<GitIdentity, RefusalReason> {
     Ok(GitIdentity { commit, dirty })
 }
 
+fn check_provenance_commit(
+    request: InstallRequest<'_>,
+    map: &InstallMap,
+    observed: Option<&GitIdentity>,
+) -> Result<(), InstallError> {
+    if let (Some(expected), Some(observed)) = (request.release_commit, observed)
+        && observed.commit != expected
+    {
+        return Err(InstallError::preflight(
+            RefusalClass::Source,
+            RefusalReason::ReleaseIdentity,
+            None,
+            map.targets.len(),
+            request.dry_run,
+            "identity_checked",
+        ));
+    }
+    Ok(())
+}
+
 fn verify_release(
     repository_root: &Path,
     tag: &str,
@@ -1429,8 +1480,7 @@ fn verify_release(
             "identity_checked",
         )
     };
-    superloop_cli_common::source_identity::verify_release(repository_root, tag, commit)
-        .map_err(|_| refuse())
+    superloop_source_identity::verify_release(repository_root, tag, commit).map_err(|_| refuse())
 }
 
 fn provenance_bytes(

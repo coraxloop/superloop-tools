@@ -108,7 +108,7 @@ fn reconcile_partition(plan: &ExecutionPlan) -> BTreeMap<PathBuf, String> {
     assert_eq!(imported_owners, BTreeSet::from([IMPORTED_OWNER.to_owned()]));
     expected_owners.extend(imported_owners);
     assert_eq!(expected_owners, declared_owners);
-    assert_eq!(owner_by_directory.len(), 35);
+    assert_eq!(owner_by_directory.len(), 36);
     assert_eq!(plan.workspace().findings().len(), 0);
 
     let mut path_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -131,7 +131,7 @@ fn reconcile_partition(plan: &ExecutionPlan) -> BTreeMap<PathBuf, String> {
         assert_eq!(owner, expected, "{}", path.display());
         *path_counts.entry(owner.clone()).or_default() += 1;
     }
-    assert_eq!(path_counts.len(), 36);
+    assert_eq!(path_counts.len(), 37);
     assert!(path_counts.values().all(|count| *count > 0));
 
     owner_by_directory
