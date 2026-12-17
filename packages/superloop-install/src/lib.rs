@@ -614,10 +614,10 @@ pub fn install(request: InstallRequest<'_>) -> Result<InstallReport, InstallErro
     } else {
         None
     };
-    if let (Some(expected), Some(observed)) = (request.release_commit, source_identity.as_ref()) {
-        if observed.commit != expected {
-            return Err(release_identity_refusal(request, &map));
-        }
+    if let (Some(expected), Some(observed)) = (request.release_commit, source_identity.as_ref())
+        && observed.commit != expected
+    {
+        return Err(release_identity_refusal(request, &map));
     }
     let shape_root = validated_shape_root(&request, map.targets.len())?;
     let request = InstallRequest {
