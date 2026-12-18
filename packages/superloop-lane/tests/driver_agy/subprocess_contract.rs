@@ -1,5 +1,6 @@
 //! Host Agy driver contracts exercised with a synthetic executable.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
@@ -9,12 +10,32 @@ use std::process::{Command, Output, Stdio};
 const MOCK: &[u8] = br#"#!/bin/sh
 MOCK_ROOT=${0%/*}
 if [ "$1" = login ] && [ "$2" = --status ]; then
+  cat /proc/$$/environ > "$MOCK_ROOT/auth-env0"
   printf '%s\n' "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$BROWSER" "$SUPERLOOP_HEADLESS_LANE" "${ANTIGRAVITY_CSRF_TOKEN:-}" "${ANTIGRAVITY_OTHER:-}" "$XDG_RUNTIME_DIR" "$TMPDIR" "${DBUS_SESSION_BUS_ADDRESS:-}" "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "${GOOGLE_APPLICATION_CREDENTIALS:-}" "${GEMINI_API_KEY:-}" "${AGY_ADC_AUTH:-}" > "$MOCK_ROOT/auth-environment"
   if [ -f "$MOCK_ROOT/login-delay" ]; then sleep 10; fi
   if [ -f "$MOCK_ROOT/login-fail" ]; then printf '%s\n' 'synthetic sign-in absent' >&2; exit 1; fi
+  if [ -f "$MOCK_ROOT/login-burst" ]; then head -c 131072 /dev/zero | tr '\000' x >&2; printf '%s\n' 'synthetic-tail-token' >&2; exit 1; fi
   exit 0
 fi
 printf '%s\n' "$@" > "$MOCK_ROOT/argv"
+cat /proc/$$/environ > "$MOCK_ROOT/step-env0"
+stat -c '%a' "$XDG_RUNTIME_DIR" "$TMPDIR" > "$MOCK_ROOT/runtime-modes"
+session=
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -r ]; then shift; session=$1; break; fi
+  shift
+done
+if [ -n "$session" ]; then
+  if [ ! -f "$HOME/.gemini/antigravity-cli/conversations/$session.db" ]; then
+    printf 'error: conversation "%s" not found\n' "$session" >&2
+    printf '%s\n' '{"event":"result","result":{"status":"ERROR","response":"conversation not found"}}'
+    exit 1
+  fi
+else
+  mkdir -p "$HOME/.gemini/antigravity-cli/conversations"
+  : > "$HOME/.gemini/antigravity-cli/conversations/session-1.db"
+fi
+if [ -e "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ]; then : > "$MOCK_ROOT/saw-plain-token"; fi
 if [ -f "$HOME/.gemini/antigravity-cli/jetski_state.pbtxt" ]; then
   stat -c '%i %a' "$HOME/.gemini/antigravity-cli/jetski_state.pbtxt" > "$MOCK_ROOT/copy-metadata"
   cat "$HOME/.gemini/antigravity-cli/jetski_state.pbtxt" > "$MOCK_ROOT/copy-bytes"
@@ -27,7 +48,9 @@ case "$MOCK_INIT_CASE" in
   plan) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"request-review","expanded_commands":[{"name":"plan","type":"system"}]}}' ;;
   compact) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"request-review","expanded_commands":[{"name":"compact","type":"system"}]}}' ;;
   always) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"always-proceed"}}' ;;
-  *) printf '%s\n' '{"event":"init","conversation_id":"session-1"}' ;;
+  missing-mode) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{}}' ;;
+  no-init) : ;;
+  *) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"request-review"}}' ;;
 esac
 printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","text_delta":"delta answer"}}'
 MOCK_RESULT=success
@@ -60,6 +83,12 @@ impl Fixture {
         let runs = root.path().join("runs");
         let work = root.path().join("work");
         fs::create_dir_all(&agy_home).expect("agy home");
+        fs::create_dir_all(agy_home.join(".gemini/antigravity-cli")).expect("auth directory");
+        fs::write(
+            agy_home.join(".gemini/antigravity-cli/antigravity-oauth-token-unified"),
+            b"synthetic-token",
+        )
+        .expect("auth token");
         fs::create_dir(&work).expect("workdir");
         fs::write(home.join(".config/loops/registry.toml"), format!("namespace = \"org.superloop-tools.loophome.registry\"\nversion = [1, 0, 0]\nloops = [{{ name = \"example\", uid = 41001, launch = \"fixture\", runs_root = \"{}\" }}]\n", runs.display())).expect("registry");
         let program = root.path().join("agy");
@@ -271,6 +300,16 @@ fn agy_child_environment_excludes_desktop_credentials() {
         .env("GOOGLE_APPLICATION_CREDENTIALS", "desktop")
         .env("GEMINI_API_KEY", "desktop")
         .env("AGY_ADC_AUTH", "desktop")
+        .env("AGY_CDE_SEAMLESS_AUTH", "desktop")
+        .env("ARBITRARY_SENTINEL_LEAK", "desktop")
+        .env("XAUTHORITY", "desktop")
+        .env("SSH_AUTH_SOCK", "desktop")
+        .env("LANG", "C.UTF-8")
+        .env("LC_CTYPE", "C.UTF-8")
+        .env("TERM", "xterm")
+        .env("TZ", "UTC")
+        .env("SUPERLOOP_NICE_TARGET", "19")
+        .env("HOST_NICENESS_CHAIN", "synthetic")
         .env("ANTIGRAVITY_AGENT", "desktop")
         .env("XDG_RUNTIME_DIR", fixture.root.path().join("outer-runtime"))
         .env("TMPDIR", fixture.root.path().join("outer-tmp"))
@@ -281,6 +320,43 @@ fn agy_child_environment_excludes_desktop_credentials() {
         fs::read_to_string(fixture.root.path().join("environment")).expect("environment");
     let lines = environment.lines().collect::<Vec<_>>();
     assert_eq!(&lines[11..], ["", "", "", "", "", ""]);
+    let expected = BTreeSet::from([
+        "PATH",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
+        "TMPDIR",
+        "BROWSER",
+        "SUPERLOOP_HEADLESS_LANE",
+        "LANG",
+        "LC_CTYPE",
+        "TERM",
+        "TZ",
+        "SUPERLOOP_NICE_TARGET",
+        "HOST_NICENESS_CHAIN",
+    ]);
+    for file in ["auth-env0", "step-env0"] {
+        let bytes = fs::read(fixture.root.path().join(file)).expect("exec environment");
+        let names = bytes
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                std::str::from_utf8(entry)
+                    .expect("UTF-8 environment")
+                    .split_once('=')
+                    .expect("environment pair")
+                    .0
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(names, expected, "{file}");
+    }
+    assert_eq!(
+        fs::read(fixture.root.path().join("runtime-modes")).expect("private modes"),
+        b"700\n700\n"
+    );
     for path in [&lines[9], &lines[10]] {
         assert!(Path::new(path).starts_with(fixture.fresh_run_dir("step")));
         assert!(!Path::new(path).exists());
@@ -299,6 +375,7 @@ fn agy_non_pure_read_only_refuses_before_allocation() {
         .output()
         .expect("read-only refusal");
     assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("agy-read-only-unavailable"));
     assert!(!fixture.runs.exists());
 }
 
@@ -317,6 +394,7 @@ fn agy_auth_preflight_timeout_is_bounded() {
         .expect("preflight timeout");
     assert!(started.elapsed().as_secs() < 9, "{output:?}");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("timed out"));
     assert!(!fixture.root.path().join("argv").exists());
     assert!(
         fs::read_to_string(fixture.fresh_run_dir("step").join("run-report.txt"))
@@ -373,6 +451,42 @@ fn agy_auth_preflight_refuses_before_child_step() {
         "{output:?}"
     );
     assert!(!fixture.root.path().join("argv").exists());
+    let burst = Fixture::new();
+    fs::write(burst.root.path().join("login-burst"), b"").expect("burst marker");
+    let started = std::time::Instant::now();
+    let output = burst.run("start", &["-t60", "-nstep", "hello"], b"");
+    assert!(started.elapsed().as_secs() < 5, "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("synthetic-tail-token"));
+}
+
+/// # Panics
+/// Panics if absent or non-regular file-backed sign-in starts preflight.
+/// ´test:integration:agy-file-backed-auth-is-required-before-preflight´
+#[test]
+fn agy_file_backed_auth_is_required_before_preflight() {
+    use std::os::unix::fs::symlink;
+    for kind in ["absent", "symlink", "directory"] {
+        let fixture = Fixture::new();
+        let token = fixture
+            .agy_home
+            .join(".gemini/antigravity-cli/antigravity-oauth-token-unified");
+        fs::remove_file(&token).expect("remove token");
+        if kind == "symlink" {
+            let target = fixture.root.path().join("valid-token");
+            fs::write(&target, b"synthetic-token").expect("valid target");
+            symlink(target, &token).expect("linked token");
+        } else if kind == "directory" {
+            fs::create_dir(&token).expect("directory token");
+        }
+        let output = fixture.run("start", &["-t60", "-nstep", "hello"], b"");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("agy-auth-absent: no file-backed sign-in")
+        );
+        assert!(!fixture.root.path().join("auth-env0").exists());
+        assert!(!fixture.root.path().join("argv").exists());
+    }
 }
 
 /// # Panics
@@ -383,6 +497,8 @@ fn agy_auth_preflight_refuses_before_child_step() {
 fn agy_stream_policy_refusal_reaches_durable_report() {
     for (case, expected) in [
         ("none", None),
+        ("missing-mode", Some("agy-unexpected-permission-mode")),
+        ("no-init", Some("agy-unexpected-permission-mode")),
         ("plan", None),
         ("compact", None),
         ("always", Some("agy-unexpected-permission-mode")),
@@ -518,6 +634,7 @@ fn resume_and_terminal_states() {
 /// Panics if the pure home exposes instructions or the unfinished event is treated as terminal.
 /// ´test:integration:pure-home-and-unfinished-result´
 #[test]
+#[allow(clippy::too_many_lines)]
 fn pure_home_and_unfinished_result() {
     let fixture = Fixture::new();
     fs::create_dir_all(fixture.agy_home.join(".gemini/antigravity-cli")).expect("source auth");
@@ -542,7 +659,10 @@ fn pure_home_and_unfinished_result() {
     let run_dir = fixture.fresh_run_dir("step");
     let pure = run_dir.join("agy-pure-home");
     assert!(!fixture.agy_home.join(".agy-pure").exists());
-    assert!(!pure.exists());
+    assert!(
+        pure.join(".gemini/antigravity-cli/conversations/session-1.db")
+            .exists()
+    );
     let copy_metadata = fs::read_to_string(fixture.root.path().join("copy-metadata"))
         .expect("copy metadata captured by child");
     let fields = copy_metadata.split_whitespace().collect::<Vec<_>>();
@@ -572,11 +692,26 @@ fn pure_home_and_unfinished_result() {
             source_after.modified().expect("after mtime")
         );
     }
-    assert!(!pure.exists());
-    let argv_before = fixture.argv();
-    fs::create_dir_all(&pure).expect("pure home for refusal");
-    fs::write(pure.join("AGENTS.md"), b"synthetic instruction").expect("instruction");
-    let output = fixture.run(
+    for name in [
+        "jetski_state.pbtxt",
+        "installation_id",
+        "antigravity-oauth-token",
+        "antigravity-oauth-token-unified",
+        "antigravity-oauth-token-unified-session",
+    ] {
+        assert!(
+            !pure.join(".gemini/antigravity-cli").join(name).exists(),
+            "{name}"
+        );
+    }
+    assert!(!run_dir.join("agy-runtime").exists());
+    assert!(!run_dir.join("agy-tmp").exists());
+    fs::write(
+        pure.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+        b"stale",
+    )
+    .expect("stale token");
+    let resumed = fixture.run(
         "resume",
         &[
             "-t60",
@@ -589,16 +724,57 @@ fn pure_home_and_unfinished_result() {
         ],
         b"",
     );
+    assert_eq!(resumed.status.code(), Some(0), "{resumed:?}");
+    assert!(!fixture.root.path().join("saw-plain-token").exists());
+    assert!(
+        pure.join(".gemini/antigravity-cli/conversations/session-1.db")
+            .exists()
+    );
+    assert!(
+        !pure
+            .join(".gemini/antigravity-cli/antigravity-oauth-token-unified")
+            .exists()
+    );
+    let refused = Fixture::new();
+    refused.seed_pure_authority();
+    let initial = refused.run("start", &["-t60", "-nstep", "-P", "hello"], b"");
+    assert_eq!(initial.status.code(), Some(0), "{initial:?}");
+    let refused_run = refused.fresh_run_dir("step");
+    let refused_pure = refused_run.join("agy-pure-home");
+    let argv_before = refused.argv();
+    fs::write(refused_pure.join("AGENTS.md"), b"synthetic instruction").expect("instruction");
+    let output = refused.run(
+        "resume",
+        &[
+            "-t60",
+            "-r",
+            "session-1",
+            "-d",
+            refused_run.to_str().expect("run"),
+            "-P",
+            "hello",
+        ],
+        b"",
+    );
     assert_ne!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("agy-pure-custody-incomplete"));
     assert!(
-        fs::read_to_string(run_dir.join("run-report.txt"))
+        fs::read_to_string(refused_run.join("run-report.txt"))
             .expect("durable pure refusal")
             .contains(" refusal=agy-pure-custody-incomplete\n")
     );
-    assert_eq!(fixture.argv(), argv_before);
-    assert!(!pure.exists());
+    assert_eq!(refused.argv(), argv_before);
+    assert!(
+        refused_pure
+            .join(".gemini/antigravity-cli/conversations/session-1.db")
+            .exists()
+    );
+    assert!(
+        !refused_pure
+            .join(".gemini/antigravity-cli/antigravity-oauth-token-unified")
+            .exists()
+    );
     let fixture = Fixture::new();
     fs::write(fixture.root.path().join("result-case"), b"truncated").expect("result marker");
     let output = fixture
@@ -629,6 +805,8 @@ fn pure_authority_refuses_missing_and_linked_sources_before_spawn() {
         let fixture = Fixture::new();
         let source = fixture.agy_home.join(".gemini/antigravity-cli");
         fs::create_dir_all(&source).expect("source directory");
+        let valid = fixture.root.path().join("linked-authority");
+        fs::write(&valid, b"synthetic authority").expect("valid symlink target");
         for authority in ["jetski_state.pbtxt", "installation_id"] {
             if authority == name && !linked {
                 continue;
@@ -644,6 +822,11 @@ fn pure_authority_refuses_missing_and_linked_sources_before_spawn() {
         assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert!(!fixture.root.path().join("argv").exists());
         assert!(String::from_utf8_lossy(&output.stdout).contains("agy-pure-custody-incomplete"));
+        if linked {
+            let detail = String::from_utf8_lossy(&output.stdout);
+            assert!(detail.contains(name), "{detail}");
+            assert!(!detail.contains("is absent"), "{detail}");
+        }
         let report = fs::read_to_string(fixture.fresh_run_dir("step").join("run-report.txt"))
             .expect("durable refusal");
         assert!(
@@ -654,21 +837,63 @@ fn pure_authority_refuses_missing_and_linked_sources_before_spawn() {
     for linked in [".gemini", "antigravity-cli"] {
         let fixture = Fixture::new();
         let gemini = fixture.agy_home.join(".gemini");
+        let target = fixture.root.path().join("valid-gemini");
+        let target_cli = target.join("antigravity-cli");
+        fs::create_dir_all(&target_cli).expect("valid linked directory");
+        for name in [
+            "jetski_state.pbtxt",
+            "installation_id",
+            "antigravity-oauth-token-unified",
+        ] {
+            fs::write(target_cli.join(name), b"synthetic authority").expect("target authority");
+        }
         if linked == ".gemini" {
-            symlink(fixture.root.path(), &gemini).expect("linked gemini");
+            fs::remove_dir_all(&gemini).expect("remove seeded gemini");
+            symlink(&target, &gemini).expect("linked gemini");
         } else {
-            fs::create_dir(&gemini).expect("gemini");
-            symlink(fixture.root.path(), gemini.join("antigravity-cli")).expect("linked cli");
+            fs::remove_dir_all(gemini.join("antigravity-cli")).expect("remove seeded cli");
+            symlink(&target_cli, gemini.join("antigravity-cli")).expect("linked cli");
         }
         let output = fixture.run("start", &["-t60", "-nstep", "-P", "hello"], b"");
         assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains(linked));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("is absent"));
         assert!(!fixture.root.path().join("argv").exists());
         assert!(
             fs::read_to_string(fixture.fresh_run_dir("step").join("run-report.txt"))
                 .expect("report")
                 .contains(" refusal=agy-pure-custody-incomplete\n")
         );
-        assert!(!fixture.fresh_run_dir("step").join("agy-pure-home").exists());
+    }
+}
+
+/// # Panics
+/// Panics if a FIFO or directory authority blocks or reaches the child.
+/// ´test:integration:agy-pure-authority-refuses-nonregular-leaves´
+#[test]
+fn agy_pure_authority_refuses_nonregular_leaves() {
+    for kind in ["fifo", "directory"] {
+        let fixture = Fixture::new();
+        fixture.seed_pure_authority();
+        let leaf = fixture
+            .agy_home
+            .join(".gemini/antigravity-cli/jetski_state.pbtxt");
+        fs::remove_file(&leaf).expect("remove seeded authority");
+        if kind == "fifo" {
+            nix::unistd::mkfifo(
+                &leaf,
+                nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+            )
+            .expect("fifo");
+        } else {
+            fs::create_dir(&leaf).expect("directory");
+        }
+        let started = std::time::Instant::now();
+        let output = fixture.run("start", &["-t60", "-nstep", "-P", "hello"], b"");
+        assert!(started.elapsed().as_secs() < 5, "{output:?}");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("agy-pure-custody-incomplete"));
+        assert!(!fixture.root.path().join("argv").exists());
     }
 }
 
