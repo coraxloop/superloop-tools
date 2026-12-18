@@ -9,6 +9,10 @@ use std::process::{Command, Output, Stdio};
 
 const MOCK: &[u8] = br#"#!/bin/sh
 MOCK_ROOT=${0%/*}
+if [ "$1" = --version ]; then
+  if [ -f "$MOCK_ROOT/version-case" ]; then cat "$MOCK_ROOT/version-case"; else printf '%s\n' '1.6.0'; fi
+  exit 0
+fi
 if [ "$1" = login ] && [ "$2" = --status ]; then
   cat /proc/$$/environ > "$MOCK_ROOT/auth-env0"
   printf '%s\n' "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$BROWSER" "$SUPERLOOP_HEADLESS_LANE" "${ANTIGRAVITY_CSRF_TOKEN:-}" "${ANTIGRAVITY_OTHER:-}" "$XDG_RUNTIME_DIR" "$TMPDIR" "${DBUS_SESSION_BUS_ADDRESS:-}" "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "${GOOGLE_APPLICATION_CREDENTIALS:-}" "${GEMINI_API_KEY:-}" "${AGY_ADC_AUTH:-}" > "$MOCK_ROOT/auth-environment"
@@ -20,6 +24,7 @@ fi
 printf '%s\n' "$@" > "$MOCK_ROOT/argv"
 cat /proc/$$/environ > "$MOCK_ROOT/step-env0"
 stat -c '%a' "$XDG_RUNTIME_DIR" "$TMPDIR" > "$MOCK_ROOT/runtime-modes"
+stat -c '%a' "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR" "$TMPDIR" > "$MOCK_ROOT/all-modes"
 session=
 while [ "$#" -gt 0 ]; do
   if [ "$1" = -r ]; then shift; session=$1; break; fi
@@ -57,6 +62,8 @@ MOCK_RESULT=success
 if [ -f "$MOCK_ROOT/result-case" ]; then MOCK_RESULT=$(cat "$MOCK_ROOT/result-case"); fi
 case "$MOCK_RESULT" in
   success) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer\n","duration_seconds":1.25}}' ;;
+  undenied) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"write_file"}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer"}}' ;;
+  denied) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"write_file"}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer","denied_actions":[{"action":"write_file"}]}}' ;;
   error) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"ERROR","response":"failure","duration_seconds":0.5}}' ;;
   truncated) printf '%s' '{"event":"result"' ;;
 esac
@@ -64,6 +71,12 @@ esac
 
 fn driver() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_superloop-lane"))
+}
+
+#[allow(unsafe_code)]
+fn current_niceness() -> i32 {
+    // SAFETY: this reads the current process's Linux niceness without changing state.
+    unsafe { nix::libc::getpriority(nix::libc::PRIO_PROCESS, 0) }
 }
 
 struct Fixture {
@@ -206,7 +219,9 @@ fn host_argv_prompt_and_environment() {
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let argv = fixture.argv();
         assert!(
-            argv.starts_with("--input-format\nstream-json\n--output-format\nstream-json\n"),
+            argv.starts_with(
+                "--no-server\n--input-format\nstream-json\n--output-format\nstream-json\n"
+            ),
             "{argv}"
         );
         assert!(argv.contains(flags), "{argv}");
@@ -308,7 +323,7 @@ fn agy_child_environment_excludes_desktop_credentials() {
         .env("LC_CTYPE", "C.UTF-8")
         .env("TERM", "xterm")
         .env("TZ", "UTC")
-        .env("SUPERLOOP_NICE_TARGET", "19")
+        .env("SUPERLOOP_NICE_TARGET", "99")
         .env("HOST_NICENESS_CHAIN", "synthetic")
         .env("ANTIGRAVITY_AGENT", "desktop")
         .env("XDG_RUNTIME_DIR", fixture.root.path().join("outer-runtime"))
@@ -331,6 +346,7 @@ fn agy_child_environment_excludes_desktop_credentials() {
         "TMPDIR",
         "BROWSER",
         "SUPERLOOP_HEADLESS_LANE",
+        "AGY_CLI_DISABLE_AUTO_UPDATE",
         "LANG",
         "LC_CTYPE",
         "TERM",
@@ -352,6 +368,13 @@ fn agy_child_environment_excludes_desktop_credentials() {
             })
             .collect::<BTreeSet<_>>();
         assert_eq!(names, expected, "{file}");
+        let actual_nice = current_niceness();
+        assert!(
+            bytes
+                .windows(format!("SUPERLOOP_NICE_TARGET={actual_nice}").len())
+                .any(|window| window == format!("SUPERLOOP_NICE_TARGET={actual_nice}").as_bytes()),
+            "{file}"
+        );
     }
     assert_eq!(
         fs::read(fixture.root.path().join("runtime-modes")).expect("private modes"),
@@ -536,6 +559,41 @@ fn agy_stream_policy_refusal_reaches_durable_report() {
 }
 
 /// # Panics
+/// Panics if an unmeasured pure CLI or completed undenied edit reaches a successful report.
+/// ´test:integration:agy-pure-version-and-action-refusals´
+#[test]
+fn agy_pure_version_and_action_refusals() {
+    let version = Fixture::new();
+    version.seed_pure_authority();
+    fs::write(version.root.path().join("version-case"), b"9.9.9\n").expect("marker");
+    let output = version
+        .command("start")
+        .args(["-t60", "-nstep", "-P", "hello"])
+        .output()
+        .expect("version refusal");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("agy-pure-unmeasured-version"));
+    assert!(!version.root.path().join("argv").exists());
+    for (case, expected) in [
+        ("undenied", Some("agy-pure-undenied-action")),
+        ("denied", None),
+    ] {
+        let fixture = Fixture::new();
+        fixture.seed_pure_authority();
+        fs::write(fixture.root.path().join("result-case"), case).expect("result case");
+        let output = fixture.run("start", &["-t60", "-nstep", "-P", "hello"], b"");
+        let report = fs::read_to_string(fixture.fresh_run_dir("step").join("run-report.txt"))
+            .expect("report");
+        if let Some(token) = expected {
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(report.contains(&format!(" refusal={token}\n")), "{report}");
+        } else {
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+        }
+    }
+}
+
+/// # Panics
 /// Panics if host home selection loses its distinct refusal classes.
 /// ´test:integration:agy-home-selection-refusals-stay-classed´
 #[test]
@@ -655,6 +713,11 @@ fn pure_home_and_unfinished_result() {
         fixture
             .argv()
             .contains("--mode\nplan\n--sandbox\n--disable-slash-commands\n")
+    );
+    assert!(fixture.argv().starts_with("--no-server\n"));
+    assert_eq!(
+        fs::read(fixture.root.path().join("all-modes")).expect("pure directory modes"),
+        b"700\n700\n700\n700\n700\n700\n700\n"
     );
     let run_dir = fixture.fresh_run_dir("step");
     let pure = run_dir.join("agy-pure-home");
@@ -894,6 +957,66 @@ fn agy_pure_authority_refuses_nonregular_leaves() {
         assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert!(String::from_utf8_lossy(&output.stdout).contains("agy-pure-custody-incomplete"));
         assert!(!fixture.root.path().join("argv").exists());
+    }
+}
+
+/// # Panics
+/// Panics if a linked pure-home component redirects cleanup into the registered authority.
+/// ´test:integration:agy-pure-cleanup-refuses-linked-destination´
+#[test]
+fn agy_pure_cleanup_refuses_linked_destination() {
+    use std::os::unix::fs::symlink;
+    for component in ["agy-pure-home", ".gemini", "antigravity-cli"] {
+        let fixture = Fixture::new();
+        fixture.seed_pure_authority();
+        let initial = fixture.run("start", &["-t60", "-nstep", "-P", "hello"], b"");
+        assert_eq!(initial.status.code(), Some(0), "{initial:?}");
+        let run_dir = fixture.fresh_run_dir("step");
+        let source = fixture.agy_home.join(".gemini/antigravity-cli");
+        let (destination, target) = match component {
+            "agy-pure-home" => (run_dir.join("agy-pure-home"), fixture.agy_home.clone()),
+            ".gemini" => (
+                run_dir.join("agy-pure-home/.gemini"),
+                fixture.agy_home.join(".gemini"),
+            ),
+            _ => (
+                run_dir.join("agy-pure-home/.gemini/antigravity-cli"),
+                source.clone(),
+            ),
+        };
+        fs::remove_dir_all(&destination).expect("replace pure component");
+        symlink(&target, &destination).expect("linked pure component");
+        let output = fixture.run(
+            "resume",
+            &[
+                "-t60",
+                "-r",
+                "session-1",
+                "-d",
+                run_dir.to_str().expect("run"),
+                "-P",
+                "hello",
+            ],
+            b"",
+        );
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("agy-pure-custody-incomplete"));
+        for (name, bytes) in [
+            (
+                "jetski_state.pbtxt",
+                b"synthetic-jetski_state.pbtxt".as_slice(),
+            ),
+            ("installation_id", b"synthetic-installation_id".as_slice()),
+            (
+                "antigravity-oauth-token-unified",
+                b"synthetic-token".as_slice(),
+            ),
+        ] {
+            assert_eq!(
+                fs::read(source.join(name)).expect("registered source"),
+                bytes
+            );
+        }
     }
 }
 
