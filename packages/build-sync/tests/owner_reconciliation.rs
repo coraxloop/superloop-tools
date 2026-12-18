@@ -5,7 +5,7 @@
 //!
 //! | Test | Area | Claim |
 //! |------|------|-------|
-//! | [`the_repository_owner_surface_reconciles_in_both_directions`] | owners | The declared partition attributes every live path exactly once to the 33 manifest owners and the crateless repository owner, with the declared shape exclusions and the imported generic owner added without a partition; its 58 crate-to-crate may-cite rows equal internal path dependencies, its ten edges to the imported generic owner are declaration-authoritative and reach no partition of this tree, twelve edges reach the crateless repository owner, and no imported owner receives a manifest edge. |
+//! | [`the_repository_owner_surface_reconciles_in_both_directions`] | owners | The declared partition attributes every live path exactly once to the 33 manifest owners and the crateless repository owner, with the declared shape exclusions and imported owners added without partitions; its 58 crate-to-crate may-cite rows equal internal path dependencies, its eleven edges to imported owners are declaration-authoritative and reach no partition of this tree, twelve edges reach the crateless repository owner, and no imported owner receives a manifest edge. |
 
 //! Repository owner-partition and manifest-reach integration tests.
 
@@ -105,7 +105,10 @@ fn reconcile_partition(plan: &ExecutionPlan) -> BTreeMap<PathBuf, String> {
     let imported_owners: BTreeSet<String> = snapshot.imports().keys().cloned().collect();
     let mut expected_owners = derived_owners;
     expected_owners.insert(REPOSITORY_OWNER.to_owned());
-    assert_eq!(imported_owners, BTreeSet::from([IMPORTED_OWNER.to_owned()]));
+    assert_eq!(
+        imported_owners,
+        BTreeSet::from([IMPORTED_OWNER.to_owned(), "SUPERLOOPLINT".to_owned()])
+    );
     expected_owners.extend(imported_owners);
     assert_eq!(expected_owners, declared_owners);
     assert_eq!(owner_by_directory.len(), 33);
@@ -200,10 +203,9 @@ fn manifest_reach(
 
 /// The declared partition attributes every live path exactly once to the
 /// 33 manifest owners and the crateless repository owner, with the declared shape
-/// exclusions and the imported generic owner added without a partition;
+/// exclusions and imported owners added without partitions;
 /// its 58 crate-to-crate may-cite rows equal internal path dependencies,
-/// its ten edges to the imported
-/// generic owner are declaration-authoritative and reach no partition of this
+/// its eleven edges to imported owners are declaration-authoritative and reach no partition of this
 /// tree, twelve edges reach the crateless repository owner, and no imported owner
 /// receives a manifest edge.
 ///
@@ -259,6 +261,7 @@ fn the_repository_owner_surface_reconciles_in_both_directions() {
         ("PERMISSIONTRIAGE".to_owned(), IMPORTED_OWNER.to_owned()),
         ("RUNWORKER".to_owned(), IMPORTED_OWNER.to_owned()),
         ("TOOLS".to_owned(), IMPORTED_OWNER.to_owned()),
+        ("TOOLS".to_owned(), "SUPERLOOPLINT".to_owned()),
     ]);
 
     assert!(
