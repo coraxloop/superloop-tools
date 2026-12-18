@@ -141,6 +141,12 @@ fn one_shot(args: &Value) -> Option<f64> {
     duration(args.get("DurationSeconds"))
 }
 
+fn recurring(args: &Value) -> bool {
+    args.get("CronExpression")
+        .and_then(Value::as_str)
+        .is_some_and(|cron| !cron.is_empty())
+}
+
 fn content(value: &Value) -> &str {
     value
         .get("content")
@@ -243,7 +249,7 @@ fn decode(text: &str, base_offset: u64) -> Vec<Entry> {
                 for (name, arguments, scheduled, direct, scheduled_offset) in
                     std::mem::take(&mut pending)
                 {
-                    if name == "schedule" {
+                    if name == "schedule" && !recurring(&arguments) {
                         let mut entry = blank(scheduled);
                         entry.offset = Some(scheduled_offset);
                         entry.assistant = true;
@@ -316,11 +322,13 @@ fn decode(text: &str, base_offset: u64) -> Vec<Entry> {
                     let timer_id = id
                         .clone()
                         .unwrap_or_else(|| format!("unresolved-{}", entries.len() + paired.len()));
-                    entry.timers = Ok(vec![Timer {
-                        id: Ok(timer_id.clone()),
-                        parameters: Ok((false, one_shot(&arguments))),
-                    }]);
-                    paired.push(entry);
+                    if !recurring(&arguments) {
+                        entry.timers = Ok(vec![Timer {
+                            id: Ok(timer_id.clone()),
+                            parameters: Ok((false, one_shot(&arguments))),
+                        }]);
+                        paired.push(entry);
+                    }
                     if success && one_shot(&arguments).is_some() && id.is_some() {
                         live.insert(timer_id.clone());
                     }

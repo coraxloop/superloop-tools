@@ -17,7 +17,7 @@ const FEEDBACK_PREFIX: &str = "Stop hook feedback:";
 /// (´[TOOLS-prin:publictools:ceilings-have-a-stated-purpose]´).
 const TRANSCRIPT_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES: u64 = 64 * 1024;
-const BLOCK_REASON: &str = "HEARTBEAT GUARD: no wakeup is currently armed and the heartbeat toggle is ON. did you use ListAgents, are all your watchers happy? Please set the ScheduleWakeup now (the turn then ends naturally on its result), or - if this turn genuinely ends blocked on the user with nothing in flight - run `superloop heartbeat off` first, then end the turn.";
+const BLOCK_REASON: &str = "HEARTBEAT GUARD: no wakeup is currently armed and the heartbeat toggle is ON. did you use ListAgents, are all your watchers happy? Please set the ScheduleWakeup now (the turn then ends naturally on its result), or - if this turn genuinely ends blocked on the user with nothing in flight - run `superloop heartbeat off --harness claude` first, then end the turn.";
 
 const UNPROMPTED_MESSAGE: &str = "HEARTBEAT GUARD EXCEPTION (unprompted arm): ScheduleWakeup was armed UNPROMPTED this turn (before any guard block). Protocol: never arm unprompted - work, reply in text, and arm only when this hook prompts (or run `heartbeat off` when genuinely blocked on the user).";
 

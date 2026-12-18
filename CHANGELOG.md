@@ -6,21 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Add a host `agy` lane driver with durable NDJSON prompt input, isolated CLI home, stream result evidence and owner-side `driver-host` selection. Compatibility: boxed launch remains limited to its existing vendor backends, and host settings may now name `backend_argv.agy`.
+- Add a private Antigravity Stop and PreToolUse scheduler guard using the shared session graph. Compatibility: registration is separate from installation; Antigravity decisions use camelCase protojson at exit zero.
+
 ### Changed
 
 - Compatibility: a Claude or Codex step that exits zero with a terminal error event now reports `exit=1` and `verdict=FAILED` (or `verdict=RATE-LIMITED` when a rejected Claude `rate_limit_event` precedes the terminal error) instead of `exit=0` and `verdict=ok`; this also applies to an over-budget step, which previously reported `exit=0` and `verdict=OVER-BUDGET`.
 - Compatibility: box input now refuses `credential-mount` for a loop's Agy sign-in directory and `credential-image-input` for `jetski_state.pbtxt` and `antigravity-oauth-token*` files.
 - Compatibility: configured `workers.toml` `driver_argv` refuses `agy` as a `--backend` selector; host `driver-host --backend agy` remains available as an override.
-
 - Select Claude or Antigravity toggle state explicitly or from unambiguous harness environment markers, and label all toggle results. Compatibility: ambiguous automatic mutation now requires `--harness`; unlabelled toggle output is removed.
-
-### Added
-
-- Add a host `agy` lane driver with durable NDJSON prompt input, isolated CLI home, stream result evidence and owner-side `driver-host` selection. Compatibility: boxed launch remains limited to its existing vendor backends, and host settings may now name `backend_argv.agy`.
-### Added
-
-- Add a private Antigravity Stop and PreToolUse scheduler guard using the shared session graph. Compatibility: registration is separate from installation; Antigravity decisions use camelCase protojson at exit zero.
-
+- Use the newest tool result in transcript order when a timer identifier repeats within the `session-core` heartbeat window. Compatibility: an earlier success followed by a later failure or cancellation on the same timer identifier now settles to the later outcome instead of staying armed.
 
 ## [0.23.1] - 2026-12-18
 

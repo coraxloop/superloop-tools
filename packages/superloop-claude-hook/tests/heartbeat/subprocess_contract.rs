@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use support::{TestDir, fold, prompt_path, user, write_payload};
 
 const PROMPT_MARKER: &str = "guard-prompt";
-const REFUSAL_REASON: &[u8] = b"HEARTBEAT GUARD: unprompted ScheduleWakeup arming is refused. End the turn and arm only when the heartbeat guard's Stop prompt asks. If this turn is genuinely ending blocked on the user, run `superloop heartbeat off` first, then end the turn.";
-const OFF_WARNING: &[u8] = b"HEARTBEAT GUARD WARNING: this ScheduleWakeup call may be a legitimate deliberate timer while the heartbeat is OFF. If the session is reaching for heartbeat behavior instead, run `superloop heartbeat on` and arm only when the heartbeat guard's Stop prompt asks.";
+const REFUSAL_REASON: &[u8] = b"HEARTBEAT GUARD: unprompted ScheduleWakeup arming is refused. End the turn and arm only when the heartbeat guard's Stop prompt asks. If this turn is genuinely ending blocked on the user, run `superloop heartbeat off --harness claude` first, then end the turn.";
+const OFF_WARNING: &[u8] = b"HEARTBEAT GUARD WARNING: this ScheduleWakeup call may be a legitimate deliberate timer while the heartbeat is OFF. If the session is reaching for heartbeat behavior instead, run `superloop heartbeat on --harness claude` and arm only when the heartbeat guard's Stop prompt asks.";
 
 fn run_hook(directory: &TestDir, input: &[u8]) -> Output {
     run_hook_with_env(directory, input, &[])
@@ -170,7 +170,7 @@ fn intentional_prompt_block_uses_stderr_and_harness_exit_two() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(output.stdout, [] as [u8; 0]);
     let reason = String::from_utf8(output.stderr).expect("block reason UTF-8");
-    let expected = "HEARTBEAT GUARD: no wakeup is currently armed and the heartbeat toggle is ON. did you use ListAgents, are all your watchers happy? Please set the ScheduleWakeup now (the turn then ends naturally on its result), or - if this turn genuinely ends blocked on the user with nothing in flight - run `superloop heartbeat off` first, then end the turn.";
+    let expected = "HEARTBEAT GUARD: no wakeup is currently armed and the heartbeat toggle is ON. did you use ListAgents, are all your watchers happy? Please set the ScheduleWakeup now (the turn then ends naturally on its result), or - if this turn genuinely ends blocked on the user with nothing in flight - run `superloop heartbeat off --harness claude` first, then end the turn.";
     assert_eq!(reason.trim_end(), expected);
 }
 
@@ -533,6 +533,38 @@ fn correction_block_is_agent_directed_stderr_not_user_json() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(output.stdout, [] as [u8; 0]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("unprompted arm"));
+    for (name, delay) in [
+        ("missing-delay", Value::Null),
+        ("nonnumeric-delay", json!("oops")),
+    ] {
+        let directory = TestDir::new(name);
+        enable_fixture(&directory);
+        let mut entries = future_unprompted_arm();
+        let input = &mut entries[1]["message"]["content"][0]["input"];
+        if delay.is_null() {
+            *input = json!({});
+        } else {
+            *input = json!({"delaySeconds": delay});
+        }
+        let output = run_hook(&directory, &payload(&directory, &entries, name));
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("unprompted arm"),
+            "{name}"
+        );
+    }
+    let duplicate = TestDir::new("duplicate-timer-result");
+    enable_fixture(&duplicate);
+    let entries = [
+        user("question", 30),
+        json!({"type":"user","message":{"content":[{"type":"text","text":"Stop hook feedback: arm now"}]}}),
+        json!({"type":"assistant","timestamp":"2099-01-01T00:00:00Z","message":{"content":[{"type":"tool_use","name":"ScheduleWakeup","id":"timer-a","input":{"delaySeconds":1200}}]}}),
+        json!({"type":"user","timestamp":"2099-01-01T00:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"timer-a","is_error":false}]}}),
+        json!({"type":"user","timestamp":"2099-01-01T00:00:02Z","message":{"content":[{"type":"tool_result","tool_use_id":"timer-a","is_error":true}]}}),
+    ];
+    let output = run_hook(&duplicate, &payload(&duplicate, &entries, "duplicate"));
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no wakeup is currently armed"));
 }
 
 /// Contract case: `off-and-armed-allows-are-silent-at-zero`.

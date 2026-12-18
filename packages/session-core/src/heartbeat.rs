@@ -1074,9 +1074,9 @@ fn unprompted_arm_in_turn(entries: &[Entry]) -> Result<bool, FailureClass> {
             continue;
         }
         for timer in entry.timers.as_ref().map_err(|error| *error)? {
-            let (stop, delay) = timer.parameters?;
+            let (stop, _) = timer.parameters?;
             let id = timer.id.as_ref().map_err(|error| *error)?;
-            if !stop && delay.is_some_and(f64::is_finite) && successful.contains(id) {
+            if !stop && successful.contains(id) {
                 return Ok(true);
             }
         }
@@ -1333,7 +1333,10 @@ const fn days_from_civil(mut year: i64, month: i64, day: i64) -> i64 {
 
 #[cfg(test)]
 mod marker_tests {
-    use super::{Entry, read_count, read_warning, turn_marker};
+    use super::{
+        Entry, Timer, heartbeat_armed_window, read_count, read_warning, turn_marker,
+        unprompted_arm_in_turn,
+    };
     use std::fs;
 
     fn user(offset: Option<u64>) -> Entry {
@@ -1348,6 +1351,48 @@ mod marker_tests {
             results: Ok(Vec::new()),
             timers: Ok(Vec::new()),
         }
+    }
+
+    /// Later results settle a repeated timer ID, while missing delay remains an unprompted arm.
+    /// ´claim:sessioncore:newest-timer-result-and-unprompted-arm´
+    /// ´test:unit:newest-result-and-unprompted-missing-delay´
+    #[test]
+    fn newest_result_and_unprompted_missing_delay() {
+        let mut arm = user(Some(1));
+        arm.user = false;
+        arm.real_user = Ok(false);
+        arm.assistant = true;
+        arm.timestamp = Some(1.0);
+        arm.timers = Ok(vec![Timer {
+            id: Ok("timer-a".into()),
+            parameters: Ok((false, None)),
+        }]);
+        let mut success = user(Some(2));
+        success.real_user = Ok(false);
+        success.timestamp = Some(2.0);
+        success.results = Ok(vec![(Ok("timer-a".into()), true)]);
+        assert!(unprompted_arm_in_turn(&[arm, success]).expect("unprompted"));
+        let mut finite_arm = user(Some(1));
+        finite_arm.user = false;
+        finite_arm.real_user = Ok(false);
+        finite_arm.assistant = true;
+        finite_arm.timestamp = Some(1.0);
+        finite_arm.timers = Ok(vec![Timer {
+            id: Ok("timer-a".into()),
+            parameters: Ok((false, Some(1200.0))),
+        }]);
+        let mut earlier = user(Some(2));
+        earlier.real_user = Ok(false);
+        earlier.timestamp = Some(2.0);
+        earlier.results = Ok(vec![(Ok("timer-a".into()), true)]);
+        let mut later = user(Some(3));
+        later.real_user = Ok(false);
+        later.timestamp = Some(3.0);
+        later.results = Ok(vec![(Ok("timer-a".into()), false)]);
+        assert_eq!(
+            heartbeat_armed_window(&[finite_arm, earlier, later], 4.0, true).expect("window"),
+            Some(false)
+        );
     }
 
     /// ´test:unit:marker-uses-absolute-record-position-when-available´

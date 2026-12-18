@@ -19,16 +19,75 @@ fn command(home: &std::path::Path) -> Command {
 fn session_status_does_not_create_absent_state() {
     let home = tempfile::tempdir().expect("fixture");
     for subject in ["heartbeat", "orchestrator"] {
-        let output = command(home.path())
-            .args([subject, "status", "--harness", "claude"])
-            .output()
-            .expect("status");
+        let output = command(home.path()).arg(subject).output().expect("status");
         assert!(
             output.status.success(),
             "{subject}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let status = String::from_utf8_lossy(&output.stdout);
+        assert!(status.contains("[claude]"));
+        assert!(status.contains("[antigravity]"));
         assert!(!home.path().join(".local").exists());
+    }
+}
+
+/// A later failed timer result wins in the neutral decision, and malformed delays remain violations.
+/// ´claim:session:repeated-timer-result-and-unprompted-arm´
+/// ´test:integration:neutral-heartbeat-repeated-result-and-missing-delay´
+#[test]
+fn neutral_heartbeat_repeated_result_and_missing_delay() {
+    let home = tempfile::tempdir().expect("fixture");
+    assert!(
+        command(home.path())
+            .args(["heartbeat", "on", "--harness", "claude"])
+            .output()
+            .expect("enable")
+            .status
+            .success()
+    );
+    let transcript = home.path().join("observations.jsonl");
+    let input = home.path().join("decision.json");
+    fs::write(&input, serde_json::to_vec(&serde_json::json!({"schema":1,"cwd":home.path(),"session":"fixture","observations":transcript,"retry":false,"letters":{"kind":"empty"}})).expect("record")).expect("input");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs_f64();
+    for (delay, expected) in [
+        (Some(1200.0), "BlockPrompt"),
+        (None, "BlockViolationAndPrompt"),
+    ] {
+        let mut rows = vec![
+            serde_json::json!({"sidechain":false,"timestamp":now,"role":"user","real_user":true,"feedback":false,"results":[],"timers":[]}),
+        ];
+        if delay.is_some() {
+            rows.push(serde_json::json!({"sidechain":false,"timestamp":now,"role":"user","real_user":false,"feedback":true,"results":[],"timers":[]}));
+        }
+        rows.push(serde_json::json!({"sidechain":false,"timestamp":now,"role":"assistant","real_user":false,"feedback":false,"results":[],"timers":[["timer-a",false,delay]]}));
+        rows.push(serde_json::json!({"sidechain":false,"timestamp":now,"role":"user","real_user":false,"feedback":false,"results":[["timer-a",true]],"timers":[]}));
+        if delay.is_some() {
+            rows.push(serde_json::json!({"sidechain":false,"timestamp":now,"role":"user","real_user":false,"feedback":false,"results":[["timer-a",false]],"timers":[]}));
+        }
+        fs::write(
+            &transcript,
+            rows.iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("transcript");
+        let output = command(home.path())
+            .args(["heartbeat", "decide"])
+            .arg(&input)
+            .output()
+            .expect("decide");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("decision");
+        assert_eq!(result["terminal"], expected);
     }
 }
 

@@ -351,7 +351,7 @@ fn isolated_stop_and_permission() {
     let stop = fixture.run("stop", &fixture.payload("Stop"), "", "0");
     assert_eq!(stop.status.code(), Some(2));
     assert_eq!(stop.stdout, [] as [u8; 0]);
-    assert_eq!(stop.stderr, b"HEARTBEAT GUARD: no wakeup is currently armed and the heartbeat toggle is ON. did you use ListAgents, are all your watchers happy? Please set the ScheduleWakeup now (the turn then ends naturally on its result), or - if this turn genuinely ends blocked on the user with nothing in flight - run `superloop heartbeat off` first, then end the turn.");
+    assert_eq!(stop.stderr, b"HEARTBEAT GUARD: no wakeup is currently armed and the heartbeat toggle is ON. did you use ListAgents, are all your watchers happy? Please set the ScheduleWakeup now (the turn then ends naturally on its result), or - if this turn genuinely ends blocked on the user with nothing in flight - run `superloop heartbeat off --harness claude` first, then end the turn.");
     let mut payload: Value =
         serde_json::from_slice(&fixture.payload("PreToolUse")).expect("payload");
     payload["tool_name"] = json!("Read");

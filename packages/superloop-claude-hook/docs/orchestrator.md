@@ -6,8 +6,11 @@ The adapter translates the session events into the neutral rulebook decision gra
 
 ```text
 superloop-claude-hook session-start|user-prompt-submit
-superloop orchestrator on|off|status [--global]
+superloop orchestrator on|off|status [--global] [--harness auto|claude|antigravity]
+superloop orchestrator status --all
 ```
+
+With no arguments, `status` shows both labelled harness blocks when automatic selection is ambiguous. `status --all` shows both blocks explicitly; `on` and `off` require an unambiguous or explicit harness, and a non-empty `ORCHESTRATOR_STATE_DIR` selects the Claude state path.
 
 With no arguments the binary preserves the shell toggle's default `status` operation. Project toggles are keyed by the project root resolved from `PWD`: for an absolute working directory, `HOME` bounds the walk whenever it is a lexical prefix, including equality, with candidates from the working directory through ancestors strictly below that exclusive boundary, or the same unbounded walk through the filesystem root when `HOME` is not a prefix. The first existing `.git` entry ends the walk and selects its directory only when it is a directory containing a `HEAD` file or a file beginning with `gitdir:`; an implausible entry or no entry leaves the supplied working directory as the key, a relative or empty directory is returned unchanged without a filesystem probe, and toggle output names the resolved root. The resolved root is slash-folded for the project flag; global toggles use `orchestrator-disabled-GLOBAL`. Status preserves the shell output field order and reports the shared 9,500-byte rulebook budget.
 
