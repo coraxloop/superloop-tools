@@ -1,6 +1,7 @@
 """Prove a committed public cut and its history-free archive configure and lint."""
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import tarfile
@@ -15,6 +16,7 @@ parser.add_argument('--linter', required=True, type=Path)
 args = parser.parse_args()
 args.pack = args.pack.resolve()
 args.linter = args.linter.resolve()
+os.environ['SUPERLOOP_LINTER_BINARY'] = str(args.linter)
 started = time.monotonic()
 deadline = started + 5400
 

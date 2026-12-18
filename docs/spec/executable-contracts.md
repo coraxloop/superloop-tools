@@ -38,7 +38,6 @@ Each correspondence binds its named interface to the ledger's installed, build-o
 |``cargo-clean@.service``, `.timer`|``superloop-target-clean@.service``, `.timer` with the account as instance|server system unit directory|
 |`codex-rt`, `codex`, `codex-rt-create`, `codex-host`, `claude-in-loops`|`superloop-runtime exec\|create\|run-host\|run-toolbox`; `codex` retires|search path|
 |`rulebook-install`, `public-pack`|`superloop-install`, `superloop-pack`|search path|
-|`linter`, deployed `orchestration-linter`|`superloop-lint`; also `superloop-lint-vX.Y.Z` only when `release_tag` is `v` followed by Meson's project version|search path|
 |`build-sync`|`build-sync`|private directory|
 |`run-report`|`superloop-run-report`|not installed by Meson; operations builds it from the signed tools tag and installs the remote runner with provenance on each compute node|
 |`chat-export`, `node-load`|`superloop-chat-export`, `superloop-node-status`|search path|
@@ -46,3 +45,5 @@ Each correspondence binds its named interface to the ledger's installed, build-o
 |the `execwrap` binary|not shipped|none|
 
 The executable ledger supplies the concrete installed and build-output identities for these rows. Missing, duplicate or extra correspondences fail the census before a release can claim complete coverage.
+
+`superloop-lint` is selected by a full source revision from its own repository. The tools build uses an explicit checker path and verifies the binary's embedded source commit; tools does not install that executable.

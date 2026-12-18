@@ -5,7 +5,7 @@
 //!
 //! | Test | Area | Claim |
 //! |------|------|-------|
-//! | [`the_repository_snapshot_loads_as_one_exact_surface`] | declarations | The repository exposes exactly the fixed and parameter declaration documents, while the imports directory belongs to the registry loader; every envelope parses independently, and the atomic loader accepts their joined snapshot with 37 partitions, 73 may-cite rows and three list rows. The declared environment relation is also the exact relation the imported generic snapshot publishes, with the generic title genres held as extensions. |
+//! | [`the_repository_snapshot_loads_as_one_exact_surface`] | declarations | The repository exposes exactly the fixed and parameter declaration documents, while the imports directory belongs to the registry loader; every envelope parses independently, and the atomic loader accepts their joined snapshot with 40 partitions, 81 may-cite rows and three list rows. The declared environment relation is also the exact relation the imported generic snapshot publishes, with the generic title genres held as extensions. |
 
 //! Repository declaration-loading integration tests.
 
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use superloop_lint::{KindRelation, Pair, Rows, configuration};
 
-const DOCUMENTS: [(&str, &str); 10] = [
+const DOCUMENTS: [(&str, &str); 9] = [
     (
         "environments.toml",
         "org.superloop-tools.linter.environments",
@@ -23,10 +23,6 @@ const DOCUMENTS: [(&str, &str); 10] = [
     ("lists.toml", "class.linter.lists"),
     ("owners.toml", "org.superloop-tools.linter.owners"),
     ("policies.toml", "org.superloop-tools.linter.policies"),
-    (
-        "policy-legacy-todos.toml",
-        "class.linter.policy.legacy.todos",
-    ),
     ("policy-owner-names.toml", "class.linter.policy.owner.names"),
     (
         "policy-public-pack-tools.toml",
@@ -65,7 +61,7 @@ fn relation_pairs(relation: &KindRelation, extensions: bool) -> BTreeSet<(String
 /// The repository exposes exactly the fixed and parameter declaration documents,
 /// while the imports directory belongs to the registry loader; every envelope
 /// parses independently, and the atomic loader accepts their joined snapshot
-/// with 37 partitions, 73 may-cite rows and three list rows.
+/// with 40 partitions, 80 may-cite rows and three list rows.
 /// The declared environment relation is also the exact relation the imported
 /// generic snapshot publishes, with the generic title genres held as extensions.
 ///
@@ -126,9 +122,9 @@ fn the_repository_snapshot_loads_as_one_exact_surface() {
         "public contracts must resolve without private labels"
     );
 
-    assert_eq!(snapshot.owners().len(), 37 + snapshot.imports().len());
-    assert_eq!(snapshot.partitions().len(), 43);
-    assert_eq!(snapshot.may_cite().len(), 92);
+    assert_eq!(snapshot.owners().len(), 34 + snapshot.imports().len());
+    assert_eq!(snapshot.partitions().len(), 40);
+    assert_eq!(snapshot.may_cite().len(), 81);
     assert_eq!(snapshot.environments().len(), 349);
     assert_eq!(snapshot.environment_extensions().len(), 9);
     let list_keys = snapshot.list_keys();
@@ -137,8 +133,8 @@ fn the_repository_snapshot_loads_as_one_exact_surface() {
         Pair::singleton("LANEGATEWAY", "projection.test-matrices-current"),
     ];
 
-    assert_eq!(snapshot.policies().len(), 399);
-    assert_eq!(list_keys.len(), 399);
+    assert_eq!(snapshot.policies().len(), 357);
+    assert_eq!(list_keys.len(), 357);
     for pair in gateway_projections {
         assert!(snapshot.policies().contains(&pair));
         assert!(list_keys.contains(&pair));

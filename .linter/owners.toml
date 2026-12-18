@@ -1,12 +1,20 @@
 namespace = "org.superloop-tools.linter.owners"
 version = [1, 0, 0]
-owners = ["SUPERLOOPCREDENTIALCUSTODY", "SUPERLOOPCAPTUREADMIT", "SUPERLOOPCLAUDEDESKTOP", "SUPERLOOPNODESTATUS", "SUPERLOOPSTEWARD", "SUPERLOOPCORRESPONDENCE", "BUILDSYNC", "SUPERLOOPCHATEXPORT", "SUPERLOOPCLICOMMON", "SUPERLOOPBYTEMATCH", "SUPERLOOPSOURCEIDENTITY", "SUPERLOOPFILEPUBLICATION", "SUPERLOOPMACHINEOUTPUT", "SUPERLOOPPUBLICATIONSELECTION", "SUPERLOOPPUBLICATIONPROFILE", "SUPERLOOPTESTSUPPORT", "SUPERLOOPEXECWRAP", "LANEGATEWAY", "LANELIFECYCLE", "SUPERLOOPGATESUBMIT", "SUPERLOOPLINT", "LOOPHOME", "SUPERLOOP", "ORCHESTRATION", "PERMISSIONTRIAGE", "SUPERLOOPPACK", "PULLDOWNCMARKTOCMARK", "SUPERLOOPINSTALL", "SUPERLOOPRUNREPORT", "SUPERLOOPRUNTIME", "RUNWORKER", "SUPERLOOPCLAUDEHOOK", "REQUESTCORE", "EXECUTECOMMAND", "SESSIONCORE", "STAFFPROVISION", "SUPERLOOPLANE", "TOOLS"]
+owners = ["SUPERLOOPCREDENTIALCUSTODY", "SUPERLOOPCAPTUREADMIT", "SUPERLOOPCLAUDEDESKTOP", "SUPERLOOPNODESTATUS", "SUPERLOOPSTEWARD", "SUPERLOOPCORRESPONDENCE", "BUILDSYNC", "SUPERLOOPCHATEXPORT", "SUPERLOOPCLICOMMON", "SUPERLOOPBYTEMATCH", "SUPERLOOPSOURCEIDENTITY", "SUPERLOOPFILEPUBLICATION", "SUPERLOOPMACHINEOUTPUT", "SUPERLOOPPUBLICATIONSELECTION", "SUPERLOOPTESTSUPPORT", "SUPERLOOPEXECWRAP", "LANEGATEWAY", "LANELIFECYCLE", "SUPERLOOPGATESUBMIT", "LOOPHOME", "SUPERLOOP", "ORCHESTRATION", "SUPERLOOPLINT", "PERMISSIONTRIAGE", "SUPERLOOPPACK", "SUPERLOOPINSTALL", "SUPERLOOPRUNREPORT", "SUPERLOOPRUNTIME", "RUNWORKER", "SUPERLOOPCLAUDEHOOK", "REQUESTCORE", "EXECUTECOMMAND", "SESSIONCORE", "STAFFPROVISION", "SUPERLOOPLANE", "TOOLS"]
 root_owner = "TOOLS"
 unpublished = "docs/public/unpublished-labels.toml"
 
 [[imports]]
 owner = "ORCHESTRATION"
 registry = ".linter/imports/orchestration.toml"
+
+[[imports]]
+owner = "SUPERLOOPLINT"
+registry = ".linter/imports/superloop-lint.toml"
+
+[[may_cite]]
+owner = "TOOLS"
+target = "SUPERLOOPLINT"
 
 [[may_cite]]
 owner = "PERMISSIONTRIAGE"
@@ -109,24 +117,12 @@ owner = "SUPERLOOPGATESUBMIT"
 target = "TOOLS"
 
 [[may_cite]]
-owner = "SUPERLOOPLINT"
-target = "TOOLS"
-
-[[may_cite]]
 owner = "SUPERLOOPLANE"
 target = "TOOLS"
 
 [[may_cite]]
 owner = "TOOLS"
 target = "ORCHESTRATION"
-
-[[may_cite]]
-owner = "BUILDSYNC"
-target = "SUPERLOOPPUBLICATIONPROFILE"
-
-[[may_cite]]
-owner = "SUPERLOOPPUBLICATIONPROFILE"
-target = "SUPERLOOPPUBLICATIONSELECTION"
 
 [[may_cite]]
 owner = "BUILDSYNC"
@@ -169,34 +165,6 @@ owner = "SUPERLOOPGATESUBMIT"
 target = "ORCHESTRATION"
 
 [[may_cite]]
-owner = "SUPERLOOPLINT"
-target = "SUPERLOOPSOURCEIDENTITY"
-
-[[may_cite]]
-owner = "SUPERLOOPLINT"
-target = "SUPERLOOPTESTSUPPORT"
-
-[[may_cite]]
-owner = "SUPERLOOPLINT"
-target = "SUPERLOOPBYTEMATCH"
-
-[[may_cite]]
-owner = "SUPERLOOPLINT"
-target = "SUPERLOOPFILEPUBLICATION"
-
-[[may_cite]]
-owner = "SUPERLOOPLINT"
-target = "SUPERLOOPPUBLICATIONPROFILE"
-
-[[may_cite]]
-owner = "SUPERLOOPLINT"
-target = "ORCHESTRATION"
-
-[[may_cite]]
-owner = "SUPERLOOPLINT"
-target = "PULLDOWNCMARKTOCMARK"
-
-[[may_cite]]
 owner = "PERMISSIONTRIAGE"
 target = "LOOPHOME"
 
@@ -207,10 +175,6 @@ target = "ORCHESTRATION"
 [[may_cite]]
 owner = "SUPERLOOPPACK"
 target = "SUPERLOOPBYTEMATCH"
-
-[[may_cite]]
-owner = "SUPERLOOPPACK"
-target = "SUPERLOOPPUBLICATIONPROFILE"
 
 [[may_cite]]
 owner = "SUPERLOOPINSTALL"
@@ -274,11 +238,6 @@ owner = "EXECUTECOMMAND"
 pattern = '%s"packages/execute-command" [ "/" *VCHAR ]'
 
 [[partitions]]
-name = "python-test-carrier"
-owner = "SUPERLOOPLINT"
-pattern = '%s"ci" [ "/" *VCHAR ]'
-
-[[partitions]]
 name = "superloop-package"
 owner = "SUPERLOOP"
 pattern = '%s"packages/superloop" [ "/" *VCHAR ]'
@@ -339,6 +298,11 @@ owner = "TOOLS"
 pattern = '%s"tests" [ "/" *VCHAR ]'
 
 [[partitions]]
+name = "python-test-carrier"
+owner = "TOOLS"
+pattern = '%s"ci" [ "/" *VCHAR ]'
+
+[[partitions]]
 name = "server-kits"
 owner = "TOOLS"
 pattern = '%s"infra" [ "/" *VCHAR ]'
@@ -394,11 +358,6 @@ owner = "SUPERLOOPPUBLICATIONSELECTION"
 pattern = '%s"packages/superloop-publication-selection" [ "/" *VCHAR ]'
 
 [[partitions]]
-name = "publication-profile-package"
-owner = "SUPERLOOPPUBLICATIONPROFILE"
-pattern = '%s"packages/superloop-publication-profile" [ "/" *VCHAR ]'
-
-[[partitions]]
 name = "superloop-execwrap-package"
 owner = "SUPERLOOPEXECWRAP"
 pattern = '%s"packages/superloop-execwrap" [ "/" *VCHAR ]'
@@ -419,11 +378,6 @@ owner = "SUPERLOOPGATESUBMIT"
 pattern = '%s"packages/superloop-gate-submit" [ "/" *VCHAR ]'
 
 [[partitions]]
-name = "linter-package"
-owner = "SUPERLOOPLINT"
-pattern = '%s"packages/superloop-lint" [ "/" *VCHAR ]'
-
-[[partitions]]
 name = "loop-home-package"
 owner = "LOOPHOME"
 pattern = '%s"packages/loop-home" [ "/" *VCHAR ]'
@@ -437,11 +391,6 @@ pattern = '%s"packages/superloop-test-support" [ "/" *VCHAR ]'
 name = "public-pack-package"
 owner = "SUPERLOOPPACK"
 pattern = '%s"packages/superloop-pack" [ "/" *VCHAR ]'
-
-[[partitions]]
-name = "pulldown-cmark-to-cmark-package"
-owner = "PULLDOWNCMARKTOCMARK"
-pattern = '%s"packages/pulldown-cmark-to-cmark" [ "/" *VCHAR ]'
 
 [[partitions]]
 name = "rulebook-install-package"
@@ -568,10 +517,6 @@ target = "SUPERLOOPMACHINEOUTPUT"
 
 [[may_cite]]
 owner = "SUPERLOOPLANE"
-target = "SUPERLOOPMACHINEOUTPUT"
-
-[[may_cite]]
-owner = "SUPERLOOPLINT"
 target = "SUPERLOOPMACHINEOUTPUT"
 
 [[may_cite]]

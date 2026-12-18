@@ -66,6 +66,8 @@ For a tools installation, the milestone tag shall be a signed release tag reacha
 
 No later tag, branch name, working-tree cleanliness claim, or byte comparison may retroactively admit an earlier build. If the tag is missing, moves, or no longer matches the reviewed source, all derived build output is rejected and the release starts again from the corrected tag. This enforces tag-first milestone cadence (`[ORCHESTRATION-dec:decisions:release-cadence]`).
 
+The tools build neither builds nor installs `superloop-lint`. Operations installs the linter from its own signed release beside tools; the tools gate selects a source-built checker whose reported source commit equals the reviewed pin.
+
 **Rule (Cache intelligence)** · `rule:deployment:cache-intelligence`
 
 Routine runs shall reuse stable toolchains, package caches, and purpose-specific target directories instead of manufacturing an unscoped clean build. Each domain has one Meson build directory and one Cargo target directory per purpose. Cache namespaces separate execution domain, toolchain identity, source identity, package set, feature set, build profile, and purpose such as development, release, or vendored checking. A mismatch in any key selects a different namespace or invalidates the affected entries.

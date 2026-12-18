@@ -47,9 +47,6 @@ allowances = []
 [SUPERLOOPPUBLICATIONSELECTION."labels.mints-well-formed"]
 allowances = []
 
-[SUPERLOOPPUBLICATIONPROFILE."labels.mints-well-formed"]
-allowances = []
-
 [SUPERLOOPEXECWRAP."labels.mints-well-formed"]
 allowances = []
 
@@ -62,9 +59,6 @@ allowances = []
 [SUPERLOOPGATESUBMIT."labels.mints-well-formed"]
 allowances = []
 
-[SUPERLOOPLINT."labels.mints-well-formed"]
-allowances = []
-
 [LOOPHOME."labels.mints-well-formed"]
 allowances = []
 
@@ -75,9 +69,6 @@ allowances = []
 allowances = []
 
 [PERMISSIONTRIAGE."labels.mints-well-formed"]
-allowances = []
-
-[PULLDOWNCMARKTOCMARK."labels.mints-well-formed"]
 allowances = []
 
 [SUPERLOOPRUNREPORT."labels.mints-well-formed"]
@@ -110,9 +101,6 @@ allowances = []
 [SUPERLOOPPUBLICATIONSELECTION."labels.mints-kind-conform"]
 allowances = []
 
-[SUPERLOOPPUBLICATIONPROFILE."labels.mints-kind-conform"]
-allowances = []
-
 [SUPERLOOPEXECWRAP."labels.mints-kind-conform"]
 allowances = []
 
@@ -125,9 +113,6 @@ allowances = []
 [SUPERLOOPGATESUBMIT."labels.mints-kind-conform"]
 allowances = []
 
-[SUPERLOOPLINT."labels.mints-kind-conform"]
-allowances = []
-
 [LOOPHOME."labels.mints-kind-conform"]
 allowances = []
 
@@ -138,9 +123,6 @@ allowances = []
 allowances = []
 
 [PERMISSIONTRIAGE."labels.mints-kind-conform"]
-allowances = []
-
-[PULLDOWNCMARKTOCMARK."labels.mints-kind-conform"]
 allowances = []
 
 [SUPERLOOPRUNREPORT."labels.mints-kind-conform"]
@@ -173,9 +155,6 @@ allowances = []
 [SUPERLOOPPUBLICATIONSELECTION."labels.mints-unique"]
 allowances = []
 
-[SUPERLOOPPUBLICATIONPROFILE."labels.mints-unique"]
-allowances = []
-
 [SUPERLOOPEXECWRAP."labels.mints-unique"]
 allowances = []
 
@@ -188,9 +167,6 @@ allowances = []
 [SUPERLOOPGATESUBMIT."labels.mints-unique"]
 allowances = []
 
-[SUPERLOOPLINT."labels.mints-unique"]
-allowances = []
-
 [LOOPHOME."labels.mints-unique"]
 allowances = []
 
@@ -201,9 +177,6 @@ allowances = []
 allowances = []
 
 [PERMISSIONTRIAGE."labels.mints-unique"]
-allowances = []
-
-[PULLDOWNCMARKTOCMARK."labels.mints-unique"]
 allowances = []
 
 [SUPERLOOPRUNREPORT."labels.mints-unique"]
@@ -236,9 +209,6 @@ allowances = []
 [SUPERLOOPPUBLICATIONSELECTION."labels.heads-conform"]
 allowances = []
 
-[SUPERLOOPPUBLICATIONPROFILE."labels.heads-conform"]
-allowances = []
-
 [SUPERLOOPEXECWRAP."labels.heads-conform"]
 allowances = []
 
@@ -251,9 +221,6 @@ allowances = []
 [SUPERLOOPGATESUBMIT."labels.heads-conform"]
 allowances = []
 
-[SUPERLOOPLINT."labels.heads-conform"]
-allowances = []
-
 [LOOPHOME."labels.heads-conform"]
 allowances = []
 
@@ -264,9 +231,6 @@ allowances = []
 allowances = []
 
 [PERMISSIONTRIAGE."labels.heads-conform"]
-allowances = []
-
-[PULLDOWNCMARKTOCMARK."labels.heads-conform"]
 allowances = []
 
 [SUPERLOOPRUNREPORT."labels.heads-conform"]
@@ -299,9 +263,6 @@ allowances = []
 [SUPERLOOPPUBLICATIONSELECTION."labels.citations-local-resolve"]
 allowances = []
 
-[SUPERLOOPPUBLICATIONPROFILE."labels.citations-local-resolve"]
-allowances = []
-
 [SUPERLOOPEXECWRAP."labels.citations-local-resolve"]
 allowances = []
 
@@ -314,9 +275,6 @@ allowances = []
 [SUPERLOOPGATESUBMIT."labels.citations-local-resolve"]
 allowances = []
 
-[SUPERLOOPLINT."labels.citations-local-resolve"]
-allowances = []
-
 [LOOPHOME."labels.citations-local-resolve"]
 allowances = []
 
@@ -327,9 +285,6 @@ allowances = []
 allowances = []
 
 [PERMISSIONTRIAGE."labels.citations-local-resolve"]
-allowances = []
-
-[PULLDOWNCMARKTOCMARK."labels.citations-local-resolve"]
 allowances = []
 
 [SUPERLOOPRUNREPORT."labels.citations-local-resolve"]
@@ -362,9 +317,6 @@ allowances = []
 [SUPERLOOPPUBLICATIONSELECTION."labels.citations-import-form"]
 allowances = []
 
-[SUPERLOOPPUBLICATIONPROFILE."labels.citations-import-form"]
-allowances = []
-
 [SUPERLOOPEXECWRAP."labels.citations-import-form"]
 allowances = []
 
@@ -377,9 +329,6 @@ allowances = []
 [SUPERLOOPGATESUBMIT."labels.citations-import-form"]
 allowances = []
 
-[SUPERLOOPLINT."labels.citations-import-form"]
-allowances = []
-
 [LOOPHOME."labels.citations-import-form"]
 allowances = []
 
@@ -390,9 +339,6 @@ allowances = []
 allowances = []
 
 [PERMISSIONTRIAGE."labels.citations-import-form"]
-allowances = []
-
-[PULLDOWNCMARKTOCMARK."labels.citations-import-form"]
 allowances = []
 
 [SUPERLOOPRUNREPORT."labels.citations-import-form"]
@@ -425,9 +371,6 @@ allowances = []
 [SUPERLOOPPUBLICATIONSELECTION."labels.citations-imported-resolve"]
 allowances = []
 
-[SUPERLOOPPUBLICATIONPROFILE."labels.citations-imported-resolve"]
-allowances = []
-
 [SUPERLOOPEXECWRAP."labels.citations-imported-resolve"]
 allowances = []
 
@@ -440,9 +383,6 @@ allowances = []
 [SUPERLOOPGATESUBMIT."labels.citations-imported-resolve"]
 allowances = []
 
-[SUPERLOOPLINT."labels.citations-imported-resolve"]
-allowances = []
-
 [LOOPHOME."labels.citations-imported-resolve"]
 allowances = []
 
@@ -453,9 +393,6 @@ allowances = []
 allowances = []
 
 [PERMISSIONTRIAGE."labels.citations-imported-resolve"]
-allowances = []
-
-[PULLDOWNCMARKTOCMARK."labels.citations-imported-resolve"]
 allowances = []
 
 [SUPERLOOPRUNREPORT."labels.citations-imported-resolve"]
@@ -488,9 +425,6 @@ allowances = []
 [SUPERLOOPPUBLICATIONSELECTION."labels.citations-layer-conform"]
 allowances = []
 
-[SUPERLOOPPUBLICATIONPROFILE."labels.citations-layer-conform"]
-allowances = []
-
 [SUPERLOOPEXECWRAP."labels.citations-layer-conform"]
 allowances = []
 
@@ -503,9 +437,6 @@ allowances = []
 [SUPERLOOPGATESUBMIT."labels.citations-layer-conform"]
 allowances = []
 
-[SUPERLOOPLINT."labels.citations-layer-conform"]
-allowances = []
-
 [LOOPHOME."labels.citations-layer-conform"]
 allowances = []
 
@@ -516,9 +447,6 @@ allowances = []
 allowances = []
 
 [PERMISSIONTRIAGE."labels.citations-layer-conform"]
-allowances = []
-
-[PULLDOWNCMARKTOCMARK."labels.citations-layer-conform"]
 allowances = []
 
 [SUPERLOOPRUNREPORT."labels.citations-layer-conform"]
@@ -551,9 +479,6 @@ allowances = []
 [SUPERLOOPPUBLICATIONSELECTION."labels.generated-regions-conform"]
 allowances = []
 
-[SUPERLOOPPUBLICATIONPROFILE."labels.generated-regions-conform"]
-allowances = []
-
 [SUPERLOOPEXECWRAP."labels.generated-regions-conform"]
 allowances = []
 
@@ -566,9 +491,6 @@ allowances = []
 [SUPERLOOPGATESUBMIT."labels.generated-regions-conform"]
 allowances = []
 
-[SUPERLOOPLINT."labels.generated-regions-conform"]
-allowances = []
-
 [LOOPHOME."labels.generated-regions-conform"]
 allowances = []
 
@@ -579,9 +501,6 @@ allowances = []
 allowances = []
 
 [PERMISSIONTRIAGE."labels.generated-regions-conform"]
-allowances = []
-
-[PULLDOWNCMARKTOCMARK."labels.generated-regions-conform"]
 allowances = []
 
 [SUPERLOOPRUNREPORT."labels.generated-regions-conform"]
@@ -614,9 +533,6 @@ allowances = []
 [SUPERLOOPPUBLICATIONSELECTION."labels.outlines-conform"]
 allowances = []
 
-[SUPERLOOPPUBLICATIONPROFILE."labels.outlines-conform"]
-allowances = []
-
 [SUPERLOOPEXECWRAP."labels.outlines-conform"]
 allowances = []
 
@@ -629,9 +545,6 @@ allowances = []
 [SUPERLOOPGATESUBMIT."labels.outlines-conform"]
 allowances = []
 
-[SUPERLOOPLINT."labels.outlines-conform"]
-allowances = []
-
 [LOOPHOME."labels.outlines-conform"]
 allowances = []
 
@@ -642,9 +555,6 @@ allowances = []
 allowances = []
 
 [PERMISSIONTRIAGE."labels.outlines-conform"]
-allowances = []
-
-[PULLDOWNCMARKTOCMARK."labels.outlines-conform"]
 allowances = []
 
 [SUPERLOOPRUNREPORT."labels.outlines-conform"]
@@ -674,9 +584,6 @@ allowances = []
 [SUPERLOOPPUBLICATIONSELECTION."profile.tests-conform"]
 allowances = []
 
-[SUPERLOOPPUBLICATIONPROFILE."profile.tests-conform"]
-allowances = []
-
 [SUPERLOOPEXECWRAP."profile.tests-conform"]
 allowances = []
 
@@ -696,9 +603,6 @@ allowances = []
 allowances = []
 
 [SUPERLOOPPACK."profile.tests-conform"]
-allowances = []
-
-[PULLDOWNCMARKTOCMARK."profile.tests-conform"]
 allowances = []
 
 [REQUESTCORE."profile.tests-conform"]
@@ -740,37 +644,10 @@ allowances = []
 [LANEGATEWAY."profile.tests-conform"]
 allowances = []
 
-[SUPERLOOPLINT."references.file-paths-absent"]
-path_counts = []
-
-[SUPERLOOPLINT."profile.tests-conform"]
-allowances = []
-
-[SUPERLOOPLINT."profile.todos-conform"]
-allowances = []
-
-[SUPERLOOPLINT."profile.legacy-conform"]
-allowances = []
-
-[SUPERLOOPLINT."profile.claims-conform"]
-allowances = []
-
-[SUPERLOOPLINT."profile.constants-conform"]
-allowances = []
-
 [LANEGATEWAY."projection.test-indexes-current"]
 allowances = []
 
-[SUPERLOOPLINT."projection.test-indexes-current"]
-allowances = []
-
 [LANEGATEWAY."projection.test-matrices-current"]
-allowances = []
-
-[SUPERLOOPLINT."projection.test-matrices-current"]
-allowances = []
-
-[SUPERLOOPLINT."projection.constant-pins-current"]
 allowances = []
 
 [TOOLS."owners.reach-conform"]
@@ -778,9 +655,6 @@ allowances = []
 
 [TOOLS."policy.owner.names"."quarry"]
 allowances = []
-
-[TOOLS."legacy.todos"]
-path_counts = []
 
 [TOOLS."references.file-paths-absent"]
 path_counts = [

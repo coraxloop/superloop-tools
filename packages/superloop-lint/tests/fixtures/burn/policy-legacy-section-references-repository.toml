@@ -1,6 +1,0 @@
-namespace = "class.linter.policy.legacy.section-references-repository"
-version = [1, 0, 0]
-
-[owners.PROJECTA]
-prose = '*VCHAR'
-code = '*VCHAR'

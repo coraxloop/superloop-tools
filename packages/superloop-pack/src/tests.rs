@@ -121,10 +121,10 @@ impl Fixture {
 
 ///
 /// # Panics
-/// Panics only if fixture operations fail or a packed manifest inherits its metadata.
-/// ´test:unit:packed-library-manifests-retain-explicit-license-and-authors´
+/// Panics only if fixture operations fail or a packed manifest changes its metadata form.
+/// ´test:unit:packed-library-manifests-retain-declared-metadata´
 #[test]
-fn packed_library_manifests_retain_explicit_license_and_authors() {
+fn packed_library_manifests_retain_declared_metadata() {
     let fixture = Fixture::new();
     for (name, source) in [
         (
@@ -136,8 +136,8 @@ fn packed_library_manifests_retain_explicit_license_and_authors() {
             include_str!("../../superloop-execwrap/Cargo.toml"),
         ),
         (
-            "superloop-lint",
-            include_str!("../../superloop-lint/Cargo.toml"),
+            "superloop-source-identity",
+            include_str!("../../superloop-source-identity/Cargo.toml"),
         ),
     ] {
         let directory = fixture.repository.join("packages").join(name);
@@ -155,19 +155,27 @@ fn packed_library_manifests_retain_explicit_license_and_authors() {
     for name in [
         "superloop-cli-common",
         "superloop-execwrap",
-        "superloop-lint",
+        "superloop-source-identity",
     ] {
         let source =
             fs::read_to_string(extracted.path().join(format!("packages/{name}/Cargo.toml")))
                 .expect("manifest bytes");
         let manifest: toml::Value = toml::from_str(&source).expect("manifest TOML");
+        if name == "superloop-source-identity" {
+            assert_eq!(
+                manifest["package"]["license"]["workspace"].as_bool(),
+                Some(true)
+            );
+            assert_eq!(
+                manifest["package"]["authors"]["workspace"].as_bool(),
+                Some(true)
+            );
+            continue;
+        }
         assert_eq!(
             manifest["package"]["license"].as_str(),
             Some("GPL-3.0-or-later")
         );
-        if name == "superloop-lint" {
-            continue;
-        }
         assert_eq!(
             manifest["package"]["authors"]
                 .as_array()
