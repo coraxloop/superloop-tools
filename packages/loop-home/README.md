@@ -1,6 +1,6 @@
 # `loop-home` · `guide:loophome:loop-home`
 
-`loop-home` is the internal home and entry-planning library behind `superloop`, using the standard library, `nix` for safe descriptor and mount calls, and `toml` for the registry. Pure planners turn a validated registry record and arguments into exact argv, while an injected `Runner` owns planned commands so unit tests never invoke podman. The host driver entry executes the owner's configured driver after validating both settings sources.
+`loop-home` is the internal home and entry-planning library behind `superloop`, using the standard library, `nix` for safe descriptor and mount calls, and `toml` for the registry. Its public `entry_listing` module serves bounded inbox presence checks for `superloop-claude-hook` and `superloop-antigravity-hook`. Pure planners turn a validated registry record and arguments into exact argv, while an injected `Runner` owns planned commands so unit tests never invoke podman. The host driver entry executes the owner's configured driver after validating both settings sources.
 
 ## Command line · `sec:loophome:command-line`
 

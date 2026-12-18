@@ -277,12 +277,20 @@ fn no_arguments_preserves_shell_toggle_default_status() {
 
     assert_eq!(output.status.code(), Some(0));
     let status = String::from_utf8(output.stdout).expect("status UTF-8");
-    assert!(status.contains("[claude]"));
-    assert!(status.contains("harness: claude"));
-    assert!(status.contains("[antigravity]"));
-    assert!(status.contains("harness: antigravity"));
+    let prefix = format!(
+        "ON [claude] ({})\nharness: claude\nglobal: on\nproject: on\nrulebook: {}",
+        project.display(),
+        directory.rulebook().display()
+    );
+    let next = format!(
+        "ON [antigravity] ({})\nharness: antigravity\nglobal: on\nproject: on\nrulebook: {}",
+        project.display(),
+        directory.rulebook().display()
+    );
+    assert!(status.starts_with(&prefix), "{status}");
+    assert!(status.contains(&format!("\n\n{next}")), "{status}");
     assert_eq!(output.stderr, [] as [u8; 0]);
-    assert!(!directory.state_dir().exists());
+    assert!(!directory.home().join(".local/state").exists());
     for arguments in [vec!["status"], vec!["status", "--global"]] {
         let output = std::process::Command::new(
             std::env::var_os("SUPERLOOP_TEST_BINARY").expect("SUPERLOOP_TEST_BINARY"),

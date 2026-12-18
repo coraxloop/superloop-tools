@@ -19,7 +19,7 @@ const TRANSCRIPT_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES: u64 = 64 * 1024;
 const BLOCK_REASON: &str = "HEARTBEAT GUARD: no wakeup is currently armed and the heartbeat toggle is ON. did you use ListAgents, are all your watchers happy? Please set the ScheduleWakeup now (the turn then ends naturally on its result), or - if this turn genuinely ends blocked on the user with nothing in flight - run `superloop heartbeat off --harness claude` first, then end the turn.";
 
-const UNPROMPTED_MESSAGE: &str = "HEARTBEAT GUARD EXCEPTION (unprompted arm): ScheduleWakeup was armed UNPROMPTED this turn (before any guard block). Protocol: never arm unprompted - work, reply in text, and arm only when this hook prompts (or run `heartbeat off` when genuinely blocked on the user).";
+const UNPROMPTED_MESSAGE: &str = "HEARTBEAT GUARD EXCEPTION (unprompted arm): ScheduleWakeup was armed UNPROMPTED this turn (before any guard block). Protocol: never arm unprompted - work, reply in text, and arm only when this hook prompts (or run `superloop heartbeat off --harness claude` when genuinely blocked on the user).";
 
 const LAPSE_MESSAGE: &str = "HEARTBEAT GUARD EXCEPTION (lapse): the guard prompted 3 times this turn and the agent took neither legal exit (re-arm ScheduleWakeup / stop the heartbeat). The stop is allowed and the heartbeat has LAPSED - no wakeup is armed.";
 const CAP_MESSAGE: &str = "HEARTBEAT GUARD: this stop is allowed because the guard could not establish the current user turn or wakeup state within its 16 MiB transcript search bound. No wakeup was confirmed: if this session should keep working, make sure it has one armed, or continue in a fresh session, where the search fits its bound.";
