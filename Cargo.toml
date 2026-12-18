@@ -12,7 +12,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.23.0"
+version = "0.23.1"
 edition = "2024"
 rust-version = "1.90"
 license = "GPL-3.0-or-later"
@@ -28,7 +28,7 @@ superloop-byte-match = { path = "packages/superloop-byte-match" }
 superloop-source-identity = { path = "packages/superloop-source-identity" }
 superloop-machine-output = { path = "packages/superloop-machine-output" }
 superloop-publication-profile = { git = "https://github.com/coraxloop/superloop-lint", tag = "v0.23.0" }
-superloop-lint = { git = "https://github.com/coraxloop/superloop-lint" }
+superloop-lint = { git = "https://github.com/coraxloop/superloop-lint", tag = "v0.23.0" }
 superloop-test-support = { path = "packages/superloop-test-support" }
 clap = { version = "4", features = ["derive"] }
 superloop-execwrap = { path = "packages/superloop-execwrap" }
