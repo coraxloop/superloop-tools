@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-18
+
 ### Added
 
 - Add a host `agy` lane driver with durable NDJSON prompt input, isolated CLI home, stream result evidence and owner-side `driver-host` selection. Compatibility: boxed launch remains limited to its existing vendor backends, and host settings may now name `backend_argv.agy`.
@@ -1538,7 +1540,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.23.1...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/coraxloop/superloop-tools/compare/v0.23.1...v0.24.0
 [0.23.1]: https://github.com/coraxloop/superloop-tools/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/coraxloop/superloop-tools/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/coraxloop/superloop-tools/compare/v0.21.0...v0.22.0

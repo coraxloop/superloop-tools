@@ -4,6 +4,8 @@ This records changes to the projected shared distribution. The tools repository'
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-18
+
 ### Added
 
 - Export the `superloop-machine-output` JSON diagnostic layer and resolved filter for caller-owned tracing registries. Compatibility: existing initializers retain their filter precedence and JSON event output; the new signatures expose `tracing-subscriber` 0.3 `Layer`, `LookupSpan` and `EnvFilter`, requiring `tracing-subscriber` 0.3.23 or later, and a move to 0.4 would be breaking.
@@ -35,7 +37,8 @@ This records changes to the projected shared distribution. The tools repository'
 
 - Prepare the first generated Git source distribution of `superloop-execwrap` and `superloop-test-support`: source-faithful crate trees, a projected Cargo workspace, public contracts, both licences and source provenance. On Linux, the shared release battery verifies the projected workspace on the selected nightly and current stable toolchains and two independent Git consumers on stable; Rust 1.90 and other Unix platforms remain unverified. Compatibility: no earlier shared release or compatibility promise exists; consumption begins with a pinned Git revision after publication, not a package registry.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools-shared/compare/v0.22.0...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools-shared/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/coraxloop/superloop-tools-shared/compare/v0.22.0...v0.24.0
 [0.22.0]: https://github.com/coraxloop/superloop-tools-shared/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/coraxloop/superloop-tools-shared/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/coraxloop/superloop-tools-shared/releases/tag/v0.20.0
