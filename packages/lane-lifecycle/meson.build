@@ -31,6 +31,7 @@ dependency_ledger += ['''
 {"kind":"call","site":"packages/lane-lifecycle/src/lib.rs:\"date\"#1","caller":"lane-lifecycle","owner":"LANELIFECYCLE","selector":"\"date\"","callee":"external:date","lookup":"public-command","contract":"Format wall-clock time in the requested machine-readable form"}
 {"kind":"call","site":"packages/lane-lifecycle/src/lib.rs:\"/usr/bin/sleep\"#1","caller":"lane-lifecycle","owner":"LANELIFECYCLE","selector":"\"/usr/bin/sleep\"","callee":"external:/usr/bin/sleep","lookup":"configured-external","contract":"Block for the specified duration until completion or signal"}
 {"kind":"call","site":"packages/lane-lifecycle/src/lib.rs:\"/usr/bin/sleep\"#2","caller":"lane-lifecycle","owner":"LANELIFECYCLE","selector":"\"/usr/bin/sleep\"","callee":"external:/usr/bin/sleep","lookup":"configured-external","contract":"Wait for the synthetic attempt-end file during a zero-exit terminal-error test"}
+{"kind":"call","site":"packages/lane-lifecycle/src/lib.rs:\"/bin/sh\"#1","caller":"lane-lifecycle","owner":"LANELIFECYCLE","selector":"\"/bin/sh\"","callee":"external:/bin/sh","lookup":"test-executable","contract":"Record the child process group and leave a delayed background marker to prove isolated group cleanup"}
 ''']
 
 dependency_ledger += ['''
