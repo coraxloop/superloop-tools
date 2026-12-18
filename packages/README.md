@@ -13,7 +13,6 @@ The manifest census checks this complete member table against the package rows i
 |`superloop-file-publication`|0|`superloop-file-publication`|
 |`superloop-machine-output`|0|`superloop-machine-output`|
 |`superloop-publication-selection`|0|`superloop-publication-selection`|
-|`superloop-publication-profile`|1|`tools`|
 |`superloop-test-support`|0|`test-support`|
 |`superloop-execwrap`|1|`superloop-execwrap`|
 |`lane-gateway`|3|`lane-gateway`|
@@ -21,11 +20,9 @@ The manifest census checks this complete member table against the package rows i
 |`superloop-gate-submit`|2|`superloop-gate-submit`|
 |`superloop-capture-admit`|2|`superloop-capture-admit`|
 |`superloop-credential-custody`|2|`credential-custody`|
-|`superloop-lint`|2|`superloop-lint`|
 |`loop-home`|1|`loop-home`|
 |`permission-triage`|3|`requests`|
 |`superloop-pack`|2|`superloop-pack`|
-|`pulldown-cmark-to-cmark`|1|`pulldown-cmark-to-cmark`|
 |`request-core`|1|`request-core`|
 |`superloop-install`|2|`superloop-install`|
 |`superloop-run-report`|2|`superloop-run-report`|

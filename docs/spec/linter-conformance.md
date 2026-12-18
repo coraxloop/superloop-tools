@@ -50,13 +50,12 @@ This is the committed basis derived from the current member manifests and their 
 
 |Package|Unit|Crate|Integration|Total|
 |-------|---:|----:|----------:|----:|
-|`build-sync`|3|5|67|75|
+|`build-sync`|3|5|69|77|
 |`execute-command`|113|0|72|185|
 |`lane-gateway`|143|0|7|150|
 |`lane-lifecycle`|69|0|0|69|
 |`loop-home`|293|117|10|420|
 |`permission-triage`|104|310|350|764|
-|`pulldown-cmark-to-cmark`|28|0|0|28|
 |`request-core`|113|0|15|128|
 |`run-worker`|1|44|5|50|
 |`session-core`|15|0|0|15|
@@ -75,20 +74,18 @@ This is the committed basis derived from the current member manifests and their 
 |`superloop-gate-submit`|1|0|37|38|
 |`superloop-install`|85|0|26|111|
 |`superloop-lane`|1755|133|382|2270|
-|`superloop-lint`|686|204|132|1022|
 |`superloop-machine-output`|47|0|5|52|
 |`superloop-node-status`|6|0|3|9|
 |`superloop-pack`|32|0|85|117|
-|`superloop-publication-profile`|0|0|9|9|
 |`superloop-publication-selection`|2|0|0|2|
 |`superloop-run-report`|0|5|7|12|
 |`superloop-runtime`|0|0|16|16|
 |`superloop-steward`|2|0|7|9|
 |`superloop-test-support`|2|0|0|2|
 |`superloop`|31|0|69|100|
-|**Workspace**|**3774**|**981**|**1560**|**6315**|
+|**Workspace**|**3060**|**777**|**1421**|**5258**|
 
-The earlier table listed only five packages and its 568-test total did not cover the current workspace. This recount includes every current member and reconciles exactly with the linter's live profile: 3,774 unit, 981 crate and 1,560 integration tests. Extracted output, publication, selector and source-identity tests appear under their new owners; removed duplicate common tests account for the decrease in `superloop-cli-common`. The six Python integration tests under `superloop-lane/tests/` are included in the live profile and the table. The output crate also has one compiled documentation test outside this labelled-test census.
+The earlier table listed only five packages and its 568-test total did not cover the current workspace. This recount includes every current member and reconciles exactly with the linter's live profile: 3,060 unit, 777 crate and 1,421 integration tests. Extracted output, publication, selector and source-identity tests appear under their new owners; removed duplicate common tests account for the decrease in `superloop-cli-common`. The six Python integration tests under `superloop-lane/tests/` are included in the live profile and the table. The output crate also has one compiled documentation test outside this labelled-test census.
 
 **Verification (Live and dead test citations)** · `verif:conformance:live-and-dead-test-citations`
 

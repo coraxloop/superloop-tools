@@ -57,48 +57,6 @@ fn rows(path: &Path) -> Result<Vec<Value>> {
     Ok(rows)
 }
 
-fn tagged_linter_rows(configured_ledger: &Path, workspace: &Value) -> Result<Vec<Value>> {
-    let options = configured_ledger
-        .parent()
-        .ok_or("configured ledger has no build directory")?
-        .join("meson-info/intro-buildoptions.json");
-    let Ok(options) = fs::read_to_string(options) else {
-        return Ok(Vec::new());
-    };
-    let options: Value = serde_json::from_str(&options).map_err(|error| error.to_string())?;
-    let Some(tag) = options
-        .as_array()
-        .and_then(|rows| rows.iter().find(|row| row["name"] == "release_tag"))
-        .and_then(|row| row["value"].as_str())
-    else {
-        return Ok(Vec::new());
-    };
-    if tag.is_empty() {
-        return Ok(Vec::new());
-    }
-    let workspace_version = workspace["workspace"]["package"]["version"]
-        .as_str()
-        .ok_or("workspace.package.version must be a string")?;
-    if tag != format!("v{workspace_version}") {
-        return Ok(Vec::new());
-    }
-    let name = format!("superloop-lint-{tag}");
-    let output = format!("packages/superloop-lint/{name}");
-    if !crate::census_programs::tagged_linter_copy(
-        &format!("bin/{name}"),
-        &output,
-        "superloop-lint",
-        "superloop-lint",
-    ) {
-        return Err("configured release_tag is not a public release name".into());
-    }
-    Ok(vec![
-        json!({"kind":"program","identity":format!("bin/{name}"),"output":output,"package":"superloop-lint","version_authority":"packages/superloop-lint/Cargo.toml","form":"rust","installation_class":"bin","cargo_binary":"superloop-lint","callers":[]}),
-        json!({"kind":"installation","route":"native","source":format!("build:{output}"),"destination":format!("@bindir@/{name}"),"owner":"superloop-lint"}),
-        json!({"kind":"installation","route":"native","source":format!("build:{output}.build.json"),"destination":format!("@datadir@/superloop/build-records/{name}.build.json"),"owner":"superloop-lint"}),
-    ])
-}
-
 fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value[key]
         .as_str()
@@ -222,7 +180,6 @@ fn measure(root: &Path, cargo: &Path, configured_ledger: &Path) -> Result<Value>
         let path = member.as_str().ok_or("workspace member must be a path")?;
         ledger.extend(rows(&root.join(path).join("meson.build"))?);
     }
-    ledger.extend(tagged_linter_rows(configured_ledger, &workspace)?);
     for row in &ledger {
         if let Some(path) = row.get("when_source_absent") {
             let path = path
@@ -264,6 +221,7 @@ fn measure(root: &Path, cargo: &Path, configured_ledger: &Path) -> Result<Value>
     )?;
     let (lock_trace, unexplained_lock) = lock_census(&root, &workspace, &ledger, &metadata)?;
     findings.extend(unexplained_lock.iter().cloned());
+    pinned_linter_closure(&root, &workspace, &mut findings)?;
     declaration_checks(
         &root,
         &workspace,
@@ -294,6 +252,41 @@ fn measure(root: &Path, cargo: &Path, configured_ledger: &Path) -> Result<Value>
         "lockfile": if lock_present { "present" } else { "absent; resolved through cargo metadata" },
         "lock_trace":lock_trace,"pending_successors":pending_successors,"programs":programs,"calls":calls,"delegated_calls":delegated_calls,"meson_calls":meson_calls,"payloads":payloads,"installations":installations,"data_edges":data,"source_imports":source_imports,"test_tools":test_tools});
     Ok(result)
+}
+
+fn pinned_linter_closure(root: &Path, workspace: &Value, findings: &mut Vec<String>) -> Result<()> {
+    if !root.join("Cargo.lock").exists() {
+        return Ok(());
+    }
+    let Some(revision) =
+        workspace["workspace"]["dependencies"]["superloop-publication-profile"]["rev"].as_str()
+    else {
+        return Ok(());
+    };
+    let lock = manifest(&root.join("Cargo.lock"))?;
+    let packages = list(&lock, "package")?;
+    for name in [
+        "superloop-lint",
+        "superloop-publication-profile",
+        "pulldown-cmark-to-cmark",
+    ] {
+        let matches: Vec<_> = packages
+            .iter()
+            .filter(|package| package["name"] == name)
+            .collect();
+        if matches.is_empty()
+            || matches.iter().any(|package| {
+                package["source"]
+                    .as_str()
+                    .is_none_or(|source| !source.ends_with(&format!("#{revision}")))
+            })
+        {
+            findings.push(format!(
+                "{name} lock source differs from the selected linter revision"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn cargo_metadata(root: &Path, cargo: &Path, lock_present: bool) -> Result<Value> {
@@ -669,20 +662,26 @@ fn declaration_checks(
     Ok(())
 }
 
+fn closure_is_reviewed(root: &Path) -> Result<bool> {
+    // The source ledger describes the estate lock, not a consumer's resolution.
+    if root.join("public-set.toml").exists() {
+        Ok(
+            superloop_publication_profile::Manifest::parse(&read(&root.join("public-set.toml"))?)?
+                .classify_one("Cargo.lock")
+                == Some(false),
+        )
+    } else {
+        Ok(true)
+    }
+}
+
 fn lock_census(
     root: &Path,
     workspace: &Value,
     ledger: &[Value],
     metadata: &Value,
 ) -> Result<(Vec<Value>, Vec<String>)> {
-    // The source ledger describes the estate lock, not a consumer's resolution.
-    let check_closure = if root.join("public-set.toml").exists() {
-        superloop_publication_profile::Manifest::parse(&read(&root.join("public-set.toml"))?)?
-            .classify_one("Cargo.lock")
-            == Some(false)
-    } else {
-        true
-    };
+    let check_closure = closure_is_reviewed(root)?;
     let lock = manifest(&root.join("Cargo.lock"))?;
     let locked = lock["package"]
         .as_array()
@@ -722,7 +721,12 @@ fn lock_census(
                         && package["name"] == actual
                         && !package["source"].is_null()
                     {
-                        ids.insert(format!("{} {}", actual, string(package, "version")?));
+                        ids.insert(format!(
+                            "{} {} {}",
+                            actual,
+                            string(package, "version")?,
+                            string(package, "source")?
+                        ));
                     }
                 }
             }
@@ -981,9 +985,10 @@ fn package_census(
 
 fn lock_identity(package: &Value) -> Result<String> {
     Ok(format!(
-        "{} {}",
+        "{} {} {}",
         package["name"].as_str().ok_or("lock name missing")?,
-        package["version"].as_str().ok_or("lock version missing")?
+        package["version"].as_str().ok_or("lock version missing")?,
+        package["source"].as_str().unwrap_or_default()
     ))
 }
 
@@ -998,14 +1003,24 @@ fn lock_graph(locked: &[Value]) -> Result<BTreeMap<String, BTreeSet<String>>> {
                     .ok_or("lock dependency missing")?
                     .split_whitespace()
                     .collect();
-                let matching: Vec<_> = locked
+                let mut matching: Vec<_> = locked
                     .iter()
                     .filter(|candidate| {
                         candidate["name"].as_str() == words.first().copied()
                             && (words.len() == 1
                                 || candidate["version"].as_str() == words.get(1).copied())
+                            && (words.len() < 3
+                                || candidate["source"].as_str().is_some_and(|source| {
+                                    source.split('#').next()
+                                        == Some(
+                                            words[2].trim_start_matches('(').trim_end_matches(')'),
+                                        )
+                                }))
                     })
                     .collect();
+                if words.len() < 3 && matching.len() > 1 {
+                    matching.retain(|candidate| candidate.get("source").is_none());
+                }
                 if matching.len() != 1 {
                     return Err(format!("ambiguous lock dependency: {dependency}"));
                 }

@@ -78,6 +78,27 @@ fn cargo_target(
     Ok(())
 }
 
+fn selected_external(row: &Value, tests: &Value, findings: &mut Vec<String>) -> Result<()> {
+    let suite = tests
+        .as_array()
+        .ok_or("Meson tests missing")?
+        .iter()
+        .find(|test| test["name"] == "cargo-test")
+        .ok_or("cargo-test suite missing")?;
+    let check = tests
+        .as_array()
+        .ok_or("Meson tests missing")?
+        .iter()
+        .find(|test| test["name"] == "release-linter-check")
+        .ok_or("release-linter-check suite missing")?;
+    let configured = suite["env"][text(row, "binding")?].as_str();
+    let selected = check["cmd"][0].as_str();
+    if configured.is_none() || configured != selected {
+        findings.push("pack test checker differs from the selected release checker".into());
+    }
+    Ok(())
+}
+
 pub fn check(
     build: &Path,
     ledger: &[Value],
@@ -112,16 +133,17 @@ pub fn check(
                 "test-tool consumer or contract missing: {consumer} {binding}"
             ));
         }
-        let Some(program) = ledger
-            .iter()
-            .find(|program| program["kind"] == "program" && program["identity"] == callee)
-        else {
+        let Some(program) = ledger.iter().find(|program| {
+            (program["kind"] == "program" || program["kind"] == "external-program")
+                && program["identity"] == callee
+        }) else {
             findings.push(format!("test-tool program absent: {callee}"));
             continue;
         };
         match text(row, "provider")? {
             "cargo-target" => cargo_target(row, program, metadata, findings)?,
             "meson-environment" => environment(build, row, program, &tests, findings)?,
+            "meson-selected-external" => selected_external(row, &tests, findings)?,
             provider => findings.push(format!("unknown test-tool provider: {provider}")),
         }
     }

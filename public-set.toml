@@ -3,7 +3,11 @@ namespace = "org.superloop-tools.public-set"
 version = [1, 0, 0]
 
 [exclude]
-rows = []
+
+[[exclude.rows]]
+pattern = "Cargo.lock"
+reason = "Private build resolution supplied beside the public source"
+reserved = true
 
 [[include.rows]]
 pattern = ".gitignore"
@@ -24,9 +28,6 @@ pattern = ".linter/owners.toml"
 pattern = ".linter/policies.toml"
 
 [[include.rows]]
-pattern = ".linter/policy-legacy-todos.toml"
-
-[[include.rows]]
 pattern = ".linter/policy-owner-names.toml"
 
 [[include.rows]]
@@ -45,6 +46,9 @@ pattern = ".linter/shape.toml"
 pattern = "CHANGELOG.md"
 
 [[include.rows]]
+pattern = "CONTRIBUTING.md"
+
+[[include.rows]]
 pattern = "Cargo.toml"
 
 [[include.rows]]
@@ -57,57 +61,32 @@ pattern = "LICENSE-DOCS"
 pattern = "README.md"
 
 [[include.rows]]
-pattern = "CONTRIBUTING.md"
-
-[[include.rows]]
 pattern = "ci/test_docstring_carrier.py"
 
 [[include.rows]]
 pattern = "docs/backlog.md"
 
 [[include.rows]]
-pattern = "docs/design/node-mail.md"
+pattern = "docs/design/container-cpu-weight.md"
 
 [[include.rows]]
 pattern = "docs/design/host-worker-launch.md"
 
 [[include.rows]]
-pattern = "docs/design/container-cpu-weight.md"
+pattern = "docs/design/node-mail.md"
 
 [[include.rows]]
 pattern = "docs/design/request-store-serial.md"
 
 [[include.rows]]
-pattern = "docs/design/shared-library-publication.md"
+pattern = "docs/design/scope-floor-location-and-expansion.md"
 
 [[include.rows]]
-pattern = "docs/design/scope-floor-location-and-expansion.md"
+pattern = "docs/design/shared-library-publication.md"
 
 [[include.rows]]
 pattern = "docs/meson.build"
 
-[[include.rows]]
-pattern = "docs/shared/README.md"
-
-[[include.rows]]
-pattern = "docs/shared/CHANGELOG.md"
-
-[[include.rows]]
-pattern = "docs/shared/gitignore"
-
-[[include.rows]]
-pattern = "docs/shared/linter/owners.toml"
-
-[[include.rows]]
-pattern = "docs/shared/linter/policies.toml"
-
-[[include.rows]]
-pattern = "docs/shared/linter/lists.toml"
-
-[[include.rows]]
-pattern = "docs/shared/linter/shape.toml"
-
-# The pack adds this member after archiving the source tree.
 [[include.rows]]
 pattern = "docs/public-pack-provenance.toml"
 reserved = true
@@ -116,13 +95,33 @@ reserved = true
 pattern = "docs/public/unpublished-labels.toml"
 
 [[include.rows]]
+pattern = "docs/shared/CHANGELOG.md"
+
+[[include.rows]]
+pattern = "docs/shared/README.md"
+
+[[include.rows]]
+pattern = "docs/shared/gitignore"
+
+[[include.rows]]
+pattern = "docs/shared/linter/lists.toml"
+
+[[include.rows]]
+pattern = "docs/shared/linter/owners.toml"
+
+[[include.rows]]
+pattern = "docs/shared/linter/policies.toml"
+
+[[include.rows]]
+pattern = "docs/shared/linter/shape.toml"
+
+# The pack adds this member after archiving the source tree.
+
+[[include.rows]]
 pattern = "docs/spec/build-contracts.md"
 
 [[include.rows]]
 pattern = "docs/spec/collection-journal.md"
-
-[[include.rows]]
-pattern = "docs/spec/request-store-concurrency.md"
 
 [[include.rows]]
 pattern = "docs/spec/command-contracts.md"
@@ -144,6 +143,9 @@ pattern = "docs/spec/linter-contracts.md"
 
 [[include.rows]]
 pattern = "docs/spec/output.md"
+
+[[include.rows]]
+pattern = "docs/spec/request-store-concurrency.md"
 
 [[include.rows]]
 pattern = "docs/spec/worker-contracts.md"
@@ -272,6 +274,15 @@ pattern = "packages/build-sync/src/tests/mod.rs"
 pattern = "packages/build-sync/tests/census_contract.rs"
 
 [[include.rows]]
+pattern = "packages/build-sync/tests/declared_surface.rs"
+
+[[include.rows]]
+pattern = "packages/build-sync/tests/owner_reconciliation.rs"
+
+[[include.rows]]
+pattern = "packages/build-sync/tests/public_set_manifest.rs"
+
+[[include.rows]]
 pattern = "packages/build-sync/tests/subprocess_contract.rs"
 
 [[include.rows]]
@@ -330,6 +341,18 @@ pattern = "packages/execute-command/src/snapshot.rs"
 
 [[include.rows]]
 pattern = "packages/execute-command/src/triage.rs"
+
+[[include.rows]]
+pattern = "packages/execute-command/src/workspace.rs"
+
+[[include.rows]]
+pattern = "packages/execute-command/src/workspace/classification.rs"
+
+[[include.rows]]
+pattern = "packages/execute-command/src/workspace/evidence.rs"
+
+[[include.rows]]
+pattern = "packages/execute-command/src/workspace/tests.rs"
 
 [[include.rows]]
 pattern = "packages/execute-command/tests/checks_parity.rs"
@@ -452,22 +475,10 @@ pattern = "packages/lane-lifecycle/src/lib.rs"
 pattern = "packages/lane-lifecycle/src/monitor_lock.rs"
 
 [[include.rows]]
+pattern = "packages/lane-lifecycle/src/observation.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/Cargo.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-test-support/Cargo.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-test-support/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-test-support/meson.build"
-
-[[include.rows]]
-pattern = "packages/superloop-test-support/src/lib.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-test-support/src/tests.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/README.md"
@@ -482,6 +493,18 @@ pattern = "packages/loop-home/src/allocations.rs"
 pattern = "packages/loop-home/src/ancestor.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/ancestor_owners.py"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/anchor.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/anchor/tests.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/anchor/transport.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/app.rs"
 
 [[include.rows]]
@@ -491,10 +514,25 @@ pattern = "packages/loop-home/src/cache_migration.rs"
 pattern = "packages/loop-home/src/custody.rs"
 
 [[include.rows]]
-pattern = "packages/loop-home/src/driver_launch.rs"
+pattern = "packages/loop-home/src/door_entry.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/door_entry/consumer.py"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/door_entry/identity.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/door_frame.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/door_frame/tests.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/driver_host.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/driver_launch.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/ensure.rs"
@@ -506,7 +544,154 @@ pattern = "packages/loop-home/src/error.rs"
 pattern = "packages/loop-home/src/lib.rs"
 
 [[include.rows]]
+pattern = "packages/loop-home/src/mail/acl.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/activity.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/birth.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/birth_tests.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/command.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/configuration.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/configuration_store.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/configuration_store_tests.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/configuration_tests.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/directory.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/entry_anchors.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/instant.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/io.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/journal.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/journal_tests.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/migration.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/migration_control.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/migration_cutover.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/migration_history.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/migration_hold.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/migration_inventory.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/migration_metadata.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/migration_relocation.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/migration_tree.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/mod.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/names.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_lease.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_names.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_observation.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_provision.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_reason.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_registration.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_resolver.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_sending.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/node_sending/recovery.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/notify.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/preparation_index.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/provision.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/publication.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/publication_tests.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/refusal.rs"
+
+[[include.rows]]
 pattern = "packages/loop-home/src/mail/reply_entry.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/retry.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/service.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/service_runtime_tests.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/service_tests.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/steering.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/store.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/worker_anchors.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/src/mail/worker_provision.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/planner.rs"
@@ -540,6 +725,12 @@ pattern = "packages/loop-home/src/verify.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/workers_settings.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/tests/door_entry.rs"
+
+[[include.rows]]
+pattern = "packages/loop-home/tests/driver_host.rs"
 
 [[include.rows]]
 pattern = "packages/loop-home/tests/reply_custody.rs"
@@ -605,9 +796,6 @@ pattern = "packages/permission-triage/src/journal.rs"
 pattern = "packages/permission-triage/src/journal/owner.rs"
 
 [[include.rows]]
-pattern = "packages/permission-triage/src/journal/owner/stage.rs"
-
-[[include.rows]]
 pattern = "packages/permission-triage/src/journal/owner/service.rs"
 
 [[include.rows]]
@@ -620,10 +808,19 @@ pattern = "packages/permission-triage/src/journal/owner/service/gateway.rs"
 pattern = "packages/permission-triage/src/journal/owner/service/tests.rs"
 
 [[include.rows]]
+pattern = "packages/permission-triage/src/journal/owner/stage.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/src/journal/owner_index_tests.rs"
+
+[[include.rows]]
 pattern = "packages/permission-triage/src/journal/request_lock.rs"
 
 [[include.rows]]
 pattern = "packages/permission-triage/src/journal/requests.rs"
+
+[[include.rows]]
+pattern = "packages/permission-triage/src/journal/requests_index_tests.rs"
 
 [[include.rows]]
 pattern = "packages/permission-triage/src/lib.rs"
@@ -728,30 +925,6 @@ pattern = "packages/permission-triage/tests/topology/project/data.json"
 pattern = "packages/permission-triage/tests/topology/project/readable.txt"
 
 [[include.rows]]
-pattern = "packages/pulldown-cmark-to-cmark/Cargo.toml"
-
-[[include.rows]]
-pattern = "packages/pulldown-cmark-to-cmark/LICENSE-APACHE"
-
-[[include.rows]]
-pattern = "packages/pulldown-cmark-to-cmark/README.md"
-
-[[include.rows]]
-pattern = "packages/pulldown-cmark-to-cmark/meson.build"
-
-[[include.rows]]
-pattern = "packages/pulldown-cmark-to-cmark/src/lib.rs"
-
-[[include.rows]]
-pattern = "packages/pulldown-cmark-to-cmark/src/render.rs"
-
-[[include.rows]]
-pattern = "packages/pulldown-cmark-to-cmark/src/state.rs"
-
-[[include.rows]]
-pattern = "packages/pulldown-cmark-to-cmark/src/text_modifications.rs"
-
-[[include.rows]]
 pattern = "packages/request-core/Cargo.toml"
 
 [[include.rows]]
@@ -776,19 +949,19 @@ pattern = "packages/request-core/src/publication.rs"
 pattern = "packages/request-core/src/review.rs"
 
 [[include.rows]]
-pattern = "packages/request-core/src/serial/mod.rs"
-
-[[include.rows]]
 pattern = "packages/request-core/src/serial/accounting.rs"
-
-[[include.rows]]
-pattern = "packages/request-core/src/serial/initial.rs"
 
 [[include.rows]]
 pattern = "packages/request-core/src/serial/indexes.rs"
 
 [[include.rows]]
+pattern = "packages/request-core/src/serial/initial.rs"
+
+[[include.rows]]
 pattern = "packages/request-core/src/serial/key.rs"
+
+[[include.rows]]
+pattern = "packages/request-core/src/serial/mod.rs"
 
 [[include.rows]]
 pattern = "packages/request-core/src/serial/mutation.rs"
@@ -861,6 +1034,9 @@ pattern = "packages/run-worker/src/tests/mod.rs"
 
 [[include.rows]]
 pattern = "packages/run-worker/src/watch.rs"
+
+[[include.rows]]
+pattern = "packages/run-worker/tests/mail_anchors.rs"
 
 [[include.rows]]
 pattern = "packages/run-worker/tests/settings_contract.rs"
@@ -963,6 +1139,45 @@ pattern = "packages/staff-provision/src/tests/planners.rs"
 
 [[include.rows]]
 pattern = "packages/staff-provision/tests/account_contract.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-byte-match/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-byte-match/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-byte-match/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-byte-match/src/lib.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-capture-admit/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-capture-admit/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-capture-admit/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-capture-admit/src/cli.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-capture-admit/src/copy.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-capture-admit/src/main.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-capture-admit/src/manifest.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-capture-admit/src/store.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-capture-admit/tests/subprocess_contract.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-chat-export/Cargo.toml"
@@ -1208,6 +1423,9 @@ pattern = "packages/superloop-claude-hook/README.md"
 pattern = "packages/superloop-claude-hook/docs/heartbeat.md"
 
 [[include.rows]]
+pattern = "packages/superloop-claude-hook/docs/mail-watcher.md"
+
+[[include.rows]]
 pattern = "packages/superloop-claude-hook/docs/orchestrator.md"
 
 [[include.rows]]
@@ -1310,6 +1528,9 @@ pattern = "packages/superloop-claude-hook/tests/heartbeat/subprocess_contract.rs
 pattern = "packages/superloop-claude-hook/tests/heartbeat/support/mod.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-claude-hook/tests/inbox_wait.py"
+
+[[include.rows]]
 pattern = "packages/superloop-claude-hook/tests/oracle_fixtures.rs"
 
 [[include.rows]]
@@ -1373,81 +1594,6 @@ pattern = "packages/superloop-claude-hook/tests/orchestrator/subprocess_contract
 pattern = "packages/superloop-claude-hook/tests/orchestrator/support/mod.rs"
 
 [[include.rows]]
-pattern = "packages/superloop-byte-match/Cargo.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-byte-match/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-byte-match/meson.build"
-
-[[include.rows]]
-pattern = "packages/superloop-byte-match/src/lib.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-file-publication/Cargo.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-file-publication/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-file-publication/meson.build"
-
-[[include.rows]]
-pattern = "packages/superloop-file-publication/src/lib.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-file-publication/src/tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-machine-output/Cargo.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-machine-output/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-machine-output/meson.build"
-
-[[include.rows]]
-pattern = "packages/superloop-machine-output/src/lib.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-machine-output/src/observation.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-machine-output/src/tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-machine-output/tests/public_api.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-publication-selection/Cargo.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-publication-selection/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-publication-selection/meson.build"
-
-[[include.rows]]
-pattern = "packages/superloop-publication-selection/src/lib.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-publication-profile/Cargo.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-publication-profile/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-publication-profile/meson.build"
-
-[[include.rows]]
-pattern = "packages/superloop-publication-profile/src/lib.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-publication-profile/tests/public_api.rs"
-
-[[include.rows]]
 pattern = "packages/superloop-cli-common/Cargo.toml"
 
 [[include.rows]]
@@ -1467,7 +1613,6 @@ pattern = "packages/superloop-cli-common/src/host_priority.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-cli-common/src/lib.rs"
-
 
 [[include.rows]]
 pattern = "packages/superloop-correspondence/Cargo.toml"
@@ -1491,6 +1636,204 @@ pattern = "packages/superloop-correspondence/src/ssh.rs"
 pattern = "packages/superloop-correspondence/tests/subprocess_contract.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-credential-custody/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/fixture.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/fixture_cli.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/fixture_main.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/identity.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/campaign.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/campaign_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/channel.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/child_status.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/completion.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/completion_client.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/completion_client_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/completion_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/confinement.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/control.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/control_action_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/control_actions.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/control_client.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/control_client_action_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/control_client_actions.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/control_client_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/control_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/driver.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/driver_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/entry.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/fifo.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/handoff.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/handoff_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/inventory.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/inventory_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/keeper.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/keeper_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/lifecycle.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/manager.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/manager_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/measure.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/observation.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/policy.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/process_pin.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/release.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/release_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/sealer.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/sealer_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/startup.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/state.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/stop.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/store.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/test_support.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/launch/tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/lib.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/main.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/observation_cli.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/observe.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/process.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/receipt.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/src/record.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/tests/fixture_contract.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/tests/subprocess_contract.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/tests/support/campaign_evidence.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/tests/support/confinement_probe.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/tests/support/manager_native.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/tests/support/sealer_native.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-credential-custody/tests/support/startup_native.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-execwrap/Cargo.toml"
 
 [[include.rows]]
@@ -1510,6 +1853,21 @@ pattern = "packages/superloop-execwrap/src/writer.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-execwrap/tests/subprocess_contract.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-file-publication/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-file-publication/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-file-publication/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-file-publication/src/lib.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-file-publication/src/tests.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-gate-submit/Cargo.toml"
@@ -2100,13 +2458,13 @@ pattern = "packages/superloop-lane/src/launch/census_reply_rewrite.rs"
 pattern = "packages/superloop-lane/src/launch/census_rewrite.rs"
 
 [[include.rows]]
-pattern = "packages/superloop-lane/src/launch/door_scope.rs"
-
-[[include.rows]]
 pattern = "packages/superloop-lane/src/launch/checkout.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/launch/checkpoint.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/launch/door_scope.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/launch/driver_report.rs"
@@ -2172,16 +2530,19 @@ pattern = "packages/superloop-lane/src/launch/letters.rs"
 pattern = "packages/superloop-lane/src/launch/matrix.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/launch/migration_inventory.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/launch/network_evidence.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/launch/probe.rs"
 
 [[include.rows]]
-pattern = "packages/superloop-lane/src/launch/reaping.rs"
+pattern = "packages/superloop-lane/src/launch/reader_entry.rs"
 
 [[include.rows]]
-pattern = "packages/superloop-lane/src/launch/reader_entry.rs"
+pattern = "packages/superloop-lane/src/launch/reaping.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/launch/repin_door.rs"
@@ -2229,16 +2590,19 @@ pattern = "packages/superloop-lane/src/launch/rotation.rs"
 pattern = "packages/superloop-lane/src/launch/rounds.rs"
 
 [[include.rows]]
-pattern = "packages/superloop-lane/src/launch/thread_files.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/src/launch/workspace.rs"
-
-[[include.rows]]
 pattern = "packages/superloop-lane/src/launch/seed.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/launch/settle.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/launch/steering.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/launch/thread_files.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/launch/workspace.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/lib.rs"
@@ -2248,6 +2612,21 @@ pattern = "packages/superloop-lane/src/main.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/pinned.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/placement.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/placement/commands.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/placement/commands_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/placement/reader.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/placement/tests.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/plan.rs"
@@ -2262,16 +2641,7 @@ pattern = "packages/superloop-lane/src/repair.rs"
 pattern = "packages/superloop-lane/src/requests.rs"
 
 [[include.rows]]
-pattern = "packages/superloop-lane/src/requests/conversion_report.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/src/requests/conversion_record.rs"
-
-[[include.rows]]
 pattern = "packages/superloop-lane/src/requests/channel.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/src/requests/view_tests.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/requests/channel_client.rs"
@@ -2284,6 +2654,12 @@ pattern = "packages/superloop-lane/src/requests/command.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/requests/commands.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/requests/conversion_record.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/requests/conversion_report.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/requests/judgement.rs"
@@ -2304,19 +2680,25 @@ pattern = "packages/superloop-lane/src/requests/store.rs"
 pattern = "packages/superloop-lane/src/requests/store/hold.rs"
 
 [[include.rows]]
-pattern = "packages/superloop-lane/src/requests/store/queue.rs"
+pattern = "packages/superloop-lane/src/requests/store/publication_tests.rs"
 
 [[include.rows]]
-pattern = "packages/superloop-lane/src/requests/store/view.rs"
+pattern = "packages/superloop-lane/src/requests/store/queue.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/requests/store/snapshot.rs"
 
 [[include.rows]]
-pattern = "packages/superloop-lane/src/requests/store/publication_tests.rs"
+pattern = "packages/superloop-lane/src/requests/store/view.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/requests/test_helper.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/requests/view_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/requests/workspace_tests.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/src/routes.rs"
@@ -2394,6 +2776,18 @@ pattern = "packages/superloop-lane/src/vendor_proxy.rs"
 pattern = "packages/superloop-lane/src/worker_launch.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/workspace_executor.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/workspace_executor_tests.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/workspace_node.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/workspace_node_tests.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/tests/bound_roots_contract.rs"
 
 [[include.rows]]
@@ -2406,16 +2800,13 @@ pattern = "packages/superloop-lane/tests/command_persistence.rs"
 pattern = "packages/superloop-lane/tests/container_anchors.rs"
 
 [[include.rows]]
-pattern = "packages/superloop-lane/tests/door_rubric_entry.rs"
-
-[[include.rows]]
 pattern = "packages/superloop-lane/tests/door_projection_entry.rs"
 
 [[include.rows]]
-pattern = "packages/superloop-lane/tests/door_signal_entry.rs"
+pattern = "packages/superloop-lane/tests/door_rubric_entry.rs"
 
 [[include.rows]]
-pattern = "packages/superloop-lane/tests/node_entry_main.rs"
+pattern = "packages/superloop-lane/tests/door_signal_entry.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/tests/driver_claude/README.md"
@@ -2844,13 +3235,25 @@ pattern = "packages/superloop-lane/tests/failed_dispatch_entry.rs"
 pattern = "packages/superloop-lane/tests/fixtures/base-image-build.json"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/tests/fixtures/credential-evidence-claude.json"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/fixtures/credential-evidence-codex.json"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/tests/fixtures/handover-next.txt"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/tests/fixtures/handover-no-next.txt"
 
 [[include.rows]]
-pattern = "packages/superloop-lane/tests/fixtures/plan.json"
+pattern = "packages/superloop-lane/tests/fixtures/home-claude.json"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/fixtures/home-codex.json"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/fixtures/plan-claude-door-hosts.json"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/tests/fixtures/plan-claude.json"
@@ -2859,19 +3262,7 @@ pattern = "packages/superloop-lane/tests/fixtures/plan-claude.json"
 pattern = "packages/superloop-lane/tests/fixtures/plan-door-hosts.json"
 
 [[include.rows]]
-pattern = "packages/superloop-lane/tests/fixtures/plan-claude-door-hosts.json"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/tests/fixtures/home-codex.json"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/tests/fixtures/home-claude.json"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/tests/fixtures/credential-evidence-codex.json"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/tests/fixtures/credential-evidence-claude.json"
+pattern = "packages/superloop-lane/tests/fixtures/plan.json"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/tests/fixtures/reconcile-host.c"
@@ -2881,6 +3272,12 @@ pattern = "packages/superloop-lane/tests/install_door_entry.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/tests/native_creation_custody.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/node_entry_main.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/placement_entry.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/tests/private_dispatch.rs"
@@ -2913,6 +3310,9 @@ pattern = "packages/superloop-lane/tests/support/entry.rs"
 pattern = "packages/superloop-lane/tests/support/registry_entry.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/tests/support/report_custody.c"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/tests/support/resume_host_driver.rs"
 
 [[include.rows]]
@@ -2934,9 +3334,6 @@ pattern = "packages/superloop-lane/tests/support/resume_host_retained.rs"
 pattern = "packages/superloop-lane/tests/support/resume_host_scope.rs"
 
 [[include.rows]]
-pattern = "packages/superloop-lane/tests/support/report_custody.c"
-
-[[include.rows]]
 pattern = "packages/superloop-lane/tests/support/temporary_root.rs"
 
 [[include.rows]]
@@ -2952,400 +3349,37 @@ pattern = "packages/superloop-lane/tests/vendor_build_entry.rs"
 pattern = "packages/superloop-lane/tests/vendor_install_entry.rs"
 
 [[include.rows]]
-pattern = "packages/superloop-lint/Cargo.toml"
+pattern = "packages/superloop-machine-output/Cargo.toml"
 
 [[include.rows]]
-pattern = "packages/superloop-lint/README.md"
+pattern = "packages/superloop-machine-output/README.md"
 
 [[include.rows]]
-pattern = "packages/superloop-lint/docs/adrs.md"
+pattern = "packages/superloop-machine-output/meson.build"
 
 [[include.rows]]
-pattern = "packages/superloop-lint/meson-paths.in"
+pattern = "packages/superloop-machine-output/src/lib.rs"
 
 [[include.rows]]
-pattern = "packages/superloop-lint/build.rs"
+pattern = "packages/superloop-machine-output/src/observation.rs"
 
 [[include.rows]]
-pattern = "packages/superloop-lint/meson.build"
+pattern = "packages/superloop-machine-output/src/tests.rs"
 
 [[include.rows]]
-pattern = "packages/superloop-lint/src/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/abnf.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/adoption.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/application.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/areas.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/assembly.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/bin/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/bin/superloop-lint.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/bin/superloop-lint/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/bin/superloop-lint/checker_output.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/bin/superloop-lint/checker_output/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/bin/superloop-lint/checker_output/tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/finalizer_terminal.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/burn.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/carrier.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/catalogue.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/census.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/claim.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/code.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/comment.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/commentary.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/constant.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/control.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/coverage.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/declaration.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/depend.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/engine.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/export.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/finding.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/fix.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/fmt.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/graph.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/head.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/index.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/interchange.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/label.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/layers.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/leader.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/legacy.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/legacy_profile.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/lib.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/macro_carrier.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/matrix.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/meson_census.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/names.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/observation.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/occurrence.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/outline.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/partition.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/pattern.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/plan.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/profile.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/program.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/prose.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/public_set.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/python.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/output_policy.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/reference.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/registry.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/report.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/residual.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/retired.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/roster.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/selection.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/shape.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/snapshot.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/spdx.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/subscribe.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/surface.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/test_support.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/tests/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/tests/burn_and_ratchets.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/tests/commands_and_projections.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/tests/control_and_lists.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/tests/coverage_reporting.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/tests/future_plan.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/tests/graph_reporting.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/tests/label_calculus.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/tests/mod.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/tests/observation.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/tests/owner_reach.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/tests/partition_and_universe.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/tests/profile_writers.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/tests/program_catalogue.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/tests/surface_loading_and_refusal.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/todo.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/token.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/universe.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/src/workspace.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/corpus.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/declared_surface.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/burn/policy-legacy-implementation.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/burn/policy-legacy-record-references-repository.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/burn/policy-legacy-record-references.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/burn/policy-legacy-section-references-repository.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/burn/policy-legacy-section-references.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/burn/policy-legacy-tag-references.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/burn/policy-legacy-todos.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/burn/policy-legacy-unprefixed-record-references.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/burn/policy-references-divisions.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/burn/policy-references-prefix-numbers.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/burn/policy-references-scenarios.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/census-required-directory-missing.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/census-required-invalid-pattern.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/census-required-malformed-path.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/census-required-malformed-row.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/census-required-malformed-toml.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/census-required-missing.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/census-required-ok.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/census-required-unmatched.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/claims-policies.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/fmt/blockquotes.md"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/fmt/references-and-lists.md"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/kind-registry.txt"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fixtures/root-owner.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/fmt.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/meson_census.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/owner_reconciliation.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/public_set.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/support/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-lint/tests/support/git.rs"
+pattern = "packages/superloop-machine-output/tests/public_api.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-node-status/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-node-status/README.md"
 
 [[include.rows]]
 pattern = "packages/superloop-node-status/data/superloop-node-storage.service.in"
 
 [[include.rows]]
 pattern = "packages/superloop-node-status/data/superloop-node-storage.timer.in"
-
-[[include.rows]]
-pattern = "packages/superloop-node-status/README.md"
 
 [[include.rows]]
 pattern = "packages/superloop-node-status/meson.build"
@@ -3411,6 +3445,18 @@ pattern = "packages/superloop-pack/tests/replay.rs"
 pattern = "packages/superloop-pack/tests/subprocess_contract.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-publication-selection/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-publication-selection/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-publication-selection/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-publication-selection/src/lib.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-run-report/Cargo.toml"
 
 [[include.rows]]
@@ -3456,6 +3502,18 @@ pattern = "packages/superloop-runtime/src/watchdog.sh"
 pattern = "packages/superloop-runtime/tests/subprocess_contract.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-source-identity/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-source-identity/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-source-identity/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-source-identity/src/lib.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-steward/Cargo.toml"
 
 [[include.rows]]
@@ -3486,13 +3544,34 @@ pattern = "packages/superloop-steward/src/transcript.rs"
 pattern = "packages/superloop-steward/tests/subprocess_contract.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-test-support/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-test-support/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-test-support/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-test-support/src/lib.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-test-support/src/tests.rs"
+
+[[include.rows]]
 pattern = "packages/superloop/Cargo.toml"
 
 [[include.rows]]
 pattern = "packages/superloop/README.md"
 
 [[include.rows]]
+pattern = "packages/superloop/data/superloop-mail.service.in"
+
+[[include.rows]]
 pattern = "packages/superloop/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop/src/bin/superloop-mail.rs"
 
 [[include.rows]]
 pattern = "packages/superloop/src/bridges.rs"
@@ -3543,6 +3622,18 @@ pattern = "packages/superloop/tests/command_door.py"
 pattern = "packages/superloop/tests/command_gateway.py"
 
 [[include.rows]]
+pattern = "packages/superloop/tests/mail_anchors.rs"
+
+[[include.rows]]
+pattern = "packages/superloop/tests/mail_custody.py"
+
+[[include.rows]]
+pattern = "packages/superloop/tests/mail_migration.py"
+
+[[include.rows]]
+pattern = "packages/superloop/tests/mail_scan.py"
+
+[[include.rows]]
 pattern = "packages/superloop/tests/session_contract.rs"
 
 [[include.rows]]
@@ -3555,10 +3646,10 @@ pattern = "packages/superloop/tests/subprocess_contract/termination.rs"
 pattern = "packages/superloop/tests/support/mod.rs"
 
 [[include.rows]]
-pattern = "public-set.toml"
+pattern = "public-set.shared.toml"
 
 [[include.rows]]
-pattern = "public-set.shared.toml"
+pattern = "public-set.toml"
 
 [[include.rows]]
 pattern = "rust-toolchain.toml"
@@ -3580,6 +3671,9 @@ pattern = "tests/gateway-runner-run.sh"
 
 [[include.rows]]
 pattern = "tests/loop-codex-home-run.sh"
+
+[[include.rows]]
+pattern = "tests/meson-paths.in"
 
 [[include.rows]]
 pattern = "tests/meson.build"
@@ -3608,507 +3702,3 @@ licence_code = "LICENSE-CODE"
 licence_docs = "LICENSE-DOCS"
 name = "superloop-tools"
 readme = "README.md"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/mod.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/names.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/node_names.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/node_observation.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/node_lease.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/node_provision.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/node_reason.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/node_registration.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/node_resolver.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/node_sending.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/node_sending/recovery.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/instant.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/journal.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/journal_tests.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/store.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/preparation_index.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/publication.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/publication_tests.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/acl.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/io.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/configuration.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/directory.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/refusal.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/notify.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/retry.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/service.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/activity.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/command.rs"
-
-[[include.rows]]
-pattern = "packages/superloop/src/bin/superloop-mail.rs"
-
-[[include.rows]]
-pattern = "packages/superloop/data/superloop-mail.service.in"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/service_tests.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/service_runtime_tests.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/configuration_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop/tests/mail_scan.py"
-
-[[include.rows]]
-pattern = "packages/superloop/tests/mail_custody.py"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/configuration_store.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/provision.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/configuration_store_tests.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/birth.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/birth_tests.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/worker_provision.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/worker_anchors.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-claude-hook/docs/mail-watcher.md"
-
-[[include.rows]]
-pattern = "packages/superloop-claude-hook/tests/inbox_wait.py"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/steering.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/src/launch/steering.rs"
-
-[[include.rows]]
-pattern = "packages/lane-lifecycle/src/observation.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/migration.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/migration_metadata.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/migration_tree.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/migration_relocation.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/src/launch/migration_inventory.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/migration_hold.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/migration_history.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/migration_inventory.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/migration_control.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/migration_cutover.rs"
-
-[[include.rows]]
-pattern = "packages/superloop/tests/mail_migration.py"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/door_entry.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/door_entry/identity.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/door_entry/consumer.py"
-
-[[include.rows]]
-pattern = "packages/loop-home/tests/door_entry.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/tests/driver_host.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/door_frame.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/door_frame/tests.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/anchor.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/anchor/transport.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/anchor/tests.rs"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/ancestor_owners.py"
-
-[[include.rows]]
-pattern = "packages/loop-home/src/mail/entry_anchors.rs"
-
-[[include.rows]]
-pattern = "packages/superloop/tests/mail_anchors.rs"
-
-[[include.rows]]
-pattern = "packages/run-worker/tests/mail_anchors.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-capture-admit/Cargo.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-capture-admit/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-capture-admit/meson.build"
-
-[[include.rows]]
-pattern = "packages/superloop-capture-admit/src/main.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-capture-admit/src/cli.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-capture-admit/src/copy.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-capture-admit/src/store.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-capture-admit/src/manifest.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-capture-admit/tests/subprocess_contract.rs"
-
-[[include.rows]]
-pattern = "packages/execute-command/src/workspace.rs"
-
-[[include.rows]]
-pattern = "packages/execute-command/src/workspace/classification.rs"
-
-[[include.rows]]
-pattern = "packages/execute-command/src/workspace/evidence.rs"
-
-[[include.rows]]
-pattern = "packages/execute-command/src/workspace/tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/src/requests/workspace_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/src/workspace_executor.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/src/workspace_executor_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/src/workspace_node.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/src/workspace_node_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/main.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/record.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/receipt.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/process.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/observe.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/identity.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/tests/subprocess_contract.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/Cargo.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/meson.build"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/src/placement.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/src/placement/reader.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/src/placement/tests.rs"
-
-[[include.rows]]
-pattern = "packages/permission-triage/src/journal/owner_index_tests.rs"
-
-[[include.rows]]
-pattern = "packages/permission-triage/src/journal/requests_index_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/lib.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/fixture.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/fixture_main.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/tests/fixture_contract.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/observation_cli.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/fixture_cli.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/src/placement/commands.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/src/placement/commands_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-lane/tests/placement_entry.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/policy.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/measure.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/state.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/store.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/test_support.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/channel.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/child_status.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/inventory.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/handoff_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/handoff.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/inventory_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/confinement.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/fifo.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/startup.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/process_pin.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/keeper.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/driver.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/driver_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/release.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/completion_client.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/completion_client_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/completion.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/completion_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/release_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/keeper_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/control.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/control_actions.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/control_action_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/control_client.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/control_client_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/control_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/manager.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/manager_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/tests/support/manager_native.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/tests/support/startup_native.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/tests/support/confinement_probe.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/sealer.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/sealer_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/tests/support/sealer_native.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/campaign.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/campaign_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/entry.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/control_client_actions.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/control_client_action_tests.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/observation.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/tests/support/campaign_evidence.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/lifecycle.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/src/launch/stop.rs"
-
-[[include.rows]]
-pattern = "packages/superloop-source-identity/Cargo.toml"
-
-[[include.rows]]
-pattern = "packages/superloop-source-identity/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-source-identity/meson.build"
-
-[[include.rows]]
-pattern = "packages/superloop-source-identity/src/lib.rs"

@@ -2,9 +2,6 @@
 namespace = "class.linter.policy.references.path-linking"
 version = [1, 0, 0]
 
-[owners.SUPERLOOPLINT.path-references]
-exclude = [{ name = "existing-package-outside-python-path-policy", pattern = '%s"packages/superloop-lint" [ "/" *VCHAR ]' }]
-
 [owners.EXECUTECOMMAND.path-references]
 # The Meson file list has no region reader; it is measured by the file census.
 exclude = [{ name = "execute-command-meson-build", pattern = '%s"packages/execute-command/meson.build"' }]
@@ -30,6 +27,7 @@ exclude = [
   { name = "infra-meson-build", pattern = '%s"infra/meson.build"' },
   # This Meson build definition has no region reader; its file lists are the census, not references.
   { name = "tests-meson-build", pattern = '%s"tests/meson.build"' },
+  { name = "tests-meson-path-template", pattern = '%s"tests/meson-paths.in"' },
   # This extensionless script has no suffix or exact-name region reader.
   { name = "steward-transcript-export-script", pattern = '%s"infra/steward/transcript-export"' },
   # This extensionless kit script has no suffix or exact-name region reader.

@@ -16,7 +16,7 @@ The cut validates declared paths before publication; the release battery builds 
 
 **Rule (Repository boundaries)** · `rule:buildcontracts:repository-boundaries`
 
-The tools repository holds reusable implementations and their public contracts. The generic repository holds reusable policy and shapes. Each instance owns its values, deployment maps, operational instructions and history. Dependencies point from an instance to public tools and policy; public contracts never depend on private instance labels. Independent checkouts and pinned source identities make each layer reviewable without another repository's administrative files. A lane preserves and tests the same source object before import. Publication and deployment retain their respective source identities rather than inferring equality from similar content.
+The tools repository holds reusable implementations and their public contracts. The generic repository holds reusable policy and shapes. Each instance owns its values, deployment maps, operational instructions and history. Dependencies point from an instance to public tools and policy; public contracts never depend on private instance labels. Independent checkouts and pinned source identities make each layer reviewable without another repository's administrative files. The linter is a separate repository: tools consume its publication-profile library and select its checker by a reviewed full commit, with the resolved lock and checked binary identity bound to that selection. A lane preserves and tests the same source object before import. Publication and deployment retain their respective source identities rather than inferring equality from similar content.
 
 **Criterion (Shared library eligibility)** · `crit:buildcontracts:shared-library-eligibility`
 
@@ -67,7 +67,6 @@ Tools-only workspace packages declare the shared `tracing` dependency, including
 |`loop-home`|Tier 1; release group `loop-home`.|
 |`superloop-test-support`|Tier 0; release group `test-support`; development dependency only.|
 |`permission-triage`|Tier 3; release group `requests`.|
-|`pulldown-cmark-to-cmark`|Tier 1; release group `pulldown-cmark-to-cmark`.|
 |`request-core`|Tier 1; release group `request-core`.|
 |`run-worker`|Tier 3; release group `run-worker`.|
 |`session-core`|Tier 1; release group `session-core`.|
@@ -82,7 +81,6 @@ Tools-only workspace packages declare the shared `tracing` dependency, including
 |`superloop-file-publication`|Tier 0; release group `superloop-file-publication`.|
 |`superloop-machine-output`|Tier 0; release group `superloop-machine-output`.|
 |`superloop-publication-selection`|Tier 0; release group `superloop-publication-selection`.|
-|`superloop-publication-profile`|Tools-only tier 1; release group `tools`.|
 |`superloop-correspondence`|Tier 2; release group `correspondence`.|
 |`superloop-execwrap`|Tier 1; release group `superloop-execwrap`.|
 |`superloop-gate-submit`|Tier 2; release group `superloop-gate-submit`.|
@@ -90,7 +88,6 @@ Tools-only workspace packages declare the shared `tracing` dependency, including
 |`superloop-credential-custody`|Tier 2; release group `credential-custody`.|
 |`superloop-install`|Tier 2; release group `superloop-install`.|
 |`superloop-lane`|Tier 2; release group `lane`.|
-|`superloop-lint`|Tier 2; release group `superloop-lint`.|
 |`superloop-node-status`|Tier 2; release group `node-status`.|
 |`superloop-pack`|Tier 2; release group `superloop-pack`.|
 |`superloop-run-report`|Tier 2; release group `superloop-run-report`.|
