@@ -150,7 +150,7 @@ fn antigravity_captured_desktop_system_rows() {
     let captured: Vec<_> = include_str!("fixtures/desktop-2.41.1-system-message.jsonl")
         .lines()
         .collect();
-    assert_eq!(captured.len(), 2);
+    assert_eq!(captured.len(), 4);
     append_row(
         &transcript,
         &serde_json::json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-18T10:26:40Z","content":"invented task"}),
@@ -188,6 +188,12 @@ fn antigravity_captured_desktop_system_rows() {
     let stop_value: serde_json::Value =
         serde_json::from_slice(&stop.stdout).expect("Stop protojson");
     assert_eq!(stop_value["decision"], "continue");
+    assert!(
+        stop_value["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("no schedule wakeup is armed")
+    );
     {
         let mut file = std::fs::OpenOptions::new()
             .append(true)
@@ -197,17 +203,26 @@ fn antigravity_captured_desktop_system_rows() {
             .expect("captured feedback");
         file.write_all(b"\n").expect("newline");
     }
-    let refreshed = run_at(
+    append_row(
+        &transcript,
+        &serde_json::json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-18T13:20:25Z","tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}}]}),
+    );
+    append_row(
+        &transcript,
+        &serde_json::json!({"source":"MODEL","type":"GENERIC","created_at":"2026-12-18T13:20:26Z","content":"Tool is running as a background task with task id: conv-9/task-2\nTask Description: Timer: 20m"}),
+    );
+    let allowed = run_at_env(
         &stop_payload(&cwd, &transcript, false),
         "stop",
         home,
         cwd_text,
+        &[(
+            "SUPERLOOP_ANTIGRAVITY_HOOK_TEST_NOW",
+            "2026-12-18T13:20:30Z",
+        )],
     );
-    assert_eq!(refreshed.status.code(), Some(0));
-    let pre = serde_json::json!({"hookEventName":"PreToolUse","conversationId":"session","rootConversationId":"session","transcriptPath":transcript,"cwd":cwd,"toolCall":{"name":"schedule","args":{"DurationSeconds":1200}}});
-    let allowed = run_at(&pre, "pre-tool-use", home, cwd_text);
     assert_eq!(allowed.status.code(), Some(0));
-    assert_eq!(allowed.stdout, b"{\"decision\":\"allow\"}\n");
+    assert_eq!(allowed.stdout, b"{}\n");
 }
 
 /// Reactive wakeups begin fresh turns, while plan prose cannot reset a turn's block cap.

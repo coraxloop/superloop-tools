@@ -386,7 +386,7 @@ fn decode(text: &str, base_offset: u64) -> Vec<Entry> {
                         } else if manage_result {
                             name == "manage_task"
                         } else if other_result {
-                            name != "schedule"
+                            !step_mismatch && name != "schedule"
                         } else {
                             !step_mismatch
                         }
@@ -747,6 +747,66 @@ mod tests {
                 .flat_map(|entry| entry.timers.as_ref().expect("timers"))
                 .any(|timer| timer.id.as_ref().expect("id") == "conv-9/task-structured")
         );
+    }
+
+    /// A mismatched unrelated result cannot consume a pending task cancellation.
+    /// ´claim:superloopantigravityhook:termination-notices-clear-live-timers´
+    /// ´test:unit:antigravity-mismatched-other-result-preserves-kill´
+    #[test]
+    fn antigravity_mismatched_other_result_preserves_kill() {
+        let rows = [
+            json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-01-01T00:00:00Z"}),
+            json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:01Z","step_index":10,"tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}}]}),
+            json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:02Z","step_index":11,"content":"Tool is running as a background task with task id: conv-9/task-live\nTask Description: Timer: 20m"}),
+            json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:03Z","step_index":20,"tool_calls":[{"name":"manage_task","args":{"Action":"kill","TaskId":"conv-9/task-live"}}]}),
+            json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:04Z","step_index":99,"content":"Task Description: unrelated output"}),
+            json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:05Z","step_index":21,"content":"Task \"conv-9/task-live\" cancelled."}),
+        ];
+        assert!(matches!(
+            heartbeat_armed_window(
+                &decoded(&rows[..5]),
+                heartbeat::parse_timestamp("2026-01-01T00:00:05Z").expect("now"),
+                false
+            ),
+            Ok(Some(true))
+        ));
+        assert!(matches!(
+            heartbeat_armed_window(
+                &decoded(&rows),
+                heartbeat::parse_timestamp("2026-01-01T00:00:06Z").expect("now"),
+                true
+            ),
+            Ok(Some(false))
+        ));
+    }
+
+    /// Captured task identifiers survive result decoding and clear on their firing notice.
+    /// ´claim:superloopantigravityhook:termination-notices-clear-live-timers´
+    /// ´test:unit:antigravity-captured-schedule-firing´
+    #[test]
+    fn antigravity_captured_schedule_firing() {
+        let captured: Vec<Value> =
+            include_str!("../tests/fixtures/desktop-2.41.1-system-message.jsonl")
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("captured row"))
+                .collect();
+        assert_eq!(captured.len(), 4);
+        let mut rows = vec![
+            json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-18T15:27:40Z"}),
+            json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-18T15:27:44Z","step_index":5997,"tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}}]}),
+            captured[2].clone(),
+        ];
+        let armed = heartbeat::parse_timestamp("2026-12-18T15:27:50Z").expect("armed time");
+        assert!(matches!(
+            heartbeat_armed_window(&decoded(&rows), armed, true),
+            Ok(Some(true))
+        ));
+        rows.push(captured[3].clone());
+        let fired = heartbeat::parse_timestamp("2026-12-18T15:47:50Z").expect("fired time");
+        assert!(matches!(
+            heartbeat_armed_window(&decoded(&rows), fired, true),
+            Ok(Some(false))
+        ));
     }
 
     /// Coalesced wakeups precede feedback so a following schedule belongs to the prompted turn.
