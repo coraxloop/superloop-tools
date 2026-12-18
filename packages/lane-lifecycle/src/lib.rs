@@ -208,6 +208,10 @@ pub trait Backend {
     fn isolate_process_group(&self) -> bool {
         false
     }
+    /// Return a backend-owned classed refusal token, if the reason has one.
+    fn refusal_token(&self, _reason: &str) -> Option<String> {
+        None
+    }
     /// Binary name that prefixes every diagnostic emitted by this backend.
     fn name(&self) -> &'static str;
 
@@ -2207,7 +2211,10 @@ fn execute_with_clock(
             0,
             &run_text,
         );
-        if let Some(token) = reason.as_deref().and_then(agy_refusal_token) {
+        if let Some(token) = reason
+            .as_deref()
+            .and_then(|reason| backend.refusal_token(reason))
+        {
             annotate_refusal(&mut report, &token);
         }
         let _ignored = atomic_write(&run_dir.join("run-report.txt"), &report);
@@ -2499,7 +2506,7 @@ fn execute_with_clock(
             Err(cause) => cause.strip_prefix("command build: "),
             _ => None,
         })
-        .and_then(agy_refusal_token);
+        .and_then(|reason| backend.refusal_token(reason));
     let session_load = backend.session_start_evidence(step_region.as_deref().unwrap_or_default());
     let session_load_written = session_load.as_ref().is_none_or(|evidence| {
         atomic_write(
@@ -4917,16 +4924,6 @@ fn report_bytes(
     report.into_bytes()
 }
 
-fn agy_refusal_token(reason: &str) -> Option<String> {
-    let (code, _) = reason.split_once(':')?;
-    let slug = code.strip_prefix("agy-")?;
-    (!slug.is_empty()
-        && slug
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
-    .then(|| execution_settings::token(code))
-}
-
 fn annotate_refusal(report: &mut Vec<u8>, token: &str) {
     if report.last() == Some(&b'\n') {
         report.pop();
@@ -5697,28 +5694,6 @@ mod tests {
         recover_dead_lock, resolve_run_dir, runtime_diagnostic, top_level_bool_value,
         top_level_string_value, top_level_u64_value, usage_diagnostic, write_thread_id,
     };
-
-    /// ´claim:lifecycle:agy-refusal-tokens-stay-scoped-to-classed-codes´
-    /// ´test:unit:agy-refusal-tokens-stay-scoped-to-classed-codes´
-    #[test]
-    fn agy_refusal_tokens_stay_scoped_to_classed_codes() {
-        assert_eq!(
-            super::agy_refusal_token("agy-auth-absent: not signed in"),
-            Some("agy-auth-absent".into())
-        );
-        for reason in [
-            "claude-auth-absent: no",
-            "agy-: empty",
-            "agy-BAD: no",
-            "agy-auth-absent",
-        ] {
-            assert_eq!(super::agy_refusal_token(reason), None);
-        }
-        let mut report =
-            super::report_bytes("synthetic", 1, 0, 60, super::Verdict::Failed, 0, "/runs/R");
-        super::annotate_refusal(&mut report, "agy-auth-absent");
-        assert!(report.ends_with(b" dir=/runs/R refusal=agy-auth-absent\n"));
-    }
 
     /// ´claim:lifecycle:two-monitors-in-one-run-get-distinct-capture-paths´
     /// ´test:unit:two-monitors-in-one-run-get-distinct-capture-paths´

@@ -153,6 +153,15 @@ fn auth_status(selected: &Path, cwd: &Path) -> Result<(), String> {
 }
 
 impl Backend for AgyBackend {
+    fn refusal_token(&self, reason: &str) -> Option<String> {
+        let (code, _) = reason.split_once(':')?;
+        let slug = code.strip_prefix("agy-")?;
+        (!slug.is_empty()
+            && slug
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
+        .then(|| code.to_owned())
+    }
     fn name(&self) -> &'static str {
         "agy-lane"
     }
@@ -428,6 +437,27 @@ pub(super) use entry::main as command;
 #[cfg(test)]
 mod tests {
     use super::{AgyBackend, Backend as _, TerminalResult};
+
+    /// # Panics
+    /// Panics if a non-Agy or malformed reason receives a durable refusal token.
+    /// ´claim:superlooplane:agy-refusal-tokens-stay-scoped-to-classed-codes´
+    /// ´test:unit:agy-refusal-tokens-stay-scoped-to-classed-codes´
+    #[test]
+    fn agy_refusal_tokens_stay_scoped_to_classed_codes() {
+        let backend = AgyBackend::default();
+        assert_eq!(
+            backend.refusal_token("agy-auth-absent: absent"),
+            Some("agy-auth-absent".into())
+        );
+        for reason in [
+            "claude-auth-absent: no",
+            "agy-: empty",
+            "agy-BAD: no",
+            "agy-auth-absent",
+        ] {
+            assert_eq!(backend.refusal_token(reason), None);
+        }
+    }
 
     /// # Panics
     /// Panics if pure authority is linked, writable, or retained after its source disappears.

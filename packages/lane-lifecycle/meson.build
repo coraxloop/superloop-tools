@@ -35,6 +35,6 @@ dependency_ledger += ['''
 ''']
 
 dependency_ledger += ['''
-{"kind":"call","site":"packages/lane-lifecycle/src/execution_settings.rs:& words [0]#1","caller":"lane-lifecycle","owner":"LANELIFECYCLE","selector":"& words [0]","callee":"external:lane-backend","lookup":"configured-external","setting":"LANE_BACKEND_ARGV","contract":"Validated backend_argv selected by claude or codex; retain settings evidence and resolved executable before allocating run state"}
+{"kind":"call","site":"packages/lane-lifecycle/src/execution_settings.rs:& words [0]#1","caller":"lane-lifecycle","owner":"LANELIFECYCLE","selector":"& words [0]","callee":"external:lane-backend","lookup":"configured-external","setting":"LANE_BACKEND_ARGV","contract":"Validated backend_argv selected by claude, codex, or agy; retain settings evidence and resolved executable before allocating run state"}
 {"kind":"data","identity":"driver-capacity-attempts","writer":"lane-lifecycle","readers":["external:orchestrator"],"format_authority":"packages/lane-lifecycle/README.md","format_contract":"capacity-attempts.txt records attempt number, provider capacity result, selected backoff and measured wait, with terminal report annotation; retries retain the captured thread and the original step budget","sites":[{"path":"packages/lane-lifecycle/src/lib.rs","anchor":"capacity-attempts.txt"}],"owner":"LANELIFECYCLE"}
 ''']
