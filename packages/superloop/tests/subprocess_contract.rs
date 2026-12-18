@@ -2595,6 +2595,10 @@ fn driver_launch_requires_a_known_explicit_backend() {
             vec!["--backend", "other"],
             "driver backend must be codex or claude, not other",
         ),
+        (
+            vec!["--backend", "agy"],
+            "backend-unavailable: agy boxed driver launch is not available",
+        ),
         (vec![], "usage: superloop driver-launch"),
     ] {
         let mut words = vec![

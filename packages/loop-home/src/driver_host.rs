@@ -10,12 +10,11 @@ use std::process::Command;
 
 use superloop_cli_common::driver_arguments;
 
-use crate::driver_launch::{DriverBackend, select_driver_backend};
+use crate::driver_launch::{DriverBackend, select_host_driver_backend};
 use crate::registry::{Registry, RunsRootMatchError};
 use crate::{LoopError, load_registry, registry_path};
 
-const USAGE: &str =
-    "driver-host requires LOOP --backend codex|claude [--host-settings ABSOLUTE_PATH] -- ARGS...";
+const USAGE: &str = "driver-host requires LOOP --backend codex|claude|agy [--host-settings ABSOLUTE_PATH] -- ARGS...";
 
 struct Request<'a> {
     loop_name: &'a str,
@@ -61,11 +60,11 @@ fn parse(arguments: &[OsString]) -> Result<Request<'_>, LoopError> {
                 .next()
                 .and_then(|value| value.to_str())
                 .ok_or_else(|| {
-                    LoopError::refusal("session --backend needs codex or claude before --")
+                    LoopError::refusal("session --backend needs codex, claude or agy before --")
                 })?;
             backend = Some(DriverBackend::parse(value).map_err(|_| {
                 LoopError::refusal(format!(
-                    "session --backend must be codex or claude, not {}",
+                    "session --backend must be codex, claude or agy, not {}",
                     value.escape_debug()
                 ))
             })?);
@@ -220,7 +219,7 @@ fn prepare(request: &Request<'_>, caller_home: &Path) -> Result<Command, LoopErr
             settings.path.display()
         )));
     }
-    let selected = select_driver_backend(&settings.driver_argv, request.backend)?;
+    let selected = select_host_driver_backend(&settings.driver_argv, request.backend)?;
     validate_driver_start(&selected, &settings.path)?;
     verify_effective_root(request, caller_home, &registry, root, &selected)?;
     let owner = nix::unistd::Uid::effective().as_raw();
@@ -273,10 +272,12 @@ fn prepare(request: &Request<'_>, caller_home: &Path) -> Result<Command, LoopErr
     command.env("TMPDIR", temporary);
     command
         .env_remove("CODEX_HOME")
-        .env_remove("CLAUDE_CONFIG_DIR");
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("AGY_HOME");
     match request.backend {
         DriverBackend::Codex => command.env("CODEX_HOME", vendor_home),
         DriverBackend::Claude => command.env("CLAUDE_CONFIG_DIR", vendor_home),
+        DriverBackend::Agy => command.env("AGY_HOME", vendor_home),
     };
     Ok(command)
 }

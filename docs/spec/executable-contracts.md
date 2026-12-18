@@ -47,3 +47,5 @@ Each correspondence binds its named interface to the ledger's installed, build-o
 The executable ledger supplies the concrete installed and build-output identities for these rows. Missing, duplicate or extra correspondences fail the census before a release can claim complete coverage.
 
 `superloop-lint` is selected by a full source revision from its own repository. The tools build uses an explicit checker path and verifies the binary's embedded source commit; tools does not install that executable.
+
+The host `agy` backend uses the existing `superloop-lane driver start|resume` executable identity; it introduces no installed alias or additional binary.

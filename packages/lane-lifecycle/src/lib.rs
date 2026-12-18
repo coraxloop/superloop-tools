@@ -235,6 +235,19 @@ pub trait Backend {
     /// Names the program or backend-specific configuration that refused.
     fn command(&self, config: &Config, run_dir: &Path) -> Result<Command, String>;
 
+    /// Select the child's standard input after the durable prompt is prepared.
+    ///
+    /// # Errors
+    /// Returns a backend-specific input preparation failure.
+    fn child_input(
+        &self,
+        _config: &Config,
+        _run_dir: &Path,
+        default_input: &Path,
+    ) -> Result<PathBuf, String> {
+        Ok(default_input.to_path_buf())
+    }
+
     /// Extract the durable thread identifier from an event stream.
     fn thread_id(&self, events: &[u8]) -> Option<String>;
 
@@ -253,6 +266,11 @@ pub trait Backend {
     /// `None` for every transcript, which leaves its interrupted steps
     /// unreconstructed.
     fn terminal_result(&self, events: &[u8]) -> Option<TerminalResult>;
+
+    /// Refuse a completed step when its own event stream violates a backend policy.
+    fn stream_policy_refusal(&self, _config: &Config, _events: &[u8]) -> Option<String> {
+        None
+    }
 
     /// Interpret one completed event line without estimating context from
     /// cumulative billing counters.
@@ -291,8 +309,8 @@ pub trait Backend {
     ///
     /// # Errors
     ///
-    /// Returns `()` when the isolated home cannot be created or is contaminated.
-    fn configure_pure(&self, config: &mut Config, run_dir: &Path) -> Result<(), ()>;
+    /// Returns an optional classed reason when the isolated home cannot be prepared.
+    fn configure_pure(&self, config: &mut Config, run_dir: &Path) -> Result<(), Option<String>>;
 }
 
 /// Classed evidence for invalid arguments.
@@ -2177,8 +2195,10 @@ fn execute_with_clock(
         );
     }
     let mut effective = config.clone();
-    if effective.pure && backend.configure_pure(&mut effective, &run_dir).is_err() {
-        let report = report_bytes(
+    if effective.pure
+        && let Err(reason) = backend.configure_pure(&mut effective, &run_dir)
+    {
+        let mut report = report_bytes(
             effective.name(),
             2,
             0,
@@ -2187,13 +2207,20 @@ fn execute_with_clock(
             0,
             &run_text,
         );
+        if let Some(token) = reason.as_deref().and_then(agy_refusal_token) {
+            annotate_refusal(&mut report, &token);
+        }
         let _ignored = atomic_write(&run_dir.join("run-report.txt"), &report);
         backend.step_released(&run_dir);
         drop(lock);
+        let diagnostic = reason.as_deref().map_or_else(
+            || usage_diagnostic(backend.name()),
+            |detail| diagnostic_line(backend.name(), "usage_error", detail),
+        );
         return LaneResult {
             status: 2,
             report,
-            diagnostic: Some(usage_diagnostic(backend.name())),
+            diagnostic: Some(diagnostic),
             stderr_diagnostic: None,
         };
     }
@@ -2459,6 +2486,20 @@ fn execute_with_clock(
         &child_result,
         Ok(ChildResult::Natural(_) | ChildResult::Terminal(_))
     );
+    let policy_refusal = (matches!(&child_result, Ok(ChildResult::Natural(exit)) if exit.success())
+        || matches!(&child_result, Ok(ChildResult::Terminal(result)) if !result.is_error()))
+    .then(|| backend.stream_policy_refusal(&effective, step_region.as_deref().unwrap_or_default()))
+    .flatten();
+    if let Some(reason) = &policy_refusal {
+        child_result = Err(reason.clone());
+    }
+    let refusal = policy_refusal
+        .as_deref()
+        .or_else(|| match &child_result {
+            Err(cause) => cause.strip_prefix("command build: "),
+            _ => None,
+        })
+        .and_then(agy_refusal_token);
     let session_load = backend.session_start_evidence(step_region.as_deref().unwrap_or_default());
     let session_load_written = session_load.as_ref().is_none_or(|evidence| {
         atomic_write(
@@ -2562,6 +2603,9 @@ fn execute_with_clock(
     if let Some(evidence) = &session_load {
         annotate_session_load(&mut report, evidence, session_load_written);
     }
+    if let Some(refusal) = &refusal {
+        annotate_refusal(&mut report, refusal);
+    }
     let publication = atomic_write(&run_dir.join("run-report.txt"), &report);
     if publication.is_ok() {
         let _ignored = lock.record_finished(&run_dir);
@@ -2591,6 +2635,9 @@ fn execute_with_clock(
         }
         if let Some(evidence) = &session_load {
             annotate_session_load(&mut failed_report, evidence, session_load_written);
+        }
+        if let Some(refusal) = &refusal {
+            annotate_refusal(&mut failed_report, refusal);
         }
         return LaneResult {
             status: 1,
@@ -4062,6 +4109,7 @@ fn run_child(
         .open(&diagnostics_path)
         .map_err(|error| format!("diagnostics file {}: {error}", diagnostics_path.display()))?;
     let input_path = child_input_path(config, run_dir);
+    let input_path = backend.child_input(config, run_dir, &input_path)?;
     let input = File::open(&input_path)
         .map_err(|error| format!("input {}: {error}", input_path.display()))?;
     let mut command = backend
@@ -4869,6 +4917,23 @@ fn report_bytes(
     report.into_bytes()
 }
 
+fn agy_refusal_token(reason: &str) -> Option<String> {
+    let (code, _) = reason.split_once(':')?;
+    let slug = code.strip_prefix("agy-")?;
+    (!slug.is_empty()
+        && slug
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
+    .then(|| execution_settings::token(code))
+}
+
+fn annotate_refusal(report: &mut Vec<u8>, token: &str) {
+    if report.last() == Some(&b'\n') {
+        report.pop();
+    }
+    report.extend_from_slice(format!(" refusal={token}\n").as_bytes());
+}
+
 /// Classed evidence that an earlier step's text was not published as this
 /// step's answer.
 fn withheld_message_diagnostic(backend_name: &str) -> Vec<u8> {
@@ -5633,6 +5698,28 @@ mod tests {
         top_level_string_value, top_level_u64_value, usage_diagnostic, write_thread_id,
     };
 
+    /// ´claim:lifecycle:agy-refusal-tokens-stay-scoped-to-classed-codes´
+    /// ´test:unit:agy-refusal-tokens-stay-scoped-to-classed-codes´
+    #[test]
+    fn agy_refusal_tokens_stay_scoped_to_classed_codes() {
+        assert_eq!(
+            super::agy_refusal_token("agy-auth-absent: not signed in"),
+            Some("agy-auth-absent".into())
+        );
+        for reason in [
+            "claude-auth-absent: no",
+            "agy-: empty",
+            "agy-BAD: no",
+            "agy-auth-absent",
+        ] {
+            assert_eq!(super::agy_refusal_token(reason), None);
+        }
+        let mut report =
+            super::report_bytes("synthetic", 1, 0, 60, super::Verdict::Failed, 0, "/runs/R");
+        super::annotate_refusal(&mut report, "agy-auth-absent");
+        assert!(report.ends_with(b" dir=/runs/R refusal=agy-auth-absent\n"));
+    }
+
     /// ´claim:lifecycle:two-monitors-in-one-run-get-distinct-capture-paths´
     /// ´test:unit:two-monitors-in-one-run-get-distinct-capture-paths´
     #[test]
@@ -6004,7 +6091,11 @@ mod tests {
             ".test-lane.lock"
         }
 
-        fn configure_pure(&self, _config: &mut Config, _run_dir: &Path) -> Result<(), ()> {
+        fn configure_pure(
+            &self,
+            _config: &mut Config,
+            _run_dir: &Path,
+        ) -> Result<(), Option<String>> {
             Ok(())
         }
     }
@@ -7180,8 +7271,12 @@ mod tests {
                 }
                 ".test-lane.lock"
             }
-            fn configure_pure(&self, _config: &mut Config, _run_dir: &Path) -> Result<(), ()> {
-                if self.case == 2 { Err(()) } else { Ok(()) }
+            fn configure_pure(
+                &self,
+                _config: &mut Config,
+                _run_dir: &Path,
+            ) -> Result<(), Option<String>> {
+                if self.case == 2 { Err(None) } else { Ok(()) }
             }
             fn step_released(&self, run_dir: &Path) {
                 self.calls.set(self.calls.get() + 1);
@@ -7283,7 +7378,11 @@ mod tests {
             fn lock_file(&self) -> &'static str {
                 ".test-lane.lock"
             }
-            fn configure_pure(&self, _config: &mut Config, _run_dir: &Path) -> Result<(), ()> {
+            fn configure_pure(
+                &self,
+                _config: &mut Config,
+                _run_dir: &Path,
+            ) -> Result<(), Option<String>> {
                 Ok(())
             }
             fn isolate_process_group(&self) -> bool {
@@ -7923,7 +8022,11 @@ mod tests {
             fn boxed_runtime(&self) -> bool {
                 true
             }
-            fn configure_pure(&self, _config: &mut Config, _run_dir: &Path) -> Result<(), ()> {
+            fn configure_pure(
+                &self,
+                _config: &mut Config,
+                _run_dir: &Path,
+            ) -> Result<(), Option<String>> {
                 Ok(())
             }
         }

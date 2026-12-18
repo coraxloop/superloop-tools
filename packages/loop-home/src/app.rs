@@ -22,7 +22,7 @@ use crate::verify::{
 };
 use crate::{CommandSpec, LoopError, LoopRecord, Runner, load_registry, registry_path};
 
-const USAGE: &str = "usage: superloop [--json] {enter <name> [--] <cmd> [args...]|driver-host LOOP --backend {codex|claude} [--host-settings ABSOLUTE_PATH] -- ARGS...|driver-launch LOOP RUN --driver-bin PATH --run-dir DIR --backend {codex|claude} -- ARGS...|provision <name>|migrate-cache <name> {--dry-run|--expect-digest HEX}|run-bridge gpg|ssh <name> [--] [args...]|verify <name>|show <name>}";
+const USAGE: &str = "usage: superloop [--json] {enter <name> [--] <cmd> [args...]|driver-host LOOP --backend {codex|claude|agy} [--host-settings ABSOLUTE_PATH] -- ARGS...|driver-launch LOOP RUN --driver-bin PATH --run-dir DIR --backend {codex|claude} -- ARGS...|provision <name>|migrate-cache <name> {--dry-run|--expect-digest HEX}|run-bridge gpg|ssh <name> [--] [args...]|verify <name>|show <name>}";
 static NEXT_REPORT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct ReportFile {
@@ -319,7 +319,12 @@ fn parse_driver_launch(arguments: &[String]) -> Result<Action, LoopError> {
             "usage: superloop driver-launch LOOP RUN --driver-bin PATH --run-dir DIR --backend {codex|claude} -- ARGS...",
         ));
     }
-    let backend = crate::driver_launch::DriverBackend::parse(&arguments[7])?;
+    let backend = crate::driver_launch::DriverBackend::parse(&arguments[7]).map_err(|_| {
+        LoopError::refusal(format!(
+            "driver backend must be codex or claude, not {}",
+            arguments[7]
+        ))
+    })?;
     if arguments.get(8).is_none_or(|word| word != "--") {
         return Err(LoopError::refusal(
             "driver-launch requires -- before arguments",

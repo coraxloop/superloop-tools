@@ -6,6 +6,9 @@ use std::path::Path;
 pub type DriverLock = (&'static str, u32, Option<u32>, bool);
 
 use superloop_cli_common::bound_roots::ProcessObservation;
+// Direct-source inclusion by the lane driver precedes its Agy module in the commit series.
+#[allow(unused_imports)]
+pub use superloop_cli_common::bound_roots::AGY_LOCK_FILE;
 pub use superloop_cli_common::bound_roots::{
     CLAUDE_LOCK_FILE, CODEX_LOCK_FILE, DRIVER_LOCK_FILES, parse_lock,
 };

@@ -428,7 +428,7 @@ fn validate_host_backend_settings(
     backends
         .iter()
         .map(|(name, value)| {
-            if name != "codex" && name != "claude" {
+            if name != "codex" && name != "claude" && name != "agy" {
                 return Err(refusal(
                     "bad-setting",
                     format!(

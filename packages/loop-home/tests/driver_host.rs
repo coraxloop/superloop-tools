@@ -13,6 +13,55 @@ use serde_json::Value;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+/// # Panics
+/// Panics if boxed and host selector admission become identical.
+/// ´claim:loophome:host-selector-preserves-boxed-two-vendor-boundary´
+/// ´test:integration:host-selector-admits-agy-while-boxed-selector-refuses-it´
+#[test]
+fn host_selector_admits_agy_while_boxed_selector_refuses_it() {
+    let fixture = Fixture::new();
+    fixture.write_settings(
+        &fixture
+            .standard_settings()
+            .replace("--backend\", \"codex", "--backend\", \"agy"),
+    );
+    let accepted = fixture.run("agy", &[OsString::from("-nstep")]);
+    assert_eq!(accepted.status.code(), Some(37), "{accepted:?}");
+    assert!(
+        fs::read_to_string(fixture.home.join("argv"))
+            .expect("host argv")
+            .contains("--backend\nagy\n")
+    );
+
+    let fixture = Fixture::new();
+    fixture.write_settings(
+        &fixture
+            .standard_settings()
+            .replace("--backend\", \"codex", "--backend\", \"other"),
+    );
+    fixture.refused(
+        fixture.command("agy", &[OsString::from("-nstep")]),
+        "driver_argv backend selector must be codex, claude, or agy, not other",
+    );
+}
+
+/// # Panics
+/// Panics if loop settings admit the host-only Agy backend.
+/// ´claim:loophome:agy-host-settings-do-not-expand-loop-worker-vendors´
+/// ´test:integration:agy-host-settings-do-not-expand-loop-worker-vendors´
+#[test]
+fn agy_host_settings_do_not_expand_loop_worker_vendors() {
+    for key in ["backend_argv", "vendor_hosts"] {
+        let source = format!("{key}.agy = [\"/synthetic/agy\"]\n");
+        let error = loop_home::workers_settings::validate_workers_settings(
+            &source,
+            std::path::Path::new("/synthetic/workers.toml"),
+        )
+        .expect_err("Agy belongs in owner host settings");
+        assert!(error.message().contains("unknown vendor agy"));
+    }
+}
+
 struct Fixture {
     home: PathBuf,
     registry: PathBuf,
@@ -21,6 +70,7 @@ struct Fixture {
     driver: PathBuf,
     codex: PathBuf,
     claude: PathBuf,
+    agy: PathBuf,
     runs: PathBuf,
     marker: PathBuf,
 }
@@ -41,7 +91,7 @@ impl Fixture {
             fs::set_permissions(directory, Permissions::from_mode(0o700))
                 .expect("private configuration");
         }
-        for backend in ["codex", "claude"] {
+        for backend in ["codex", "claude", "agy"] {
             let path = loop_config.join(backend);
             fs::create_dir(&path).expect("vendor home");
             fs::set_permissions(path, Permissions::from_mode(0o700)).expect("vendor home mode");
@@ -60,9 +110,10 @@ impl Fixture {
         let driver = home.join("durable-driver");
         let codex = home.join("host-codex");
         let claude = home.join("host-claude");
+        let agy = home.join("host-agy");
         superloop_test_support::publish_new(
             &driver,
-            b"#!/bin/sh\nprintf 'called\\n' > \"$INVOCATION_MARKER\"\nprintf '%s\\n' \"$@\" > \"$ARGV_LOG\"\nprintf '%s\\n' \"$LANE_SETTINGS_EVIDENCE\" > \"$EVIDENCE_LOG\"\nprintf '%s\\n' \"${CODEX_HOME:-}\" \"${CLAUDE_CONFIG_DIR:-}\" \"$LANE_RUNS_ROOT\" \"$TMPDIR\" > \"$ENV_LOG\"\nif [ -n \"${STDIN_LOG:-}\" ]; then cat > \"$STDIN_LOG\"; fi\nexec \"$BACKEND_PROGRAM\"\n",
+            b"#!/bin/sh\nprintf 'called\\n' > \"$INVOCATION_MARKER\"\nprintf '%s\\n' \"$@\" > \"$ARGV_LOG\"\nprintf '%s\\n' \"$LANE_SETTINGS_EVIDENCE\" > \"$EVIDENCE_LOG\"\nprintf '%s\\n' \"${CODEX_HOME:-}\" \"${CLAUDE_CONFIG_DIR:-}\" \"$LANE_RUNS_ROOT\" \"$TMPDIR\" \"${AGY_HOME:-}\" > \"$ENV_LOG\"\nif [ -n \"${STDIN_LOG:-}\" ]; then cat > \"$STDIN_LOG\"; fi\nexec \"$BACKEND_PROGRAM\"\n",
             0o700,
         )
         .expect("publish driver stand-in");
@@ -70,6 +121,7 @@ impl Fixture {
         superloop_test_support::publish_new(&codex, child, 0o700).expect("publish codex stand-in");
         superloop_test_support::publish_new(&claude, child, 0o700)
             .expect("publish claude stand-in");
+        superloop_test_support::publish_new(&agy, child, 0o700).expect("publish agy stand-in");
         let settings = loop_config.join("workers.toml");
         let host = config.join("host-workers.toml");
         let fixture = Self {
@@ -81,6 +133,7 @@ impl Fixture {
             driver,
             codex,
             claude,
+            agy,
             runs,
         };
         fixture.write_settings(&fixture.standard_settings());
@@ -98,9 +151,10 @@ impl Fixture {
 
     fn standard_host(&self) -> String {
         format!(
-            "backend_argv.codex = [\"{}\", \"host-fixed\"]\nbackend_argv.claude = [\"{}\", \"host-fixed\"]\n",
+            "backend_argv.codex = [\"{}\", \"host-fixed\"]\nbackend_argv.claude = [\"{}\", \"host-fixed\"]\nbackend_argv.agy = [\"{}\", \"host-fixed\"]\n",
             self.codex.display(),
-            self.claude.display()
+            self.claude.display(),
+            self.agy.display()
         )
     }
 
@@ -147,6 +201,7 @@ impl Fixture {
             .env("LANE_SETTINGS_EVIDENCE", "inherited")
             .env("CODEX_HOME", "/inherited/codex")
             .env("CLAUDE_CONFIG_DIR", "/inherited/claude")
+            .env("AGY_HOME", "/inherited/agy")
             .env("INVOCATION_MARKER", &self.marker)
             .env("ARGV_LOG", self.home.join("argv"))
             .env("EVIDENCE_LOG", self.home.join("evidence"))
@@ -155,10 +210,10 @@ impl Fixture {
             .env("CHAIN_LOG", self.home.join("chain"))
             .env(
                 "BACKEND_PROGRAM",
-                if backend == "codex" {
-                    &self.codex
-                } else {
-                    &self.claude
+                match backend {
+                    "codex" => &self.codex,
+                    "claude" => &self.claude,
+                    _ => &self.agy,
                 },
             );
         command
@@ -207,7 +262,7 @@ impl Drop for Fixture {
 /// ´test:integration:driver-host-public-matrix-retains-source-and-words´
 #[test]
 fn driver_host_public_matrix_retains_source_and_words() {
-    for backend in ["codex", "claude"] {
+    for backend in ["codex", "claude", "agy"] {
         for resume in [false, true] {
             let fixture = Fixture::new();
             let mut arguments = vec![OsString::from("-n"), OsString::from("step")];
@@ -268,14 +323,27 @@ fn driver_host_public_matrix_retains_source_and_words() {
             let lines = environment.lines().collect::<Vec<_>>();
             assert_eq!(lines[2], fixture.runs.to_string_lossy());
             assert_eq!(lines[3], fixture.home.to_string_lossy());
-            assert_eq!(
-                lines[usize::from(backend == "claude")],
-                fixture
-                    .home
-                    .join(format!(".config/loops/alpha/{backend}"))
-                    .to_string_lossy()
-            );
-            assert_eq!(lines[usize::from(backend == "codex")], "");
+            assert_eq!(!lines[4].is_empty(), backend == "agy");
+            if backend == "agy" {
+                assert_eq!(lines[0], "");
+                assert_eq!(lines[1], "");
+                assert_eq!(
+                    lines[4],
+                    fixture
+                        .home
+                        .join(".config/loops/alpha/agy")
+                        .to_string_lossy()
+                );
+            } else {
+                assert_eq!(
+                    lines[usize::from(backend == "claude")],
+                    fixture
+                        .home
+                        .join(format!(".config/loops/alpha/{backend}"))
+                        .to_string_lossy()
+                );
+                assert_eq!(lines[usize::from(backend == "codex")], "");
+            }
             let marker = fs::read_to_string(fixture.home.join("chain")).expect("child marker");
             assert!(marker.starts_with("1:alpha:"), "{marker:?}");
         }
