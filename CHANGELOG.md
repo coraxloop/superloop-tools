@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Pin every dependency from the linter repository to its `v0.23.0` release and refuse a lock that mixes linter source commits. Fresh consumers now resolve the checker, Markdown writer and publication profile from the same signed release without a manual lock update.
+
 ## [0.23.0] - 2026-12-18
 
 ### Changed
