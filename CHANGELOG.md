@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Compatibility: a Claude or Codex step that exits zero with a terminal error event now reports `exit=1` and `verdict=FAILED` (or `verdict=RATE-LIMITED` when a rejected Claude `rate_limit_event` precedes the terminal error) instead of `exit=0` and `verdict=ok`; this also applies to an over-budget step, which previously reported `exit=0` and `verdict=OVER-BUDGET`.
+
 ## [0.23.1] - 2026-12-18
 
 ### Fixed

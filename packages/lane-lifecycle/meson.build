@@ -30,6 +30,7 @@ dependency_ledger += ['''
 dependency_ledger += ['''
 {"kind":"call","site":"packages/lane-lifecycle/src/lib.rs:\"date\"#1","caller":"lane-lifecycle","owner":"LANELIFECYCLE","selector":"\"date\"","callee":"external:date","lookup":"public-command","contract":"Format wall-clock time in the requested machine-readable form"}
 {"kind":"call","site":"packages/lane-lifecycle/src/lib.rs:\"/usr/bin/sleep\"#1","caller":"lane-lifecycle","owner":"LANELIFECYCLE","selector":"\"/usr/bin/sleep\"","callee":"external:/usr/bin/sleep","lookup":"configured-external","contract":"Block for the specified duration until completion or signal"}
+{"kind":"call","site":"packages/lane-lifecycle/src/lib.rs:\"/usr/bin/sleep\"#2","caller":"lane-lifecycle","owner":"LANELIFECYCLE","selector":"\"/usr/bin/sleep\"","callee":"external:/usr/bin/sleep","lookup":"configured-external","contract":"Wait for the synthetic attempt-end file during a zero-exit terminal-error test"}
 ''']
 
 dependency_ledger += ['''
