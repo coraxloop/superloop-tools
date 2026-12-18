@@ -9,7 +9,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - Compatibility: a Claude or Codex step that exits zero with a terminal error event now reports `exit=1` and `verdict=FAILED` (or `verdict=RATE-LIMITED` when a rejected Claude `rate_limit_event` precedes the terminal error) instead of `exit=0` and `verdict=ok`; this also applies to an over-budget step, which previously reported `exit=0` and `verdict=OVER-BUDGET`.
-
 - Compatibility: box input now refuses `credential-mount` for a loop's Agy sign-in directory and `credential-image-input` for `jetski_state.pbtxt` and `antigravity-oauth-token*` files.
 - Compatibility: configured `workers.toml` `driver_argv` refuses `agy` as a `--backend` selector; host `driver-host --backend agy` remains available as an override.
 
