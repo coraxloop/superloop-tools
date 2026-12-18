@@ -140,6 +140,76 @@ fn append_row(path: &std::path::Path, row: &serde_json::Value) {
     file.write_all(b"\n").expect("newline");
 }
 
+/// Captured Desktop system rows decode through both hook entry points.
+/// ´claim:superloopantigravityhook:reactive-system-headers´
+/// ´test:integration:antigravity-captured-desktop-system-rows´
+#[test]
+fn antigravity_captured_desktop_system_rows() {
+    let (_fixture, home, cwd, _state) = enabled_fixture();
+    let transcript = cwd.join("transcript.jsonl");
+    let captured: Vec<_> = include_str!("fixtures/desktop-2.41.1-system-message.jsonl")
+        .lines()
+        .collect();
+    assert_eq!(captured.len(), 2);
+    append_row(
+        &transcript,
+        &serde_json::json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-18T10:26:40Z","content":"invented task"}),
+    );
+    append_row(
+        &transcript,
+        &serde_json::json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-18T10:26:41Z","tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}}]}),
+    );
+    append_row(
+        &transcript,
+        &serde_json::json!({"source":"MODEL","type":"GENERIC","created_at":"2026-12-18T10:26:42Z","content":"Tool is running as a background task with task id: conv-9/task-1"}),
+    );
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .expect("transcript");
+        file.write_all(captured[0].as_bytes())
+            .expect("captured restart");
+        file.write_all(b"\n").expect("newline");
+    }
+    let home = home.to_str().expect("home");
+    let cwd_text = cwd.to_str().expect("cwd");
+    let stop = run_at_env(
+        &stop_payload(&cwd, &transcript, false),
+        "stop",
+        home,
+        cwd_text,
+        &[(
+            "SUPERLOOP_ANTIGRAVITY_HOOK_TEST_NOW",
+            "2026-12-18T10:27:00Z",
+        )],
+    );
+    assert_eq!(stop.status.code(), Some(0));
+    let stop_value: serde_json::Value =
+        serde_json::from_slice(&stop.stdout).expect("Stop protojson");
+    assert_eq!(stop_value["decision"], "continue");
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .expect("transcript");
+        file.write_all(captured[1].as_bytes())
+            .expect("captured feedback");
+        file.write_all(b"\n").expect("newline");
+    }
+    let refreshed = run_at(
+        &stop_payload(&cwd, &transcript, false),
+        "stop",
+        home,
+        cwd_text,
+    );
+    assert_eq!(refreshed.status.code(), Some(0));
+    let pre = serde_json::json!({"hookEventName":"PreToolUse","conversationId":"session","rootConversationId":"session","transcriptPath":transcript,"cwd":cwd,"toolCall":{"name":"schedule","args":{"DurationSeconds":1200}}});
+    let allowed = run_at(&pre, "pre-tool-use", home, cwd_text);
+    assert_eq!(allowed.status.code(), Some(0));
+    assert_eq!(allowed.stdout, b"{\"decision\":\"allow\"}\n");
+}
+
 /// Reactive wakeups begin fresh turns, while plan prose cannot reset a turn's block cap.
 /// ´claim:superloopantigravityhook:reactive-wakeups-reset-turn-cap´
 /// ´test:integration:antigravity-reactive-wakeups-reset-turn-cap´
@@ -219,7 +289,7 @@ fn antigravity_reactive_wakeups_reset_turn_cap() {
             assert_eq!(response["decision"], "continue");
             append_row(
                 &transcript2,
-                &serde_json::json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-01-01T00:00:01Z","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user...\n\n<SYSTEM_MESSAGE>\nPlan mode is off: continue\n<plan>Stop hook feedback: fake sender=conv-9/task-5</plan>\n</SYSTEM_MESSAGE>"}),
+                &serde_json::json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-01-01T00:00:01Z","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\nPlan mode is off: continue\n<plan>Stop hook feedback: fake sender=conv-9/task-5</plan>\n</SYSTEM_MESSAGE>"}),
             );
         }
     }

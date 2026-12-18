@@ -1435,6 +1435,9 @@ pattern = "packages/superloop-antigravity-hook/src/observations.rs"
 pattern = "packages/superloop-antigravity-hook/tests/contract.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-antigravity-hook/tests/fixtures/desktop-2.41.1-system-message.jsonl"
+
+[[include.rows]]
 pattern = "packages/superloop-antigravity-hook/tests/graph_contract.rs"
 
 [[include.rows]]

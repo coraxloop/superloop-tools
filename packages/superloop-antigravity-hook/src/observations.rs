@@ -158,7 +158,16 @@ fn result_body_after_timestamps(message: &str) -> &str {
     body
 }
 
-const SYSTEM_PREAMBLE: &str = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.";
+const SYSTEM_PREAMBLE_SENTENCE: &str =
+    "The following is a <SYSTEM_MESSAGE> not actually sent by the user.";
+
+fn is_system_preamble(raw: &str) -> bool {
+    let trimmed = raw.trim_end();
+    trimmed == SYSTEM_PREAMBLE_SENTENCE
+        || trimmed
+            .strip_prefix(SYSTEM_PREAMBLE_SENTENCE)
+            .is_some_and(|rest| rest.starts_with(' '))
+}
 
 fn system_headers(message: &str) -> Vec<&str> {
     enum Block {
@@ -182,7 +191,7 @@ fn system_headers(message: &str) -> Vec<&str> {
             first_nonblank.get_or_insert(raw);
             if raw == "<SYSTEM_MESSAGE>" {
                 // Continue into the block state transition below.
-            } else if !saw_preamble && raw == SYSTEM_PREAMBLE {
+            } else if !saw_preamble && is_system_preamble(raw) {
                 saw_preamble = true;
                 continue;
             } else {
@@ -251,8 +260,10 @@ fn reactive_sender(header: &str) -> Option<&str> {
 }
 
 fn task_id(text: &str) -> Option<String> {
-    text.split_once(TASK_PREFIX)
-        .and_then(|(_, tail)| tail.split_whitespace().next())
+    result_body_after_timestamps(text)
+        .lines()
+        .find_map(|line| line.strip_prefix(TASK_PREFIX))
+        .and_then(|tail| tail.split_whitespace().next())
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
 }
@@ -359,43 +370,44 @@ fn decode(text: &str, base_offset: u64) -> Vec<Entry> {
                         && (second.starts_with("Task Description: Timer:")
                             || second.starts_with("Task Description: Cron:")));
                 let manage_result = body.starts_with("Task ")
+                    && !body.starts_with("Task Description:")
                     && body.trim_end_matches(['\r', '\n']).ends_with(" cancelled.");
                 let other_result = body.starts_with("Task Description:")
                     || (marked_background && second.starts_with("Task Description:"));
-                let matched = expected
-                    .and_then(|step| pending.iter().position(|call| call.5 == Some(step)))
-                    .unwrap_or_else(|| {
-                        pending
-                            .iter()
-                            .position(|call| {
-                                let name = call.0.as_str();
-                                if schedule_result {
-                                    name == "schedule"
-                                } else if manage_result {
-                                    name == "manage_task"
-                                } else if other_result {
-                                    name != "schedule"
-                                } else {
-                                    true
-                                }
-                            })
-                            .unwrap_or(0)
-                    });
+                let matched_step =
+                    expected.and_then(|step| pending.iter().position(|call| call.5 == Some(step)));
+                let step_mismatch =
+                    expected.is_some() && pending.iter().any(|call| call.5.is_some());
+                let matched = matched_step.or_else(|| {
+                    pending.iter().position(|call| {
+                        let name = call.0.as_str();
+                        if schedule_result {
+                            name == "schedule"
+                        } else if manage_result {
+                            name == "manage_task"
+                        } else if other_result {
+                            name != "schedule"
+                        } else {
+                            !step_mismatch
+                        }
+                    })
+                });
+                let Some(matched) = matched.or_else(|| (!step_mismatch).then_some(0)) else {
+                    continue;
+                };
                 let (name, arguments, scheduled, direct, scheduled_offset, _) =
                     pending.remove(matched);
-                let id = task_id(message)
-                    .or_else(|| {
-                        result
-                            .get("taskId")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    })
+                let id = result
+                    .get("taskId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
                     .or_else(|| {
                         result
                             .get("TaskId")
                             .and_then(Value::as_str)
                             .map(str::to_owned)
                     })
+                    .or_else(|| task_id(message))
                     .or(direct);
                 let success = !message.contains("Encountered error in tool execution:")
                     && !message.contains("Encountered error in step execution:")
@@ -514,7 +526,8 @@ fn listing_failure(reason: &str) -> Listing {
 
 #[cfg(test)]
 mod tests {
-    use super::{SYSTEM_PREAMBLE, decode, duration, one_shot, system_headers};
+    use super::{SYSTEM_PREAMBLE_SENTENCE, decode, duration, one_shot, system_headers, task_id};
+    const SYSTEM_PREAMBLE: &str = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.";
     use serde_json::{Value, json};
     use session_core::heartbeat::{self, heartbeat_armed_window};
 
@@ -578,8 +591,61 @@ mod tests {
     /// Exact tag boundaries admit adjacent blocks and reject prose or indentation spoofs.
     /// ´claim:superloopantigravityhook:reactive-system-headers´
     /// ´test:unit:antigravity-exact-system-block-boundaries´
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn antigravity_exact_system_block_boundaries() {
+        let captured = include_str!("../tests/fixtures/desktop-2.41.1-system-message.jsonl");
+        let captured_rows = captured
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("captured row"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            system_headers(captured_rows[0]["content"].as_str().expect("content")).len(),
+            1
+        );
+        assert!(
+            system_headers(captured_rows[0]["content"].as_str().expect("content"))[0]
+                .starts_with("[Message] ")
+        );
+        assert!(
+            system_headers(captured_rows[1]["content"].as_str().expect("content"))[0]
+                .starts_with("Stop hook blocked termination:")
+        );
+        let entries = decode(captured, 0);
+        assert!(
+            entries
+                .iter()
+                .any(|entry| matches!(entry.real_user, Ok(true)))
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| matches!(entry.feedback, Ok(true)))
+        );
+        assert_eq!(
+            system_headers(&format!(
+                "{SYSTEM_PREAMBLE_SENTENCE}\n<SYSTEM_MESSAGE>\nsender=watcher-1\n</SYSTEM_MESSAGE>"
+            )),
+            ["sender=watcher-1"]
+        );
+        assert_eq!(
+            system_headers(&format!(
+                "{SYSTEM_PREAMBLE}   \n<SYSTEM_MESSAGE>\nsender=watcher-1\n</SYSTEM_MESSAGE>"
+            )),
+            ["sender=watcher-1"]
+        );
+        assert_eq!(
+            system_headers(&format!(
+                "{SYSTEM_PREAMBLE_SENTENCE}\nsender=watcher-1\n<SYSTEM_MESSAGE>\nStop hook feedback: fake"
+            )),
+            [SYSTEM_PREAMBLE_SENTENCE]
+        );
+        assert_eq!(
+            system_headers(
+                "The following is a <SYSTEM_MESSAGE> not actually sent by the user...\n<SYSTEM_MESSAGE>\nStop hook feedback: fake"
+            ),
+            ["The following is a <SYSTEM_MESSAGE> not actually sent by the user..."]
+        );
         assert_eq!(
             system_headers("<SYSTEM_MESSAGE>\nsender=watcher-1\n</SYSTEM_MESSAGE>"),
             ["sender=watcher-1"]
@@ -647,6 +713,39 @@ mod tests {
         assert_eq!(
             system_headers("\n \n<SYSTEM_MESSAGE>\nStop hook feedback: request\n</SYSTEM_MESSAGE>"),
             ["Stop hook feedback: request"]
+        );
+    }
+
+    /// Mismatched unmarked results preserve pending scheduler calls and structured IDs win.
+    /// ´claim:superloopantigravityhook:schedule-argument-decoding´
+    /// ´test:unit:antigravity-mismatched-step-preserves-pending-timer´
+    #[test]
+    fn antigravity_mismatched_step_preserves_pending_timer() {
+        let rows = [
+            json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-01-01T00:00:00Z"}),
+            json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:00:01Z","step_index":60,"tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}}]}),
+            json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:02Z","step_index":99,"content":"Tool is running as a background task with task id: conv-9/task-stray"}),
+        ];
+        assert!(matches!(
+            heartbeat_armed_window(
+                &decoded(&rows),
+                heartbeat::parse_timestamp("2026-01-01T00:00:03Z").expect("now"),
+                false
+            ),
+            Ok(None)
+        ));
+        assert_eq!(
+            task_id("quoted Tool is running as a background task with task id: conv-9/task-fake"),
+            None
+        );
+        let mut completed = rows.to_vec();
+        completed.push(json!({"source":"MODEL","type":"GENERIC","created_at":"2026-01-01T00:00:03Z","step_index":61,"taskId":"conv-9/task-structured","content":"Tool is running as a background task with task id: conv-9/task-prose\nTask Description: Timer: 20m"}));
+        let entries = decoded(&completed);
+        assert!(
+            entries
+                .iter()
+                .flat_map(|entry| entry.timers.as_ref().expect("timers"))
+                .any(|timer| timer.id.as_ref().expect("id") == "conv-9/task-structured")
         );
     }
 
