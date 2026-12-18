@@ -27,7 +27,7 @@ superloop-cli-common = { path = "packages/superloop-cli-common" }
 superloop-byte-match = { path = "packages/superloop-byte-match" }
 superloop-source-identity = { path = "packages/superloop-source-identity" }
 superloop-machine-output = { path = "packages/superloop-machine-output" }
-superloop-publication-profile = { git = "https://github.com/coraxloop/superloop-lint", rev = "007fc17b5be1f869dac581db45ce0ee50ba23048" }
+superloop-publication-profile = { git = "https://github.com/coraxloop/superloop-lint", tag = "v0.23.0" }
 superloop-lint = { git = "https://github.com/coraxloop/superloop-lint" }
 superloop-test-support = { path = "packages/superloop-test-support" }
 clap = { version = "4", features = ["derive"] }

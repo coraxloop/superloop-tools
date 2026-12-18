@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- Select `superloop-lint` and `superloop-publication-profile` from the signed linter repository revision, and keep tools declaration assertions in this tree. Tools builds and installs no linter; operations installs its separately signed release beside tools. Compatibility: tools gates, Meson checks and pack acceptance use the selected checker, and consumers of the publication profile resolve it from the linter repository. The linter and Markdown writer sources and the two linter specification documents live in that repository; tools imports the documents' labels for its citations.
+- Select `superloop-lint` and `superloop-publication-profile` from the signed linter repository release `v0.23.0`, and keep tools declaration assertions in this tree. Tools builds and installs no linter; operations installs its separately signed release beside tools. Compatibility: tools gates, Meson checks and pack acceptance use the selected checker, and consumers of the publication profile resolve it from the linter repository. The linter and Markdown writer sources and the two linter specification documents live in that repository; tools imports the documents' labels for its citations.
 
 ## [0.22.0] - 2026-12-17
 
