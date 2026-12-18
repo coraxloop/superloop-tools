@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-18
+
 ### Fixed
 
 - Match anchored Antigravity server-restart notices across any stopped subject (`[Notice] All your ` followed by a first sentence ending in ` have been stopped due to server restart`) so restarts while subagents are active clear armed timers before `Stop` evaluates. Compatibility: `sender=system` and bare restart headers naming subagents alongside or instead of background tasks now clear live timers; matching is scoped to the first sentence, and non-`system` senders and other stop causes remain excluded.
@@ -1544,7 +1546,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.24.1...HEAD
+[0.24.1]: https://github.com/coraxloop/superloop-tools/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/coraxloop/superloop-tools/compare/v0.23.1...v0.24.0
 [0.23.1]: https://github.com/coraxloop/superloop-tools/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/coraxloop/superloop-tools/compare/v0.22.0...v0.23.0
