@@ -215,7 +215,7 @@ fn hook_subcommand_rejects_arguments_as_usage_without_echoing_them() {
     assert_eq!(output.stdout, [] as [u8; 0]);
     assert_eq!(
         output.stderr,
-        b"superloop orchestrator: expected on|off|status [--global] or decide FILE\n"
+        b"superloop orchestrator: expected on|off|status [--harness auto|claude|antigravity] [--global] [--all] or decide FILE\n"
     );
     assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
 }
@@ -233,7 +233,7 @@ fn toggle_usage_returns_two_and_never_creates_state() {
         let output = std::process::Command::new(
             std::env::var_os("SUPERLOOP_TEST_BINARY").expect("SUPERLOOP_TEST_BINARY"),
         )
-        .arg("orchestrator")
+        .args(["orchestrator", "--harness", "claude"])
         .args(&arguments)
         .env("HOME", directory.home())
         .env("ORCHESTRATOR_STATE_DIR", directory.state_dir())
@@ -247,7 +247,7 @@ fn toggle_usage_returns_two_and_never_creates_state() {
         assert_eq!(output.stdout, [] as [u8; 0]);
         assert_eq!(
             output.stderr,
-            b"superloop orchestrator: expected on|off|status [--global] or decide FILE\n"
+            b"superloop orchestrator: expected on|off|status [--harness auto|claude|antigravity] [--global] [--all] or decide FILE\n"
         );
         assert!(!directory.state_dir().exists());
     }
@@ -265,7 +265,10 @@ fn no_arguments_preserves_shell_toggle_default_status() {
     )
     .arg("orchestrator")
     .env("HOME", directory.home())
-    .env("ORCHESTRATOR_STATE_DIR", directory.state_dir())
+    .env_remove("ORCHESTRATOR_STATE_DIR")
+    .env_remove("CLAUDECODE")
+    .env_remove("ANTIGRAVITY_AGENT")
+    .env_remove("ANTIGRAVITY_LS_VERSION")
     .env("ORCHESTRATION_FILE", directory.rulebook())
     .env("PWD", &project)
     .current_dir(&project)
@@ -273,21 +276,26 @@ fn no_arguments_preserves_shell_toggle_default_status() {
     .expect("run default status");
 
     assert_eq!(output.status.code(), Some(0));
-    assert!(
-        String::from_utf8(output.stdout)
-            .expect("status UTF-8")
-            .starts_with(&format!(
-                "ON ({})\nglobal: on\nproject: on\n",
-                project.display()
-            ))
+    let status = String::from_utf8(output.stdout).expect("status UTF-8");
+    let prefix = format!(
+        "ON [claude] ({})\nharness: claude\nglobal: on\nproject: on\nrulebook: {}",
+        project.display(),
+        directory.rulebook().display()
     );
+    let next = format!(
+        "ON [antigravity] ({})\nharness: antigravity\nglobal: on\nproject: on\nrulebook: {}",
+        project.display(),
+        directory.rulebook().display()
+    );
+    assert!(status.starts_with(&prefix), "{status}");
+    assert!(status.contains(&format!("\n\n{next}")), "{status}");
     assert_eq!(output.stderr, [] as [u8; 0]);
-    assert!(!directory.state_dir().exists());
+    assert!(!directory.home().join(".local/state").exists());
     for arguments in [vec!["status"], vec!["status", "--global"]] {
         let output = std::process::Command::new(
             std::env::var_os("SUPERLOOP_TEST_BINARY").expect("SUPERLOOP_TEST_BINARY"),
         )
-        .arg("orchestrator")
+        .args(["orchestrator", "--harness", "claude"])
         .args(arguments)
         .env("HOME", directory.home())
         .env("ORCHESTRATOR_STATE_DIR", directory.state_dir())
@@ -303,7 +311,7 @@ fn no_arguments_preserves_shell_toggle_default_status() {
         let output = std::process::Command::new(
             std::env::var_os("SUPERLOOP_TEST_BINARY").expect("SUPERLOOP_TEST_BINARY"),
         )
-        .arg("orchestrator")
+        .args(["orchestrator", "--harness", "claude"])
         .arg(argument)
         .env("HOME", directory.home())
         .env("ORCHESTRATOR_STATE_DIR", directory.state_dir())
@@ -331,7 +339,7 @@ fn deployed_rulebook_and_state_defaults_derive_from_home() {
     let output = std::process::Command::new(
         std::env::var_os("SUPERLOOP_TEST_BINARY").expect("SUPERLOOP_TEST_BINARY"),
     )
-    .arg("orchestrator")
+    .args(["orchestrator", "--harness", "claude"])
     .arg("status")
     .env("HOME", &home)
     .env_remove("ORCHESTRATOR_STATE_DIR")

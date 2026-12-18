@@ -328,11 +328,11 @@ impl Backend for CodexBackend {
     }
 
     fn lock_file(&self) -> &'static str {
-        ".codex-lane.lock"
+        crate::driver::monitor_lock::CODEX_LOCK_FILE
     }
 
-    fn configure_pure(&self, _config: &mut Config, _run_dir: &Path) -> Result<(), ()> {
-        Err(())
+    fn configure_pure(&self, _config: &mut Config, _run_dir: &Path) -> Result<(), Option<String>> {
+        Err(None)
     }
 }
 

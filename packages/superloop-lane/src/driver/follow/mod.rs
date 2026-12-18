@@ -1002,7 +1002,7 @@ fn driver_observation(run_dir: &Path) -> DriverObservation {
 
 // A completed snapshot is scoped to this exact step and is never a live lock.
 fn read_finished_state(run_dir: &Path) -> Option<(monitor_lock::DriverLock, Option<Vec<u8>>)> {
-    let names = [".codex-lane.lock", ".claude-lane.lock"];
+    let names = monitor_lock::DRIVER_LOCK_FILES;
     if names
         .iter()
         .any(|name| match fs::symlink_metadata(run_dir.join(name)) {

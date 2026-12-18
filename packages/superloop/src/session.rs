@@ -3,6 +3,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use session_core::Harness;
 use session_core::heartbeat::{
     self, Entry, FailureClass, Observations, StopFields, StopInput, Timer,
 };
@@ -24,8 +25,7 @@ pub fn dispatch(args: &[OsString]) -> Option<u8> {
 }
 
 fn run(subject: &str, args: &[OsString]) -> Result<Vec<u8>, String> {
-    let action = args.first().and_then(|a| a.to_str()).unwrap_or("status");
-    if action == "decide" {
+    if args.first().and_then(|a| a.to_str()) == Some("decide") {
         let [_, file] = args else {
             return Err("decide requires one neutral observation file".into());
         };
@@ -35,10 +35,79 @@ fn run(subject: &str, args: &[OsString]) -> Result<Vec<u8>, String> {
             orchestrator_decision(Path::new(file))
         };
     }
-    let global = subject == "orchestrator" && args.get(1).is_some_and(|a| a == "--global");
-    if args.len() > 1 && !(global && args.len() == 2) {
-        return Err("expected on|off|status [--global] or decide FILE".into());
+    let mut action = None;
+    let mut global = false;
+    let mut all = false;
+    let mut explicit = None;
+    let mut tail = args.iter();
+    while let Some(word) = tail.next() {
+        match word.to_str() {
+            Some(value @ ("on" | "off" | "status")) if action.is_none() => action = Some(value),
+            Some("--global") if subject == "orchestrator" && !global => global = true,
+            Some("--all") if !all => all = true,
+            Some("--harness") if explicit.is_none() => {
+                explicit = Some(match tail.next().and_then(|value| value.to_str()) {
+                    Some("auto") => None,
+                    Some("claude") => Some(Harness::Claude),
+                    Some("antigravity") => Some(Harness::Antigravity),
+                    _ => return Err("--harness requires auto, claude or antigravity".into()),
+                });
+            }
+            _ => return Err("expected on|off|status [--harness auto|claude|antigravity] [--global] [--all] or decide FILE".into()),
+        }
     }
+    let action = action.unwrap_or("status");
+    if all && (action != "status" || explicit.is_some()) {
+        return Err("--all requires status without --harness".into());
+    }
+    let selected = if all {
+        None
+    } else {
+        explicit.flatten().or_else(|| detected_harness(subject))
+    };
+    if selected.is_none() && action != "status" {
+        return Err("ambiguous harness; pass --harness claude or --harness antigravity".into());
+    }
+    let harnesses: Vec<_> = selected.map_or_else(
+        || vec![Harness::Claude, Harness::Antigravity],
+        |one| vec![one],
+    );
+    let mut output = Vec::new();
+    for (index, harness) in harnesses.into_iter().enumerate() {
+        if index != 0 && subject == "orchestrator" {
+            output.push(b'\n');
+        }
+        let result = run_toggle(subject, action, global, harness)?;
+        output.extend(result);
+    }
+    Ok(output)
+}
+
+fn detected_harness(subject: &str) -> Option<Harness> {
+    let antigravity = ["ANTIGRAVITY_AGENT", "ANTIGRAVITY_LS_VERSION"]
+        .into_iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    let claude = std::env::var_os("CLAUDECODE").is_some_and(|value| !value.is_empty());
+    match (antigravity, claude) {
+        (true, false) => Some(Harness::Antigravity),
+        (false, true) => Some(Harness::Claude),
+        (false, false)
+            if subject == "orchestrator"
+                && std::env::var_os("ORCHESTRATOR_STATE_DIR")
+                    .is_some_and(|value| !value.is_empty()) =>
+        {
+            Some(Harness::Claude)
+        }
+        _ => None,
+    }
+}
+
+fn run_toggle(
+    subject: &str,
+    action: &str,
+    global: bool,
+    harness: Harness,
+) -> Result<Vec<u8>, String> {
     let result = if subject == "heartbeat" {
         use session_core::heartbeat_toggle::{ToggleCommand, execute};
         let command = match action {
@@ -47,7 +116,7 @@ fn run(subject: &str, args: &[OsString]) -> Result<Vec<u8>, String> {
             "status" => ToggleCommand::Status,
             _ => return Err("expected on|off|status or decide FILE".into()),
         };
-        execute(command, &state_dir()?)
+        execute(command, &state_dir(harness)?, harness)
     } else {
         use session_core::orchestrator_toggle::{ToggleCommand, execute};
         let command = match action {
@@ -56,15 +125,32 @@ fn run(subject: &str, args: &[OsString]) -> Result<Vec<u8>, String> {
             "status" => ToggleCommand::Status,
             _ => return Err("expected on|off|status [--global] or decide FILE".into()),
         };
-        execute(command, global)
+        execute(command, global, harness, &orchestrator_state_dir(harness)?)
     };
     result.map_err(|_| "cannot access the selected session state".into())
 }
 
-fn state_dir() -> Result<PathBuf, String> {
+fn state_dir(harness: Harness) -> Result<PathBuf, String> {
     std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".local/state/superloop-tools/hook"))
+        .filter(|home| !home.is_empty())
+        .map(|home| harness.state_dir(Path::new(&home)))
         .ok_or_else(|| "HOME is required".into())
+}
+
+fn orchestrator_state_dir(harness: Harness) -> Result<PathBuf, String> {
+    if harness == Harness::Claude
+        && let Some(path) =
+            std::env::var_os("ORCHESTRATOR_STATE_DIR").filter(|value| !value.is_empty())
+    {
+        let selected = PathBuf::from(path);
+        if let Some(rest) = selected.to_str().and_then(|text| text.strip_prefix("~/"))
+            && let Some(home) = std::env::var_os("HOME")
+        {
+            return Ok(PathBuf::from(home).join(rest));
+        }
+        return Ok(selected);
+    }
+    state_dir(harness)
 }
 
 #[derive(Deserialize)]
@@ -184,7 +270,7 @@ fn heartbeat_decision(path: &Path) -> Result<Vec<u8>, String> {
     };
     let result = heartbeat::run(
         &input,
-        &state_dir()?,
+        &state_dir(Harness::Claude)?,
         heartbeat::Timing::system(),
         &observations,
         observations.0.listing(),

@@ -351,7 +351,7 @@ fn isolated_stop_and_permission() {
     let stop = fixture.run("stop", &fixture.payload("Stop"), "", "0");
     assert_eq!(stop.status.code(), Some(2));
     assert_eq!(stop.stdout, [] as [u8; 0]);
-    assert_eq!(stop.stderr, b"HEARTBEAT GUARD: no wakeup is currently armed and the heartbeat toggle is ON. did you use ListAgents, are all your watchers happy? Please set the ScheduleWakeup now (the turn then ends naturally on its result), or - if this turn genuinely ends blocked on the user with nothing in flight - run `superloop heartbeat off` first, then end the turn.");
+    assert_eq!(stop.stderr, b"HEARTBEAT GUARD: no wakeup is currently armed and the heartbeat toggle is ON. did you use ListAgents, are all your watchers happy? Please set the ScheduleWakeup now (the turn then ends naturally on its result), or - if this turn genuinely ends blocked on the user with nothing in flight - run `superloop heartbeat off --harness claude` first, then end the turn.");
     let mut payload: Value =
         serde_json::from_slice(&fixture.payload("PreToolUse")).expect("payload");
     payload["tool_name"] = json!("Read");
@@ -366,6 +366,28 @@ fn isolated_stop_and_permission() {
         assert_eq!(result.stdout, response.as_bytes());
         assert_eq!(result.stderr, [] as [u8; 0]);
     }
+}
+
+fn pinned_unprompted_message() {
+    let fixture = Fixture::new("unprompted-message");
+    fixture.enabled();
+    let entries = [
+        json!({"type":"user","message":{"content":"invented task"}}),
+        json!({"type":"assistant","timestamp":"2099-01-01T00:00:00Z","message":{"content":[{"type":"tool_use","name":"ScheduleWakeup","id":"timer","input":{"delaySeconds":1200}}]}}),
+        json!({"type":"user","timestamp":"2099-01-01T00:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"timer","is_error":false}]}}),
+    ];
+    fs::write(
+        fixture.root.join("transcript"),
+        entries
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .expect("transcript");
+    let output = fixture.run("stop", &fixture.payload("Stop"), "", "0");
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.stderr, b"HEARTBEAT GUARD EXCEPTION (unprompted arm): ScheduleWakeup was armed UNPROMPTED this turn (before any guard block). Protocol: never arm unprompted - work, reply in text, and arm only when this hook prompts (or run `superloop heartbeat off --harness claude` when genuinely blocked on the user).");
 }
 
 fn heartbeat_oracle_fixtures() {
@@ -506,6 +528,7 @@ fn main() {
     refusal_matrix();
     isolated_and_combined_contexts();
     isolated_stop_and_permission();
+    pinned_unprompted_message();
     heartbeat_oracle_fixtures();
     instance_and_elf_refusals();
     std::io::stdout().write_all(b"adapter contract: event validation, reply bytes, combined contexts, refusal matrix and helper checks passed\n").expect("fixture result");

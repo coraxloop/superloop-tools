@@ -75,6 +75,7 @@ Tools-only workspace packages declare the shared `tracing` dependency, including
 |`superloop-chat-export`|Tier 2; release group `superloop-chat-export`.|
 |`superloop-claude-desktop`|Tier 2; release group `claude-desktop`.|
 |`superloop-claude-hook`|Tier 3; release group `claude-hook`.|
+|`superloop-antigravity-hook`|Tier 3; release group `antigravity-hook`.|
 |`superloop-cli-common`|Tier 0; release group `superloop-cli-common`.|
 |`superloop-byte-match`|Tier 0; release group `superloop-byte-match`.|
 |`superloop-source-identity`|Tier 0; release group `superloop-source-identity`.|
@@ -98,7 +99,7 @@ Tools-only workspace packages declare the shared `tracing` dependency, including
 
 |Package|Tier and domain|Accountable owner|Consumers|
 |-------|---------------|-----------------|---------|
-|`session-core`|Internal tier 1: typed session observations, heartbeat and rulebook decisions, toggles and persistence.|ORCHESTRATORHOOK|The Claude adapter and loop session entry points.|
+|`session-core`|Internal tier 1: typed session observations, heartbeat and rulebook decisions, toggles and persistence.|ORCHESTRATORHOOK|The Claude and Antigravity adapters and loop session entry points.|
 |`request-core`|Internal tier 1: common request transitions, single-use claims, identical-retry completion, review identities and atomic transactions.|PERMISSIONTRIAGE|The permission/request release group and lane door integration.|
 |`execute-command`|Internal tier 1: command judgement, escalation and learning through bounded semantic persistence operations.|PERMISSIONTRIAGE|Door, permission hook, gateway and direct session adapters.|
 

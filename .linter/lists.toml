@@ -629,6 +629,9 @@ allowances = []
 [SUPERLOOPCLAUDEHOOK."profile.tests-conform"]
 allowances = []
 
+[SUPERLOOPANTIGRAVITYHOOK."profile.tests-conform"]
+allowances = []
+
 [SUPERLOOPCORRESPONDENCE."profile.tests-conform"]
 allowances = []
 
@@ -841,6 +844,36 @@ allowances = []
 allowances = []
 
 [SUPERLOOPCLAUDEHOOK."labels.outlines-conform"]
+allowances = []
+
+[SUPERLOOPANTIGRAVITYHOOK."labels.mints-well-formed"]
+allowances = []
+
+[SUPERLOOPANTIGRAVITYHOOK."labels.mints-kind-conform"]
+allowances = []
+
+[SUPERLOOPANTIGRAVITYHOOK."labels.mints-unique"]
+allowances = []
+
+[SUPERLOOPANTIGRAVITYHOOK."labels.heads-conform"]
+allowances = []
+
+[SUPERLOOPANTIGRAVITYHOOK."labels.citations-local-resolve"]
+allowances = []
+
+[SUPERLOOPANTIGRAVITYHOOK."labels.citations-import-form"]
+allowances = []
+
+[SUPERLOOPANTIGRAVITYHOOK."labels.citations-imported-resolve"]
+allowances = []
+
+[SUPERLOOPANTIGRAVITYHOOK."labels.citations-layer-conform"]
+allowances = []
+
+[SUPERLOOPANTIGRAVITYHOOK."labels.generated-regions-conform"]
+allowances = []
+
+[SUPERLOOPANTIGRAVITYHOOK."labels.outlines-conform"]
 allowances = []
 
 [REQUESTCORE."labels.mints-well-formed"]

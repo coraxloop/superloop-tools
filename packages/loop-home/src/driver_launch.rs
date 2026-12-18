@@ -10,11 +10,12 @@ use nix::sys::stat::{Mode, fstat};
 use self::run_paths::{PinnedRunPath, pin_run_directory, pin_runs_root};
 use crate::{LoopError, LoopRecord};
 
-/// Backend explicitly carried across the private boxed entry boundary.
+/// Backend selected for a host driver or private boxed entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverBackend {
     Codex,
     Claude,
+    Agy,
 }
 
 impl DriverBackend {
@@ -26,8 +27,9 @@ impl DriverBackend {
         match value {
             "codex" => Ok(Self::Codex),
             "claude" => Ok(Self::Claude),
+            "agy" => Ok(Self::Agy),
             _ => Err(LoopError::refusal(format!(
-                "driver backend must be codex or claude, not {value}"
+                "driver backend must be codex, claude or agy, not {value}"
             ))),
         }
     }
@@ -38,6 +40,7 @@ impl DriverBackend {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::Agy => "agy",
         }
     }
 }
@@ -50,6 +53,21 @@ pub fn select_driver_backend(
     argv: &[String],
     backend: DriverBackend,
 ) -> Result<Vec<String>, LoopError> {
+    select_backend(argv, backend)
+}
+
+/// Bind the host driver's selector to the requested backend.
+///
+/// # Errors
+/// Refuses a missing, repeated or malformed configured selector.
+pub fn select_host_driver_backend(
+    argv: &[String],
+    backend: DriverBackend,
+) -> Result<Vec<String>, LoopError> {
+    select_backend(argv, backend)
+}
+
+fn select_backend(argv: &[String], backend: DriverBackend) -> Result<Vec<String>, LoopError> {
     let selectors = argv
         .iter()
         .enumerate()
@@ -68,7 +86,7 @@ pub fn select_driver_backend(
     let configured = argv
         .get(index + 1)
         .ok_or_else(|| LoopError::refusal("driver_argv backend selector has no value"))?;
-    if DriverBackend::parse(configured).is_err() {
+    if DriverBackend::parse(configured).is_err() || configured == "agy" {
         return Err(LoopError::refusal(format!(
             "driver_argv backend selector must be codex or claude, not {}",
             configured.escape_debug()
@@ -77,6 +95,31 @@ pub fn select_driver_backend(
     let mut selected = argv.to_vec();
     backend.name().clone_into(&mut selected[index + 1]);
     Ok(selected)
+}
+
+#[cfg(test)]
+mod selector_tests {
+    use super::{DriverBackend, select_driver_backend, select_host_driver_backend};
+
+    /// # Panics
+    /// Panics if a configured Agy selector is accepted by boxed or host dispatch.
+    /// ´claim:loophome:configured-agy-selector-refuses-on-both-driver-paths´
+    /// ´test:unit:configured-agy-selector-refuses-on-both-driver-paths´
+    #[test]
+    fn configured_agy_selector_refuses_on_both_driver_paths() {
+        let configured = vec!["/synthetic/driver".into(), "--backend".into(), "agy".into()];
+        assert!(select_driver_backend(&configured, DriverBackend::Agy).is_err());
+        assert!(select_host_driver_backend(&configured, DriverBackend::Agy).is_err());
+        let codex = vec![
+            "/synthetic/driver".into(),
+            "--backend".into(),
+            "codex".into(),
+        ];
+        assert_eq!(
+            select_host_driver_backend(&codex, DriverBackend::Agy).expect("host replacement")[2],
+            "agy"
+        );
+    }
 }
 
 pub fn one_line_path(path: &Path) -> String {
@@ -325,6 +368,14 @@ fn parse_driver_setting(
     crate::workers_settings::validate_workers_grant(&settings, record, runs_root)?;
     let argv =
         crate::workers_settings::executable_argv(settings.get("driver_argv"), "driver_argv")?;
+    if argv
+        .windows(2)
+        .any(|pair| pair[0] == "--backend" && pair[1] == "agy")
+    {
+        return Err(LoopError::refusal(
+            "backend-unavailable: agy boxed driver launch is not available",
+        ));
+    }
     let driver = PathBuf::from(&argv[0]);
     crate::workers_settings::executable_argv(
         settings
@@ -379,6 +430,11 @@ pub fn validate_driver_launch_for_owner(
     owner: (u32, u32),
     backend: DriverBackend,
 ) -> Result<PinnedRunPath, LoopError> {
+    if backend == DriverBackend::Agy {
+        return Err(LoopError::refusal(
+            "backend-unavailable: agy boxed driver launch is not available",
+        ));
+    }
     if !valid_run_name(run) {
         return Err(LoopError::refusal(format!(
             "bad run name: {}",

@@ -31,6 +31,7 @@ The manifest census checks this complete member table against the package rows i
 |`staff-provision`|3|`staff-provision`|
 |`superloop-claude-desktop`|2|`claude-desktop`|
 |`superloop-claude-hook`|3|`claude-hook`|
+|`superloop-antigravity-hook`|3|`antigravity-hook`|
 |`superloop-correspondence`|2|`correspondence`|
 |`superloop-lane`|2|`lane`|
 |`superloop-node-status`|2|`node-status`|

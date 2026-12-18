@@ -864,6 +864,33 @@ fn a_rejected_dispatch_reports_rate_limited_with_its_reset_time() {
     )));
 }
 
+/// # Panics
+/// Panics if a zero-exit terminal error loses the step verdict.
+/// ´claim:claudelane:zero-exit-terminal-error-retains-failure-verdict´
+/// ´test:integration:zero-exit-terminal-error-retains-failure-verdict´
+#[test]
+fn zero_exit_terminal_error_retains_failure_verdict() {
+    for (mode, verdict) in [
+        ("zero-terminal-error", "FAILED"),
+        ("zero-terminal-rate", "RATE-LIMITED"),
+    ] {
+        let harness = Harness::new(mode);
+        let mut command = harness.command();
+        command.env("ORACLE_MODE", mode);
+        let result = output(
+            &mut command,
+            &[
+                OsStr::new("-t60"),
+                OsStr::new("-nstep"),
+                OsStr::new("prompt"),
+            ],
+        );
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert_report(&result, "step", 60, verdict);
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("cause=attempt-wall"));
+    }
+}
+
 /// A recorded warning refuses the next dispatch until the window resets.
 /// ´claim:claudelane:the-pool-state-of-the-last-step-refuses-the-next-dispatch´
 /// ´test:integration:a-recorded-warning-refuses-the-next-dispatch-until-the-window-resets´

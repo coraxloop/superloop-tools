@@ -252,32 +252,32 @@ impl Backend for ClaudeBackend {
     }
 
     fn lock_file(&self) -> &'static str {
-        ".claude-lane.lock"
+        crate::driver::monitor_lock::CLAUDE_LOCK_FILE
     }
 
-    fn configure_pure(&self, config: &mut Config, run_dir: &Path) -> Result<(), ()> {
-        let home = std::env::var_os("HOME").map(PathBuf::from).ok_or(())?;
+    fn configure_pure(&self, config: &mut Config, run_dir: &Path) -> Result<(), Option<String>> {
+        let home = std::env::var_os("HOME").map(PathBuf::from).ok_or(None)?;
         let pure_home = home.join(".claude-pure");
-        fs::create_dir_all(&pure_home).map_err(|_error| ())?;
+        fs::create_dir_all(&pure_home).map_err(|_error| None)?;
         if pure_home.join("CLAUDE.md").exists() {
-            return Err(());
+            return Err(None);
         }
         let credentials = pure_home.join(".credentials.json");
         if fs::symlink_metadata(&credentials).is_err() {
-            let source_home = self.home.as_ref().ok_or(())?;
-            symlink(source_home.join(".credentials.json"), &credentials).map_err(|_error| ())?;
+            let source_home = self.home.as_ref().ok_or(None)?;
+            symlink(source_home.join(".credentials.json"), &credentials).map_err(|_error| None)?;
         }
         let settings = pure_home.join("settings.json");
         if !settings.exists() {
-            File::create(&settings).map_err(|_error| ())?;
+            File::create(&settings).map_err(|_error| None)?;
         }
         if !settings.is_file() {
-            return Err(());
+            return Err(None);
         }
         let cwd = run_dir.join("cwd");
-        fs::create_dir_all(&cwd).map_err(|_error| ())?;
-        if fs::read_dir(&cwd).map_err(|_error| ())?.next().is_some() {
-            return Err(());
+        fs::create_dir_all(&cwd).map_err(|_error| None)?;
+        if fs::read_dir(&cwd).map_err(|_error| None)?.next().is_some() {
+            return Err(None);
         }
         config.force_pure_workdir(cwd);
         Ok(())

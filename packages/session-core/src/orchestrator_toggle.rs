@@ -1,4 +1,4 @@
-use crate::ToggleError;
+use crate::{Harness, ToggleError};
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -19,11 +19,12 @@ pub enum ToggleCommand {
 ///
 /// # Errors
 /// Returns a redacted error when configuration, state access or formatting fails.
-pub fn execute(command: ToggleCommand, global: bool) -> Result<Vec<u8>, ToggleError> {
-    let state_dir = configured_path(
-        "ORCHESTRATOR_STATE_DIR",
-        "~/.local/state/superloop-tools/hook",
-    );
+pub fn execute(
+    command: ToggleCommand,
+    global: bool,
+    harness: Harness,
+    state_dir: &Path,
+) -> Result<Vec<u8>, ToggleError> {
     let rulebook = configured_path(
         "ORCHESTRATION_FILE",
         "~/.local/share/orchestration-instance/ORCHESTRATION.md",
@@ -39,7 +40,7 @@ pub fn execute(command: ToggleCommand, global: bool) -> Result<Vec<u8>, ToggleEr
     let (root, folded) = folded_cwd(&cwd);
     let root_text = root.to_string_lossy();
     if !matches!(command, ToggleCommand::Status) {
-        fs::create_dir_all(&state_dir).map_err(|_| ToggleError)?;
+        fs::create_dir_all(state_dir).map_err(|_| ToggleError)?;
     }
     let project_flag = state_dir.join(format!("orchestrator-disabled{folded}"));
     let global_flag = state_dir.join("orchestrator-disabled-GLOBAL");
@@ -53,9 +54,9 @@ pub fn execute(command: ToggleCommand, global: bool) -> Result<Vec<u8>, ToggleEr
                 return Err(ToggleError);
             }
             let scope = if global {
-                String::from("orchestrator ON globally\n")
+                format!("orchestrator ON [{}] globally\n", harness.label())
             } else {
-                format!("orchestrator ON for {root_text}\n")
+                format!("orchestrator ON [{}] for {root_text}\n", harness.label())
             };
             Ok(scope.into_bytes())
         }
@@ -67,18 +68,19 @@ pub fn execute(command: ToggleCommand, global: bool) -> Result<Vec<u8>, ToggleEr
                 .open(selected)
                 .map_err(|_| ToggleError)?;
             let scope = if global {
-                String::from("orchestrator OFF globally\n")
+                format!("orchestrator OFF [{}] globally\n", harness.label())
             } else {
-                format!("orchestrator OFF for {root_text}\n")
+                format!("orchestrator OFF [{}] for {root_text}\n", harness.label())
             };
             Ok(scope.into_bytes())
         }
         ToggleCommand::Status => status(
-            &state_dir,
+            state_dir,
             &rulebook,
             &root_text,
             &global_flag,
             &project_flag,
+            harness,
         ),
     }
 }
@@ -89,20 +91,23 @@ fn status(
     cwd: &str,
     global_flag: &Path,
     project_flag: &Path,
+    harness: Harness,
 ) -> Result<Vec<u8>, ToggleError> {
     let global_off = global_flag.exists();
     let project_off = project_flag.exists();
     let mut output = String::new();
     writeln!(
         output,
-        "{} ({cwd})",
+        "{} [{}] ({cwd})",
         if global_off || project_off {
             "OFF"
         } else {
             "ON"
-        }
+        },
+        harness.label()
     )
     .map_err(|_| ToggleError)?;
+    writeln!(output, "harness: {}", harness.label()).map_err(|_| ToggleError)?;
     writeln!(output, "global: {}", if global_off { "off" } else { "on" })
         .map_err(|_| ToggleError)?;
     writeln!(
@@ -192,7 +197,12 @@ mod tests {
     fn toggle_refuses_a_missing_working_directory_before_writing_a_flag() {
         const MARKER: &str = "SUPERLOOP_TEST_MISSING_CWD";
         if let Some(state_dir) = std::env::var_os(MARKER) {
-            let result = super::execute(super::ToggleCommand::Off, false);
+            let result = super::execute(
+                super::ToggleCommand::Off,
+                false,
+                crate::Harness::Claude,
+                &std::path::PathBuf::from(&state_dir),
+            );
             assert!(result.is_err());
             assert!(!std::path::Path::new(&state_dir).exists());
             return;

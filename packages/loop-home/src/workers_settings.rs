@@ -428,7 +428,7 @@ fn validate_host_backend_settings(
     backends
         .iter()
         .map(|(name, value)| {
-            if name != "codex" && name != "claude" {
+            if name != "codex" && name != "claude" && name != "agy" {
                 return Err(refusal(
                     "bad-setting",
                     format!(
@@ -751,6 +751,22 @@ mod workspace_policy_tests {
             source.replace("quick_policy_digest", "extra = 1, quick_policy_digest"),
         ] {
             assert!(validate_workers_settings(&bad, Path::new("/fixture/workers.toml")).is_err());
+        }
+    }
+
+    /// # Panics
+    /// Panics if boxed workers settings admit an Agy backend or vendor host.
+    /// ´claim:loophome:boxed-workers-settings-reject-agy-vendor´
+    /// ´test:unit:boxed-workers-settings-reject-agy-vendor´
+    #[test]
+    fn boxed_workers_settings_reject_agy_vendor() {
+        for source in [
+            "backend_argv = { agy = [\"/usr/bin/agy\"] }",
+            "vendor_hosts = { agy = [\"example.invalid\"] }",
+        ] {
+            let error = validate_workers_settings(source, Path::new("/fixture/workers.toml"))
+                .expect_err("boxed Agy must refuse");
+            assert!(error.message().contains("unknown vendor agy"));
         }
     }
 }

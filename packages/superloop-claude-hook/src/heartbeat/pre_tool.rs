@@ -16,8 +16,8 @@ use serde_json::Value;
 
 use super::machine;
 
-pub const REFUSAL_REASON: &[u8] = b"HEARTBEAT GUARD: unprompted ScheduleWakeup arming is refused. End the turn and arm only when the heartbeat guard's Stop prompt asks. If this turn is genuinely ending blocked on the user, run `superloop heartbeat off` first, then end the turn.";
-pub const OFF_WARNING: &[u8] = b"HEARTBEAT GUARD WARNING: this ScheduleWakeup call may be a legitimate deliberate timer while the heartbeat is OFF. If the session is reaching for heartbeat behavior instead, run `superloop heartbeat on` and arm only when the heartbeat guard's Stop prompt asks.";
+pub const REFUSAL_REASON: &[u8] = b"HEARTBEAT GUARD: unprompted ScheduleWakeup arming is refused. End the turn and arm only when the heartbeat guard's Stop prompt asks. If this turn is genuinely ending blocked on the user, run `superloop heartbeat off --harness claude` first, then end the turn.";
+pub const OFF_WARNING: &[u8] = b"HEARTBEAT GUARD WARNING: this ScheduleWakeup call may be a legitimate deliberate timer while the heartbeat is OFF. If the session is reaching for heartbeat behavior instead, run `superloop heartbeat on --harness claude` and arm only when the heartbeat guard's Stop prompt asks.";
 
 pub use session_core::pre_tool::ScheduleDecision;
 

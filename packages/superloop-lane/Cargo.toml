@@ -55,6 +55,10 @@ name = "superloop-lane-node-exec"
 path = "src/bin/node-exec.rs"
 
 [[test]]
+name = "driver_agy_subprocess_contract"
+path = "tests/driver_agy/subprocess_contract.rs"
+
+[[test]]
 name = "driver_claude_subprocess_contract"
 path = "tests/driver_claude/subprocess_contract.rs"
 

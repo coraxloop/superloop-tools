@@ -13,6 +13,12 @@ use nix::sys::signal::kill;
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 
+/// Driver monitor locks recognized by run evidence and read-only monitors.
+pub const DRIVER_LOCK_FILES: [&str; 3] = [CODEX_LOCK_FILE, CLAUDE_LOCK_FILE, AGY_LOCK_FILE];
+pub const CODEX_LOCK_FILE: &str = ".codex-lane.lock";
+pub const CLAUDE_LOCK_FILE: &str = ".claude-lane.lock";
+pub const AGY_LOCK_FILE: &str = ".agy-lane.lock";
+
 // Two decimal PIDs and their separators fit in far less than 4 KiB. This bound
 // limits memory and read time if a loop replaces a driver lock.
 const LOCK_MAX_BYTES: u64 = 4 * 1024;
@@ -219,7 +225,7 @@ fn run_evidence(
 ) -> (Value, Vec<Value>) {
     let mut failures = Vec::new();
     let mut locks = Vec::new();
-    for name in [".codex-lane.lock", ".claude-lane.lock"] {
+    for name in DRIVER_LOCK_FILES {
         match read_child(directory, name, LOCK_MAX_BYTES) {
             Ok(None) => {}
             Err(()) => failures.push(json!({"kind": "bound-roots-lock", "run": run})),
@@ -382,6 +388,21 @@ pub fn scan_with_reader(
 #[cfg(test)]
 mod process_tests {
     use super::*;
+
+    /// # Panics
+    /// Panics if the synthetic lock cannot be prepared or Agy evidence is skipped.
+    /// ´test:unit:bound-roots-observes-agy-driver-lock´
+    #[test]
+    fn bound_roots_observes_agy_driver_lock() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        fs::write(fixture.path().join(".agy-lane.lock"), b"99999999\n").expect("synthetic lock");
+        let directory = File::open(fixture.path()).expect("directory");
+        let (evidence, failures) = run_evidence("synthetic", &directory, &|_| {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        });
+        assert_eq!(evidence["lock"], ".agy-lane.lock");
+        assert_eq!(failures, Vec::<Value>::new());
+    }
 
     /// ´test:unit:process-stat-absence-needs-kernel-confirmation´
     #[test]

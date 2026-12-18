@@ -782,9 +782,21 @@ fn last_event(events: &[u8]) -> &[u8] {
 }
 
 fn extract_last_type(event: &[u8]) -> Option<&[u8]> {
-    let marker = b"\"type\"";
+    if let Some(kind) = extract_last_string_field(event, b"\"type\"") {
+        return Some(kind);
+    }
+    let value: serde_json::Value = serde_json::from_slice(event).ok()?;
+    let object = value.as_object()?;
+    let name = object.get("event")?.as_str()?.as_bytes();
+    let start = event
+        .windows(name.len())
+        .position(|window| window == name)?;
+    event.get(start..start + name.len())
+}
+
+fn extract_last_string_field<'a>(event: &'a [u8], marker: &[u8]) -> Option<&'a [u8]> {
     for start in (0..=event.len().saturating_sub(marker.len())).rev() {
-        if event.get(start..start + marker.len()) != Some(marker.as_slice()) {
+        if event.get(start..start + marker.len()) != Some(marker) {
             continue;
         }
         let mut cursor = start + marker.len();
@@ -831,3 +843,25 @@ fn write_report<W: Write>(
 mod entry;
 
 pub(super) use entry::main as command;
+
+#[cfg(test)]
+mod event_field_tests {
+    /// # Panics
+    /// Panics if a nested event is used instead of the top-level type or Agy event.
+    /// ´test:unit:status-last-event-uses-top-level-field´
+    #[test]
+    fn status_last_event_uses_top_level_field() {
+        assert_eq!(
+            super::extract_last_type(br#"{"type":"turn.completed","item":{"event":"nested"}}"#),
+            Some(b"turn.completed".as_slice())
+        );
+        assert_eq!(
+            super::extract_last_type(br#"{"event":"step_update","item":{"event":"nested"}}"#),
+            Some(b"step_update".as_slice())
+        );
+        assert_eq!(
+            super::extract_last_type(br#"{"item":{"event":"nested"}}"#),
+            None
+        );
+    }
+}

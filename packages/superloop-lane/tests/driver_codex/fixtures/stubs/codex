@@ -118,7 +118,12 @@ case "$ORACLE_MODE" in
         printf '%s\n' '{"type":"thread.started","thread_id":"session-1"}'
         exit "$ORACLE_EXIT"
         ;;
-    capacity-then-ok|capacity-large-then-ok)
+    zero-terminal-error|zero-terminal-error-delay)
+        printf '%s\n' '{"type":"thread.started","thread_id":"session-1"}'
+        if [ "$ORACLE_MODE" = zero-terminal-error-delay ]; then sleep 2; fi
+        printf '%s\n' '{"type":"turn.failed","error":{"message":"failed turn"}}'
+        ;;
+    capacity-then-ok|capacity-large-then-ok|capacity-then-terminal-error)
         if [ ! -e "$ORACLE_CAPACITY_MARKER" ]; then
             : >"$ORACLE_CAPACITY_MARKER"
             printf '%s\n' '{"type":"thread.started","thread_id":"session-1"}'
@@ -131,6 +136,10 @@ case "$ORACLE_MODE" in
         fi
         case " $* " in *' resume session-1 - '*) ;; *) exit 98;; esac
         printf '%s\n' '{"type":"thread.started","thread_id":"session-1"}'
+        if [ "$ORACLE_MODE" = capacity-then-terminal-error ]; then
+            printf '%s\n' '{"type":"turn.failed","error":{"message":"failed turn"}}'
+            exit 0
+        fi
         printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"read-back"}}'
         printf '%s\n' '{"type":"turn.completed","usage":{}}'
         printf '%s' 'read-back' >"$output"

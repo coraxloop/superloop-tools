@@ -1411,6 +1411,36 @@ pattern = "packages/superloop-claude-desktop/tests/fixture.py"
 pattern = "packages/superloop-claude-desktop/tests/subprocess_contract.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-antigravity-hook/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-antigravity-hook/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-antigravity-hook/docs/heartbeat.md"
+
+[[include.rows]]
+pattern = "packages/superloop-antigravity-hook/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-antigravity-hook/src/lib.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-antigravity-hook/src/main.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-antigravity-hook/src/observations.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-antigravity-hook/tests/contract.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-antigravity-hook/tests/fixtures/desktop-2.41.1-system-message.jsonl"
+
+[[include.rows]]
+pattern = "packages/superloop-antigravity-hook/tests/graph_contract.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-claude-hook/Cargo.toml"
 
 [[include.rows]]
@@ -1435,7 +1465,7 @@ pattern = "packages/superloop-claude-hook/reference/heartbeat/heartbeat-guard.py
 pattern = "packages/superloop-claude-hook/reference/orchestrator/orchestrator.py"
 
 [[include.rows]]
-pattern = "packages/superloop-claude-hook/src/heartbeat/entry_listing.rs"
+pattern = "packages/loop-home/src/entry_listing.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-claude-hook/src/heartbeat/letters.rs"
@@ -2368,6 +2398,18 @@ pattern = "packages/superloop-lane/src/door_node.rs"
 pattern = "packages/superloop-lane/src/door_sign_in_private.py"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/driver/agy/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/driver/agy/entry.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/driver/agy/home.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/src/driver/agy/mod.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/driver/claude/README.md"
 
 [[include.rows]]
@@ -2804,6 +2846,9 @@ pattern = "packages/superloop-lane/tests/door_rubric_entry.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/tests/door_signal_entry.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-lane/tests/driver_agy/subprocess_contract.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-lane/tests/driver_claude/README.md"

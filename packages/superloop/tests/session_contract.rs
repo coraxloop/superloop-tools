@@ -19,17 +19,194 @@ fn command(home: &std::path::Path) -> Command {
 fn session_status_does_not_create_absent_state() {
     let home = tempfile::tempdir().expect("fixture");
     for subject in ["heartbeat", "orchestrator"] {
-        let output = command(home.path())
-            .args([subject, "status"])
-            .output()
-            .expect("status");
+        let output = command(home.path()).arg(subject).output().expect("status");
         assert!(
             output.status.success(),
             "{subject}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let status = String::from_utf8_lossy(&output.stdout);
+        assert!(status.contains("[claude]"));
+        assert!(status.contains("[antigravity]"));
         assert!(!home.path().join(".local").exists());
     }
+}
+
+/// A later failed timer result wins in the neutral decision, and malformed delays remain violations.
+/// ´claim:session:repeated-timer-result-and-unprompted-arm´
+/// ´test:integration:neutral-heartbeat-repeated-result-and-missing-delay´
+#[test]
+fn neutral_heartbeat_repeated_result_and_missing_delay() {
+    let home = tempfile::tempdir().expect("fixture");
+    assert!(
+        command(home.path())
+            .args(["heartbeat", "on", "--harness", "claude"])
+            .output()
+            .expect("enable")
+            .status
+            .success()
+    );
+    let transcript = home.path().join("observations.jsonl");
+    let input = home.path().join("decision.json");
+    fs::write(&input, serde_json::to_vec(&serde_json::json!({"schema":1,"cwd":home.path(),"session":"fixture","observations":transcript,"retry":false,"letters":{"kind":"empty"}})).expect("record")).expect("input");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs_f64();
+    for (delay, expected) in [
+        (Some(1200.0), "BlockPrompt"),
+        (None, "BlockViolationAndPrompt"),
+    ] {
+        let mut rows = vec![
+            serde_json::json!({"sidechain":false,"timestamp":now,"role":"user","real_user":true,"feedback":false,"results":[],"timers":[]}),
+        ];
+        if delay.is_some() {
+            rows.push(serde_json::json!({"sidechain":false,"timestamp":now,"role":"user","real_user":false,"feedback":true,"results":[],"timers":[]}));
+        }
+        rows.push(serde_json::json!({"sidechain":false,"timestamp":now,"role":"assistant","real_user":false,"feedback":false,"results":[],"timers":[["timer-a",false,delay]]}));
+        rows.push(serde_json::json!({"sidechain":false,"timestamp":now,"role":"user","real_user":false,"feedback":false,"results":[["timer-a",true]],"timers":[]}));
+        if delay.is_some() {
+            rows.push(serde_json::json!({"sidechain":false,"timestamp":now,"role":"user","real_user":false,"feedback":false,"results":[["timer-a",false]],"timers":[]}));
+        }
+        fs::write(
+            &transcript,
+            rows.iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("transcript");
+        let output = command(home.path())
+            .args(["heartbeat", "decide"])
+            .arg(&input)
+            .output()
+            .expect("decide");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("decision");
+        assert_eq!(result["terminal"], expected);
+    }
+}
+
+/// Harness selection isolates flags and labels every status.
+/// ´claim:session:harness-selection-isolates-flags´
+/// ´test:integration:session-harness-selection-isolates-flags´
+#[test]
+fn session_harness_selection_isolates_flags() {
+    let home = tempfile::tempdir().expect("fixture");
+    let on = command(home.path())
+        .args(["heartbeat", "on", "--harness", "antigravity"])
+        .output()
+        .expect("enable");
+    assert!(on.status.success());
+    assert!(String::from_utf8_lossy(&on.stdout).contains("ON [antigravity]"));
+    let all = command(home.path())
+        .args(["heartbeat", "status", "--all"])
+        .output()
+        .expect("both statuses");
+    assert!(all.status.success());
+    let text = String::from_utf8(all.stdout).expect("UTF-8");
+    assert!(text.contains("OFF [claude]"));
+    assert!(text.contains("ON [antigravity]"));
+    let invalid = command(home.path())
+        .args(["heartbeat", "off", "--all"])
+        .output()
+        .expect("invalid combination");
+    assert_eq!(invalid.status.code(), Some(2));
+}
+
+/// Ambiguous automatic mutation refuses before creating state.
+/// ´claim:session:ambiguous-auto-refuses-mutation´
+/// ´test:integration:session-ambiguous-auto-refuses-mutation´
+#[test]
+fn session_ambiguous_auto_refuses_mutation() {
+    let home = tempfile::tempdir().expect("fixture");
+    for action in ["on", "off"] {
+        let output = command(home.path())
+            .args(["heartbeat", action])
+            .output()
+            .expect("ambiguous toggle");
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--harness claude"));
+        assert!(!home.path().join(".local").exists());
+    }
+    let selected = command(home.path())
+        .args(["heartbeat", "on"])
+        .env("ANTIGRAVITY_AGENT", "agent")
+        .output()
+        .expect("automatic selection");
+    assert!(selected.status.success());
+    assert!(String::from_utf8_lossy(&selected.stdout).contains("[antigravity]"));
+}
+
+/// Conflicting harness markers remain ambiguous even with a Claude state override.
+/// ´claim:session:conflicting-auto-refuses-override´
+/// ´test:integration:session-conflicting-auto-refuses-override´
+#[test]
+fn session_conflicting_auto_refuses_override() {
+    let home = tempfile::tempdir().expect("fixture");
+    let custom = home.path().join("configured-state");
+    for action in ["on", "off"] {
+        let output = command(home.path())
+            .args(["orchestrator", action])
+            .env("ANTIGRAVITY_AGENT", "agent")
+            .env("CLAUDECODE", "active")
+            .env("ORCHESTRATOR_STATE_DIR", &custom)
+            .output()
+            .expect("conflicting toggle");
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--harness claude"));
+        assert!(!custom.exists());
+        assert!(!home.path().join(".local").exists());
+    }
+}
+
+/// Orchestrator selection respects its explicit Claude directory and Antigravity root.
+/// ´claim:session:orchestrator-harness-state-is-isolated´
+/// ´test:integration:orchestrator-harness-state-is-isolated´
+#[test]
+fn orchestrator_harness_state_is_isolated() {
+    let home = tempfile::tempdir().expect("fixture");
+    let custom = home.path().join("configured-state");
+    let explicit = command(home.path())
+        .args(["orchestrator", "off", "--harness", "antigravity"])
+        .env("ORCHESTRATOR_STATE_DIR", &custom)
+        .output()
+        .expect("Antigravity toggle");
+    assert!(explicit.status.success());
+    assert!(String::from_utf8_lossy(&explicit.stdout).contains("[antigravity]"));
+    assert!(!custom.exists());
+    assert!(
+        home.path()
+            .join(".local/state/superloop-tools/hook/antigravity")
+            .exists()
+    );
+    let all = command(home.path())
+        .args(["orchestrator", "status", "--all"])
+        .env("ORCHESTRATOR_STATE_DIR", &custom)
+        .output()
+        .expect("both statuses");
+    assert!(all.status.success());
+    let text = String::from_utf8(all.stdout).expect("UTF-8");
+    assert!(text.contains("ON [claude]"));
+    assert!(text.contains("harness: claude"));
+    assert!(text.contains("OFF [antigravity]"));
+    assert!(text.contains("harness: antigravity"));
+    let auto = command(home.path())
+        .args(["orchestrator", "on"])
+        .env("ORCHESTRATOR_STATE_DIR", &custom)
+        .output()
+        .expect("configured Claude selection");
+    assert!(auto.status.success());
+    assert!(custom.exists());
+    let invalid = command(home.path())
+        .args(["orchestrator", "status", "--all", "--harness", "auto"])
+        .output()
+        .expect("invalid all selection");
+    assert_eq!(invalid.status.code(), Some(2));
 }
 
 /// Equivalent neutral and harness observations reach the same heartbeat verdict.
@@ -46,7 +223,7 @@ fn neutral_heartbeat_decisions_agree_with_adapter_verdicts() {
         if enabled {
             assert!(
                 command(home.path())
-                    .args(["heartbeat", "on"])
+                    .args(["heartbeat", "on", "--harness", "claude"])
                     .output()
                     .expect("toggle")
                     .status

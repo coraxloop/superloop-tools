@@ -12,6 +12,7 @@ Each correspondence binds its named interface to the ledger's installed, build-o
 |`requests-helper`|stays in the permission/request release group|private directory|
 |`permission-triage-hook` binary|stays `hooks/permission-triage-hook`|private directory|
 |`superloop-claude-hook`|stays `hooks/superloop-claude-hook`|private directory|
+|`superloop-antigravity-hook`|stays `hooks/superloop-antigravity-hook`|private directory|
 |`superloop-lane-vendor@`, `superloop-lane-door@` unit templates|stay with the loop as instance|user unit directory|
 |`claude-lane`, `codex-lane`|`superloop-lane driver start\|resume --backend claude\|codex`|search path|
 |`lane-watch`, `worker-monitor`|`superloop-lane driver status`, `superloop-lane driver follow [--save-offset]`|search path|
@@ -47,3 +48,5 @@ Each correspondence binds its named interface to the ledger's installed, build-o
 The executable ledger supplies the concrete installed and build-output identities for these rows. Missing, duplicate or extra correspondences fail the census before a release can claim complete coverage.
 
 `superloop-lint` is selected by a full source revision from its own repository. The tools build uses an explicit checker path and verifies the binary's embedded source commit; tools does not install that executable.
+
+The host `agy` backend uses the existing `superloop-lane driver start|resume` executable identity; it introduces no installed alias or additional binary.

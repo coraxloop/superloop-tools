@@ -372,10 +372,19 @@ pub(crate) fn source_bytes(
 /// Refuse declared image inputs that are named or shaped as vendor credentials.
 /// Opaque executables and prose with unrecognized embedded values are not proved secret-free.
 pub(crate) fn refuse_credential_image_input(path: &Path, bytes: &[u8]) -> Result<(), LaneError> {
+    const AGY_AUTH_NAMES: [&str; 4] = [
+        "jetski_state.pbtxt",
+        "antigravity-oauth-token",
+        "antigravity-oauth-token-unified",
+        "antigravity-oauth-token-unified-session",
+    ];
     let reserved_name = path
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|name| ["auth.json", ".credentials.json", "credentials.json"].contains(&name));
+        .is_some_and(|name| {
+            ["auth.json", ".credentials.json", "credentials.json"].contains(&name)
+                || AGY_AUTH_NAMES.contains(&name)
+        });
     let document = serde_json::from_slice::<Value>(bytes).ok();
     let shaped = document
         .as_ref()
@@ -404,6 +413,7 @@ pub(crate) fn refuse_credential_image_input(path: &Path, bytes: &[u8]) -> Result
         && std::str::from_utf8(bytes).is_ok_and(|text| {
             text.contains("auth.json")
                 || text.contains(".credentials.json")
+                || AGY_AUTH_NAMES.iter().any(|name| text.contains(name))
                 || crate::plan::VENDOR_CREDENTIAL_VARIABLES
                     .iter()
                     .any(|name| text.contains(&format!("{name}=")))
@@ -2939,6 +2949,30 @@ done
                 .join(".config/loops/alpha/image-build.json")
                 .exists()
         );
+    }
+
+    /// # Panics
+    /// Panics if a synthetic Agy state file or template name evades the image input refusal.
+    /// ´claim:superlooplane:jetski-state-image-input-refuses-before-build´
+    /// ´test:unit:jetski-state-image-input-refuses-before-build´
+    #[test]
+    fn jetski_state_image_input_refuses_before_build() {
+        let template = Path::new("/synthetic/Containerfile");
+        for name in [
+            "jetski_state.pbtxt",
+            "antigravity-oauth-token",
+            "antigravity-oauth-token-unified",
+            "antigravity-oauth-token-unified-session",
+        ] {
+            let state = Path::new("/synthetic").join(name);
+            let error = super::refuse_credential_image_input(&state, b"synthetic-only")
+                .expect_err("credential-named file");
+            assert_eq!(error.kind, "credential-image-input");
+            let source = format!("COPY {name} /synthetic/state\n");
+            let error = super::refuse_credential_image_input(template, source.as_bytes())
+                .expect_err("credential-naming template");
+            assert_eq!(error.kind, "credential-image-input");
+        }
     }
 
     /// ´test:unit:build-refuses-pinned-codex-without-exec-runtime-options´

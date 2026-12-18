@@ -1,4 +1,4 @@
-use crate::ToggleError;
+use crate::{Harness, ToggleError};
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -35,7 +35,11 @@ pub fn enabled(state_dir: &Path, cwd: &Path, boundary: Option<&Path>) -> Result<
 ///
 /// # Errors
 /// Returns a redacted error when configuration, state access or formatting fails.
-pub fn execute(command: ToggleCommand, state_dir: &Path) -> Result<Vec<u8>, ToggleError> {
+pub fn execute(
+    command: ToggleCommand,
+    state_dir: &Path,
+    harness: Harness,
+) -> Result<Vec<u8>, ToggleError> {
     let cwd = env::var("PWD").map_err(|_| ToggleError)?;
     let boundary = env::var_os("HOME").map(PathBuf::from);
     let root = project_root(Path::new(&cwd), boundary.as_deref());
@@ -58,8 +62,13 @@ pub fn execute(command: ToggleCommand, state_dir: &Path) -> Result<Vec<u8>, Togg
             flag_file
                 .set_modified(SystemTime::now())
                 .map_err(|_| ToggleError)?;
-            writeln!(output, "heartbeat guard ON for {}", root.display())
-                .map_err(|_| ToggleError)?;
+            writeln!(
+                output,
+                "heartbeat guard ON [{}] for {}",
+                harness.label(),
+                root.display()
+            )
+            .map_err(|_| ToggleError)?;
         }
         ToggleCommand::Off => {
             if let Err(error) = fs::remove_file(&flag)
@@ -69,7 +78,8 @@ pub fn execute(command: ToggleCommand, state_dir: &Path) -> Result<Vec<u8>, Togg
             }
             writeln!(
                 output,
-                "heartbeat guard OFF for {} (blocked-on-user state)",
+                "heartbeat guard OFF [{}] for {} (blocked-on-user state)",
+                harness.label(),
                 root.display()
             )
             .map_err(|_| ToggleError)?;
@@ -80,7 +90,13 @@ pub fn execute(command: ToggleCommand, state_dir: &Path) -> Result<Vec<u8>, Togg
             } else {
                 "OFF"
             };
-            writeln!(output, "{status} ({})", root.display()).map_err(|_| ToggleError)?;
+            writeln!(
+                output,
+                "{status} [{}] ({})",
+                harness.label(),
+                root.display()
+            )
+            .map_err(|_| ToggleError)?;
         }
     }
     Ok(output.into_bytes())

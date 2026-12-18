@@ -1901,6 +1901,54 @@ fn model_capacity_retries_and_records_each_attempt_before_success() {
 }
 
 /// # Panics
+/// Panics if a zero-exit terminal error is recorded as completed after capacity retry.
+/// ´test:integration:capacity-retry-terminal-error-records-failure´
+#[test]
+fn capacity_retry_terminal_error_records_failure() {
+    let harness = Harness::new("capacity-terminal-error");
+    let run_dir = harness.run_dir("lane");
+    let result = output(
+        harness
+            .command()
+            .env("ORACLE_MODE", "capacity-then-terminal-error")
+            .env("ORACLE_CAPACITY_MARKER", run_dir.join("capacity-marker")),
+        &[
+            OsStr::new("-t"),
+            OsStr::new("600"),
+            OsStr::new("saved message"),
+        ],
+    );
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    let record =
+        fs::read_to_string(run_dir.join("capacity-attempts.txt")).expect("capacity record");
+    assert!(record.contains("attempt=2 result=failed"), "{record}");
+    assert!(!record.contains("attempt=2 result=completed"), "{record}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("verdict=FAILED"));
+}
+
+/// # Panics
+/// Panics if an over-budget zero-exit terminal error loses its terminal failure verdict.
+/// ´test:integration:over-budget-zero-exit-terminal-error-is-failed´
+#[test]
+fn over_budget_zero_exit_terminal_error_is_failed() {
+    let harness = Harness::new("terminal-error-budget");
+    let result = output(
+        harness
+            .command()
+            .env("ORACLE_MODE", "zero-terminal-error-delay"),
+        &[
+            OsStr::new("-t"),
+            OsStr::new("1"),
+            OsStr::new("saved message"),
+        ],
+    );
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    let report = String::from_utf8_lossy(&result.stdout);
+    assert!(report.contains("exit=1"), "{report}");
+    assert!(report.contains("verdict=FAILED"), "{report}");
+}
+
+/// # Panics
 /// Panics only if the launcher option order loses the letter or pointer input.
 /// ´test:integration:launcher-option-order-saves-threadless-and-resumed-letters´
 #[test]
@@ -2940,6 +2988,24 @@ fn undeclared_child_status_is_mapped_to_shared_failure() {
         &[OsStr::new("-t"), OsStr::new("60"), OsStr::new("prompt")],
     );
 
+    assert_eq!(result.status.code(), Some(1));
+    let expected = b"RUN-REPORT lane=lane exit=1 wall=Ns budget=60s verdict=FAILED dir=$RUN_DIR\n";
+    assert_eq!(normalize(&harness, &run_dir, &result.stdout), expected);
+}
+
+/// A zero-exit failed turn retains its terminal failure verdict.
+/// ´claim:codexlane:zero-exit-failed-turn-retains-failure-verdict´
+/// ´test:integration:zero-exit-failed-turn-retains-failure-verdict´
+#[test]
+fn zero_exit_failed_turn_retains_failure_verdict() {
+    let harness = Harness::new("zero-terminal-error");
+    let run_dir = harness.run_dir("lane");
+    let mut command = harness.command();
+    command.env("ORACLE_MODE", "zero-terminal-error");
+    let result = output(
+        &mut command,
+        &[OsStr::new("-t"), OsStr::new("60"), OsStr::new("prompt")],
+    );
     assert_eq!(result.status.code(), Some(1));
     let expected = b"RUN-REPORT lane=lane exit=1 wall=Ns budget=60s verdict=FAILED dir=$RUN_DIR\n";
     assert_eq!(normalize(&harness, &run_dir, &result.stdout), expected);

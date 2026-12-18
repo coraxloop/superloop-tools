@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use clap::{CommandFactory, Parser};
 use serde::{Deserialize, Serialize};
 use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::layer::{Layer, SubscriberExt};
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[cfg(test)]
 mod tests;
@@ -1072,24 +1075,38 @@ pub fn init_json_tracing_with(
     default_level: tracing::Level,
     publish: impl Fn(&[u8]) + Send + Sync + 'static,
 ) -> bool {
-    let filter = tracing_filter(debug, default_level);
-    try_init_json_tracing_with_directive(&filter.directive, DiagnosticPublisher(publish))
-}
-
-fn try_init_json_tracing_with_directive<W>(filter_directive: &str, writer: W) -> bool
-where
-    W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
-{
-    let fallback_directive = level_directive(tracing::Level::INFO);
-    let filter = tracing_subscriber::EnvFilter::try_new(filter_directive)
-        .unwrap_or_else(|_error| tracing_subscriber::EnvFilter::new(fallback_directive));
-
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(filter)
-        .with_writer(writer)
+    tracing_subscriber::registry()
+        .with(
+            json_diagnostic_layer(publish)
+                .with_filter(json_diagnostic_filter(debug, default_level)),
+        )
         .try_init()
         .is_ok()
+}
+
+/// Build the JSON diagnostic layer for a caller-owned tracing registry.
+/// The publisher receives one complete JSON event's bytes and must not panic.
+#[must_use]
+pub fn json_diagnostic_layer<S>(publish: impl Fn(&[u8]) + Send + Sync + 'static) -> impl Layer<S>
+where
+    S: tracing::Subscriber + for<'span> LookupSpan<'span>,
+{
+    tracing_subscriber::fmt::layer()
+        .json()
+        .with_writer(DiagnosticPublisher(publish))
+}
+
+/// Resolve the JSON diagnostic filter using nonempty `RUST_LOG`, then `--debug`,
+/// then the caller's default level. Invalid directives fall back to info.
+#[must_use]
+pub fn json_diagnostic_filter(
+    debug: bool,
+    default_level: tracing::Level,
+) -> tracing_subscriber::EnvFilter {
+    let directive = tracing_filter(debug, default_level).directive;
+    tracing_subscriber::EnvFilter::try_new(directive).unwrap_or_else(|_error| {
+        tracing_subscriber::EnvFilter::new(level_directive(tracing::Level::INFO))
+    })
 }
 
 /// Serialise `value` as one JSON object + trailing newline to stdout.

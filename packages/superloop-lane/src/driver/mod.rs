@@ -3,6 +3,7 @@
 #[path = "../../../lane-lifecycle/src/monitor_lock.rs"]
 pub(crate) mod monitor_lock;
 
+pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod follow;
@@ -107,6 +108,7 @@ pub fn command(arguments: &[OsString]) -> ExitCode {
     match backend.to_str() {
         Some("claude") => claude::command(arguments.to_vec()),
         Some("codex") => codex::command(arguments.to_vec()),
+        Some("agy") => agy::command(arguments.to_vec()),
         _ => usage(),
     }
 }
@@ -114,7 +116,7 @@ pub fn command(arguments: &[OsString]) -> ExitCode {
 fn usage() -> ExitCode {
     let record = superloop_machine_output::ControlPlaneRecord::usage_error(
         "superloop-lane",
-        "driver {start|resume} --backend {claude|codex} ARGS; driver status RUN; driver follow RUN [--save-offset]",
+        "driver {start|resume} --backend {claude|codex|agy} ARGS; driver status RUN; driver follow RUN [--save-offset]",
     );
     if superloop_machine_output::emit_control_plane_record(&record).is_err() {
         return ExitCode::FAILURE;

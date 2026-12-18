@@ -271,7 +271,7 @@ pub fn run_hook_bytes<const N: usize>(
 pub fn run_cli<const N: usize>(directory: &TestDir, arguments: [&str; N]) -> Output {
     let project = directory.project();
     Command::new(std::env::var_os("SUPERLOOP_TEST_BINARY").expect("SUPERLOOP_TEST_BINARY"))
-        .arg("orchestrator")
+        .args(["orchestrator", "--harness", "claude"])
         .args(arguments)
         .env("HOME", directory.home())
         .env("ORCHESTRATOR_STATE_DIR", directory.state_dir())
@@ -288,7 +288,7 @@ pub fn run_cli<const N: usize>(directory: &TestDir, arguments: [&str; N]) -> Out
 pub fn run_cli_at<const N: usize>(directory: &TestDir, arguments: [&str; N], cwd: &Path) -> Output {
     let project = directory.project();
     Command::new(std::env::var_os("SUPERLOOP_TEST_BINARY").expect("SUPERLOOP_TEST_BINARY"))
-        .arg("orchestrator")
+        .args(["orchestrator", "--harness", "claude"])
         .args(arguments)
         .env("HOME", directory.home())
         .env("ORCHESTRATOR_STATE_DIR", directory.state_dir())

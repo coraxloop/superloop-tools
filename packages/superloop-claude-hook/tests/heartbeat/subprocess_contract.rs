@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use support::{TestDir, fold, prompt_path, user, write_payload};
 
 const PROMPT_MARKER: &str = "guard-prompt";
-const REFUSAL_REASON: &[u8] = b"HEARTBEAT GUARD: unprompted ScheduleWakeup arming is refused. End the turn and arm only when the heartbeat guard's Stop prompt asks. If this turn is genuinely ending blocked on the user, run `superloop heartbeat off` first, then end the turn.";
-const OFF_WARNING: &[u8] = b"HEARTBEAT GUARD WARNING: this ScheduleWakeup call may be a legitimate deliberate timer while the heartbeat is OFF. If the session is reaching for heartbeat behavior instead, run `superloop heartbeat on` and arm only when the heartbeat guard's Stop prompt asks.";
+const REFUSAL_REASON: &[u8] = b"HEARTBEAT GUARD: unprompted ScheduleWakeup arming is refused. End the turn and arm only when the heartbeat guard's Stop prompt asks. If this turn is genuinely ending blocked on the user, run `superloop heartbeat off --harness claude` first, then end the turn.";
+const OFF_WARNING: &[u8] = b"HEARTBEAT GUARD WARNING: this ScheduleWakeup call may be a legitimate deliberate timer while the heartbeat is OFF. If the session is reaching for heartbeat behavior instead, run `superloop heartbeat on --harness claude` and arm only when the heartbeat guard's Stop prompt asks.";
 
 fn run_hook(directory: &TestDir, input: &[u8]) -> Output {
     run_hook_with_env(directory, input, &[])
@@ -170,7 +170,7 @@ fn intentional_prompt_block_uses_stderr_and_harness_exit_two() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(output.stdout, [] as [u8; 0]);
     let reason = String::from_utf8(output.stderr).expect("block reason UTF-8");
-    let expected = "HEARTBEAT GUARD: no wakeup is currently armed and the heartbeat toggle is ON. did you use ListAgents, are all your watchers happy? Please set the ScheduleWakeup now (the turn then ends naturally on its result), or - if this turn genuinely ends blocked on the user with nothing in flight - run `superloop heartbeat off` first, then end the turn.";
+    let expected = "HEARTBEAT GUARD: no wakeup is currently armed and the heartbeat toggle is ON. did you use ListAgents, are all your watchers happy? Please set the ScheduleWakeup now (the turn then ends naturally on its result), or - if this turn genuinely ends blocked on the user with nothing in flight - run `superloop heartbeat off --harness claude` first, then end the turn.";
     assert_eq!(reason.trim_end(), expected);
 }
 
@@ -533,6 +533,38 @@ fn correction_block_is_agent_directed_stderr_not_user_json() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(output.stdout, [] as [u8; 0]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("unprompted arm"));
+    for (name, delay) in [
+        ("missing-delay", Value::Null),
+        ("nonnumeric-delay", json!("oops")),
+    ] {
+        let directory = TestDir::new(name);
+        enable_fixture(&directory);
+        let mut entries = future_unprompted_arm();
+        let input = &mut entries[1]["message"]["content"][0]["input"];
+        if delay.is_null() {
+            *input = json!({});
+        } else {
+            *input = json!({"delaySeconds": delay});
+        }
+        let output = run_hook(&directory, &payload(&directory, &entries, name));
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("unprompted arm"),
+            "{name}"
+        );
+    }
+    let duplicate = TestDir::new("duplicate-timer-result");
+    enable_fixture(&duplicate);
+    let entries = [
+        user("question", 30),
+        json!({"type":"user","message":{"content":[{"type":"text","text":"Stop hook feedback: arm now"}]}}),
+        json!({"type":"assistant","timestamp":"2099-01-01T00:00:00Z","message":{"content":[{"type":"tool_use","name":"ScheduleWakeup","id":"timer-a","input":{"delaySeconds":1200}}]}}),
+        json!({"type":"user","timestamp":"2099-01-01T00:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"timer-a","is_error":false}]}}),
+        json!({"type":"user","timestamp":"2099-01-01T00:00:02Z","message":{"content":[{"type":"tool_result","tool_use_id":"timer-a","is_error":true}]}}),
+    ];
+    let output = run_hook(&duplicate, &payload(&duplicate, &entries, "duplicate"));
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no wakeup is currently armed"));
 }
 
 /// Contract case: `off-and-armed-allows-are-silent-at-zero`.
@@ -711,7 +743,10 @@ fn toggle_subcommands_preserve_shell_output_and_folded_pwd_flag() {
     };
     let initial = run(None);
     assert_eq!(initial.status.code(), Some(0));
-    assert_eq!(initial.stdout, format!("OFF ({cwd_text})\n").into_bytes());
+    assert_eq!(
+        initial.stdout,
+        format!("OFF [claude] ({cwd_text})\n").into_bytes()
+    );
     let state = directory.home().join(".local/state/superloop-tools/hook");
     assert!(!state.exists());
     assert_eq!(run(Some("status")).stdout, initial.stdout);
@@ -721,7 +756,7 @@ fn toggle_subcommands_preserve_shell_output_and_folded_pwd_flag() {
     let on = run(Some("on"));
     assert_eq!(
         on.stdout,
-        format!("heartbeat guard ON for {cwd_text}\n").into_bytes()
+        format!("heartbeat guard ON [claude] for {cwd_text}\n").into_bytes()
     );
     assert!(
         directory
@@ -730,16 +765,17 @@ fn toggle_subcommands_preserve_shell_output_and_folded_pwd_flag() {
     );
     assert_eq!(
         run(Some("status")).stdout,
-        format!("ON ({cwd_text})\n").into_bytes()
+        format!("ON [claude] ({cwd_text})\n").into_bytes()
     );
     let off = run(Some("off"));
     assert_eq!(
         off.stdout,
-        format!("heartbeat guard OFF for {cwd_text} (blocked-on-user state)\n").into_bytes()
+        format!("heartbeat guard OFF [claude] for {cwd_text} (blocked-on-user state)\n")
+            .into_bytes()
     );
     assert_eq!(
         run(Some("status")).stdout,
-        format!("OFF ({cwd_text})\n").into_bytes()
+        format!("OFF [claude] ({cwd_text})\n").into_bytes()
     );
 }
 
@@ -755,7 +791,7 @@ fn subdirectory_toggle_and_root_stop_share_one_project_flag() {
     let root_text = root.to_string_lossy();
     assert_eq!(
         toggle.stdout,
-        format!("heartbeat guard ON for {root_text}\n").into_bytes()
+        format!("heartbeat guard ON [claude] for {root_text}\n").into_bytes()
     );
     let transcript = directory.write_transcript("root-stop.jsonl", &[user("question", 30)]);
     let input = serde_json::to_vec(&TestDir::payload(&transcript, &root_text, "root-stop"))
@@ -779,7 +815,7 @@ fn nested_worktree_marker_selects_its_directory_as_project_root() {
     let worktree_text = worktree.to_string_lossy();
     assert_eq!(
         toggle.stdout,
-        format!("heartbeat guard ON for {worktree_text}\n").into_bytes()
+        format!("heartbeat guard ON [claude] for {worktree_text}\n").into_bytes()
     );
     assert!(
         directory
@@ -800,7 +836,7 @@ fn nonrepository_cwd_keeps_its_own_key() {
     let toggle = run_toggle(&directory, Some("on"), &outside);
     assert_eq!(
         toggle.stdout,
-        format!("heartbeat guard ON for {outside_text}\n").into_bytes()
+        format!("heartbeat guard ON [claude] for {outside_text}\n").into_bytes()
     );
     assert!(
         directory
@@ -814,7 +850,10 @@ fn nonrepository_cwd_keeps_its_own_key() {
     std::fs::create_dir_all(&nested).expect("create repository child");
     let status = run_toggle(&directory, Some("status"), &nested);
     let root_text = root.to_string_lossy();
-    assert_eq!(status.stdout, format!("OFF ({root_text})\n").into_bytes());
+    assert_eq!(
+        status.stdout,
+        format!("OFF [claude] ({root_text})\n").into_bytes()
+    );
 }
 
 /// Contract case: `root-cwd-retains-deployed-folded-flag-name`.
@@ -825,7 +864,7 @@ fn root_cwd_retains_deployed_folded_flag_name() {
     let markerless_text = markerless.to_string_lossy();
     assert_eq!(
         markerless_toggle.stdout,
-        format!("heartbeat guard ON for {markerless_text}\n").into_bytes()
+        format!("heartbeat guard ON [claude] for {markerless_text}\n").into_bytes()
     );
     assert!(
         directory
@@ -839,7 +878,7 @@ fn root_cwd_retains_deployed_folded_flag_name() {
     let root_text = root.to_string_lossy();
     assert_eq!(
         root_toggle.stdout,
-        format!("heartbeat guard ON for {root_text}\n").into_bytes()
+        format!("heartbeat guard ON [claude] for {root_text}\n").into_bytes()
     );
     assert!(
         directory
@@ -860,7 +899,7 @@ fn boundary_git_marker_is_never_a_project_key() {
     let cwd_text = cwd.to_string_lossy();
     assert_eq!(
         toggle.stdout,
-        format!("heartbeat guard ON for {cwd_text}\n").into_bytes()
+        format!("heartbeat guard ON [claude] for {cwd_text}\n").into_bytes()
     );
     assert!(
         directory
@@ -879,7 +918,7 @@ fn cwd_equal_to_home_is_returned_as_the_exclusive_boundary() {
     let home_text = home.to_string_lossy();
     assert_eq!(
         toggle.stdout,
-        format!("heartbeat guard ON for {home_text}\n").into_bytes()
+        format!("heartbeat guard ON [claude] for {home_text}\n").into_bytes()
     );
     assert!(
         directory
@@ -906,7 +945,7 @@ fn home_trailing_slash_still_bounds_the_search() {
     let cwd_text = cwd.to_string_lossy();
     assert_eq!(
         output.stdout,
-        format!("heartbeat guard ON for {cwd_text}\n").into_bytes()
+        format!("heartbeat guard ON [claude] for {cwd_text}\n").into_bytes()
     );
     assert!(
         directory
@@ -927,7 +966,7 @@ fn nested_repository_cwd_selects_its_own_project_key() {
     let nested_text = nested.to_string_lossy();
     assert_eq!(
         toggle.stdout,
-        format!("heartbeat guard ON for {nested_text}\n").into_bytes()
+        format!("heartbeat guard ON [claude] for {nested_text}\n").into_bytes()
     );
     assert!(
         directory
@@ -948,7 +987,7 @@ fn cwd_outside_home_finds_nearest_project_without_a_boundary() {
     let project_text = project.to_string_lossy();
     assert_eq!(
         toggle.stdout,
-        format!("heartbeat guard ON for {project_text}\n").into_bytes()
+        format!("heartbeat guard ON [claude] for {project_text}\n").into_bytes()
     );
     assert!(
         directory
@@ -991,7 +1030,7 @@ fn implausible_git_directory_stops_before_outer_project() {
     let cwd_text = cwd.to_string_lossy();
     assert_eq!(
         toggle.stdout,
-        format!("heartbeat guard ON for {cwd_text}\n").into_bytes()
+        format!("heartbeat guard ON [claude] for {cwd_text}\n").into_bytes()
     );
     assert!(
         directory
@@ -1013,7 +1052,7 @@ fn short_git_file_stops_before_outer_project() {
     let cwd_text = cwd.to_string_lossy();
     assert_eq!(
         toggle.stdout,
-        format!("heartbeat guard ON for {cwd_text}\n").into_bytes()
+        format!("heartbeat guard ON [claude] for {cwd_text}\n").into_bytes()
     );
     assert!(
         directory
@@ -1036,7 +1075,7 @@ fn wrong_prefix_git_file_stops_before_outer_project() {
     let cwd_text = cwd.to_string_lossy();
     assert_eq!(
         toggle.stdout,
-        format!("heartbeat guard ON for {cwd_text}\n").into_bytes()
+        format!("heartbeat guard ON [claude] for {cwd_text}\n").into_bytes()
     );
     assert!(
         directory
@@ -1076,7 +1115,7 @@ fn permission_denied_git_directory_stops_before_outer_project() {
     let cwd_text = cwd.to_string_lossy();
     assert_eq!(
         toggle.stdout,
-        format!("heartbeat guard ON for {cwd_text}\n").into_bytes()
+        format!("heartbeat guard ON [claude] for {cwd_text}\n").into_bytes()
     );
     assert!(
         directory
@@ -1101,7 +1140,10 @@ fn relative_cwd_is_returned_without_probing_the_process_directory() {
         .env("PWD", cwd)
         .output()
         .expect("run relative cwd toggle");
-    assert_eq!(output.stdout, b"heartbeat guard ON for relative/project\n");
+    assert_eq!(
+        output.stdout,
+        b"heartbeat guard ON [claude] for relative/project\n"
+    );
     assert!(directory.state_path("heartbeatrelative-project").exists());
 }
 
@@ -1118,7 +1160,7 @@ fn empty_cwd_is_returned_unchanged() {
         .env("PWD", "")
         .output()
         .expect("run empty cwd toggle");
-    assert_eq!(output.stdout, b"heartbeat guard ON for \n");
+    assert_eq!(output.stdout, b"heartbeat guard ON [claude] for \n");
     assert!(directory.state_path("heartbeat").exists());
 }
 
@@ -1135,7 +1177,7 @@ fn invalid_arguments_use_redacted_usage_and_do_not_create_state() {
     assert_eq!(output.stdout, [] as [u8; 0]);
     assert_eq!(
         output.stderr,
-        b"superloop heartbeat: expected on|off|status [--global] or decide FILE\n"
+        b"superloop heartbeat: expected on|off|status [--harness auto|claude|antigravity] [--global] [--all] or decide FILE\n"
     );
     assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
     assert!(!directory.state_dir().exists());

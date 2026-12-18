@@ -54,21 +54,21 @@ fn subdirectory_toggle_and_root_hook_share_one_project_flag() {
     assert_eq!(on.status.code(), Some(0));
     assert_eq!(
         on.stdout,
-        format!("orchestrator ON for {}\n", root.to_string_lossy()).into_bytes()
+        format!("orchestrator ON [claude] for {}\n", root.to_string_lossy()).into_bytes()
     );
     assert_eq!(status.status.code(), Some(0));
     assert!(
         String::from_utf8(status.stdout)
             .expect("status UTF-8")
             .starts_with(&format!(
-                "ON ({})\nglobal: on\nproject: on\n",
+                "ON [claude] ({})\nharness: claude\nglobal: on\nproject: on\n",
                 root.display()
             ))
     );
     assert_eq!(off.status.code(), Some(0));
     assert_eq!(
         off.stdout,
-        format!("orchestrator OFF for {}\n", root.to_string_lossy()).into_bytes()
+        format!("orchestrator OFF [claude] for {}\n", root.to_string_lossy()).into_bytes()
     );
 
     let hook = run_fixture_hook(&directory, &startup(&root, "root-hook"));
@@ -94,7 +94,7 @@ fn root_cwd_retains_deployed_folded_flag_name() {
     assert_eq!(toggle.status.code(), Some(0));
     assert_eq!(
         toggle.stdout,
-        format!("orchestrator OFF for {}\n", root.to_string_lossy()).into_bytes()
+        format!("orchestrator OFF [claude] for {}\n", root.to_string_lossy()).into_bytes()
     );
     assert_eq!(expected.file_name(), Some(OsStr::new(&expected_name)));
     assert!(expected.exists());
@@ -117,7 +117,11 @@ fn nested_worktree_marker_selects_its_directory_as_project_root() {
     assert_eq!(toggle.status.code(), Some(0));
     assert_eq!(
         toggle.stdout,
-        format!("orchestrator OFF for {}\n", worktree.to_string_lossy()).into_bytes()
+        format!(
+            "orchestrator OFF [claude] for {}\n",
+            worktree.to_string_lossy()
+        )
+        .into_bytes()
     );
     assert!(project_flag(&directory, &worktree).exists());
 }
@@ -138,7 +142,7 @@ fn implausible_git_entry_stops_before_outer_project() {
     assert_eq!(toggle.status.code(), Some(0));
     assert_eq!(
         toggle.stdout,
-        format!("orchestrator OFF for {}\n", cwd.to_string_lossy()).into_bytes()
+        format!("orchestrator OFF [claude] for {}\n", cwd.to_string_lossy()).into_bytes()
     );
     assert!(project_flag(&directory, &cwd).exists());
     assert!(!project_flag(&directory, &outer).exists());
@@ -159,7 +163,11 @@ fn cwd_outside_home_walks_unbounded_to_nearest_project() {
     assert_eq!(toggle.status.code(), Some(0));
     assert_eq!(
         toggle.stdout,
-        format!("orchestrator OFF for {}\n", project.to_string_lossy()).into_bytes()
+        format!(
+            "orchestrator OFF [claude] for {}\n",
+            project.to_string_lossy()
+        )
+        .into_bytes()
     );
     assert!(project_flag(&directory, &project).exists());
 }
@@ -207,7 +215,7 @@ fn empty_pwd_falls_back_to_marked_process_directory() {
     assert_eq!(toggle.status.code(), Some(0));
     assert_eq!(
         toggle.stdout,
-        format!("orchestrator OFF for {}\n", project.display()).into_bytes()
+        format!("orchestrator OFF [claude] for {}\n", project.display()).into_bytes()
     );
     assert!(project_flag(&directory, &project).exists());
     assert!(!directory.state_dir().join("orchestrator-disabled").exists());
