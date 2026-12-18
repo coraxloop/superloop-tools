@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-18
+
 ### Changed
 
 - Select `superloop-lint` and `superloop-publication-profile` from the signed linter repository release `v0.23.0`, and keep tools declaration assertions in this tree. Tools builds and installs no linter; operations installs its separately signed release beside tools. Compatibility: tools gates, Meson checks and pack acceptance use the selected checker, and consumers of the publication profile resolve it from the linter repository. The linter and Markdown writer sources and the two linter specification documents live in that repository; tools imports the documents' labels for its citations.
@@ -1515,7 +1517,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.22.0...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.23.0...HEAD
+[0.23.0]: https://github.com/coraxloop/superloop-tools/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/coraxloop/superloop-tools/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/coraxloop/superloop-tools/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/coraxloop/superloop-tools/compare/v0.19.1...v0.20.0
