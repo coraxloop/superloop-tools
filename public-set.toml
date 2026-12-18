@@ -1459,7 +1459,7 @@ pattern = "packages/superloop-claude-hook/reference/heartbeat/heartbeat-guard.py
 pattern = "packages/superloop-claude-hook/reference/orchestrator/orchestrator.py"
 
 [[include.rows]]
-pattern = "packages/superloop-claude-hook/src/heartbeat/entry_listing.rs"
+pattern = "packages/loop-home/src/entry_listing.rs"
 
 [[include.rows]]
 pattern = "packages/superloop-claude-hook/src/heartbeat/letters.rs"

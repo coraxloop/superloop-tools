@@ -11,6 +11,7 @@ pub mod door_frame;
 mod driver_host;
 mod driver_launch;
 pub mod ensure;
+pub mod entry_listing;
 pub mod error;
 pub mod mail;
 pub mod planner;

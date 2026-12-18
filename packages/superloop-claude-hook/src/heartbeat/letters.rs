@@ -3,8 +3,8 @@ use std::path::Path;
 
 use loop_home::{load_registry, registry_path};
 
-use super::entry_listing;
 use super::project_root::project_root;
+use loop_home::entry_listing;
 
 pub use session_core::letters::Listing;
 

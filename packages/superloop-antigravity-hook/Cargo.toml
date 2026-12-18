@@ -16,7 +16,6 @@ release-group = "antigravity-hook"
 superloop-machine-output.workspace = true
 loop-home.workspace = true
 session-core.workspace = true
-nix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

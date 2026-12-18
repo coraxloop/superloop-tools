@@ -131,6 +131,7 @@ mod tests {
     use super::*;
     use nix::sys::wait::waitpid;
 
+    /// ´claim:loophome:listing-refuses-unavailable-child-pipes´
     /// ´test:unit:letters-listing-refuses-unavailable-child-pipes´
     #[test]
     fn letters_listing_refuses_unavailable_child_pipes() {
@@ -154,6 +155,7 @@ mod tests {
         }
     }
 
+    /// ´claim:loophome:listing-names-pipe-errors-and-waits-for-retryable-reads´
     /// ´test:unit:letters-listing-pipe-read-errors-are-named-and-retryable-reads-wait´
     #[test]
     fn letters_listing_pipe_read_errors_are_named_and_retryable_reads_wait() {
@@ -173,6 +175,7 @@ mod tests {
         assert_eq!(bytes, [] as [u8; 0]);
     }
 
+    /// ´claim:loophome:listing-names-child-wait-failure´
     /// ´test:unit:letters-listing-child-wait-failure-is-named´
     #[test]
     fn letters_listing_child_wait_failure_is_named() {

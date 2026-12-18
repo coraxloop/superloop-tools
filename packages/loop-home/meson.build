@@ -13,6 +13,7 @@ pkg_loop_home_rust = files(
   'src/door_entry/consumer.py',
   'src/door_frame.rs',
   'src/door_frame/tests.rs',
+  'src/entry_listing.rs',
   'src/driver_launch.rs',
   'src/driver_host.rs',
   'src/ensure.rs',
@@ -126,6 +127,10 @@ dependency_ledger += ['''
 {"kind":"call","site":"packages/loop-home/src/app.rs:& lane_bin#1","caller":"loop-home","owner":"LOOPHOME","selector":"& lane_bin","callee":"bin/superloop-lane","lookup":"configured-external","setting":"lane_install_private_dispatch","contract":"Pinned lane executable receives _install-private and the validated forwarded arguments"}
 {"kind":"call","site":"packages/loop-home/src/runner.rs:program#1","caller":"loop-home","owner":"LOOPHOME","selector":"program","callee":"external:loop-home-command-plan","lookup":"configured-external","setting":"RunRequest.argv","contract":"Execute a validated home operation plan; explicit argv, environment, stdin and measured wall/status"}
 {"kind":"call","site":"packages/loop-home/src/app.rs:program#1","caller":"loop-home","owner":"LOOPHOME","selector":"program","callee":"external:loop-home-command-plan","lookup":"configured-external","setting":"private host-priority command argv","contract":"Execute the program supplied to the private host-priority relay after attempting the loop's priority; production entry plans supply their resolved engine and preserve its arguments and status"}
+{"kind":"call","site":"packages/loop-home/src/entry_listing.rs:\"/bin/true\"#1","caller":"loop-home","owner":"LOOPHOME","selector":"\"/bin/true\"","callee":"external:/bin/true","lookup":"configured-external","contract":"Successful no-effect process fixture"}
+{"kind":"call","site":"packages/loop-home/src/entry_listing.rs:\"/bin/true\"#2","caller":"loop-home","owner":"LOOPHOME","selector":"\"/bin/true\"","callee":"external:/bin/true","lookup":"configured-external","contract":"Successful no-effect process fixture"}
+{"kind":"call","site":"packages/loop-home/src/entry_listing.rs:& path#1","caller":"loop-home","owner":"LOOPHOME","selector":"& path","callee":"bin/superloop","lookup":"configured-external","setting":"entry(home)","contract":"Loop-selected ordinary shell inbox presence test with bounded capture, deadline and child-group cleanup"}
+{"kind":"delegated-call","identity":"loop-home-mail-presence-shell","caller":"loop-home","callee":"external:/bin/sh","selector":"/bin/sh","lookup":"public-command","execution_host":"entered loop identity","path":"packages/loop-home/src/entry_listing.rs","anchor":"\"/bin/sh\"","contract":"Observe only inbox entry presence through the ordinary loop entry with its five-second deadline"}
 ''']
 
 dependency_ledger += ['''

@@ -1,19 +1,12 @@
-use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{self, Read as _, Seek as _, SeekFrom};
-use std::os::unix::fs::PermissionsExt as _;
-use std::os::unix::process::CommandExt as _;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
-
-use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use serde_json::Value;
 use session_core::heartbeat::{
     self, Entry, FailureClass, Observations, Timer, heartbeat_armed_window, last_user_turn_index,
 };
 use session_core::letters::Listing;
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::path::Path;
 
 const LIMIT: u64 = 16 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
@@ -407,105 +400,14 @@ fn inspect_letters(cwd: &str, home: &Path) -> Listing {
         return listing_failure("ambiguous project");
     }
     let inbox = row.home.join("mail/inbox");
-    let Ok(mut child) = Command::new(entry(home))
-        .args(["enter", &row.name, "--", "/bin/sh", "-c", "[ -d \"$1\" ] && [ -r \"$1\" ] && [ -x \"$1\" ] || { printf 'unavailable\\n'; exit; }; for entry in \"$1\"/* \"$1\"/.[!.]* \"$1\"/..?*; do if [ -e \"$entry\" ] || [ -L \"$entry\" ]; then printf '1\\n'; exit; fi; done", "mail-notice"])
-        .arg(&inbox).process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() else {
-            return listing_failure("entry unavailable");
-        };
-    let start = Instant::now();
-    let result = collect(&mut child, start);
-    if result.is_err() {
-        let _killed = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(child.id().cast_signed()),
-            nix::sys::signal::Signal::SIGKILL,
-        );
-        let _reaped = child.wait();
-    }
-    let Ok(output) = result else {
-        return listing_failure("listing timeout or pipe failure");
-    };
-    if !output.status.success() {
+    let Ok(output) = loop_home::entry_listing::run(home, &row.name, &inbox) else {
         return listing_failure("entry failed");
-    }
+    };
     match output.stdout.as_slice() {
         b"1\n" => Listing::Notice,
         b"" => Listing::Empty,
         b"unavailable\n" => listing_failure("mail inbox unavailable"),
         _ => listing_failure("unexpected presence result"),
-    }
-}
-
-fn entry(home: &Path) -> PathBuf {
-    let deployed = home.join(".local/bin/superloop");
-    if !matches!(fs::metadata(&deployed), Err(error) if error.kind() == io::ErrorKind::NotFound) {
-        return deployed;
-    }
-    std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-        .map(|directory| directory.join("superloop"))
-        .find(|path| {
-            fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
-        .unwrap_or(deployed)
-}
-
-fn collect(child: &mut Child, started: Instant) -> Result<Output, String> {
-    let mut stdout = child.stdout.take().ok_or("listing stdout unavailable")?;
-    let mut stderr = child.stderr.take().ok_or("listing stderr unavailable")?;
-    for result in [
-        fcntl(&stdout, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)),
-        fcntl(&stderr, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)),
-    ] {
-        result.map_err(|error| error.to_string())?;
-    }
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let mut out_done = false;
-    let mut err_done = false;
-    loop {
-        if started.elapsed() >= Duration::from_secs(5) {
-            return Err("listing timeout".into());
-        }
-        let previous = out.len() + err.len();
-        out_done |= read_chunk(&mut stdout, &mut out)?;
-        err_done |= read_chunk(&mut stderr, &mut err)?;
-        if out_done
-            && err_done
-            && let Some(status) = child.try_wait().map_err(|error| error.to_string())?
-        {
-            return Ok(Output {
-                status,
-                stdout: out,
-                stderr: err,
-            });
-        }
-        if previous == out.len() + err.len() {
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-
-fn read_chunk(reader: &mut impl io::Read, bytes: &mut Vec<u8>) -> Result<bool, String> {
-    let mut buffer = [0; 8192];
-    match reader.read(&mut buffer) {
-        Ok(0) => Ok(true),
-        Ok(size) => {
-            if bytes.len() + size > 8192 {
-                return Err("listing output exceeds bound".into());
-            }
-            bytes.extend_from_slice(&buffer[..size]);
-            Ok(false)
-        }
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error.to_string()),
     }
 }
 
