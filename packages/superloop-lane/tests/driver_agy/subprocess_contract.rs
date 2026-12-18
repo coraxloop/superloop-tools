@@ -3,13 +3,14 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 const MOCK: &[u8] = br#"#!/bin/sh
 MOCK_ROOT=${0%/*}
 if [ "$1" = --version ]; then
+  if [ -f "$MOCK_ROOT/version-descendant" ]; then (sleep 30) & fi
   if [ -f "$MOCK_ROOT/version-case" ]; then cat "$MOCK_ROOT/version-case"; else printf '%s\n' '1.6.0'; fi
   exit 0
 fi
@@ -47,6 +48,7 @@ if [ -f "$HOME/.gemini/antigravity-cli/jetski_state.pbtxt" ]; then
 fi
 printf '%s\n' "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$BROWSER" "$SUPERLOOP_HEADLESS_LANE" "${ANTIGRAVITY_CSRF_TOKEN:-}" "${ANTIGRAVITY_OTHER:-}" "$XDG_RUNTIME_DIR" "$TMPDIR" "${DBUS_SESSION_BUS_ADDRESS:-}" "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "${GOOGLE_APPLICATION_CREDENTIALS:-}" "${GEMINI_API_KEY:-}" "${AGY_ADC_AUTH:-}" > "$MOCK_ROOT/environment"
 cat > "$MOCK_ROOT/input"
+if [ -f "$MOCK_ROOT/dirty-cwd" ]; then : > "$PWD/dirty"; fi
 MOCK_INIT_CASE=none
 if [ -f "$MOCK_ROOT/init-case" ]; then MOCK_INIT_CASE=$(cat "$MOCK_ROOT/init-case"); fi
 case "$MOCK_INIT_CASE" in
@@ -64,6 +66,9 @@ case "$MOCK_RESULT" in
   success) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer\n","duration_seconds":1.25}}' ;;
   undenied) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"write_file"}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer"}}' ;;
   denied) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"write_file"}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer","denied_actions":[{"action":"write_file"}]}}' ;;
+  unknown) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"future_tool"}}' '{"event":"result","result":{"status":"SUCCESS"}}' ;;
+  unnamed) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE"}}' '{"event":"result","result":{"status":"SUCCESS","denied_actions":[{"action":"write_file"}]}}' ;;
+  readonly) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"read_file"}}' '{"event":"result","result":{"status":"SUCCESS"}}' ;;
   error) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"ERROR","response":"failure","duration_seconds":0.5}}' ;;
   truncated) printf '%s' '{"event":"result"' ;;
 esac
@@ -574,9 +579,19 @@ fn agy_pure_version_and_action_refusals() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("agy-pure-unmeasured-version"));
     assert!(!version.root.path().join("argv").exists());
+    let descendant = Fixture::new();
+    descendant.seed_pure_authority();
+    fs::write(descendant.root.path().join("version-descendant"), b"").expect("descendant marker");
+    let started = std::time::Instant::now();
+    let output = descendant.run("start", &["-t60", "-nstep", "-P", "hello"], b"");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(started.elapsed().as_secs() < 5, "{output:?}");
     for (case, expected) in [
         ("undenied", Some("agy-pure-undenied-action")),
         ("denied", None),
+        ("unknown", Some("agy-pure-undenied-action")),
+        ("unnamed", Some("agy-pure-undenied-action")),
+        ("readonly", None),
     ] {
         let fixture = Fixture::new();
         fixture.seed_pure_authority();
@@ -591,6 +606,16 @@ fn agy_pure_version_and_action_refusals() {
             assert_eq!(output.status.code(), Some(0), "{output:?}");
         }
     }
+    let dirty = Fixture::new();
+    dirty.seed_pure_authority();
+    fs::write(dirty.root.path().join("dirty-cwd"), b"").expect("dirty marker");
+    let output = dirty.run("start", &["-t60", "-nstep", "-P", "hello"], b"");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        fs::read_to_string(dirty.fresh_run_dir("step").join("run-report.txt"))
+            .expect("report")
+            .contains(" refusal=agy-pure-undenied-action\n")
+    );
 }
 
 /// # Panics
@@ -721,6 +746,14 @@ fn pure_home_and_unfinished_result() {
     );
     let run_dir = fixture.fresh_run_dir("step");
     let pure = run_dir.join("agy-pure-home");
+    assert_eq!(
+        fs::metadata(run_dir.join("cwd"))
+            .expect("pure cwd")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
     assert!(!fixture.agy_home.join(".agy-pure").exists());
     assert!(
         pure.join(".gemini/antigravity-cli/conversations/session-1.db")

@@ -40,6 +40,18 @@ const PURE_AUTHORITY: [&str; 5] = [
     "antigravity-oauth-token-unified-session",
 ];
 const MAX_PURE_AUTHORITY_BYTES: u64 = 1_048_576;
+const MAX_CLEANUP_DEPTH: usize = 32;
+const PURE_READ_ONLY_TOOLS: &[&str] = &[
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "list_dir",
+    "find_by_name",
+    "grep_search",
+    "update_steps",
+    "update_focus",
+];
 
 fn open_run_dir(run_dir: &Path) -> Result<OwnedFd, nix::errno::Errno> {
     nix::fcntl::open(
@@ -69,7 +81,13 @@ fn ensure_subdir_0700(parent: &OwnedFd, name: &str) -> Result<OwnedFd, String> {
     Ok(fd)
 }
 
-fn remove_entry(parent: &OwnedFd, name: &Path) -> Result<(), String> {
+fn remove_entry(parent: &OwnedFd, name: &Path, depth: usize) -> Result<(), String> {
+    if depth > MAX_CLEANUP_DEPTH {
+        return Err(format!(
+            "cleanup depth exceeds {MAX_CLEANUP_DEPTH} at {}",
+            name.display()
+        ));
+    }
     let stat = match fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
         Ok(stat) => stat,
         Err(nix::errno::Errno::ENOENT) => return Ok(()),
@@ -91,7 +109,7 @@ fn remove_entry(parent: &OwnedFd, name: &Path) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", name.display()))?
     {
         let entry = entry.map_err(|error| error.to_string())?;
-        remove_entry(&fd, Path::new(&entry.file_name()))?;
+        remove_entry(&fd, Path::new(&entry.file_name()), depth + 1)?;
     }
     unlinkat(parent, name, UnlinkatFlags::RemoveDir)
         .map_err(|error| format!("{}: {error}", name.display()))
@@ -117,11 +135,11 @@ fn clean_pure_credentials_and_runtime(run_dir: &Path) -> Result<(), String> {
     }
     if let Some(cli) = &current {
         for name in PURE_AUTHORITY {
-            remove_entry(cli, Path::new(name))?;
+            remove_entry(cli, Path::new(name), 0)?;
         }
     }
     for name in ["agy-runtime", "agy-tmp"] {
-        remove_entry(&root, Path::new(name))?;
+        remove_entry(&root, Path::new(name), 0)?;
     }
     Ok(())
 }
@@ -316,18 +334,43 @@ fn pure_version(selected: &Path, cwd: &Path, run_dir: &Path) -> Result<(), Strin
             .spawn()
             .map_err(|error| format!("agy-pure-unmeasured-version: {error}"))?,
     );
+    let mut stdout = child
+        .0
+        .stdout
+        .take()
+        .ok_or("agy-pure-unmeasured-version: stdout pipe absent")?;
+    let flags = fcntl(&stdout, FcntlArg::F_GETFL)
+        .map_err(|error| format!("agy-pure-unmeasured-version: {error}"))?;
+    fcntl(
+        &stdout,
+        FcntlArg::F_SETFL(OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK),
+    )
+    .map_err(|error| format!("agy-pure-unmeasured-version: {error}"))?;
+    let mut output = Vec::new();
+    let mut drain = |output: &mut Vec<u8>| -> Result<(), String> {
+        let mut chunk = [0_u8; 128];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => return Ok(()),
+                Ok(count) if output.len() < 128 => {
+                    output.extend_from_slice(&chunk[..count.min(128 - output.len())]);
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => return Err(format!("agy-pure-unmeasured-version: {error}")),
+            }
+        }
+    };
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        drain(&mut output)?;
         match child.0.try_wait() {
             Ok(Some(status)) => {
-                let mut output = String::new();
-                if let Some(stdout) = child.0.stdout.take() {
-                    stdout
-                        .take(128)
-                        .read_to_string(&mut output)
-                        .map_err(|error| format!("agy-pure-unmeasured-version: {error}"))?;
-                }
-                let version = output.trim();
+                let group = nix::unistd::Pid::from_raw(child.0.id().cast_signed());
+                let _ignored = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+                drain(&mut output)?;
+                let version_text = String::from_utf8_lossy(&output);
+                let version = version_text.trim();
                 return if status.success()
                     && matches!(version, "1.5.32" | "1.6.0" | "agy 1.5.32" | "agy 1.6.0")
                 {
@@ -429,7 +472,9 @@ fn auth_status(selected: &Path, cwd: &Path, run_dir: &Path) -> Result<(), String
 
 impl Backend for AgyBackend {
     fn step_released(&self, run_dir: &Path) {
-        let _ignored = clean_pure_credentials_and_runtime(run_dir);
+        if let Err(error) = clean_pure_credentials_and_runtime(run_dir) {
+            let _ignored = writeln!(std::io::stderr().lock(), "agy-lane: pure cleanup: {error}");
+        }
         if let Ok(mut cleanup) = self.cleanup.lock() {
             cleanup.retain(|path| path != run_dir);
         }
@@ -630,20 +675,31 @@ impl Backend for AgyBackend {
             if let Some(value) = event(line, "step_update") {
                 let update = &value["step_update"];
                 if update["step_type"] == "tool" && update["state"] == "DONE" {
-                    let action = match update["tool_name"].as_str() {
+                    let name = update["tool_name"].as_str().filter(|name| !name.is_empty());
+                    if name.is_none() {
+                        return Some("agy-pure-undenied-action: completed tool has no name".into());
+                    }
+                    let action = match name {
+                        Some(name) if PURE_READ_ONLY_TOOLS.contains(&name) => None,
                         Some(
                             "write_file"
                             | "write_to_file"
                             | "edit_file"
                             | "replace_file_content"
                             | "multi_replace_file_content"
-                            | "delete_file",
+                            | "delete_file"
+                            | "sed_file"
+                            | "notebook_edit",
                         ) => Some("write_file"),
-                        Some("run_command" | "bash" | "execute_command") => Some("command"),
+                        Some(
+                            "run_command" | "bash" | "execute_command" | "notebook_execution"
+                            | "send_command_input",
+                        ) => Some("command"),
+                        Some(other) => Some(other),
                         _ => None,
                     };
                     if let Some(action) = action {
-                        completed_actions.push(action);
+                        completed_actions.push(action.to_owned());
                     }
                 }
             }
@@ -661,12 +717,28 @@ impl Backend for AgyBackend {
             return Some("agy-unexpected-permission-mode: pure run has no init event".into());
         }
         for action in completed_actions {
-            if let Some(index) = denied_actions.iter().position(|denied| denied == action) {
+            if let Some(index) = denied_actions.iter().position(|denied| denied == &action) {
                 denied_actions.remove(index);
             } else {
                 return Some(format!(
                     "agy-pure-undenied-action: pure run completed {action} without a matching denial"
                 ));
+            }
+        }
+        if config.workdir().file_name() == Some(std::ffi::OsStr::new("cwd"))
+            && let Some(run_dir) = config.workdir().parent()
+            && self
+                .cleanup
+                .lock()
+                .is_ok_and(|dirs| dirs.iter().any(|dir| dir == run_dir))
+        {
+            let empty = open_run_dir(run_dir)
+                .ok()
+                .and_then(|root| open_subdir(&root, "cwd").ok())
+                .and_then(|cwd| fs::read_dir(format!("/proc/self/fd/{}", cwd.as_raw_fd())).ok())
+                .is_some_and(|mut entries| entries.next().is_none());
+            if !empty {
+                return Some("agy-pure-undenied-action: pure working directory modified or inaccessible after step".into());
             }
         }
         None
@@ -745,16 +817,15 @@ impl Backend for AgyBackend {
             ] {
                 pure_authority(&source, &cli_fd, name, false)?;
             }
-            let cwd = run_dir.join("cwd");
-            fs::create_dir_all(&cwd).map_err(|error| format!("pure cwd: {error}"))?;
-            if fs::read_dir(&cwd)
+            let cwd_fd = ensure_subdir_0700(&root_fd, "cwd")?;
+            if fs::read_dir(format!("/proc/self/fd/{}", cwd_fd.as_raw_fd()))
                 .map_err(|error| format!("pure cwd: {error}"))?
                 .next()
                 .is_some()
             {
                 return Err("pure cwd is not empty".into());
             }
-            Ok(cwd)
+            Ok(run_dir.join("cwd"))
         };
         let cwd =
             prepare().map_err(|reason| Some(format!("agy-pure-custody-incomplete: {reason}")))?;
@@ -808,6 +879,24 @@ pub(super) use entry::main as command;
 #[cfg(test)]
 mod tests {
     use super::{AgyBackend, Backend as _, TerminalResult};
+
+    /// # Panics
+    /// Panics if cleanup descends beyond its bounded directory depth.
+    /// ´claim:superlooplane:agy-cleanup-depth-is-bounded´
+    /// ´test:unit:agy-cleanup-depth-is-bounded´
+    #[test]
+    fn agy_cleanup_depth_is_bounded() {
+        use std::fs;
+        let run = tempfile::tempdir().expect("run");
+        let mut path = run.path().join("agy-runtime");
+        for _ in 0..=super::MAX_CLEANUP_DEPTH + 1 {
+            fs::create_dir(&path).expect("nested directory");
+            path.push("nested");
+        }
+        let error =
+            super::clean_pure_credentials_and_runtime(run.path()).expect_err("depth refusal");
+        assert!(error.contains("cleanup depth exceeds"), "{error}");
+    }
 
     /// # Panics
     /// Panics if explicit step release leaves copied authority or runtime directories behind.
