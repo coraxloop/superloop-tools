@@ -19,15 +19,20 @@ meson_program = find_program('meson')
 fs = import('fs')
 domain = get_option('domain')
 
-# The selected publication-profile source fixes the checker revision as well.
+# The selected publication-profile tag resolves to the checker commit in the private lock.
 linter_revision = run_command(python, '-c', '''
 import sys, tomllib
 with open(sys.argv[1], 'rb') as source:
     dependency = tomllib.load(source)['workspace']['dependencies']['superloop-publication-profile']
-revision = dependency['rev']
-assert len(revision) == 40 and all(character in '0123456789abcdef' for character in revision), 'the linter dependency must name a full commit'
+with open(sys.argv[2], 'rb') as source:
+    packages = tomllib.load(source)['package']
+prefix = 'git+' + dependency['git'] + '?tag=' + dependency['tag'] + '#'
+matches = [package['source'] for package in packages if package['name'] == 'superloop-publication-profile' and package.get('source', '').startswith(prefix)]
+assert len(matches) == 1, 'the linter tag must resolve once in Cargo.lock'
+revision = matches[0][len(prefix):]
+assert len(revision) == 40 and all(character in '0123456789abcdef' for character in revision), 'the selected linter tag must resolve to a full commit'
 print(revision)
-''', meson.project_source_root() / 'Cargo.toml', check: true).stdout().strip()
+''', meson.project_source_root() / 'Cargo.toml', meson.project_source_root() / 'Cargo.lock', check: true).stdout().strip()
 linter_binary = run_command(python, '-c', 'import os; print(os.environ.get("SUPERLOOP_LINTER_BINARY", ""))', check: true).stdout().strip()
 assert(linter_binary != '', 'set SUPERLOOP_LINTER_BINARY to the checker built from the pinned linter repository')
 pinned_linter = find_program(linter_binary)
