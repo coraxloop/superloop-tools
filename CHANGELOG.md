@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Add a host `agy` lane driver with durable NDJSON prompt input, isolated CLI home, stream result evidence and owner-side `driver-host` selection. Compatibility: boxed launch remains limited to its existing vendor backends, and host settings may now name `backend_argv.agy`.
 - Add a private Antigravity Stop and PreToolUse scheduler guard using the shared session graph. Compatibility: registration is separate from installation; Antigravity decisions use camelCase protojson at exit zero.
+- Export `superloop-machine-output`'s JSON diagnostic layer and resolved filter for caller-owned tracing registries. Compatibility: existing tracing initializers retain their filter precedence and JSON event output; the new signatures expose `tracing-subscriber` 0.3 `Layer`, `LookupSpan` and `EnvFilter`, requiring `tracing-subscriber` 0.3.23 or later, and a move to 0.4 would be breaking.
 
 ### Changed
 

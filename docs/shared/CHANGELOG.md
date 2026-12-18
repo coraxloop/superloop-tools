@@ -4,6 +4,10 @@ This records changes to the projected shared distribution. The tools repository'
 
 ## [Unreleased]
 
+### Added
+
+- Export the `superloop-machine-output` JSON diagnostic layer and resolved filter for caller-owned tracing registries. Compatibility: existing initializers retain their filter precedence and JSON event output; the new signatures expose `tracing-subscriber` 0.3 `Layer`, `LookupSpan` and `EnvFilter`, requiring `tracing-subscriber` 0.3.23 or later, and a move to 0.4 would be breaking.
+
 ## [0.22.0] - 2026-12-17
 
 ### Added

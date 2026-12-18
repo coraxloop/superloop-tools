@@ -26,6 +26,9 @@
 //! | `tracing_filter_prefers_rust_log`      | `RUST_LOG` wins over `--debug`.                  |
 //! | `tracing_filter_uses_debug_flag`       | `--debug` selects debug without `RUST_LOG`.      |
 //! | `tracing_filter_uses_default_level`    | Default level is used last.                      |
+//! | `json_diagnostic_layer_composes_with_another_layer` | Complete JSON lines match the prior formatter. |
+//! | `json_diagnostic_filter_public_precedence` | Public filter behavior and independent layers. |
+//! | `json_diagnostic_filter_public_precedence` | Initializer bytes match the prior subscriber. |
 //! | `redacts_sensitive_field_values`       | Secret-like field names are hidden.              |
 //! | `redacts_camel_case_key_names` | Camel-case secret keys are hidden while public keys remain readable. |
 //! | `redacts_database_url_secrets`         | DB credentials and query secrets are removed.    |
@@ -44,23 +47,33 @@
 //! | `usage_error_text_never_reproduces_secrets` | Usage records omit argument values.         |
 //! | `keeps_public_key_fields_visible`      | Public key metadata is not treated as secret.    |
 //!
-//! `init_json_tracing` mutates global process state by installing a
-//! subscriber, so it is deliberately
-//! exercised only by the per-binary integration tests of the
-//! helper binaries. Invoking it here would interfere with the test
-//! binary's output.
+//! `init_json_tracing` installs a global subscriber and is exercised only
+//! by separate process tests; scoped registry tests stay in this binary.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::Parser;
 use serde::Serialize;
 use serde_json::json;
+use tracing_subscriber::layer::{Layer, SubscriberExt};
+
+struct WitnessLayer(Arc<AtomicUsize>);
+
+impl<S: tracing::Subscriber> Layer<S> for WitnessLayer {
+    fn on_event(
+        &self,
+        _event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 use crate::{
     CONTROL_PLANE_SCHEMA, ControlPlaneFields, ControlPlaneRecord, ControlPlaneRecordKind,
@@ -917,6 +930,191 @@ fn tracing_fields_and_spans_remain_caller_controlled() {
     .expect("tracing JSON");
     assert!(output.contains("SPAN_PW"), "{output}");
     assert!(output.contains("EVENT_PW"), "{output}");
+}
+
+/// ´test:unit:json-diagnostic-layer-composes-with-another-layer´
+#[test]
+fn json_diagnostic_layer_composes_with_another_layer() {
+    let composed = Arc::new(Mutex::new(Vec::new()));
+    let published = Arc::clone(&composed);
+    let seen = Arc::new(AtomicUsize::new(0));
+    let diagnostic = crate::json_diagnostic_layer(move |line: &[u8]| {
+        published
+            .lock()
+            .expect("capture lock")
+            .extend_from_slice(line);
+    });
+    let registry = tracing_subscriber::registry()
+        .with(diagnostic.with_filter(tracing_subscriber::EnvFilter::new("info")))
+        .with(WitnessLayer(Arc::clone(&seen)));
+    tracing::subscriber::with_default(registry, || {
+        let span = tracing::info_span!("request", request_id = 7);
+        let _entered = span.enter();
+        tracing::info!(answer = 42, "composition witness");
+    });
+    assert_eq!(seen.load(Ordering::Relaxed), 1);
+    let actual = composed.lock().expect("capture lock").clone();
+    let legacy = Arc::new(Mutex::new(Vec::new()));
+    let legacy_writer = Arc::clone(&legacy);
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
+        .with_writer(move || CapturedWriter(Arc::clone(&legacy_writer)))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let span = tracing::info_span!("request", request_id = 7);
+        let _entered = span.enter();
+        tracing::info!(answer = 42, "composition witness");
+    });
+    let expected = legacy.lock().expect("capture lock").clone();
+    let actual = String::from_utf8(actual).expect("composed JSON");
+    let expected = String::from_utf8(expected).expect("legacy JSON");
+    assert!(actual.contains("\"spans\""), "{actual}");
+    assert_eq!(mask_json_timestamp(&actual), mask_json_timestamp(&expected));
+}
+
+fn mask_json_timestamp(line: &str) -> String {
+    let start = line.find("\"timestamp\":\"").expect("timestamp field") + "\"timestamp\":\"".len();
+    let end = start + line[start..].find('"').expect("timestamp end");
+    format!("{}<timestamp>{}", &line[..start], &line[end..])
+}
+
+/// ´test:unit:json-diagnostic-filter-public-precedence´
+#[test]
+fn json_diagnostic_filter_public_precedence() {
+    if std::env::var_os("MACHINE_OUTPUT_INIT_CHILD").is_some() {
+        emit_initializer_child();
+        return;
+    }
+    if std::env::var_os("MACHINE_OUTPUT_FILTER_CHILD").is_some() {
+        let debug = std::env::var_os("MACHINE_OUTPUT_FILTER_DEBUG").is_some();
+        let filter = crate::json_diagnostic_filter(debug, tracing::Level::WARN);
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let published = Arc::clone(&bytes);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                crate::json_diagnostic_layer(move |line: &[u8]| {
+                    published
+                        .lock()
+                        .expect("capture lock")
+                        .extend_from_slice(line);
+                })
+                .with_filter(filter),
+            )
+            .with(WitnessLayer(Arc::clone(&seen)));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!("error witness");
+            tracing::warn!("warn witness");
+            tracing::info!("info witness");
+            tracing::debug!("debug witness");
+            tracing::trace!("trace witness");
+        });
+        let lines =
+            String::from_utf8(bytes.lock().expect("capture lock").clone()).expect("JSON lines");
+        let levels: Vec<_> = lines
+            .lines()
+            .map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line).expect("event JSON");
+                value["level"].as_str().expect("level").to_owned()
+            })
+            .collect();
+        writeln!(
+            io::stdout(),
+            "LEVELS={levels:?} COUNT={}",
+            seen.load(Ordering::Relaxed)
+        )
+        .expect("filter output");
+        return;
+    }
+    let executable = std::env::current_exe().expect("test executable");
+    for (rust_log, debug, expected, initializer) in [
+        (Some("error"), true, "[\"ERROR\"]", false),
+        (
+            Some("  "),
+            true,
+            "[\"ERROR\", \"WARN\", \"INFO\", \"DEBUG\"]",
+            false,
+        ),
+        (None, false, "[\"ERROR\", \"WARN\"]", false),
+        (
+            Some("foo=notalevel"),
+            true,
+            "[\"ERROR\", \"WARN\", \"INFO\"]",
+            false,
+        ),
+        (Some("off"), true, "[]", false),
+        (None, false, "", true),
+    ] {
+        let mut command = Command::new(&executable);
+        command.args([
+            "--exact",
+            "tests::json_diagnostic_filter_public_precedence",
+            "--nocapture",
+        ]);
+        if initializer {
+            command.env("MACHINE_OUTPUT_INIT_CHILD", "1");
+        } else {
+            command.env("MACHINE_OUTPUT_FILTER_CHILD", "1");
+        }
+        if debug {
+            command.env("MACHINE_OUTPUT_FILTER_DEBUG", "1");
+        }
+        if let Some(value) = rust_log {
+            command.env("RUST_LOG", value);
+        } else {
+            command.env_remove("RUST_LOG");
+        }
+        let output = command.output().expect("filter child");
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).expect("filter output");
+        if initializer {
+            assert_initializer_matches_prior(&stdout);
+            continue;
+        }
+        assert!(
+            stdout.contains(&format!("LEVELS={expected} COUNT=5")),
+            "{stdout}"
+        );
+    }
+}
+
+fn emit_initializer_child() {
+    assert!(crate::init_json_tracing_with(
+        false,
+        tracing::Level::INFO,
+        |line| {
+            io::stdout().write_all(line).expect("initializer line");
+        }
+    ));
+    let span = tracing::info_span!("request", request_id = 7);
+    let _entered = span.enter();
+    tracing::info!(answer = 42, "composition witness");
+}
+
+fn assert_initializer_matches_prior(stdout: &str) {
+    let actual = stdout
+        .lines()
+        .find_map(|line| line.find('{').map(|start| &line[start..]))
+        .expect("initializer JSON line");
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let writer = CapturedWriter(Arc::clone(&bytes));
+    let prior = tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(prior, || {
+        let span = tracing::info_span!("request", request_id = 7);
+        let _entered = span.enter();
+        tracing::info!(answer = 42, "composition witness");
+    });
+    let expected =
+        String::from_utf8(bytes.lock().expect("capture lock").clone()).expect("prior JSON line");
+    assert_eq!(
+        format!("{}\n", mask_json_timestamp(actual)),
+        mask_json_timestamp(&expected)
+    );
 }
 
 struct PanickingSerializer;
