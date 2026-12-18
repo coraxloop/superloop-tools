@@ -782,9 +782,13 @@ fn last_event(events: &[u8]) -> &[u8] {
 }
 
 fn extract_last_type(event: &[u8]) -> Option<&[u8]> {
-    let marker = b"\"type\"";
+    extract_last_string_field(event, b"\"type\"")
+        .or_else(|| extract_last_string_field(event, b"\"event\""))
+}
+
+fn extract_last_string_field<'a>(event: &'a [u8], marker: &[u8]) -> Option<&'a [u8]> {
     for start in (0..=event.len().saturating_sub(marker.len())).rev() {
-        if event.get(start..start + marker.len()) != Some(marker.as_slice()) {
+        if event.get(start..start + marker.len()) != Some(marker) {
             continue;
         }
         let mut cursor = start + marker.len();

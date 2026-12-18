@@ -4,7 +4,7 @@
 //! |---|---:|---|
 //! | Argument parsing | 9 | Arity, path identity, default, decimal threshold, and refusals |
 //! | Clock and threshold | 7 | Epoch flooring, future mtimes, and equality-is-stalled |
-//! | Event evidence | 17 | Shell-compatible age, count, last type, stalled tail bytes, and generating evidence |
+//! | Event evidence | 18 | Shell-compatible age, count, last type, stalled tail bytes, and generating evidence |
 //! | Suspend-aware age | 6 | Monitor-record parsing, boot arithmetic, reboot refusal, and awake-age observation |
 //! | Producer liveness | 7 | Lock discovery, driver liveness, process trees, TCP state, I/O movement, and unreadable `/proc` |
 //! | Completion reports | 16 | Governed success/failure classification and invalid-marker refusal |
@@ -536,6 +536,19 @@ fn malformed_later_type_falls_back_to_an_earlier_match() {
 fn absent_or_unterminated_type_is_unknown() {
     assert_eq!(extract_last_type(b"{\"kind\":\"other\"}"), None);
     assert_eq!(extract_last_type(b"{\"type\":\"unterminated}"), None);
+}
+
+/// ´test:unit:agy-event-name-fills-absent-type´
+#[test]
+fn agy_event_name_fills_absent_type() {
+    assert_eq!(
+        extract_last_type(b"{\"event\":\"step_update\",\"step_update\":{}}"),
+        Some(b"step_update".as_slice())
+    );
+    assert_eq!(
+        extract_last_type(b"{\"event\":\"init\",\"type\":\"specific\"}"),
+        Some(b"specific".as_slice())
+    );
 }
 
 /// ´test:unit:non-utf8-type-bytes-are-relayed-without-decoding´

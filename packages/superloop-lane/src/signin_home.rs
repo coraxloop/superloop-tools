@@ -1160,6 +1160,12 @@ pub(crate) fn claude_home(owner: &Path, name: &str) -> PathBuf {
     owner.join(".config/loops").join(name).join("claude")
 }
 
+/// Owner-side isolated Agy CLI home for one registered loop.
+#[must_use]
+pub fn agy_home(owner: &Path, loop_name: &str) -> PathBuf {
+    owner.join(".config/loops").join(loop_name).join("agy")
+}
+
 #[cfg(test)]
 mod tests {
     use super::varied_line;
