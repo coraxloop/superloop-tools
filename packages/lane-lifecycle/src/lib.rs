@@ -7191,6 +7191,102 @@ mod tests {
     }
 
     /// # Panics
+    /// Panics if a natural zero exit with a terminal error inherits attempt-wall evidence.
+    /// ´claim:lifecycle:zero-exit-terminal-error-omits-attempt-wall´
+    /// ´test:unit:zero-exit-terminal-error-omits-attempt-wall´
+    #[test]
+    fn zero_exit_terminal_error_omits_attempt_wall() {
+        struct BoxedTerminalBackend;
+        impl Backend for BoxedTerminalBackend {
+            fn name(&self) -> &'static str {
+                "test-lane"
+            }
+            fn program(&self) -> Option<OsString> {
+                None
+            }
+            fn command(&self, _config: &Config, run_dir: &Path) -> Result<Command, String> {
+                let attempt_end = run_dir.join(".attempt-end");
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    fs::write(
+                        attempt_end,
+                        b"attempt-wall wall_seconds=9 bound_seconds=8\n",
+                    )
+                    .expect("synthetic attempt end");
+                });
+                let mut command = Command::new("/usr/bin/sleep");
+                command.arg("1");
+                Ok(command)
+            }
+            fn thread_id(&self, _events: &[u8]) -> Option<String> {
+                None
+            }
+            fn last_message(&self, _events: &[u8]) -> Option<Vec<u8>> {
+                None
+            }
+            fn terminal_result(&self, _events: &[u8]) -> Option<TerminalResult> {
+                Some(TerminalResult::new(true, None))
+            }
+            fn rate_limit_rejection(&self, _events: &[u8]) -> Option<RateLimitRejection> {
+                None
+            }
+            fn rate_limit_state(&self, _events: &[u8]) -> Option<RateLimitState> {
+                None
+            }
+            fn config_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn lock_file(&self) -> &'static str {
+                ".test-lane.lock"
+            }
+            fn boxed_runtime(&self) -> bool {
+                true
+            }
+            fn configure_pure(
+                &self,
+                _config: &mut Config,
+                _run_dir: &Path,
+            ) -> Result<(), Option<String>> {
+                Ok(())
+            }
+        }
+        let fixture = FreshRunFixture::new("natural-terminal");
+        let requested = fixture.0.join("requested-dispatch");
+        let config = Config {
+            budget: 60,
+            pool_threshold: DEFAULT_POOL_THRESHOLD,
+            ignore_pool: true,
+            gateway_lane: None,
+            workdir: fixture.0.clone(),
+            sandbox: OsString::from("workspace-write"),
+            model: None,
+            effort: None,
+            name: String::from("dispatch"),
+            session: None,
+            resume_dir: Some(requested.clone()),
+            crash_recovery: None,
+            pure: false,
+            prompt: Prompt::Argument(OsString::from("prompt")),
+            step_letter: None,
+        };
+        let result = super::execute(&BoxedTerminalBackend, &config, b"prompt");
+        assert_eq!(result.status(), 1);
+        assert!(
+            result
+                .report()
+                .windows(b"verdict=FAILED".len())
+                .any(|part| part == b"verdict=FAILED")
+        );
+        assert!(
+            !result
+                .report()
+                .windows(b"cause=attempt-wall".len())
+                .any(|part| part == b"cause=attempt-wall")
+        );
+        assert!(requested.join(".attempt-end").exists());
+    }
+
+    /// # Panics
     /// Panics if any post-lock exit releases the lock before the backend hook runs.
     /// ´claim:lifecycle:step-release-precedes-lock-removal´
     /// ´test:unit:step-release-precedes-lock-removal´
@@ -7944,100 +8040,5 @@ mod tests {
         // and anything above it is the host having been away. Changing this
         // literal restates the claim rather than adjusting a fixture.
         assert_eq!(SUSPEND_GAP_THRESHOLD_SECONDS, 2);
-    }
-    /// # Panics
-    /// Panics if a natural zero exit with a terminal error inherits attempt-wall evidence.
-    /// ´claim:lifecycle:zero-exit-terminal-error-omits-attempt-wall´
-    /// ´test:unit:zero-exit-terminal-error-omits-attempt-wall´
-    #[test]
-    fn zero_exit_terminal_error_omits_attempt_wall() {
-        struct BoxedTerminalBackend;
-        impl Backend for BoxedTerminalBackend {
-            fn name(&self) -> &'static str {
-                "test-lane"
-            }
-            fn program(&self) -> Option<OsString> {
-                None
-            }
-            fn command(&self, _config: &Config, run_dir: &Path) -> Result<Command, String> {
-                let attempt_end = run_dir.join(".attempt-end");
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    fs::write(
-                        attempt_end,
-                        b"attempt-wall wall_seconds=9 bound_seconds=8\n",
-                    )
-                    .expect("synthetic attempt end");
-                });
-                let mut command = Command::new("/usr/bin/sleep");
-                command.arg("1");
-                Ok(command)
-            }
-            fn thread_id(&self, _events: &[u8]) -> Option<String> {
-                None
-            }
-            fn last_message(&self, _events: &[u8]) -> Option<Vec<u8>> {
-                None
-            }
-            fn terminal_result(&self, _events: &[u8]) -> Option<TerminalResult> {
-                Some(TerminalResult::new(true, None))
-            }
-            fn rate_limit_rejection(&self, _events: &[u8]) -> Option<RateLimitRejection> {
-                None
-            }
-            fn rate_limit_state(&self, _events: &[u8]) -> Option<RateLimitState> {
-                None
-            }
-            fn config_dir(&self) -> Option<PathBuf> {
-                None
-            }
-            fn lock_file(&self) -> &'static str {
-                ".test-lane.lock"
-            }
-            fn boxed_runtime(&self) -> bool {
-                true
-            }
-            fn configure_pure(
-                &self,
-                _config: &mut Config,
-                _run_dir: &Path,
-            ) -> Result<(), Option<String>> {
-                Ok(())
-            }
-        }
-        let fixture = FreshRunFixture::new("natural-terminal");
-        let requested = fixture.0.join("requested-dispatch");
-        let config = Config {
-            budget: 60,
-            pool_threshold: DEFAULT_POOL_THRESHOLD,
-            ignore_pool: true,
-            gateway_lane: None,
-            workdir: fixture.0.clone(),
-            sandbox: OsString::from("workspace-write"),
-            model: None,
-            effort: None,
-            name: String::from("dispatch"),
-            session: None,
-            resume_dir: Some(requested.clone()),
-            crash_recovery: None,
-            pure: false,
-            prompt: Prompt::Argument(OsString::from("prompt")),
-            step_letter: None,
-        };
-        let result = super::execute(&BoxedTerminalBackend, &config, b"prompt");
-        assert_eq!(result.status(), 1);
-        assert!(
-            result
-                .report()
-                .windows(b"verdict=FAILED".len())
-                .any(|part| part == b"verdict=FAILED")
-        );
-        assert!(
-            !result
-                .report()
-                .windows(b"cause=attempt-wall".len())
-                .any(|part| part == b"cause=attempt-wall")
-        );
-        assert!(requested.join(".attempt-end").exists());
     }
 }

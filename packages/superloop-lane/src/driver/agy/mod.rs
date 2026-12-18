@@ -30,6 +30,7 @@ use lane_lifecycle::{last_complete_line, validate_resume};
 pub struct AgyBackend {
     home: Option<PathBuf>,
     cleanup: Mutex<Vec<PathBuf>>,
+    pure_cwds: Mutex<Vec<PathBuf>>,
 }
 
 const PURE_AUTHORITY: [&str; 5] = [
@@ -41,17 +42,7 @@ const PURE_AUTHORITY: [&str; 5] = [
 ];
 const MAX_PURE_AUTHORITY_BYTES: u64 = 1_048_576;
 const MAX_CLEANUP_DEPTH: usize = 32;
-const PURE_READ_ONLY_TOOLS: &[&str] = &[
-    "read_file",
-    "view_file",
-    "view_file_outline",
-    "view_code_item",
-    "list_dir",
-    "find_by_name",
-    "grep_search",
-    "update_steps",
-    "update_focus",
-];
+const PURE_READ_ONLY_TOOLS: &[&str] = &["read_file", "update_steps"];
 
 fn open_run_dir(run_dir: &Path) -> Result<OwnedFd, nix::errno::Errno> {
     nix::fcntl::open(
@@ -133,19 +124,27 @@ fn clean_pure_credentials_and_runtime(run_dir: &Path) -> Result<(), String> {
             Err(error) => return Err(format!("{name}: {error}")),
         }
     }
+    let mut first_error = None;
     if let Some(cli) = &current {
         for name in PURE_AUTHORITY {
-            remove_entry(cli, Path::new(name), 0)?;
+            if let Err(error) = remove_entry(cli, Path::new(name), 0) {
+                first_error.get_or_insert(error);
+            }
         }
     }
     for name in ["agy-runtime", "agy-tmp"] {
-        remove_entry(&root, Path::new(name), 0)?;
+        if let Err(error) = remove_entry(&root, Path::new(name), 0) {
+            first_error.get_or_insert(error);
+        }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 impl Drop for AgyBackend {
     fn drop(&mut self) {
+        if let Ok(paths) = self.pure_cwds.get_mut() {
+            paths.clear();
+        }
         if let Ok(paths) = self.cleanup.get_mut() {
             for path in paths.iter().rev() {
                 let _ignored = clean_pure_credentials_and_runtime(path);
@@ -472,6 +471,9 @@ fn auth_status(selected: &Path, cwd: &Path, run_dir: &Path) -> Result<(), String
 
 impl Backend for AgyBackend {
     fn step_released(&self, run_dir: &Path) {
+        if let Ok(mut paths) = self.pure_cwds.lock() {
+            paths.retain(|path| path.parent() != Some(run_dir));
+        }
         if let Err(error) = clean_pure_credentials_and_runtime(run_dir) {
             let _ignored = writeln!(std::io::stderr().lock(), "agy-lane: pure cleanup: {error}");
         }
@@ -544,6 +546,7 @@ impl Backend for AgyBackend {
         match (config.pure(), config.sandbox().to_str()) {
             (true, _) => {
                 command.args(["--mode", "plan", "--sandbox", "--disable-slash-commands"]);
+                command.args(["--agent", "superloop-pure"]);
             }
             (false, Some("workspace-write")) => {
                 command.args([
@@ -665,6 +668,12 @@ impl Backend for AgyBackend {
         for line in events.split(|byte| *byte == b'\n') {
             if let Some(value) = event(line, "init") {
                 seen = true;
+                let agent = value["init"]["agent"]
+                    .as_str()
+                    .or_else(|| value["agent"].as_str());
+                if agent != Some("superloop-pure") {
+                    return Some("agy-pure-undenied-action: pure init frame did not confirm agent superloop-pure".into());
+                }
                 if !matches!(
                     value["init"]["permission_mode"].as_str(),
                     Some("plan" | "request-review")
@@ -714,7 +723,10 @@ impl Backend for AgyBackend {
             }
         }
         if !seen {
-            return Some("agy-unexpected-permission-mode: pure run has no init event".into());
+            return Some(
+                "agy-pure-undenied-action: pure init frame did not confirm agent superloop-pure"
+                    .into(),
+            );
         }
         for action in completed_actions {
             if let Some(index) = denied_actions.iter().position(|denied| denied == &action) {
@@ -725,12 +737,11 @@ impl Backend for AgyBackend {
                 ));
             }
         }
-        if config.workdir().file_name() == Some(std::ffi::OsStr::new("cwd"))
+        if self
+            .pure_cwds
+            .lock()
+            .is_ok_and(|paths| paths.iter().any(|path| path == config.workdir()))
             && let Some(run_dir) = config.workdir().parent()
-            && self
-                .cleanup
-                .lock()
-                .is_ok_and(|dirs| dirs.iter().any(|dir| dir == run_dir))
         {
             let empty = open_run_dir(run_dir)
                 .ok()
@@ -777,6 +788,25 @@ impl Backend for AgyBackend {
             let gemini_fd = ensure_subdir_0700(&pure_fd, ".gemini")?;
             let cli_fd = ensure_subdir_0700(&gemini_fd, "antigravity-cli")?;
             let config_fd = ensure_subdir_0700(&pure_fd, ".config")?;
+            let agent_config_fd = ensure_subdir_0700(&gemini_fd, "config")?;
+            let agents_fd = ensure_subdir_0700(&agent_config_fd, "agents")?;
+            match unlinkat(&agents_fd, "superloop-pure.md", UnlinkatFlags::NoRemoveDir) {
+                Ok(()) | Err(nix::errno::Errno::ENOENT) => {}
+                Err(error) => return Err(format!("pure agent: {error}")),
+            }
+            let agent_file_fd = openat2(
+                &agents_fd,
+                "superloop-pure.md",
+                OpenHow::new()
+                    .flags(OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC)
+                    .mode(Mode::S_IRUSR | Mode::S_IWUSR)
+                    .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
+            )
+            .map_err(|error| format!("pure agent: {error}"))?;
+            fchmod(&agent_file_fd, Mode::S_IRUSR | Mode::S_IWUSR)
+                .map_err(|error| format!("pure agent: {error}"))?;
+            fs::File::from(agent_file_fd).write_all(b"---\nname: superloop-pure\ndescription: Pure text-only evaluation agent.\ntools: []\nexcludeDefaultComponents: true\nmainAgent: true\nsubagent: false\n---\nFollow the user prompt and reply with text only.\n")
+                .map_err(|error| format!("pure agent: {error}"))?;
             let local_fd = ensure_subdir_0700(&pure_fd, ".local")?;
             let _share_fd = ensure_subdir_0700(&local_fd, "share")?;
             let _state_fd = ensure_subdir_0700(&local_fd, "state")?;
@@ -829,6 +859,10 @@ impl Backend for AgyBackend {
         };
         let cwd =
             prepare().map_err(|reason| Some(format!("agy-pure-custody-incomplete: {reason}")))?;
+        self.pure_cwds
+            .lock()
+            .map_err(|error| Some(format!("agy-pure-custody-incomplete: {error}")))?
+            .push(cwd.clone());
         config.force_pure_workdir(cwd);
         Ok(())
     }
@@ -854,6 +888,7 @@ where
     let backend = AgyBackend {
         home: Some(home),
         cleanup: Mutex::default(),
+        pure_cwds: Mutex::default(),
     };
     let mut config = lane_lifecycle::parse_args(arguments).map_err(AgyUsageError::Shared)?;
     if !config.pure() && config.sandbox().to_str() == Some("read-only") {
@@ -888,14 +923,26 @@ mod tests {
     fn agy_cleanup_depth_is_bounded() {
         use std::fs;
         let run = tempfile::tempdir().expect("run");
-        let mut path = run.path().join("agy-runtime");
+        let cli = run.path().join("agy-pure-home/.gemini/antigravity-cli");
+        fs::create_dir_all(&cli).expect("pure cli");
+        let mut path = cli.join("jetski_state.pbtxt");
         for _ in 0..=super::MAX_CLEANUP_DEPTH + 1 {
             fs::create_dir(&path).expect("nested directory");
             path.push("nested");
         }
+        for name in super::PURE_AUTHORITY.into_iter().skip(1) {
+            fs::write(cli.join(name), b"synthetic").expect("authority");
+        }
+        fs::create_dir(run.path().join("agy-runtime")).expect("runtime");
+        fs::create_dir(run.path().join("agy-tmp")).expect("tmp");
         let error =
             super::clean_pure_credentials_and_runtime(run.path()).expect_err("depth refusal");
         assert!(error.contains("cleanup depth exceeds"), "{error}");
+        for name in super::PURE_AUTHORITY.into_iter().skip(1) {
+            assert!(!cli.join(name).exists());
+        }
+        assert!(!run.path().join("agy-runtime").exists());
+        assert!(!run.path().join("agy-tmp").exists());
     }
 
     /// # Panics
@@ -1033,14 +1080,14 @@ mod tests {
         assert_eq!(
             backend.stream_policy_refusal(
                 &config,
-                b"{\"event\":\"init\",\"init\":{\"permission_mode\":\"request-review\"}}\n"
+                b"{\"event\":\"init\",\"init\":{\"agent\":\"superloop-pure\",\"permission_mode\":\"request-review\"}}\n"
             ),
             None
         );
         assert_eq!(
             backend.stream_policy_refusal(
                 &config,
-                b"{\"event\":\"init\",\"init\":{\"permission_mode\":\"plan\"}}\n"
+                b"{\"event\":\"init\",\"init\":{\"agent\":\"superloop-pure\",\"permission_mode\":\"plan\"}}\n"
             ),
             None
         );
@@ -1048,7 +1095,7 @@ mod tests {
             backend
                 .stream_policy_refusal(
                     &config,
-                    b"{\"event\":\"init\",\"init\":{\"permission_mode\":\"always-proceed\"}}\n"
+                    b"{\"event\":\"init\",\"init\":{\"agent\":\"superloop-pure\",\"permission_mode\":\"always-proceed\"}}\n"
                 )
                 .expect("unexpected permission")
                 .starts_with("agy-unexpected-permission-mode:")
@@ -1056,11 +1103,28 @@ mod tests {
         assert!(backend.stream_policy_refusal(&config, b"").is_some());
         assert!(
             backend
+                .stream_policy_refusal(&config, b"")
+                .expect("missing init")
+                .starts_with("agy-pure-undenied-action:")
+        );
+        assert!(
+            backend
+                .stream_policy_refusal(
+                    &config,
+                    br#"{"event":"init","init":{"permission_mode":"request-review"}}"#
+                )
+                .expect("missing agent")
+                .starts_with("agy-pure-undenied-action:")
+        );
+        assert!(backend.stream_policy_refusal(&config, br#"{"event":"init","init":{"agent":"other","permission_mode":"request-review"}}"#).expect("wrong agent").starts_with("agy-pure-undenied-action:"));
+        assert!(
+            backend
                 .stream_policy_refusal(&config, b"{\"event\":\"init\",\"init\":{}}\n")
                 .is_some()
         );
-        assert_eq!(backend.stream_policy_refusal(&config, b"{\"event\":\"init\",\"init\":{\"permission_mode\":\"request-review\"}}\n{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\",\"state\":\"DONE\",\"tool_name\":\"write_file\"}}\n{\"event\":\"result\",\"result\":{\"denied_actions\":[{\"action\":\"write_file\"}]}}\n"), None);
-        assert!(backend.stream_policy_refusal(&config, b"{\"event\":\"init\",\"init\":{\"permission_mode\":\"request-review\"}}\n{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\",\"state\":\"DONE\",\"tool_name\":\"run_command\"}}\n{\"event\":\"result\",\"result\":{}}\n").expect("undenied command").starts_with("agy-pure-undenied-action:"));
+        assert_eq!(backend.stream_policy_refusal(&config, b"{\"event\":\"init\",\"init\":{\"agent\":\"superloop-pure\",\"permission_mode\":\"request-review\"}}\n{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\",\"state\":\"DONE\",\"tool_name\":\"write_file\"}}\n{\"event\":\"result\",\"result\":{\"denied_actions\":[{\"action\":\"write_file\"}]}}\n"), None);
+        assert!(backend.stream_policy_refusal(&config, b"{\"event\":\"init\",\"init\":{\"agent\":\"superloop-pure\",\"permission_mode\":\"request-review\"}}\n{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\",\"state\":\"DONE\",\"tool_name\":\"run_command\"}}\n{\"event\":\"result\",\"result\":{}}\n").expect("undenied command").starts_with("agy-pure-undenied-action:"));
+        assert!(backend.stream_policy_refusal(&config, b"{\"event\":\"init\",\"init\":{\"agent\":\"superloop-pure\",\"permission_mode\":\"request-review\"}}\n{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\",\"state\":\"DONE\",\"tool_name\":\"manage_task\"}}\n").expect("undenied task").starts_with("agy-pure-undenied-action:"));
     }
 
     /// # Panics

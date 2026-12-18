@@ -52,12 +52,14 @@ if [ -f "$MOCK_ROOT/dirty-cwd" ]; then : > "$PWD/dirty"; fi
 MOCK_INIT_CASE=none
 if [ -f "$MOCK_ROOT/init-case" ]; then MOCK_INIT_CASE=$(cat "$MOCK_ROOT/init-case"); fi
 case "$MOCK_INIT_CASE" in
-  plan) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"request-review","expanded_commands":[{"name":"plan","type":"system"}]}}' ;;
-  compact) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"request-review","expanded_commands":[{"name":"compact","type":"system"}]}}' ;;
-  always) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"always-proceed"}}' ;;
-  missing-mode) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{}}' ;;
+  plan) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"superloop-pure","permission_mode":"request-review","expanded_commands":[{"name":"plan","type":"system"}]}}' ;;
+  compact) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"superloop-pure","permission_mode":"request-review","expanded_commands":[{"name":"compact","type":"system"}]}}' ;;
+  always) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"superloop-pure","permission_mode":"always-proceed"}}' ;;
+  missing-mode) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"superloop-pure"}}' ;;
+  missing-agent) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"request-review"}}' ;;
+  wrong-agent) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"other","permission_mode":"request-review"}}' ;;
   no-init) : ;;
-  *) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"request-review"}}' ;;
+  *) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"superloop-pure","permission_mode":"request-review"}}' ;;
 esac
 printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","text_delta":"delta answer"}}'
 MOCK_RESULT=success
@@ -223,6 +225,7 @@ fn host_argv_prompt_and_environment() {
         );
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let argv = fixture.argv();
+        assert!(!argv.contains("--agent\n"));
         assert!(
             argv.starts_with(
                 "--no-server\n--input-format\nstream-json\n--output-format\nstream-json\n"
@@ -526,7 +529,9 @@ fn agy_stream_policy_refusal_reaches_durable_report() {
     for (case, expected) in [
         ("none", None),
         ("missing-mode", Some("agy-unexpected-permission-mode")),
-        ("no-init", Some("agy-unexpected-permission-mode")),
+        ("no-init", Some("agy-pure-undenied-action")),
+        ("missing-agent", Some("agy-pure-undenied-action")),
+        ("wrong-agent", Some("agy-pure-undenied-action")),
         ("plan", None),
         ("compact", None),
         ("always", Some("agy-unexpected-permission-mode")),
@@ -740,12 +745,24 @@ fn pure_home_and_unfinished_result() {
             .contains("--mode\nplan\n--sandbox\n--disable-slash-commands\n")
     );
     assert!(fixture.argv().starts_with("--no-server\n"));
+    assert!(fixture.argv().contains("--agent\nsuperloop-pure\n"));
     assert_eq!(
         fs::read(fixture.root.path().join("all-modes")).expect("pure directory modes"),
         b"700\n700\n700\n700\n700\n700\n700\n"
     );
     let run_dir = fixture.fresh_run_dir("step");
     let pure = run_dir.join("agy-pure-home");
+    let agent = pure.join(".gemini/config/agents/superloop-pure.md");
+    assert_eq!(
+        fs::metadata(&agent)
+            .expect("agent file")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let agent_text = fs::read_to_string(&agent).expect("agent text");
+    assert!(agent_text.contains("tools: []\nexcludeDefaultComponents: true\n"));
     assert_eq!(
         fs::metadata(run_dir.join("cwd"))
             .expect("pure cwd")
@@ -821,6 +838,7 @@ fn pure_home_and_unfinished_result() {
         b"",
     );
     assert_eq!(resumed.status.code(), Some(0), "{resumed:?}");
+    assert!(fixture.argv().contains("--agent\nsuperloop-pure\n"));
     assert!(!fixture.root.path().join("saw-plain-token").exists());
     assert!(
         pure.join(".gemini/antigravity-cli/conversations/session-1.db")
