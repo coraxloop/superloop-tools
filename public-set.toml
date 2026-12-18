@@ -1411,6 +1411,30 @@ pattern = "packages/superloop-claude-desktop/tests/fixture.py"
 pattern = "packages/superloop-claude-desktop/tests/subprocess_contract.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-antigravity-hook/Cargo.toml"
+
+[[include.rows]]
+pattern = "packages/superloop-antigravity-hook/README.md"
+
+[[include.rows]]
+pattern = "packages/superloop-antigravity-hook/docs/heartbeat.md"
+
+[[include.rows]]
+pattern = "packages/superloop-antigravity-hook/meson.build"
+
+[[include.rows]]
+pattern = "packages/superloop-antigravity-hook/src/lib.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-antigravity-hook/src/main.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-antigravity-hook/src/observations.rs"
+
+[[include.rows]]
+pattern = "packages/superloop-antigravity-hook/tests/contract.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-claude-hook/Cargo.toml"
 
 [[include.rows]]

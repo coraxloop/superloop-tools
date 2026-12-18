@@ -1,0 +1,28 @@
+[package]
+name = "superloop-antigravity-hook"
+description = "Private Antigravity scheduler guard adapter"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[package.metadata.superloop]
+tier = 3
+release-group = "antigravity-hook"
+
+[dependencies]
+superloop-machine-output.workspace = true
+loop-home.workspace = true
+session-core.workspace = true
+nix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+petgraph.workspace = true
+superloop-test-support.workspace = true
+
+[lints]
+workspace = true

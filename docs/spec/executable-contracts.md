@@ -12,6 +12,7 @@ Each correspondence binds its named interface to the ledger's installed, build-o
 |`requests-helper`|stays in the permission/request release group|private directory|
 |`permission-triage-hook` binary|stays `hooks/permission-triage-hook`|private directory|
 |`superloop-claude-hook`|stays `hooks/superloop-claude-hook`|private directory|
+|`superloop-antigravity-hook`|stays `hooks/superloop-antigravity-hook`|private directory|
 |`superloop-lane-vendor@`, `superloop-lane-door@` unit templates|stay with the loop as instance|user unit directory|
 |`claude-lane`, `codex-lane`|`superloop-lane driver start\|resume --backend claude\|codex`|search path|
 |`lane-watch`, `worker-monitor`|`superloop-lane driver status`, `superloop-lane driver follow [--save-offset]`|search path|

@@ -1016,10 +1016,9 @@ pub fn heartbeat_armed_window(
         }
         if entry.user {
             for (id, success) in entry.results.as_ref().map_err(|error| *error)? {
-                results.insert(
-                    id.as_ref().map_err(|error| *error)?.clone(),
-                    (*success, stamp),
-                );
+                results
+                    .entry(id.as_ref().map_err(|error| *error)?.clone())
+                    .or_insert((*success, stamp));
             }
         } else if entry.assistant {
             for timer in entry.timers.as_ref().map_err(|error| *error)?.iter().rev() {
@@ -1075,9 +1074,9 @@ fn unprompted_arm_in_turn(entries: &[Entry]) -> Result<bool, FailureClass> {
             continue;
         }
         for timer in entry.timers.as_ref().map_err(|error| *error)? {
-            let (stop, _) = timer.parameters?;
+            let (stop, delay) = timer.parameters?;
             let id = timer.id.as_ref().map_err(|error| *error)?;
-            if !stop && successful.contains(id) {
+            if !stop && delay.is_some_and(f64::is_finite) && successful.contains(id) {
                 return Ok(true);
             }
         }

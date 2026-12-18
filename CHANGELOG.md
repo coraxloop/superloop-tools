@@ -12,9 +12,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Compatibility: box input now refuses `credential-mount` for a loop's Agy sign-in directory and `credential-image-input` for `jetski_state.pbtxt` and `antigravity-oauth-token*` files.
 - Compatibility: configured `workers.toml` `driver_argv` refuses `agy` as a `--backend` selector; host `driver-host --backend agy` remains available as an override.
 
+- Select Claude or Antigravity toggle state explicitly or from unambiguous harness environment markers, and label all toggle results. Compatibility: ambiguous automatic mutation now requires `--harness`; unlabelled toggle output is removed.
+
 ### Added
 
 - Add a host `agy` lane driver with durable NDJSON prompt input, isolated CLI home, stream result evidence and owner-side `driver-host` selection. Compatibility: boxed launch remains limited to its existing vendor backends, and host settings may now name `backend_argv.agy`.
+### Added
+
+- Add a private Antigravity Stop and PreToolUse scheduler guard using the shared session graph. Compatibility: registration is separate from installation; Antigravity decisions use camelCase protojson at exit zero.
+
 
 ## [0.23.1] - 2026-12-18
 

@@ -1,0 +1,3 @@
+# Antigravity heartbeat guard · `guide:superloopantigravityhook:heartbeat`
+
+Enable the guard for the current project with `superloop heartbeat on --harness antigravity`. The Stop hook prompts for a one-shot `schedule` call with a numeric `DurationSeconds` when no wakeup remains pending. Arm only after that prompt. If the turn is blocked on the user with no work in flight, run `superloop heartbeat off --harness antigravity` and then end the turn. The PreToolUse hook denies an unprompted `schedule` arm while the guard is on. The guard reads no Antigravity credential and skips derived and headless sessions.

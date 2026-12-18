@@ -1,0 +1,504 @@
+use std::io::Write as _;
+use std::process::{Command, Stdio};
+
+fn run(input: &serde_json::Value, command: &str) -> std::process::Output {
+    run_at(input, command, "/fictional/home", "/fictional/project")
+}
+
+fn run_at(input: &serde_json::Value, command: &str, home: &str, cwd: &str) -> std::process::Output {
+    run_at_env(input, command, home, cwd, &[])
+}
+
+fn run_at_env(
+    input: &serde_json::Value,
+    command: &str,
+    home: &str,
+    cwd: &str,
+    environment: &[(&str, &str)],
+) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_superloop-antigravity-hook"))
+        .arg(command)
+        .env_clear()
+        .env("HOME", home)
+        .env("PWD", cwd)
+        .envs(environment.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("hook process");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input.to_string().as_bytes())
+        .expect("payload");
+    child.wait_with_output().expect("hook result")
+}
+
+struct Fixture(std::path::PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "antigravity-fixture-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path).expect("fixture root");
+        Self(path)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).expect("fixture cleanup");
+    }
+}
+
+fn enabled_fixture() -> (
+    Fixture,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let cwd = home.join("project");
+    std::fs::create_dir_all(&cwd).expect("project");
+    let state = home.join(".local/state/superloop-tools/hook/antigravity");
+    std::fs::create_dir_all(&state).expect("state");
+    std::fs::write(
+        state.join(format!(
+            "heartbeat{}",
+            cwd.to_string_lossy().replace('/', "-")
+        )),
+        [],
+    )
+    .expect("enabled flag");
+    (fixture, home, cwd, state)
+}
+
+fn stop_payload(
+    cwd: &std::path::Path,
+    transcript: &std::path::Path,
+    retry: bool,
+) -> serde_json::Value {
+    serde_json::json!({"hookEventName":"Stop","conversationId":"session","rootConversationId":"session","transcriptPath":transcript,"cwd":cwd,"terminationReason":"NO_TOOL_CALL","continuationActive":retry})
+}
+
+/// Unsupported audiences and malformed input allow with exact protojson framing.
+/// ´claim:superloopantigravityhook:filtered-events-allow´
+/// ´test:integration:antigravity-filtered-events-allow´
+#[test]
+fn antigravity_filtered_events_allow() {
+    let filtered = serde_json::json!({"hookEventName":"Stop","conversationId":"child","rootConversationId":"root","transcriptPath":"/fictional/project/transcript.jsonl","terminationReason":"NO_TOOL_CALL"});
+    let result = run(&filtered, "stop");
+    assert_eq!(result.status.code(), Some(0));
+    assert_eq!(result.stdout, b"{}\n");
+    assert_eq!(result.stderr, b"");
+    let invalid = run(
+        &serde_json::json!({"hookEventName":"PreToolUse","conversationId":"one","rootConversationId":"one","transcriptPath":"/fictional/antigravity-cli/transcript.jsonl","toolCall":{"name":"schedule"}}),
+        "pre-tool-use",
+    );
+    assert_eq!(invalid.stdout, b"{\"decision\":\"allow\"}\n");
+}
+
+/// Invalid arguments retain the usage status without echoing arguments.
+/// ´claim:superloopantigravityhook:usage-refuses´
+/// ´test:integration:antigravity-usage-refuses´
+#[test]
+fn antigravity_usage_refuses() {
+    let result = run(&serde_json::json!({}), "unknown");
+    assert_eq!(result.status.code(), Some(2));
+    assert_eq!(result.stdout, b"");
+    assert_eq!(
+        result.stderr,
+        b"usage: superloop-antigravity-hook stop|pre-tool-use\n"
+    );
+}
+
+/// The workspace battery binds the installed private adapter used by hook fixtures.
+/// ´claim:superloopantigravityhook:meson-binds-built-adapter´
+/// ´test:integration:antigravity-meson-binds-built-adapter´
+#[test]
+fn antigravity_meson_binds_built_adapter() {
+    let adapter = std::env::var_os("SUPERLOOP_TEST_ANTIGRAVITY_HOOK")
+        .expect("SUPERLOOP_TEST_ANTIGRAVITY_HOOK must bind the built adapter");
+    let mut child = Command::new(adapter)
+        .arg("pre-tool-use")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("adapter");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"{}\n")
+        .expect("payload");
+    let output = child.wait_with_output().expect("adapter result");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"{\"decision\":\"allow\"}\n");
+    assert_eq!(output.stderr, b"");
+}
+
+/// A prompt admits the next schedule call while an earlier unprompted call is denied.
+/// ´claim:superloopantigravityhook:prompt-authorizes-schedule´
+/// ´test:integration:antigravity-prompt-authorizes-schedule´
+#[test]
+fn antigravity_prompt_authorizes_schedule() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let cwd = home.join("project");
+    std::fs::create_dir_all(&cwd).expect("project");
+    let state = home.join(".local/state/superloop-tools/hook/antigravity");
+    std::fs::create_dir_all(&state).expect("state");
+    std::fs::write(
+        state.join(format!(
+            "heartbeat{}",
+            cwd.to_string_lossy().replace('/', "-")
+        )),
+        [],
+    )
+    .expect("enabled flag");
+    let transcript = cwd.join("transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"work\"}\n",
+    )
+    .expect("transcript");
+    let home = home.to_str().expect("home UTF-8");
+    let cwd = cwd.to_str().expect("cwd UTF-8");
+    let tool = serde_json::json!({"hookEventName":"PreToolUse","conversationId":"session","rootConversationId":"session","transcriptPath":transcript,"cwd":cwd,"toolCall":{"name":"schedule"}});
+    let denied = run_at(&tool, "pre-tool-use", home, cwd);
+    assert_eq!(denied.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&denied.stdout).expect("decision")["decision"],
+        "deny"
+    );
+    let stop = serde_json::json!({"hookEventName":"Stop","conversationId":"session","rootConversationId":"session","transcriptPath":transcript,"cwd":cwd,"terminationReason":"NO_TOOL_CALL","continuationActive":false,"fullyIdle":true});
+    let blocked = run_at(&stop, "stop", home, cwd);
+    assert_eq!(blocked.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&blocked.stdout).expect("response")["decision"],
+        "continue"
+    );
+    let allowed = run_at(&tool, "pre-tool-use", home, cwd);
+    assert_eq!(allowed.stdout, b"{\"decision\":\"allow\"}\n");
+}
+
+/// A missing transcript and an invalid retry field fail open without a fabricated arm.
+/// ´claim:superloopantigravityhook:unreadable-stop-input-fails-open´
+/// ´test:integration:antigravity-unreadable-stop-input-fails-open´
+#[test]
+fn antigravity_unreadable_stop_input_fails_open() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let cwd = home.join("project");
+    std::fs::create_dir_all(&cwd).expect("project");
+    let state = home.join(".local/state/superloop-tools/hook/antigravity");
+    std::fs::create_dir_all(&state).expect("state");
+    std::fs::write(
+        state.join(format!(
+            "heartbeat{}",
+            cwd.to_string_lossy().replace('/', "-")
+        )),
+        [],
+    )
+    .expect("enabled flag");
+    let home = home.to_str().expect("home UTF-8");
+    let cwd = cwd.to_str().expect("cwd UTF-8");
+    for retry in [serde_json::json!(false), serde_json::json!("bad")] {
+        let payload = serde_json::json!({"hookEventName":"Stop","conversationId":"session","rootConversationId":"session","transcriptPath":"/fictional/missing/transcript.jsonl","cwd":cwd,"terminationReason":"NO_TOOL_CALL","continuationActive":retry});
+        let output = run_at(&payload, "stop", home, cwd);
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(output.stdout, b"{}\n");
+        assert_eq!(output.stderr, b"");
+    }
+}
+
+/// An injected internal failure permits the hook response and emits no traceback.
+/// ´claim:superloopantigravityhook:internal-failure-allows´
+/// ´test:integration:antigravity-internal-failure-allows´
+#[cfg(debug_assertions)]
+#[test]
+fn antigravity_internal_failure_allows() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_superloop-antigravity-hook"))
+        .arg("stop")
+        .env_clear()
+        .env("SUPERLOOP_ANTIGRAVITY_HOOK_TEST_PANIC", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("hook process");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"{}\n")
+        .expect("payload");
+    let result = child.wait_with_output().expect("hook result");
+    assert_eq!(result.status.code(), Some(0));
+    assert_eq!(result.stdout, b"{}\n");
+    assert_eq!(result.stderr, b"");
+}
+
+/// A user-turn byte marker keeps the same count as the transcript grows across chunk boundaries.
+/// ´claim:superloopantigravityhook:filtered-events-allow´
+/// ´test:integration:antigravity-long-transcript-marker-stays-stable´
+#[test]
+fn antigravity_long_transcript_marker_stays_stable() {
+    let (_fixture, home, cwd, state) = enabled_fixture();
+    let transcript = cwd.join("transcript.jsonl");
+    let padding = "{\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"content\":\"padding\"}\n"
+        .repeat(1_100);
+    std::fs::write(
+        &transcript,
+        format!("{padding}{{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"task\"}}\n"),
+    )
+    .expect("transcript");
+    let payload = stop_payload(&cwd, &transcript, false);
+    let home_text = home.to_str().expect("home");
+    let cwd_text = cwd.to_str().expect("cwd");
+    let mut marker = None;
+    for count in 1..=4 {
+        let output = run_at(&payload, "stop", home_text, cwd_text);
+        assert_eq!(output.status.code(), Some(0));
+        let decision: serde_json::Value = serde_json::from_slice(&output.stdout).expect("decision");
+        assert_eq!(
+            decision["decision"],
+            if count <= 3 { "continue" } else { "stop" }
+        );
+        if count == 4 {
+            assert!(
+                decision["reason"]
+                    .as_str()
+                    .expect("reason")
+                    .contains("three times")
+            );
+        }
+        let stored = std::fs::read_to_string(state.join("guard-count-session")).expect("count");
+        let current = stored.split_whitespace().next().expect("marker").to_owned();
+        assert!(current.starts_with('b'));
+        if let Some(previous) = &marker {
+            assert_eq!(previous, &current);
+        }
+        marker = Some(current);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .expect("append");
+        file.write_all(padding.as_bytes()).expect("grow transcript");
+    }
+}
+
+/// Headless and subagent requests return before state, while an off guard quietly warns on schedule.
+/// ´claim:superloopantigravityhook:filtered-events-allow´
+/// ´test:integration:antigravity-headless-and-off-guard-allow´
+#[test]
+fn antigravity_headless_and_off_guard_allow() {
+    let (_fixture, home, cwd, state) = enabled_fixture();
+    let transcript = cwd.join("transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"source\":\"USER\",\"type\":\"USER_INPUT\"}\n",
+    )
+    .expect("transcript");
+    let home_text = home.to_str().expect("home");
+    let cwd_text = cwd.to_str().expect("cwd");
+    let stop = stop_payload(&cwd, &transcript, false);
+    let headless = run_at_env(
+        &stop,
+        "stop",
+        home_text,
+        cwd_text,
+        &[("SUPERLOOP_HEADLESS_LANE", "1")],
+    );
+    assert_eq!(headless.stdout, b"{}\n");
+    let nested = stop_payload(&cwd, &cwd.join("subagents/transcript.jsonl"), false);
+    assert_eq!(run_at(&nested, "stop", home_text, cwd_text).stdout, b"{}\n");
+    let tool = serde_json::json!({"hookEventName":"PreToolUse","conversationId":"session","rootConversationId":"session","transcriptPath":transcript,"cwd":cwd,"toolCall":{"name":"schedule"}});
+    assert_eq!(
+        run_at_env(
+            &tool,
+            "pre-tool-use",
+            home_text,
+            cwd_text,
+            &[("SUPERLOOP_HEADLESS_LANE", "1")]
+        )
+        .stdout,
+        b"{\"decision\":\"allow\"}\n"
+    );
+    std::fs::remove_file(state.join(format!(
+        "heartbeat{}",
+        cwd.to_string_lossy().replace('/', "-")
+    )))
+    .expect("disable");
+    assert_eq!(
+        run_at(&tool, "pre-tool-use", home_text, cwd_text).stdout,
+        b"{\"decision\":\"allow\"}\n"
+    );
+}
+
+/// A continuation reload observes a timer that completes during its one-second wait.
+/// ´claim:superloopantigravityhook:prompt-authorizes-schedule´
+/// ´test:integration:antigravity-continuation-reloads-timer´
+#[test]
+fn antigravity_continuation_reloads_timer() {
+    let (_fixture, home, cwd, _state) = enabled_fixture();
+    let transcript = cwd.join("transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"task\"}\n",
+    )
+    .expect("transcript");
+    let writer_path = transcript.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(writer_path)
+            .expect("append");
+        file.write_all(b"{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"timestamp\":\"2099-01-01T00:00:00Z\",\"tool_calls\":[{\"name\":\"schedule\",\"args\":{\"DurationSeconds\":1200,\"CronExpression\":null}}]}\n{\"source\":\"MODEL\",\"type\":\"GENERIC\",\"timestamp\":\"2099-01-01T00:00:01Z\",\"content\":\"Tool is running as a background task with task id: future-task\"}\n").expect("timer");
+    });
+    let output = run_at(
+        &stop_payload(&cwd, &transcript, true),
+        "stop",
+        home.to_str().expect("home"),
+        cwd.to_str().expect("cwd"),
+    );
+    writer.join().expect("writer");
+    assert_eq!(output.status.code(), Some(0));
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).expect("response");
+    assert_eq!(response["decision"], "continue");
+    assert!(
+        response["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("armed before Stop hook feedback")
+    );
+}
+
+/// A Desktop transcript keeps explicit turns and created-at task lifecycle evidence.
+/// ´claim:superloopantigravityhook:desktop-created-at-explicit-turns-subprocess´
+/// ´test:integration:antigravity-desktop-created-at-explicit-turns-subprocess´
+#[test]
+fn antigravity_desktop_created_at_explicit_turns_subprocess() {
+    let (_fixture, home, cwd, _state) = enabled_fixture();
+    let transcript = cwd.join("transcript.jsonl");
+    let rows = [
+        serde_json::json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2099-01-01T00:00:00Z","content":"invented task"}),
+        serde_json::json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2099-01-01T00:00:01Z","tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}},{"name":"schedule","args":{"DurationSeconds":1800}}]}),
+        serde_json::json!({"source":"MODEL","type":"GENERIC","created_at":"2099-01-01T00:00:02Z","content":"Created At: 2099-01-01T01:00:01+01:00\nTool is running as a background task with task id: conv-1/task-2\n"}),
+        serde_json::json!({"source":"MODEL","type":"GENERIC","created_at":"2099-01-01T00:00:03Z","content":"Created At: 2099-01-01T01:00:02+01:00\nTool is running as a background task with task id: conv-1/task-3\n"}),
+        serde_json::json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2099-01-01T00:00:04Z","tool_calls":[{"name":"manage_task","args":{"Action":"kill","TaskId":"conv-1/task-2"}}]}),
+        serde_json::json!({"source":"MODEL","type":"GENERIC","created_at":"2099-01-01T00:00:05Z","content":"Created At: 2099-01-01T01:00:04+01:00\nCompleted At: 2099-01-01T01:00:05+01:00\nTask \"conv-1/task-2\" cancelled."}),
+        serde_json::json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2099-01-01T00:00:06Z","content":"sender=conv-1/task-3 timer fired"}),
+    ];
+    std::fs::write(
+        &transcript,
+        rows.iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .expect("transcript");
+    let output = run_at(
+        &stop_payload(&cwd, &transcript, false),
+        "stop",
+        home.to_str().expect("home"),
+        cwd.to_str().expect("cwd"),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).expect("response");
+    assert_eq!(response["decision"], "continue");
+    assert!(
+        response["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("armed before Stop hook feedback")
+    );
+}
+
+/// A pre-feedback schedule remains a violation, and an over-limit tail gives a visible cap notice.
+/// ´claim:superloopantigravityhook:filtered-events-allow´
+/// ´test:integration:antigravity-violation-feedback-and-cap-notice´
+#[test]
+fn antigravity_violation_feedback_and_cap_notice() {
+    let (_fixture, home, cwd, _state) = enabled_fixture();
+    let transcript = cwd.join("transcript.jsonl");
+    std::fs::write(&transcript, "{\"source\":\"USER\",\"type\":\"USER_INPUT\",\"content\":\"task\"}\n{\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"timestamp\":\"2099-01-01T00:00:00Z\",\"tool_calls\":[{\"name\":\"schedule\",\"args\":{\"DurationSeconds\":1200}}]}\n{\"source\":\"MODEL\",\"type\":\"GENERIC\",\"timestamp\":\"2099-01-01T00:00:01Z\",\"content\":\"Tool is running as a background task with task id: early-task\"}\n").expect("transcript");
+    let payload = stop_payload(&cwd, &transcript, false);
+    let home_text = home.to_str().expect("home");
+    let cwd_text = cwd.to_str().expect("cwd");
+    let first = run_at(&payload, "stop", home_text, cwd_text);
+    let first: serde_json::Value = serde_json::from_slice(&first.stdout).expect("first");
+    assert_eq!(first["decision"], "continue");
+    assert!(
+        first["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("armed before Stop hook feedback")
+    );
+    std::fs::OpenOptions::new().append(true).open(&transcript).expect("append").write_all(b"{\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"content\":\"Stop hook feedback: request\"}\n").expect("feedback");
+    let second = run_at(&payload, "stop", home_text, cwd_text);
+    let second: serde_json::Value = serde_json::from_slice(&second.stdout).expect("second");
+    assert!(second.as_object().is_some_and(serde_json::Map::is_empty));
+    std::fs::write(&transcript, vec![b'x'; 16 * 1024 * 1024 + 1]).expect("over-limit transcript");
+    let capped = run_at(&payload, "stop", home_text, cwd_text);
+    let capped: serde_json::Value = serde_json::from_slice(&capped.stdout).expect("cap");
+    assert_eq!(capped["decision"], "stop");
+    assert!(
+        capped["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("16 MiB")
+    );
+}
+
+/// The explicit registry and a search-path entry expose only an inbox-presence notice.
+/// ´claim:superloopantigravityhook:filtered-events-allow´
+/// ´test:integration:antigravity-inbox-presence-notice´
+#[test]
+fn antigravity_inbox_presence_notice() {
+    let (fixture, home, cwd, _state) = enabled_fixture();
+    let transcript = cwd.join("transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"source\":\"USER\",\"type\":\"USER_INPUT\"}\n",
+    )
+    .expect("transcript");
+    let inbox = home.join(".var/loops/alpha/mail/inbox");
+    std::fs::create_dir_all(&inbox).expect("inbox");
+    std::fs::write(inbox.join("arrival"), b"invented").expect("arrival");
+    let registry = fixture.0.join("registry.toml");
+    let launch = cwd.strip_prefix(&home).expect("relative cwd");
+    std::fs::write(&registry, format!("namespace='org.superloop-tools.loophome.registry'\nversion=[1,0,0]\nloops=[{{name='alpha',uid=41001,launch={}}}]\n", serde_json::to_string(launch).expect("path"))).expect("registry");
+    let bin = fixture.0.join("bin");
+    std::fs::create_dir(&bin).expect("bin");
+    let entry = bin.join("superloop");
+    superloop_test_support::publish_new(&entry, b"#!/bin/sh\n[ \"$1\" = enter ] && [ \"$2\" = alpha ] && [ \"$3\" = -- ] || exit 2\nshift 3\nexec \"$@\"\n", 0o700).expect("entry");
+    let output = run_at_env(
+        &stop_payload(&cwd, &transcript, false),
+        "stop",
+        home.to_str().expect("home"),
+        cwd.to_str().expect("cwd"),
+        &[
+            ("ENTER_LOOP_REGISTRY", registry.to_str().expect("registry")),
+            ("PATH", bin.to_str().expect("bin")),
+        ],
+    );
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).expect("response");
+    assert_eq!(response["decision"], "continue");
+    assert!(
+        response["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("You've got mail.")
+    );
+}

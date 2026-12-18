@@ -40,7 +40,7 @@ The table assigns each mode to one native consumer and fixes the role of both st
 
 |Mode|Native consumer|Standard output|Standard error|Terminal result and status basis|
 |----|---------------|---------------|--------------|--------------------------------|
-|`hook-json`|Hook harness|Empty or harness-protocol JSON on allow; empty on block.|Harness block reason or harness-permitted operational diagnostic.|Harness verdict; allow is 0 and block is 2.|
+|`hook-json`|Hook harness|Empty or harness-protocol JSON on allow; Antigravity carries its decision in JSON for both allow and block.|Harness block reason only where that harness protocol uses standard error.|Harness verdict; Claude allows at 0 and blocks at 2; Antigravity decisions return 0.|
 |`agent-text`|Agents and orchestrator|Command-declared human evidence and, when selected, the terminal report.|Command-declared human evidence and, when selected, the terminal report.|Exactly one final `RUN-REPORT`; shared statuses plus declared exceptions.|
 |`machine-json`|Structured automation and agents|At most one JSON result object followed by LF.|Newline-delimited JSON control and diagnostic records.|The JSON object is the report; shared statuses plus declared exceptions.|
 |`feeder-stream`|Sonnet watcher and byte-stream consumers|Exactly one frame and its verbatim payload on success.|Classed diagnostic on usage or failure; never payload.|Frame completion; shared statuses.|
@@ -71,7 +71,7 @@ The shared exit classes are fixed as follows:
 |failure|1|Startup, execution, validation, relay, publication, or internal runtime failure.|
 |usage|2|The caller supplied invalid arguments or invoked a contractually refused usage.|
 
-No mode may reinterpret status 1. `hook-json` alone gives status 2 the harness-owned meaning of block on an intentional block path; machine terminal refusal and all ordinary argument errors retain the usage meaning.
+No mode may reinterpret status 1. Claude `hook-json` alone gives status 2 the harness-owned meaning of block on an intentional block path; Antigravity carries its block verdict at status 0 in protojson. Machine terminal refusal and all ordinary argument errors retain the usage meaning.
 
 **Requirement (Finding statuses carry their own finding)** · `req:output:finding-status-ownership`
 
@@ -109,13 +109,13 @@ This division specializes the harness-owned mode ratified for hook callbacks (`s
 
 **Specification (Hook JSON streams)** · `spec:output:hook-json-streams`
 
-The hook harness owns both standard streams. On an allow path, standard output is empty or contains only one response permitted by the event's hook JSON protocol, and standard error is empty. On an intentional block path, standard output is empty and standard error contains only the redacted reason in the harness-prescribed form. `RUN-REPORT` tokens, machine-mode control records, capture tool headers, workspace diagnostics, and human evidence are forbidden on both streams.
+The hook harness owns both standard streams. On an allow path, standard output is empty or contains only one response permitted by the event's hook JSON protocol, and standard error is empty. On an intentional Claude block, standard output is empty and standard error contains only the redacted reason in the harness-prescribed form. On an intentional Antigravity block, standard output contains exactly one camelCase protojson decision and LF while standard error is empty. `RUN-REPORT` tokens, machine-mode control records, capture tool headers, workspace diagnostics, and human evidence are forbidden on both streams.
 
 Whether the harness JSON response ends in LF is part of the harness protocol, not a workspace newline convention. A hook must write the response as one complete publication and must not mix a partial response with a diagnostic.
 
 **Rule (Hook JSON statuses)** · `rule:output:hook-json-statuses`
 
-Status 0 means allow and status 2 means intentional block. For this mode only, status 2 is a harness verdict and not the shared usage class. An operational failure that is not declared fail-open uses status 1 and is not an intentional block. No other status is defined. The status and the harness response must describe the same verdict: block bytes require 2, and an allow response cannot accompany 2.
+For Claude callbacks, status 0 means allow and status 2 means intentional block. For Antigravity callbacks, status 0 carries the verdict in the protojson `decision`: Stop `continue` and PreToolUse `deny` intentionally block; Stop `stop` and PreToolUse `allow` allow. A nonzero Antigravity status fails open under that harness protocol. Invalid CLI arguments still use the shared usage status 2. An operational failure that is not declared fail-open uses status 1 and is not an intentional block. The status and response must agree with the selected harness protocol.
 
 **Scenario (Orchestrator-hook fail-open)** · `scenario:output:orchestrator-hook-fail-open`
 
@@ -316,6 +316,8 @@ This is the complete planned helper map. A row fixes one mode, native consumer, 
 |------|---------------|----|-------------|---------------------------------|
 |Orchestrator hook|Hook harness|`hook-json`|Harness protocol; no workspace report|0 allow; 2 block; declared internal injection failure may fail open as 0.|
 |Heartbeat guard|Hook harness|`hook-json`|Harness protocol; no workspace report|0 allow; 2 block.|
+|`superloop-antigravity-hook stop`|Antigravity hook harness|`hook-json`|Protojson on standard output|0 with `continue` blocks; 0 with `stop` or `{}` allows; 2 is CLI usage.|
+|`superloop-antigravity-hook pre-tool-use`|Antigravity hook harness|`hook-json`|Protojson on standard output|0 with `deny` blocks; 0 with `allow` allows; 2 is CLI usage.|
 |`superloop-lane driver start` with codex, claude, or agy|Agents and orchestrator|`agent-text`|Standard output|Shared statuses; legacy six-field report.|
 |`superloop-lane driver follow`|Sonnet watcher and capture consumers|`machine-json`|Standard output|Shared statuses; exactly one schema-two envelope on every completed invocation, its first record the worker's state, with superloop-machine-output control records on standard error.|
 |`superloop-gate-submit`|Agents and orchestrator|`agent-text`|Standard output|Shared statuses; legacy five-field report.|
