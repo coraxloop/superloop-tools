@@ -140,6 +140,59 @@ fn append_row(path: &std::path::Path, row: &serde_json::Value) {
     file.write_all(b"\n").expect("newline");
 }
 
+/// Captured subagent server-restart notices clear armed timers while other causes and senders do not.
+/// ´claim:superloopantigravityhook:termination-notices-clear-live-timers´
+/// ´test:integration:antigravity-subagent-restart-clears-timer´
+#[test]
+fn antigravity_subagent_restart_clears_timer() {
+    let captured = include_str!("fixtures/desktop-2.41.1-system-message.jsonl");
+    let restart_line = captured.lines().nth(4).expect("restart row");
+    let restart: serde_json::Value = serde_json::from_str(restart_line).expect("captured row");
+    let other_cause: serde_json::Value =
+        serde_json::from_str(&restart_line.replace("due to server restart", "due to user request"))
+            .expect("other cause row");
+    let other_sender: serde_json::Value =
+        serde_json::from_str(&restart_line.replace("sender=system", "sender=watcher-1"))
+            .expect("other sender row");
+    assert_ne!(other_cause, restart);
+    assert_ne!(other_sender, restart);
+    for (notice, clears) in [(restart, true), (other_cause, false), (other_sender, false)] {
+        let (_fixture, home, cwd, _state) = enabled_fixture();
+        let transcript = cwd.join("transcript.jsonl");
+        for row in [
+            serde_json::json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-18T20:41:30Z"}),
+            serde_json::json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-18T20:41:31Z","tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}}]}),
+            serde_json::json!({"source":"MODEL","type":"GENERIC","created_at":"2026-12-18T20:41:32Z","content":"Tool is running as a background task with task id: task-A"}),
+            notice,
+        ] {
+            append_row(&transcript, &row);
+        }
+        let output = run_at_env(
+            &stop_payload(&cwd, &transcript, false),
+            "stop",
+            home.to_str().expect("home"),
+            cwd.to_str().expect("cwd"),
+            &[(
+                "SUPERLOOP_ANTIGRAVITY_HOOK_TEST_NOW",
+                "2026-12-18T20:41:40Z",
+            )],
+        );
+        assert_eq!(output.status.code(), Some(0));
+        if clears {
+            let value: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("protojson");
+            assert_eq!(value["decision"], "continue");
+            assert!(
+                value["reason"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("no schedule wakeup is armed"))
+            );
+        } else {
+            assert_eq!(output.stdout, b"{}\n");
+        }
+    }
+}
+
 /// Captured Desktop system rows decode through both hook entry points.
 /// ´claim:superloopantigravityhook:reactive-system-headers´
 /// ´test:integration:antigravity-captured-desktop-system-rows´
@@ -150,7 +203,7 @@ fn antigravity_captured_desktop_system_rows() {
     let captured: Vec<_> = include_str!("fixtures/desktop-2.41.1-system-message.jsonl")
         .lines()
         .collect();
-    assert_eq!(captured.len(), 4);
+    assert_eq!(captured.len(), 5);
     append_row(
         &transcript,
         &serde_json::json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-18T10:26:40Z","content":"invented task"}),

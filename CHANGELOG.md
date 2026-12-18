@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Match anchored Antigravity server-restart notices across any stopped subject (`[Notice] All your ` followed by a first sentence ending in ` have been stopped due to server restart`) so restarts while subagents are active clear armed timers before `Stop` evaluates. Compatibility: `sender=system` and bare restart headers naming subagents alongside or instead of background tasks now clear live timers; matching is scoped to the first sentence, and non-`system` senders and other stop causes remain excluded.
+
 ## [0.24.0] - 2026-12-18
 
 ### Added

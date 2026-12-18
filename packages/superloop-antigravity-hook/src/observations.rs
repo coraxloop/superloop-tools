@@ -11,8 +11,8 @@ use std::path::Path;
 const LIMIT: u64 = 16 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
 const TASK_PREFIX: &str = "Tool is running as a background task with task id: ";
-const RESTART_NOTICE: &str =
-    "[Notice] All your background tasks have been stopped due to server restart";
+const RESTART_NOTICE_PREFIX: &str = "[Notice] All your ";
+const RESTART_NOTICE_SUFFIX: &str = " have been stopped due to server restart";
 
 pub struct AntigravityObservations;
 
@@ -226,10 +226,19 @@ fn is_feedback_header(header: &str) -> bool {
         || header.starts_with("Stop hook blocked termination: Stop hook feedback:")
 }
 
+fn is_restart_notice(text: &str) -> bool {
+    let first_sentence = text.split_once('.').map_or(text, |(sentence, _)| sentence);
+    first_sentence
+        .trim_end()
+        .strip_prefix(RESTART_NOTICE_PREFIX)
+        .and_then(|rest| rest.strip_suffix(RESTART_NOTICE_SUFFIX))
+        .is_some_and(|subject| !subject.trim().is_empty())
+}
+
 fn is_restart_header(header: &str) -> bool {
-    header.starts_with(RESTART_NOTICE)
+    is_restart_notice(header)
         || (reactive_sender(header) == Some("system")
-            && message_content(header).is_some_and(|content| content.starts_with(RESTART_NOTICE)))
+            && message_content(header).is_some_and(is_restart_notice))
 }
 
 fn message_content(header: &str) -> Option<&str> {
@@ -790,7 +799,7 @@ mod tests {
                 .lines()
                 .map(|line| serde_json::from_str(line).expect("captured row"))
                 .collect();
-        assert_eq!(captured.len(), 4);
+        assert_eq!(captured.len(), 5);
         let mut rows = vec![
             json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-18T15:27:40Z"}),
             json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-18T15:27:44Z","step_index":5997,"tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}}]}),
@@ -1188,6 +1197,77 @@ mod tests {
                 heartbeat_armed_window(&decode(&text, 0), now, true),
                 Ok(Some(false))
             ));
+        }
+    }
+
+    /// Anchored server-restart notices clear live timers while sender and cause checks remain strict.
+    /// ´claim:superloopantigravityhook:termination-notices-clear-live-timers´
+    /// ´test:unit:antigravity-subagent-restart-notice-boundary´
+    #[test]
+    fn antigravity_subagent_restart_notice_boundary() {
+        let arm = [
+            json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-18T20:41:30Z"}),
+            json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-18T20:41:31Z","tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}}]}),
+            json!({"source":"MODEL","type":"GENERIC","created_at":"2026-12-18T20:41:32Z","content":"Tool is running as a background task with task id: task-A"}),
+        ];
+        let now = heartbeat::parse_timestamp("2026-12-18T20:41:40Z").expect("now");
+        let captured: Vec<_> =
+            include_str!("../tests/fixtures/desktop-2.41.1-system-message.jsonl")
+                .lines()
+                .collect();
+        assert_eq!(captured.len(), 5);
+        let captured_row: Value = serde_json::from_str(captured[4]).expect("captured restart");
+        assert_eq!(captured_row["step_index"], 6892);
+        let mut captured_rows = arm.to_vec();
+        captured_rows.push(captured_row);
+        assert!(matches!(
+            heartbeat_armed_window(&decoded(&captured_rows), now, true),
+            Ok(Some(false))
+        ));
+        for (header, cleared) in [
+            (
+                "[Notice] All your subagents and background tasks have been stopped due to server restart.",
+                true,
+            ),
+            (
+                "[Notice] All your subagents have been stopped due to server restart.",
+                true,
+            ),
+            (
+                "[Message] timestamp=2026-12-18T20:41:34Z sender=system content=[Notice] All your subagents and background tasks have been stopped due to server restart.",
+                true,
+            ),
+            (
+                "[Message] timestamp=2026-12-18T20:41:34Z sender=system content=[Notice] All your subagents have been stopped due to server restart.",
+                true,
+            ),
+            (
+                "[Notice] All your background tasks have been stopped due to user request.",
+                false,
+            ),
+            (
+                "[Message] timestamp=2026-12-18T20:41:34Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to user request.",
+                false,
+            ),
+            (
+                "[Message] timestamp=2026-12-18T20:41:34Z sender=watcher-1 priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message.",
+                false,
+            ),
+            (
+                "[Notice] All your background tasks have been stopped due to user request. Prior tasks have been stopped due to server restart.",
+                false,
+            ),
+            (
+                "[Notice] All your  have been stopped due to server restart.",
+                false,
+            ),
+        ] {
+            let mut rows = arm.to_vec();
+            rows.push(json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-12-18T20:41:35Z","content":wrap_system(header)}));
+            assert!(
+                matches!(heartbeat_armed_window(&decoded(&rows), now, true), Ok(Some(value)) if value != cleared),
+                "{header}"
+            );
         }
     }
 
