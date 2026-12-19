@@ -10,6 +10,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Add explicit state-directory `run_in` and `record_panic_in` entry points to `session-core` while preserving the Claude hook's environment-selected state. Compatibility: Antigravity orchestration state uses its harness directory without changing Claude behavior.
 - Add Antigravity `session-start` and `pre-invocation` hooks. `session-start` returns `{}`; accepted `PreInvocation` events inject the bounded rulebook or change notice for their checkpoint window and deliver turn-start mail presence even when orchestration is disabled. Compatibility: the private adapter gains two camelCase protojson subcommands and retains fail-open responses.
+### Changed
+
+- Retain only `.gemini/antigravity-cli/{conversations,brain}` in the Agy pure HOME across steps (removing every other entry and reseeding `settings.json`, the agent file, and `0400` authority at each step start); refuse encoded inputs above 191,580 bytes as `agy-input-too-large`; admit measured 1.6.1 alongside 1.6.0 in pure mode; and omit cumulative Agy `result.duration_seconds` from `terminal_result`. Classify `lane-lifecycle` child-input failures with backend refusal tokens in durable reports. Compatibility: pure 1.5.32 steps and oversized pure or non-pure prompts now refuse; unrecognized pure-HOME entries outside `.gemini/antigravity-cli/{conversations,brain}` are removed by allowlist cleanup instead of refusing; a reconstructed Agy step reports `wall=0s` (matching Codex), while ordinary completed steps report lifecycle-measured per-step wall. The Agy sign-in and stream refusal guidance is clarified.
 
 ## [0.24.1] - 2026-12-18
 

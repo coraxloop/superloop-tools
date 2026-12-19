@@ -41,8 +41,18 @@ const PURE_AUTHORITY: [&str; 5] = [
     "antigravity-oauth-token-unified-session",
 ];
 const MAX_PURE_AUTHORITY_BYTES: u64 = 1_048_576;
+const MAX_AGY_INPUT_BYTES: usize = 191_580;
 const MAX_CLEANUP_DEPTH: usize = 32;
 const PURE_READ_ONLY_TOOLS: &[&str] = &["read_file", "update_steps"];
+
+fn check_input_len(size: usize) -> Result<(), String> {
+    if size > MAX_AGY_INPUT_BYTES {
+        return Err(format!(
+            "agy-input-too-large: input is {size} bytes; limit is {MAX_AGY_INPUT_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
 
 fn open_run_dir(run_dir: &Path) -> Result<OwnedFd, nix::errno::Errno> {
     nix::fcntl::open(
@@ -106,29 +116,75 @@ fn remove_entry(parent: &OwnedFd, name: &Path, depth: usize) -> Result<(), Strin
         .map_err(|error| format!("{}: {error}", name.display()))
 }
 
+fn remove_unlisted(parent: &OwnedFd, allowed: &[&str]) -> Result<(), String> {
+    let entries = fs::read_dir(format!("/proc/self/fd/{}", parent.as_raw_fd()))
+        .map_err(|error| error.to_string())?;
+    let mut first_error = None;
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                let name = entry.file_name();
+                let retained = match name.to_str() {
+                    Some(text) if allowed.contains(&text) => match open_subdir(parent, text) {
+                        Ok(_) => true,
+                        Err(error) => {
+                            first_error.get_or_insert_with(|| format!("{text}: {error}"));
+                            !matches!(error, nix::errno::Errno::ELOOP | nix::errno::Errno::ENOTDIR)
+                        }
+                    },
+                    _ => false,
+                };
+                if !retained && let Err(error) = remove_entry(parent, Path::new(&name), 0) {
+                    first_error.get_or_insert(error);
+                }
+            }
+            Err(error) => {
+                first_error.get_or_insert_with(|| error.to_string());
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
 fn clean_pure_credentials_and_runtime(run_dir: &Path) -> Result<(), String> {
     let root = match open_run_dir(run_dir) {
         Ok(root) => root,
         Err(nix::errno::Errno::ENOENT) => return Ok(()),
         Err(error) => return Err(format!("{}: {error}", run_dir.display())),
     };
-    let mut current = None;
-    for name in ["agy-pure-home", ".gemini", "antigravity-cli"] {
-        let parent = current.as_ref().unwrap_or(&root);
-        match open_subdir(parent, name) {
-            Ok(fd) => current = Some(fd),
-            Err(nix::errno::Errno::ENOENT) => {
-                current = None;
-                break;
-            }
-            Err(error) => return Err(format!("{name}: {error}")),
-        }
-    }
     let mut first_error = None;
-    if let Some(cli) = &current {
-        for name in PURE_AUTHORITY {
-            if let Err(error) = remove_entry(cli, Path::new(name), 0) {
-                first_error.get_or_insert(error);
+    let pure = match open_subdir(&root, "agy-pure-home") {
+        Ok(pure) => Some(pure),
+        Err(nix::errno::Errno::ENOENT) => None,
+        Err(error) => {
+            first_error.get_or_insert_with(|| format!("agy-pure-home: {error}"));
+            None
+        }
+    };
+    if let Some(pure) = pure {
+        if let Err(error) = remove_unlisted(&pure, &[".gemini"]) {
+            first_error.get_or_insert(error);
+        }
+        match open_subdir(&pure, ".gemini") {
+            Ok(gemini) => {
+                if let Err(error) = remove_unlisted(&gemini, &["antigravity-cli"]) {
+                    first_error.get_or_insert(error);
+                }
+                match open_subdir(&gemini, "antigravity-cli") {
+                    Ok(cli) => {
+                        if let Err(error) = remove_unlisted(&cli, &["conversations", "brain"]) {
+                            first_error.get_or_insert(error);
+                        }
+                    }
+                    Err(nix::errno::Errno::ENOENT) => {}
+                    Err(error) => {
+                        first_error.get_or_insert_with(|| format!("antigravity-cli: {error}"));
+                    }
+                }
+            }
+            Err(nix::errno::Errno::ENOENT) => {}
+            Err(error) => {
+                first_error.get_or_insert_with(|| format!(".gemini: {error}"));
             }
         }
     }
@@ -371,7 +427,7 @@ fn pure_version(selected: &Path, cwd: &Path, run_dir: &Path) -> Result<(), Strin
                 let version_text = String::from_utf8_lossy(&output);
                 let version = version_text.trim();
                 return if status.success()
-                    && matches!(version, "1.5.32" | "1.6.0" | "agy 1.5.32" | "agy 1.6.0")
+                    && matches!(version, "1.6.0" | "1.6.1" | "agy 1.6.0" | "agy 1.6.1")
                 {
                     Ok(())
                 } else {
@@ -487,11 +543,16 @@ impl Backend for AgyBackend {
     }
     fn refusal_token(&self, reason: &str) -> Option<String> {
         let (code, _) = reason.split_once(':')?;
-        let slug = code.strip_prefix("agy-")?;
-        (!slug.is_empty()
-            && slug
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
+        matches!(
+            code,
+            "agy-auth-absent"
+                | "agy-pure-custody-incomplete"
+                | "agy-auth-preflight-spawn"
+                | "agy-unexpected-permission-mode"
+                | "agy-pure-unmeasured-version"
+                | "agy-pure-undenied-action"
+                | "agy-input-too-large"
+        )
         .then(|| code.to_owned())
     }
     fn name(&self) -> &'static str {
@@ -590,6 +651,7 @@ impl Backend for AgyBackend {
             serde_json::to_vec(&json!({"event":"user","message":{"content":prompt}}))
                 .map_err(|error| format!("agy input encoding: {error}"))?;
         envelope.push(b'\n');
+        check_input_len(envelope.len())?;
         let path = run_dir.join(".agy-input.jsonl");
         lane_lifecycle::atomic_write(&path, &envelope)
             .map_err(|error| format!("agy input publication: {error}"))?;
@@ -651,11 +713,7 @@ impl Backend for AgyBackend {
         let value = event(last_complete_line(events)?, "result")?;
         let result = &value["result"];
         let status = result["status"].as_str()?;
-        let duration_ms = result["duration_seconds"]
-            .as_f64()
-            .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
-            .and_then(|duration| u64::try_from(duration.as_millis()).ok());
-        Some(TerminalResult::new(status != "SUCCESS", duration_ms))
+        Some(TerminalResult::new(status != "SUCCESS", None))
     }
 
     fn stream_policy_refusal(&self, config: &Config, events: &[u8]) -> Option<String> {
@@ -916,6 +974,108 @@ mod tests {
     use super::{AgyBackend, Backend as _, TerminalResult};
 
     /// # Panics
+    /// Panics if the Agy user envelope ceiling changes or its boundary is miscounted.
+    /// ´test:unit:agy-input-envelope-boundary´
+    #[test]
+    fn agy_input_envelope_boundary() {
+        super::check_input_len(super::MAX_AGY_INPUT_BYTES).expect("boundary accepted");
+        let error =
+            super::check_input_len(super::MAX_AGY_INPUT_BYTES + 1).expect_err("oversized refusal");
+        assert!(
+            error.contains("input is 191581 bytes; limit is 191580 bytes"),
+            "{error}"
+        );
+    }
+
+    /// # Panics
+    /// Panics if cleanup retains stale agent or HOME config while removing conversations.
+    /// ´test:unit:agy-pure-cleanup-resets-config-and-preserves-conversation´
+    #[test]
+    fn agy_pure_cleanup_resets_config_and_preserves_conversation() {
+        use std::fs;
+        let run = tempfile::tempdir().expect("run");
+        let pure = run.path().join("agy-pure-home");
+        for path in [
+            ".gemini/config/agents/stale.md",
+            ".config/stale",
+            ".local/share/stale",
+            ".local/state/stale",
+            ".cache/stale",
+            "extra",
+            ".gemini/extra",
+            ".gemini/antigravity-cli/cache/stale",
+            ".gemini/antigravity-cli/log/stale",
+            ".gemini/antigravity-cli/presence/stale",
+            ".gemini/antigravity-cli/extra",
+            ".gemini/antigravity-cli/conversations/session.db",
+            ".gemini/antigravity-cli/brain/memory",
+        ] {
+            let path = pure.join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+            fs::write(path, b"synthetic").expect("file");
+        }
+        super::clean_pure_credentials_and_runtime(run.path()).expect("cleanup");
+        for path in [
+            ".gemini/config",
+            ".config",
+            ".local",
+            ".cache",
+            "extra",
+            ".gemini/extra",
+            ".gemini/antigravity-cli/cache",
+            ".gemini/antigravity-cli/log",
+            ".gemini/antigravity-cli/presence",
+            ".gemini/antigravity-cli/extra",
+        ] {
+            assert!(!pure.join(path).exists(), "{path}");
+        }
+        assert!(
+            pure.join(".gemini/antigravity-cli/conversations/session.db")
+                .exists()
+        );
+        assert!(pure.join(".gemini/antigravity-cli/brain/memory").exists());
+    }
+
+    /// # Panics
+    /// Panics if a linked pure home prevents independent runtime cleanup.
+    /// ´test:unit:agy-linked-pure-home-still-cleans-runtime´
+    #[test]
+    fn agy_linked_pure_home_still_cleans_runtime() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let run = tempfile::tempdir().expect("run");
+        let target = tempfile::tempdir().expect("target");
+        symlink(target.path(), run.path().join("agy-pure-home")).expect("linked pure home");
+        fs::create_dir(run.path().join("agy-runtime")).expect("runtime");
+        fs::create_dir(run.path().join("agy-tmp")).expect("tmp");
+        let error = super::clean_pure_credentials_and_runtime(run.path()).expect_err("linked home");
+        assert!(error.contains("agy-pure-home:"), "{error}");
+        assert!(!run.path().join("agy-runtime").exists());
+        assert!(!run.path().join("agy-tmp").exists());
+    }
+
+    /// # Panics
+    /// Panics if an allowed directory name preserves a link outside the pure home.
+    /// ´test:unit:agy-pure-cleanup-unlinks-allowed-name-symlinks´
+    #[test]
+    fn agy_pure_cleanup_unlinks_allowed_name_symlinks() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let run = tempfile::tempdir().expect("run");
+        let outside = tempfile::tempdir().expect("outside");
+        fs::write(outside.path().join("memory"), b"retained").expect("outside memory");
+        let cli = run.path().join("agy-pure-home/.gemini/antigravity-cli");
+        fs::create_dir_all(cli.join("conversations")).expect("conversations");
+        symlink(outside.path(), cli.join("brain")).expect("linked brain");
+        let error =
+            super::clean_pure_credentials_and_runtime(run.path()).expect_err("linked brain");
+        assert!(error.contains("brain:"), "{error}");
+        assert!(cli.join("conversations").exists());
+        assert!(!cli.join("brain").exists());
+        assert!(outside.path().join("memory").exists());
+    }
+
+    /// # Panics
     /// Panics if cleanup descends beyond its bounded directory depth.
     /// ´claim:superlooplane:agy-cleanup-depth-is-bounded´
     /// ´test:unit:agy-cleanup-depth-is-bounded´
@@ -987,6 +1147,8 @@ mod tests {
             "agy-: empty",
             "agy-BAD: no",
             "agy-auth-absent",
+            "agy-runtime: permission denied",
+            "agy-tmp: no space",
         ] {
             assert_eq!(backend.refusal_token(reason), None);
         }
@@ -1138,7 +1300,7 @@ mod tests {
         assert_eq!(backend.last_message(events), Some(b"new answer".to_vec()));
         let terminal = backend.terminal_result(events).expect("result event");
         assert!(!terminal.is_error());
-        assert_eq!(terminal.duration_ms(), Some(1250));
+        assert_eq!(terminal.duration_ms(), None);
         let mut incomplete = events.to_vec();
         incomplete.extend_from_slice(b"{\"event\":\"result\"");
         assert!(backend.terminal_result(&incomplete).is_some());
