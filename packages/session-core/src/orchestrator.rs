@@ -755,8 +755,14 @@ struct Context {
 }
 
 impl Context {
-    fn from_input(input: &SessionInput, start: Instant, witness: fn(&str, &str) -> bool) -> Self {
-        let config = Config::from_environment();
+    fn from_input(
+        state_dir: &Path,
+        input: &SessionInput,
+        start: Instant,
+        witness: fn(&str, &str) -> bool,
+    ) -> Self {
+        let mut config = Config::from_environment();
+        config.state_dir = state_dir.to_path_buf();
         let SessionInput {
             kind,
             event_class,
@@ -1416,12 +1422,13 @@ fn node_for(graph: &DiGraph<State, Transition>, state: State) -> Option<NodeInde
 }
 
 fn evaluate(
+    state_dir: &Path,
     input: &SessionInput,
     start: Instant,
     witness: fn(&str, &str) -> bool,
 ) -> Option<String> {
     let graph = injection_graph();
-    let mut context = Context::from_input(input, start, witness);
+    let mut context = Context::from_input(state_dir, input, start, witness);
     let mut current = node_for(&graph, State::Entry)?;
     let fail_open = node_for(&graph, State::FailOpen)?;
     let mut step_count = 0_usize;
@@ -1480,8 +1487,19 @@ fn evaluate(
 }
 
 pub fn run(input: &SessionInput, witness: fn(&str, &str) -> bool) -> Option<String> {
+    let state_dir = Config::from_environment().state_dir;
+    run_in(&state_dir, input, witness)
+}
+
+/// Evaluate an event with the selected harness state directory.
+#[must_use]
+pub fn run_in(
+    state_dir: &Path,
+    input: &SessionInput,
+    witness: fn(&str, &str) -> bool,
+) -> Option<String> {
     let start = Instant::now();
-    let output = evaluate(input, start, witness);
+    let output = evaluate(state_dir, input, start, witness);
     let elapsed = start.elapsed();
     if elapsed > SLOW_RUN {
         let mut record = Map::from_iter([(
@@ -1489,15 +1507,21 @@ pub fn run(input: &SessionInput, witness: fn(&str, &str) -> bool) -> Option<Stri
             Value::String(String::from("slow_run")),
         )]);
         add_elapsed(&mut record, elapsed);
-        let context = Context::from_input(&SessionInput::default(), start, |_, _| false);
+        let context = Context::from_input(state_dir, &SessionInput::default(), start, |_, _| false);
         context.append_log(record);
     }
     output
 }
 
 pub fn record_panic() {
+    let state_dir = Config::from_environment().state_dir;
+    record_panic_in(&state_dir);
+}
+
+/// Record a caught adapter panic in the selected harness state directory.
+pub fn record_panic_in(state_dir: &Path) {
     let start = Instant::now();
-    let context = Context::from_input(&SessionInput::default(), start, |_, _| false);
+    let context = Context::from_input(state_dir, &SessionInput::default(), start, |_, _| false);
     let mut record = Map::from_iter([
         (
             String::from("action"),
