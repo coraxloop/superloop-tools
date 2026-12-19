@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - Add explicit state-directory `run_in` and `record_panic_in` entry points to `session-core` while preserving the Claude hook's environment-selected state. Compatibility: Antigravity orchestration state uses its harness directory without changing Claude behavior.
+- Add Antigravity `session-start` and `pre-invocation` hooks. `session-start` returns `{}`; accepted `PreInvocation` events inject the bounded rulebook or change notice for their checkpoint window and deliver turn-start mail presence even when orchestration is disabled. Compatibility: the private adapter gains two camelCase protojson subcommands and retains fail-open responses.
 
 ## [0.24.1] - 2026-12-18
 

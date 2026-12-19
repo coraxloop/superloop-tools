@@ -501,7 +501,8 @@ fn decode(text: &str, base_offset: u64) -> Vec<Entry> {
     entries
 }
 
-fn inspect_letters(cwd: &str, home: &Path) -> Listing {
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) fn inspect_letters(cwd: &str, home: &Path) -> Listing {
     let path = loop_home::registry_path(std::env::var_os("ENTER_LOOP_REGISTRY").as_deref(), home);
     let Ok(registry) = loop_home::load_registry(&path) else {
         return Listing::Empty;
@@ -529,13 +530,118 @@ fn inspect_letters(cwd: &str, home: &Path) -> Listing {
     }
 }
 
+fn checkpoint_step(line: &[u8]) -> Result<Option<u64>, ()> {
+    if !line
+        .windows(b"\"CHECKPOINT\"".len())
+        .any(|w| w == b"\"CHECKPOINT\"")
+    {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(line).map_err(|_| ())?;
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Ok(None);
+    };
+    if value.get("source").and_then(Value::as_str) == Some("SYSTEM")
+        && value.get("type").and_then(Value::as_str) == Some("CHECKPOINT")
+    {
+        value
+            .get("step_index")
+            .and_then(Value::as_u64)
+            .map(Some)
+            .ok_or(())
+    } else {
+        Ok(None)
+    }
+}
+
+/// A resolved window is either the bare conversation or the latest checkpoint step.
+/// An error refuses rulebook injection while leaving mail delivery available.
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) fn checkpoint_window(
+    path: Option<&str>,
+    initial_steps: Option<u64>,
+) -> Result<Option<u64>, ()> {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    const CHUNK: u64 = 64 * 1024;
+    let path = path.ok_or(())?;
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && initial_steps.is_some_and(|n| n <= 1) =>
+        {
+            return Ok(None);
+        }
+        Err(_) => return Err(()),
+    };
+    if !metadata.is_file() {
+        return Err(());
+    }
+    let mut file = File::open(path).map_err(|_| ())?;
+    let mut position = file.seek(SeekFrom::End(0)).map_err(|_| ())?;
+    let mut carry: Vec<Vec<u8>> = Vec::new();
+    let mut skip_end_fragment = true;
+    let mut scanned = 0;
+    while position > 0 && scanned < LIMIT {
+        let take = position.min(CHUNK).min(LIMIT - scanned);
+        position -= take;
+        scanned += take;
+        file.seek(SeekFrom::Start(position)).map_err(|_| ())?;
+        let mut block = vec![0; usize::try_from(take).map_err(|_| ())?];
+        file.read_exact(&mut block).map_err(|_| ())?;
+        if block.contains(&b'\n') {
+            let mut pieces = block.rsplit(|byte| *byte == b'\n').peekable();
+            let right = pieces.next().ok_or(())?;
+            if skip_end_fragment {
+                skip_end_fragment = false;
+            } else {
+                let mut line = right.to_vec();
+                for piece in carry.iter().rev() {
+                    line.extend_from_slice(piece);
+                }
+                if let Some(step) = checkpoint_step(&line)? {
+                    return Ok(Some(step));
+                }
+            }
+            carry.clear();
+            while let Some(piece) = pieces.next() {
+                if pieces.peek().is_none() {
+                    carry.push(piece.to_vec());
+                } else if let Some(step) = checkpoint_step(piece)? {
+                    return Ok(Some(step));
+                }
+            }
+        } else {
+            carry.push(block);
+        }
+    }
+    if position == 0 {
+        if skip_end_fragment {
+            return Ok(None);
+        }
+        let mut first_line = Vec::new();
+        for piece in carry.iter().rev() {
+            first_line.extend_from_slice(piece);
+        }
+        if let Some(step) = checkpoint_step(&first_line)? {
+            return Ok(Some(step));
+        }
+        Ok(None)
+    } else {
+        Err(())
+    }
+}
+
 fn listing_failure(reason: &str) -> Listing {
     Listing::Failed(format!("LETTERS listing failed reason=\"{reason}\""))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SYSTEM_PREAMBLE_SENTENCE, decode, duration, one_shot, system_headers, task_id};
+    use super::{
+        SYSTEM_PREAMBLE_SENTENCE, checkpoint_window, decode, duration, one_shot, system_headers,
+        task_id,
+    };
     const SYSTEM_PREAMBLE: &str = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.";
     use serde_json::{Value, json};
     use session_core::heartbeat::{self, heartbeat_armed_window};
@@ -549,6 +655,103 @@ mod tests {
                 .join("\n"),
             0,
         )
+    }
+
+    /// (´claim:superloopantigravityhook:pre-invocation-fail-open-audience´)
+    /// ´test:unit:antigravity-sdk-injection-is-not-a-system-termination´
+    #[test]
+    fn antigravity_sdk_injection_is_not_a_system_termination() {
+        const ROW: &str = r#"{"step_index":2,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-18T21:41:39Z","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\nPROBE_TOKEN_PREINV0_BRAVO\n</SYSTEM_MESSAGE>"}"#;
+        let entries = decode(ROW, 0);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| matches!(entry.feedback, Ok(false))
+                    && matches!(entry.real_user, Ok(false))
+                    && entry.results.as_ref().is_ok_and(Vec::is_empty))
+        );
+    }
+
+    /// (´claim:superloopantigravityhook:checkpoint-window-injection´)
+    /// ´test:unit:antigravity-checkpoint-selects-latest-position´
+    #[test]
+    fn antigravity_checkpoint_selects_latest_position() {
+        let path = std::env::temp_dir().join(format!("checkpoint-window-{}", std::process::id()));
+        std::fs::write(&path, b"{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"step_index\":99}\n{\"source\":\"SYSTEM_SDK\",\"type\":\"CHECKPOINT\",\"step_index\":100}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"step_index\":7}\n").expect("transcript");
+        assert_eq!(checkpoint_window(path.to_str(), Some(2)), Ok(Some(7)));
+        std::fs::write(&path, b"not json\n").expect("transcript");
+        assert_eq!(checkpoint_window(path.to_str(), Some(2)), Ok(None));
+        std::fs::write(&path, b"\xff\n").expect("transcript");
+        assert_eq!(checkpoint_window(path.to_str(), Some(2)), Ok(None));
+        std::fs::write(&path, b"\"CHECKPOINT\"\xff\n").expect("transcript");
+        assert_eq!(checkpoint_window(path.to_str(), Some(2)), Err(()));
+        std::fs::remove_file(&path).expect("cleanup");
+        assert_eq!(checkpoint_window(path.to_str(), Some(1)), Ok(None));
+        assert_eq!(checkpoint_window(path.to_str(), Some(2)), Err(()));
+    }
+
+    /// (´claim:superloopantigravityhook:pre-invocation-fail-open-audience´)
+    /// ´test:unit:antigravity-checkpoint-refuses-invalid-structural-step´
+    #[test]
+    fn antigravity_checkpoint_refuses_invalid_structural_step() {
+        let path = std::env::temp_dir().join(format!("checkpoint-invalid-{}", std::process::id()));
+        let older = b"{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"step_index\":8}\n";
+        for suffix in [
+            "",
+            ",\"step_index\":-1",
+            ",\"step_index\":\"7\"",
+            ",\"step_index\":1.5",
+            ",\"step_index\":null",
+        ] {
+            let newer = format!("{{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\"{suffix}}}\n");
+            let mut rows = older.to_vec();
+            rows.extend_from_slice(newer.as_bytes());
+            std::fs::write(&path, rows).expect("transcript");
+            assert_eq!(
+                checkpoint_window(path.to_str(), Some(2)),
+                Err(()),
+                "{suffix}"
+            );
+        }
+        std::fs::remove_file(&path).expect("remove transcript");
+        std::fs::create_dir(&path).expect("directory");
+        assert_eq!(checkpoint_window(path.to_str(), Some(1)), Err(()));
+        std::fs::remove_dir(&path).expect("cleanup");
+    }
+
+    /// (´claim:superloopantigravityhook:checkpoint-window-injection´)
+    /// ´test:unit:antigravity-checkpoint-chunk-and-tail-boundaries´
+    #[test]
+    fn antigravity_checkpoint_chunk_and_tail_boundaries() {
+        const CHUNK: usize = 64 * 1024;
+        const LIMIT: usize = 16 * 1024 * 1024;
+        let path =
+            std::env::temp_dir().join(format!("checkpoint-boundaries-{}", std::process::id()));
+        let row = "{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"step_index\":7}";
+        std::fs::write(&path, format!("{row}\r\n")).expect("CRLF row");
+        assert_eq!(checkpoint_window(path.to_str(), Some(2)), Ok(Some(7)));
+        std::fs::write(&path, format!("{row}\n{{}}\n")).expect("first-line checkpoint");
+        assert_eq!(checkpoint_window(path.to_str(), Some(2)), Ok(Some(7)));
+        let tail = vec![b'x'; CHUNK - row.len() / 2];
+        let mut bytes = format!("{row}\n").into_bytes();
+        bytes.extend_from_slice(&tail);
+        std::fs::write(&path, bytes).expect("straddled row");
+        assert_eq!(checkpoint_window(path.to_str(), Some(2)), Ok(Some(7)));
+        let unicode_row =
+            "{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"step_index\":7,\"note\":\"é\"}";
+        let char_position = unicode_row.find('é').expect("character");
+        let tail = vec![b'x'; CHUNK + char_position - unicode_row.len()];
+        let mut bytes = format!("{unicode_row}\n").into_bytes();
+        bytes.extend_from_slice(&tail);
+        std::fs::write(&path, bytes).expect("split UTF-8 row");
+        assert_eq!(checkpoint_window(path.to_str(), Some(2)), Ok(Some(7)));
+        let mut bytes = format!("{row}\n").into_bytes();
+        bytes.resize(LIMIT, b'x');
+        std::fs::write(&path, bytes).expect("exact-bound transcript");
+        assert_eq!(checkpoint_window(path.to_str(), Some(2)), Ok(Some(7)));
+        std::fs::write(&path, row).expect("unterminated row");
+        assert_eq!(checkpoint_window(path.to_str(), Some(2)), Ok(None));
+        std::fs::remove_file(path).expect("cleanup");
     }
 
     /// Nested opening markers cannot turn plan and report prose into trusted headers.

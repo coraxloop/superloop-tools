@@ -318,6 +318,8 @@ This is the complete planned helper map. A row fixes one mode, native consumer, 
 |Heartbeat guard|Hook harness|`hook-json`|Harness protocol; no workspace report|0 allow; 2 block.|
 |`superloop-antigravity-hook stop`|Antigravity hook harness|`hook-json`|Protojson on standard output|0 with `continue` blocks; 0 with `stop` or `{}` allows; 2 is CLI usage.|
 |`superloop-antigravity-hook pre-tool-use`|Antigravity hook harness|`hook-json`|Protojson on standard output|0 with `deny` blocks; 0 with `allow` allows; 2 is CLI usage.|
+|`superloop-antigravity-hook session-start`|Antigravity hook harness|`hook-json`|Protojson on standard output|0 with `{}`; 2 is CLI usage.|
+|`superloop-antigravity-hook pre-invocation`|Antigravity hook harness|`hook-json`|Protojson on standard output|0 with `injectSteps` context or `{}`; 2 is CLI usage.|
 |`superloop-lane driver start` with codex, claude, or agy|Agents and orchestrator|`agent-text`|Standard output|Shared statuses; legacy six-field report.|
 |`superloop-lane driver follow`|Sonnet watcher and capture consumers|`machine-json`|Standard output|Shared statuses; exactly one schema-two envelope on every completed invocation, its first record the worker's state, with superloop-machine-output control records on standard error.|
 |`superloop-gate-submit`|Agents and orchestrator|`agent-text`|Standard output|Shared statuses; legacy five-field report.|
@@ -331,6 +333,8 @@ This is the complete planned helper map. A row fixes one mode, native consumer, 
 |`superloop-lint`|Automation and agents|`machine-json`|Standard output|Status 3 is completed with failing findings.|
 |`superloop-lane bound-roots --runs-root DIR PATH [PATH...]`|Close-out automation and agents|`machine-json`|Standard output|0 clear; 3 `clearance-refused` with a complete finding-bearing result; 1 runtime failure and 2 usage or terminal stdout refusal with no stdout result.|
 |`superloop-lane render-routes`|Owner staging and agents|`machine-json`|Standard output|Shared statuses; success declares `fields.output` as the staging path, and refusals carry `class` on standard error.|
+
+The Antigravity `pre-invocation` injection row follows the rulebook size bound (`[ORCHESTRATION-rule:hooks:rulebook-size-bound]`), scope marker (`[ORCHESTRATION-sig:hooks:scope-marker]`), change notice (`[ORCHESTRATION-proto:hooks:rulebook-change-notice]`), snapshot rotation (`[ORCHESTRATION-req:hooks:snapshot-rotation]`), prompt deduplication (`[ORCHESTRATION-proto:hooks:prompt-deduplication]`), and atomic state write (`[ORCHESTRATION-req:hooks:atomic-state-write]`). Its audience, disable, mail, direct-graph, refusal and internal-error paths follow (`[ORCHESTRATION-rule:hooks:top-level-only]`), (`[ORCHESTRATION-rule:hooks:disable-precedence]`), (`[ORCHESTRATION-rule:hooks:letters-context]`), (`[ORCHESTRATION-rule:hooks:direct-state-graph]`), and (`[ORCHESTRATION-inv:hooks:fail-open-safety]`); acceptance follows (`[ORCHESTRATION-gate:hooks:hook-conformance]`).
 
 **Requirement (Failure-class naming)** · `req:output:failure-class-naming`
 
