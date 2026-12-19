@@ -122,6 +122,20 @@ fn enabled_fixture() -> (
     (fixture, home, cwd, state)
 }
 
+fn assert_no_scope_state(state: &std::path::Path) {
+    assert!(
+        std::fs::read_dir(state)
+            .expect("state directory")
+            .all(|entry| {
+                !entry
+                    .expect("state entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("orchestrator-scope-")
+            })
+    );
+}
+
 fn stop_payload(
     cwd: &std::path::Path,
     transcript: &std::path::Path,
@@ -138,6 +152,178 @@ fn append_row(path: &std::path::Path, row: &serde_json::Value) {
         .expect("transcript");
     file.write_all(row.to_string().as_bytes()).expect("row");
     file.write_all(b"\n").expect("newline");
+}
+
+/// (´claim:superloopantigravityhook:pre-invocation-fail-open-audience´)
+/// ´test:integration:antigravity-sdk-injection-does-not-clear-timer´
+#[test]
+fn antigravity_sdk_injection_does_not_clear_timer() {
+    const ROW: &str = r#"{"step_index":2,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-18T21:41:39Z","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\nPROBE_TOKEN_PREINV0_BRAVO\n</SYSTEM_MESSAGE>"}"#;
+    let (_fixture, home, cwd, _state) = enabled_fixture();
+    let transcript = cwd.join("transcript.jsonl");
+    for row in [
+        serde_json::json!({"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-18T21:41:30Z"}),
+        serde_json::json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"2026-12-18T21:41:30Z","content":"<SYSTEM_MESSAGE>\nStop hook feedback: request\n</SYSTEM_MESSAGE>"}),
+        serde_json::json!({"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-18T21:41:31Z","tool_calls":[{"name":"schedule","args":{"DurationSeconds":1200}}]}),
+        serde_json::json!({"source":"MODEL","type":"GENERIC","created_at":"2026-12-18T21:41:32Z","content":"Tool is running as a background task with task id: task-A"}),
+        serde_json::from_str(ROW).expect("SDK row"),
+    ] {
+        append_row(&transcript, &row);
+    }
+    let output = run_at_env(
+        &stop_payload(&cwd, &transcript, false),
+        "stop",
+        home.to_str().expect("home"),
+        cwd.to_str().expect("cwd"),
+        &[(
+            "SUPERLOOP_ANTIGRAVITY_HOOK_TEST_NOW",
+            "2026-12-18T21:41:45Z",
+        )],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"{}\n");
+}
+
+/// (´claim:superloopantigravityhook:checkpoint-window-injection´)
+/// ´test:integration:antigravity-pre-invocation-window-and-dedupe´
+#[test]
+fn antigravity_pre_invocation_window_and_dedupe() {
+    let (_fixture, home, cwd, state) = enabled_fixture();
+    let transcript = cwd.join("transcript.jsonl");
+    let rulebook = cwd.join("ORCHESTRATION.md");
+    std::fs::write(&rulebook, "Fictional orchestration rules.\n").expect("rulebook");
+    let ignored = home.join("ignored-orchestrator-state");
+    let env = [
+        (
+            "ORCHESTRATION_FILE",
+            rulebook.to_str().expect("rulebook path"),
+        ),
+        (
+            "ORCHESTRATOR_STATE_DIR",
+            ignored.to_str().expect("ignored path"),
+        ),
+    ];
+    let home_text = home.to_str().expect("home");
+    let cwd_text = cwd.to_str().expect("cwd");
+    let start = serde_json::json!({"hookEventName":"SessionStart","conversationId":"session","rootConversationId":"session","transcriptPath":transcript,"cwd":cwd});
+    assert_eq!(
+        run_at_env(&start, "session-start", home_text, cwd_text, &env).stdout,
+        b"{}\n"
+    );
+    let prompt = serde_json::json!({"hookEventName":"PreInvocation","conversationId":"session","rootConversationId":"session","transcriptPath":transcript,"cwd":cwd,"invocationNum":0,"initialNumSteps":1});
+    let first = run_at_env(&prompt, "pre-invocation", home_text, cwd_text, &env);
+    let first_json: serde_json::Value =
+        serde_json::from_slice(&first.stdout).expect("first injection");
+    assert!(
+        first_json["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .is_some_and(|text| text.contains("Fictional orchestration rules."))
+    );
+    assert_eq!(
+        run_at_env(&prompt, "pre-invocation", home_text, cwd_text, &env).stdout,
+        b"{}\n"
+    );
+    std::fs::write(&transcript, b"").expect("flushed transcript");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    std::fs::write(&rulebook, "Revised fictional orchestration rules.\n")
+        .expect("revised rulebook");
+    assert_eq!(
+        run_at_env(&prompt, "pre-invocation", home_text, cwd_text, &env).stdout,
+        b"{}\n"
+    );
+    let mut next_prompt = prompt;
+    next_prompt["initialNumSteps"] = serde_json::json!(2);
+    let changed = run_at_env(&next_prompt, "pre-invocation", home_text, cwd_text, &env);
+    assert!(
+        String::from_utf8_lossy(&changed.stdout).contains("ORCHESTRATION.md changed"),
+        "{:?}",
+        changed.stdout
+    );
+    for step in [99, 7] {
+        append_row(
+            &transcript,
+            &serde_json::json!({"source":"SYSTEM","type":"CHECKPOINT","step_index":step}),
+        );
+    }
+    let midturn = serde_json::json!({"hookEventName":"PreInvocation","conversationId":"session","rootConversationId":"session","transcriptPath":transcript,"cwd":cwd,"invocationNum":1,"initialNumSteps":3});
+    let after = run_at_env(&midturn, "pre-invocation", home_text, cwd_text, &env);
+    let after_json: serde_json::Value =
+        serde_json::from_slice(&after.stdout).expect("checkpoint injection");
+    assert!(
+        after_json["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .is_some_and(|text| text.contains("Revised fictional orchestration rules."))
+    );
+    assert_eq!(
+        run_at_env(&midturn, "pre-invocation", home_text, cwd_text, &env).stdout,
+        b"{}\n"
+    );
+    assert!(state.join("orchestrator-scope-session-cp7.json").exists());
+    assert!(!state.join("orchestrator-scope-session-cp99.json").exists());
+    assert!(!ignored.exists());
+}
+
+/// (´claim:superloopantigravityhook:pre-invocation-fail-open-audience´)
+/// ´test:integration:antigravity-pre-invocation-refusals-leave-state-absent´
+#[test]
+fn antigravity_pre_invocation_refusals_leave_state_absent() {
+    let (_fixture, home, cwd, state) = enabled_fixture();
+    let transcript = cwd.join("transcript.jsonl");
+    let rulebook = cwd.join("ORCHESTRATION.md");
+    std::fs::write(&rulebook, "Fictional orchestration rules.\n").expect("rulebook");
+    let home_text = home.to_str().expect("home");
+    let cwd_text = cwd.to_str().expect("cwd");
+    let env = [("ORCHESTRATION_FILE", rulebook.to_str().expect("rulebook"))];
+    for payload in [
+        serde_json::json!({"hookEventName":"PreInvocation","conversationId":"child","rootConversationId":"root","transcriptPath":transcript,"cwd":cwd,"invocationNum":0,"initialNumSteps":1}),
+        serde_json::json!({"hookEventName":"PreInvocation","conversationId":"session","rootConversationId":"session","transcriptPath":cwd.join("subagents/transcript.jsonl"),"cwd":cwd,"invocationNum":0,"initialNumSteps":1}),
+        serde_json::json!({"hookEventName":"PreInvocation","conversationId":"session","rootConversationId":"session","artifactDirectoryPath":cwd.join("antigravity-cli/artifacts"),"transcriptPath":transcript,"cwd":cwd,"invocationNum":0,"initialNumSteps":1}),
+        serde_json::json!({"hookEventName":"PreInvocation","conversationId":"session","rootConversationId":"session","transcriptPath":transcript,"cwd":cwd,"initialNumSteps":1}),
+        serde_json::json!({"hookEventName":"PreInvocation","conversationId":"session","rootConversationId":"session","transcriptPath":transcript,"cwd":cwd,"invocationNum":1.5,"initialNumSteps":1}),
+        serde_json::json!({"hookEventName":"PreInvocation","conversationId":"session","rootConversationId":"session","transcriptPath":transcript,"cwd":cwd,"invocationNum":0,"initialNumSteps":2}),
+    ] {
+        assert_eq!(
+            run_at_env(&payload, "pre-invocation", home_text, cwd_text, &env).stdout,
+            b"{}\n"
+        );
+        assert_no_scope_state(&state);
+    }
+    std::fs::write(&transcript, b"\"CHECKPOINT\"\xff\n")
+        .expect("invalid utf8 checkpoint candidate");
+    let prompt = serde_json::json!({"hookEventName":"PreInvocation","conversationId":"session","rootConversationId":"session","transcriptPath":transcript,"cwd":cwd,"invocationNum":0,"initialNumSteps":1});
+    assert_eq!(
+        run_at_env(&prompt, "pre-invocation", home_text, cwd_text, &env).stdout,
+        b"{}\n"
+    );
+    assert_no_scope_state(&state);
+    std::fs::write(&transcript, vec![b'x'; 16 * 1024 * 1024 + 1]).expect("over-limit transcript");
+    assert_eq!(
+        run_at_env(&prompt, "pre-invocation", home_text, cwd_text, &env).stdout,
+        b"{}\n"
+    );
+    assert_no_scope_state(&state);
+}
+
+/// (´claim:superloopantigravityhook:pre-invocation-fail-open-audience´)
+/// ´test:integration:antigravity-pre-invocation-refuses-cli-and-subagent-artifact-path´
+#[test]
+fn antigravity_pre_invocation_refuses_cli_and_subagent_artifact_path() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let cwd = home.join("project");
+    std::fs::create_dir_all(&cwd).expect("project");
+    for part in ["subagents", "antigravity-cli"] {
+        let payload = serde_json::json!({"hookEventName":"PreInvocation","conversationId":"session","rootConversationId":"session","artifactDirectoryPath":cwd.join(part).join("artifacts"),"cwd":cwd,"invocationNum":0,"initialNumSteps":1});
+        let output = run_at(
+            &payload,
+            "pre-invocation",
+            home.to_str().expect("home"),
+            cwd.to_str().expect("cwd"),
+        );
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(output.stdout, b"{}\n");
+    }
+    assert!(!session_core::Harness::Antigravity.state_dir(&home).exists());
 }
 
 /// Captured subagent server-restart notices clear armed timers while other causes and senders do not.
@@ -879,7 +1065,7 @@ fn antigravity_usage_refuses() {
     assert_eq!(result.stdout, b"");
     assert_eq!(
         result.stderr,
-        b"usage: superloop-antigravity-hook stop|pre-tool-use\n"
+        b"usage: superloop-antigravity-hook stop|pre-tool-use|session-start|pre-invocation\n"
     );
 }
 
@@ -1113,6 +1299,34 @@ fn antigravity_internal_failure_allows() {
     assert_eq!(result.stderr, b"");
 }
 
+/// (´claim:superloopantigravityhook:pre-invocation-fail-open-audience´)
+/// ´test:integration:antigravity-injection-panic-uses-harness-state´
+#[cfg(debug_assertions)]
+#[test]
+fn antigravity_injection_panic_uses_harness_state() {
+    let (_fixture, home, cwd, state) = enabled_fixture();
+    for (command, event) in [
+        ("session-start", "SessionStart"),
+        ("pre-invocation", "PreInvocation"),
+    ] {
+        let payload = serde_json::json!({"hookEventName":event,"conversationId":"session","rootConversationId":"session","transcriptPath":cwd.join("transcript.jsonl"),"cwd":cwd,"invocationNum":0});
+        let output = run_at_env(
+            &payload,
+            command,
+            home.to_str().expect("home"),
+            cwd.to_str().expect("cwd"),
+            &[
+                ("SUPERLOOP_ANTIGRAVITY_HOOK_TEST_PANIC", "1"),
+                ("ORCHESTRATOR_STATE_DIR", "/fictional/ignored"),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(output.stdout, b"{}\n");
+    }
+    let log = std::fs::read_to_string(state.join("orchestrator.log")).expect("panic log");
+    assert_eq!(log.lines().filter(|line| line.contains("Panic")).count(), 2);
+}
+
 /// A user-turn byte marker keeps the same count as the transcript grows across chunk boundaries.
 /// ´claim:superloopantigravityhook:turn-marker-stays-stable´
 /// ´test:integration:antigravity-long-transcript-marker-stays-stable´
@@ -1337,10 +1551,11 @@ fn antigravity_violation_feedback_and_cap_notice() {
 
 /// The explicit registry and a search-path entry expose only an inbox-presence notice.
 /// ´claim:superloopantigravityhook:inbox-presence-notice´
+/// (´claim:superloopantigravityhook:turn-start-mail-independent´)
 /// ´test:integration:antigravity-inbox-presence-notice´
 #[test]
 fn antigravity_inbox_presence_notice() {
-    let (fixture, home, cwd, _state) = enabled_fixture();
+    let (fixture, home, cwd, state) = enabled_fixture();
     let transcript = cwd.join("transcript.jsonl");
     std::fs::write(
         &transcript,
@@ -1375,4 +1590,60 @@ fn antigravity_inbox_presence_notice() {
             .expect("reason")
             .contains("You've got mail.")
     );
+    std::fs::write(state.join("orchestrator-disabled-GLOBAL"), []).expect("disable orchestration");
+    std::fs::remove_file(&transcript).expect("remove transcript");
+    std::fs::create_dir(&transcript).expect("unreadable transcript path");
+    let prompt = serde_json::json!({"hookEventName":"PreInvocation","conversationId":"session","rootConversationId":"session","transcriptPath":transcript,"cwd":cwd,"invocationNum":0,"initialNumSteps":5});
+    let disabled = run_at_env(
+        &prompt,
+        "pre-invocation",
+        home.to_str().expect("home"),
+        cwd.to_str().expect("cwd"),
+        &[
+            ("ENTER_LOOP_REGISTRY", registry.to_str().expect("registry")),
+            ("PATH", bin.to_str().expect("bin")),
+        ],
+    );
+    let disabled_json: serde_json::Value =
+        serde_json::from_slice(&disabled.stdout).expect("mail-only response");
+    assert_eq!(
+        disabled_json["injectSteps"][0]["systemMessage"]["systemMessage"],
+        "You've got mail."
+    );
+    assert!(!state.join("orchestrator-scope-session.json").exists());
+    std::fs::remove_file(state.join("orchestrator-disabled-GLOBAL")).expect("enable global scope");
+    let (_, project_flag) =
+        session_core::orchestrator_toggle::flags(&state, cwd.to_str().expect("cwd"));
+    std::fs::write(&project_flag, []).expect("disable project scope");
+    let project_disabled = run_at_env(
+        &prompt,
+        "pre-invocation",
+        home.to_str().expect("home"),
+        cwd.to_str().expect("cwd"),
+        &[
+            ("ENTER_LOOP_REGISTRY", registry.to_str().expect("registry")),
+            ("PATH", bin.to_str().expect("bin")),
+        ],
+    );
+    let project_json: serde_json::Value =
+        serde_json::from_slice(&project_disabled.stdout).expect("project mail-only response");
+    assert_eq!(
+        project_json["injectSteps"][0]["systemMessage"]["systemMessage"],
+        "You've got mail."
+    );
+    assert_no_scope_state(&state);
+    std::fs::remove_dir_all(&inbox).expect("remove inbox");
+    let failed = run_at_env(
+        &prompt,
+        "pre-invocation",
+        home.to_str().expect("home"),
+        cwd.to_str().expect("cwd"),
+        &[
+            ("ENTER_LOOP_REGISTRY", registry.to_str().expect("registry")),
+            ("PATH", bin.to_str().expect("bin")),
+        ],
+    );
+    assert_eq!(failed.stdout, b"{}\n");
+    let log = std::fs::read_to_string(state.join("orchestrator.log")).expect("listing failure log");
+    assert!(log.contains("LettersListingFailed"));
 }

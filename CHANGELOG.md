@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-19
+
+### Added
+
+- Add explicit state-directory `run_in` and `record_panic_in` entry points to `session-core` while preserving the Claude hook's environment-selected state. Compatibility: Antigravity orchestration state uses its harness directory without changing Claude behavior.
+- Add Antigravity `session-start` and `pre-invocation` hooks. `session-start` returns `{}`; accepted `PreInvocation` events inject the bounded rulebook or change notice for their checkpoint window and deliver turn-start mail presence even when orchestration is disabled. Compatibility: the private adapter gains two camelCase protojson subcommands and retains fail-open responses.
+
+### Changed
+
+- Retain only `.gemini/antigravity-cli/{conversations,brain}` in the Agy pure HOME across steps (removing every other entry and reseeding `settings.json`, the agent file, and `0400` authority at each step start); refuse encoded inputs above 191,580 bytes as `agy-input-too-large`; admit measured 1.6.1 alongside 1.6.0 in pure mode; and omit cumulative Agy `result.duration_seconds` from `terminal_result`. Classify `lane-lifecycle` child-input failures with backend refusal tokens in durable reports. Compatibility: pure 1.5.32 steps and oversized pure or non-pure prompts now refuse; unrecognized pure-HOME entries outside `.gemini/antigravity-cli/{conversations,brain}` are removed by allowlist cleanup instead of refusing; a reconstructed Agy step reports `wall=0s` (matching Codex), while ordinary completed steps report lifecycle-measured per-step wall. The Agy sign-in and stream refusal guidance is clarified.
+- Place the door's eleven principles in worker contracts as the lasting measure for boxed work against an activated host worker; the other-ref, policy-republishing, audit-exit and workspace-confinement questions retain their own owners. The serial-speed requirement now states how to measure door-added time without treating missing splits as zero.
+- Withdraw ``prob:lanes:non-boxed-worker-support-removed``: the tools ship activated host workers through `superloop driver-host` and host drivers, and the generic repository admits that form. The other home and custody work stays open.
+- Retire the superseded one-file-per-row and archive-segment stages, ``prob:door:collection-journal-becomes-one-file-per-row`` and ``prob:door:collection-retires-terminal-rows-to-archive-segments``. Addressed integration and measurement remain at (`prob:door:a-request-commands-work-follows-its-change-and-not-the-collections-size`) and the serial build table (`tab:requeststore:serial-builds`); no installed speed improvement is claimed.
+
 ## [0.24.1] - 2026-12-18
 
 ### Fixed
@@ -1546,7 +1560,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.24.1...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.25.0...HEAD
+[0.25.0]: https://github.com/coraxloop/superloop-tools/compare/v0.24.1...v0.25.0
 [0.24.1]: https://github.com/coraxloop/superloop-tools/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/coraxloop/superloop-tools/compare/v0.23.1...v0.24.0
 [0.23.1]: https://github.com/coraxloop/superloop-tools/compare/v0.23.0...v0.23.1

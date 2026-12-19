@@ -47,6 +47,15 @@ if [ -f "$HOME/.gemini/antigravity-cli/jetski_state.pbtxt" ]; then
   cat "$HOME/.gemini/antigravity-cli/jetski_state.pbtxt" > "$MOCK_ROOT/copy-bytes"
 fi
 printf '%s\n' "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$BROWSER" "$SUPERLOOP_HEADLESS_LANE" "${ANTIGRAVITY_CSRF_TOKEN:-}" "${ANTIGRAVITY_OTHER:-}" "$XDG_RUNTIME_DIR" "$TMPDIR" "${DBUS_SESSION_BUS_ADDRESS:-}" "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "${GOOGLE_APPLICATION_CREDENTIALS:-}" "${GEMINI_API_KEY:-}" "${AGY_ADC_AUTH:-}" > "$MOCK_ROOT/environment"
+if [ -f "$HOME/.gemini/config/agents/superloop-pure.md" ]; then
+  cat "$HOME/.gemini/config/agents/superloop-pure.md" > "$MOCK_ROOT/agent-text"
+  stat -c '%a' "$HOME/.gemini/config/agents/superloop-pure.md" > "$MOCK_ROOT/agent-mode"
+fi
+find "$HOME/.gemini/config" "$HOME/.config" "$HOME/.local" "$HOME/.cache" -maxdepth 3 -type f 2>/dev/null | sort > "$MOCK_ROOT/spawn-config-files"
+if [ -f "$HOME/.gemini/antigravity-cli/settings.json" ]; then
+  cp "$HOME/.gemini/antigravity-cli/settings.json" "$MOCK_ROOT/spawn-cli-settings"
+fi
+find "$HOME" -type f | sort > "$MOCK_ROOT/spawn-pure-files"
 cat > "$MOCK_ROOT/input"
 if [ -f "$MOCK_ROOT/dirty-cwd" ]; then : > "$PWD/dirty"; fi
 MOCK_INIT_CASE=none
@@ -67,6 +76,7 @@ if [ -f "$MOCK_ROOT/result-case" ]; then MOCK_RESULT=$(cat "$MOCK_ROOT/result-ca
 case "$MOCK_RESULT" in
   success) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer\n","duration_seconds":1.25}}' ;;
   undenied) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"write_file"}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer"}}' ;;
+  manage-task) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","tool_name":"manage_task","state":"DONE","output":"No background tasks are currently running."}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer"}}' ;;
   denied) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"write_file"}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer","denied_actions":[{"action":"write_file"}]}}' ;;
   unknown) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"future_tool"}}' '{"event":"result","result":{"status":"SUCCESS"}}' ;;
   unnamed) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE"}}' '{"event":"result","result":{"status":"SUCCESS","denied_actions":[{"action":"write_file"}]}}' ;;
@@ -151,13 +161,14 @@ impl Fixture {
             .stderr(Stdio::piped())
             .spawn()
             .expect("driver start");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(prompt)
-            .expect("prompt");
-        child.wait_with_output().expect("driver output")
+        let write_result = child.stdin.take().expect("stdin").write_all(prompt);
+        let output = child.wait_with_output().expect("driver output");
+        if let Err(error) = write_result {
+            // A pre-spawn refusal can close the pipe before draining an oversized prompt.
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+            assert_ne!(output.status.code(), Some(0), "{output:?}");
+        }
+        output
     }
 
     fn run_dir(&self, name: &str) -> PathBuf {
@@ -454,6 +465,177 @@ fn positional_and_non_utf8_prompts() {
 }
 
 /// # Panics
+/// Panics if the encoded input boundary truncates a prompt or starts an oversized child.
+/// ´test:integration:agy-input-ceiling-refuses-before-child´
+#[test]
+fn agy_input_ceiling_refuses_before_child() {
+    let overhead =
+        serde_json::to_vec(&serde_json::json!({"event":"user","message":{"content":""}}))
+            .expect("empty envelope")
+            .len()
+            + 1;
+    let accepted = Fixture::new();
+    let prompt = vec![b'x'; 191_580 - overhead];
+    let output = accepted.run("start", &["-t60", "-nstep", "-"], &prompt);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(accepted.root.path().join("argv").exists());
+    let refused = Fixture::new();
+    let prompt = vec![b'x'; 191_581 - overhead];
+    let output = refused.run("start", &["-t60", "-nstep", "-"], &prompt);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!refused.root.path().join("argv").exists());
+    assert!(
+        !refused
+            .fresh_run_dir("step")
+            .join(".agy-input.jsonl")
+            .exists()
+    );
+    assert!(
+        fs::read_to_string(refused.fresh_run_dir("step").join("run-report.txt"))
+            .expect("durable report")
+            .contains(" refusal=agy-input-too-large\n")
+    );
+    let pure_refused = Fixture::new();
+    pure_refused.seed_pure_authority();
+    let output = pure_refused.run("start", &["-t60", "-nstep", "-P", "-"], &prompt);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!pure_refused.root.path().join("argv").exists());
+    assert!(
+        !pure_refused
+            .fresh_run_dir("step")
+            .join(".agy-input.jsonl")
+            .exists()
+    );
+    assert!(
+        fs::read_to_string(pure_refused.fresh_run_dir("step").join("run-report.txt"))
+            .expect("report")
+            .contains(" refusal=agy-input-too-large\n")
+    );
+}
+
+/// # Panics
+/// Panics if a pure resume or retry carries stale agent or HOME config into the next step.
+/// ´test:integration:agy-pure-resume-resets-config´
+#[test]
+#[allow(clippy::too_many_lines)]
+fn agy_pure_resume_resets_config() {
+    let fixture = Fixture::new();
+    fixture.seed_pure_authority();
+    let first = fixture.run("start", &["-t60", "-nstep", "-P", "-"], b"first");
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    let run_dir = fixture.fresh_run_dir("step");
+    let pure = run_dir.join("agy-pure-home");
+    let brain = pure.join(".gemini/antigravity-cli/brain/memory");
+    fs::create_dir_all(brain.parent().expect("brain parent")).expect("brain directory");
+    fs::write(&brain, b"synthetic memory").expect("brain memory");
+    for name in ["next", "retry"] {
+        for marker in [
+            "agent-text",
+            "spawn-config-files",
+            "spawn-cli-settings",
+            "spawn-pure-files",
+        ] {
+            let _ignored = fs::remove_file(fixture.root.path().join(marker));
+        }
+        for path in [
+            ".gemini/config/agents/stale.md",
+            ".config/stale",
+            ".local/share/stale",
+            ".local/state/stale",
+            ".cache/stale",
+            "extra",
+            ".gemini/extra",
+            ".gemini/antigravity-cli/cache/stale",
+            ".gemini/antigravity-cli/log/stale",
+            ".gemini/antigravity-cli/presence/stale",
+            ".gemini/antigravity-cli/extra",
+        ] {
+            let path = pure.join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+            fs::write(path, b"synthetic").expect("stale config");
+        }
+        fs::write(
+            pure.join(".gemini/antigravity-cli/settings.json"),
+            b"{\"stale\":true}\n",
+        )
+        .expect("stale settings");
+        let output = fixture.run(
+            "resume",
+            &[
+                "-t60",
+                "-r",
+                "session-1",
+                "-d",
+                run_dir.to_str().expect("run"),
+                "-n",
+                name,
+                "-P",
+                "-",
+            ],
+            b"next",
+        );
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(fixture.root.path().join("agent-text").exists());
+        assert_eq!(
+            fs::read(fixture.root.path().join("spawn-cli-settings")).expect("spawn settings"),
+            b"{}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.path().join("spawn-config-files"))
+                .expect("spawn config"),
+            format!(
+                "{}\n",
+                pure.join(".gemini/config/agents/superloop-pure.md")
+                    .display()
+            )
+        );
+        let expected = [
+            ".gemini/config/agents/superloop-pure.md",
+            ".gemini/antigravity-cli/conversations/session-1.db",
+            ".gemini/antigravity-cli/settings.json",
+            ".gemini/antigravity-cli/jetski_state.pbtxt",
+            ".gemini/antigravity-cli/installation_id",
+            ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+            ".gemini/antigravity-cli/brain/memory",
+        ];
+        let mut expected = expected
+            .map(|path| pure.join(path).display().to_string())
+            .to_vec();
+        expected.sort();
+        assert_eq!(
+            fs::read_to_string(fixture.root.path().join("spawn-pure-files"))
+                .expect("spawn pure files"),
+            format!("{}\n", expected.join("\n"))
+        );
+        assert!(
+            !pure
+                .join(".gemini/config/agents/superloop-pure.md")
+                .exists()
+        );
+        for path in [
+            ".gemini/config/agents/stale.md",
+            ".config/stale",
+            ".local/share/stale",
+            ".local/state/stale",
+            ".cache/stale",
+            "extra",
+            ".gemini/extra",
+            ".gemini/antigravity-cli/cache",
+            ".gemini/antigravity-cli/log",
+            ".gemini/antigravity-cli/presence",
+            ".gemini/antigravity-cli/extra",
+        ] {
+            assert!(!pure.join(path).exists(), "{path}");
+        }
+        assert!(
+            pure.join(".gemini/antigravity-cli/conversations/session-1.db")
+                .exists()
+        );
+        assert_eq!(fs::read(&brain).expect("brain memory"), b"synthetic memory");
+    }
+}
+
+/// # Panics
 /// Panics if absent authentication starts the Agy step or hides the refusal.
 /// ´test:integration:agy-auth-preflight-refuses-before-child-step´
 #[test]
@@ -584,6 +766,24 @@ fn agy_pure_version_and_action_refusals() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("agy-pure-unmeasured-version"));
     assert!(!version.root.path().join("argv").exists());
+    let old = Fixture::new();
+    old.seed_pure_authority();
+    fs::write(old.root.path().join("version-case"), b"1.5.32\n").expect("old version");
+    let output = old.run("start", &["-t60", "-nstep", "-P", "hello"], b"");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!old.root.path().join("argv").exists());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("agy-pure-unmeasured-version"));
+    assert!(
+        fs::read_to_string(old.fresh_run_dir("step").join("run-report.txt"))
+            .expect("report")
+            .contains(" refusal=agy-pure-unmeasured-version\n")
+    );
+    let current = Fixture::new();
+    current.seed_pure_authority();
+    fs::write(current.root.path().join("version-case"), b"1.6.1\n").expect("current version");
+    let output = current.run("start", &["-t60", "-nstep", "-P", "hello"], b"");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(current.root.path().join("argv").exists());
     let descendant = Fixture::new();
     descendant.seed_pure_authority();
     fs::write(descendant.root.path().join("version-descendant"), b"").expect("descendant marker");
@@ -593,6 +793,7 @@ fn agy_pure_version_and_action_refusals() {
     assert!(started.elapsed().as_secs() < 5, "{output:?}");
     for (case, expected) in [
         ("undenied", Some("agy-pure-undenied-action")),
+        ("manage-task", Some("agy-pure-undenied-action")),
         ("denied", None),
         ("unknown", Some("agy-pure-undenied-action")),
         ("unnamed", Some("agy-pure-undenied-action")),
@@ -719,7 +920,7 @@ fn resume_and_terminal_states() {
 }
 
 /// # Panics
-/// Panics if the pure home exposes instructions or the unfinished event is treated as terminal.
+/// Panics if the pure home exposes stale instructions or the unfinished event is treated as terminal.
 /// ´test:integration:pure-home-and-unfinished-result´
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -752,16 +953,17 @@ fn pure_home_and_unfinished_result() {
     );
     let run_dir = fixture.fresh_run_dir("step");
     let pure = run_dir.join("agy-pure-home");
-    let agent = pure.join(".gemini/config/agents/superloop-pure.md");
-    assert_eq!(
-        fs::metadata(&agent)
-            .expect("agent file")
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
+    assert!(
+        !pure
+            .join(".gemini/config/agents/superloop-pure.md")
+            .exists()
     );
-    let agent_text = fs::read_to_string(&agent).expect("agent text");
+    assert_eq!(
+        fs::read(fixture.root.path().join("agent-mode")).expect("agent mode"),
+        b"600\n"
+    );
+    let agent_text =
+        fs::read_to_string(fixture.root.path().join("agent-text")).expect("agent text");
     assert!(agent_text.contains("tools: []\nexcludeDefaultComponents: true\n"));
     assert_eq!(
         fs::metadata(run_dir.join("cwd"))
@@ -855,7 +1057,6 @@ fn pure_home_and_unfinished_result() {
     assert_eq!(initial.status.code(), Some(0), "{initial:?}");
     let refused_run = refused.fresh_run_dir("step");
     let refused_pure = refused_run.join("agy-pure-home");
-    let argv_before = refused.argv();
     fs::write(refused_pure.join("AGENTS.md"), b"synthetic instruction").expect("instruction");
     let output = refused.run(
         "resume",
@@ -870,15 +1071,13 @@ fn pure_home_and_unfinished_result() {
         ],
         b"",
     );
-    assert_ne!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("agy-pure-custody-incomplete"));
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(
-        fs::read_to_string(refused_run.join("run-report.txt"))
-            .expect("durable pure refusal")
-            .contains(" refusal=agy-pure-custody-incomplete\n")
+        !fs::read_to_string(refused.root.path().join("spawn-pure-files"))
+            .expect("spawn files")
+            .contains("AGENTS.md")
     );
-    assert_eq!(refused.argv(), argv_before);
+    assert!(!refused_pure.join("AGENTS.md").exists());
     assert!(
         refused_pure
             .join(".gemini/antigravity-cli/conversations/session-1.db")

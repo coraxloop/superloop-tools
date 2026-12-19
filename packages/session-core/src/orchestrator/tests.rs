@@ -179,6 +179,7 @@ fn session_keys_preserve_compatible_partitioning() {
 #[test]
 fn prompt_history_moves_hits_to_newest_and_evicts_to_sixty_four() {
     let mut context = Context::from_input(
+        std::path::Path::new("/fictional/state"),
         &SessionInput {
             event_class: EventClass::Tracked,
             prompt_id: Some(String::from("prompt-64")),
@@ -209,6 +210,7 @@ fn prompt_history_moves_hits_to_newest_and_evicts_to_sixty_four() {
 fn prompt_history_ignores_empty_and_nonstring_identities() {
     for prompt_id in [Some(String::new()), None] {
         let mut context = Context::from_input(
+            std::path::Path::new("/fictional/state"),
             &SessionInput {
                 event_class: EventClass::Tracked,
                 prompt_id,
@@ -220,4 +222,17 @@ fn prompt_history_ignores_empty_and_nonstring_identities() {
         context.record_prompt();
         assert_eq!(prompt_ids(&context.state), [] as [String; 0]);
     }
+}
+
+/// ´test:unit:orchestrator-explicit-state-directory-records-panic´
+#[test]
+fn orchestrator_explicit_state_directory_records_panic() {
+    let state = std::env::temp_dir().join(format!(
+        "orchestrator-explicit-state-{}",
+        std::process::id()
+    ));
+    super::record_panic_in(&state);
+    let log = std::fs::read_to_string(state.join("orchestrator.log")).expect("panic log");
+    assert!(log.contains("Panic"));
+    std::fs::remove_dir_all(state).expect("cleanup");
 }
