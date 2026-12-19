@@ -168,7 +168,7 @@ Owner commits declare their scope (door or gateway). The helper refuses a commit
 
 ## Stage 3: per-identity storage · `sec:collectionjournal:stage-3`
 
-Implementation status and remaining work: (`prob:door:collection-journal-becomes-one-file-per-row`). Addressed records and indexes with serialized commits are the chosen direction (`dec:requeststore:addressed-state-with-serial-commits`), reversing this stage's supersession by (`proposal:requeststore:concurrent-custody`). Neither the earlier serial sketch nor the concurrent protocol is the serial implementation plan.
+Implementation status and remaining work: (`prob:door:a-request-commands-work-follows-its-change-and-not-the-collections-size`). Addressed records and indexes with serialized commits are the chosen direction (`dec:requeststore:addressed-state-with-serial-commits`), reversing this stage's supersession by (`proposal:requeststore:concurrent-custody`). Neither the earlier serial sketch nor the concurrent protocol is the serial implementation plan.
 
 The serial record owns the completed layout, transaction, recovery and conversion design (`sec:requeststore:serial-outline`), (`alg:requeststore:serial-commit`), (`alg:requeststore:serial-conversion`). Immutable changed-object packs and copied index paths become visible through one durable head. Conversion excludes every participant and its launch route; old sources remain read-only evidence. The design is unimplemented and supplies no deployment duration or existing migration command.
 
@@ -176,7 +176,7 @@ The intended saving is work on the affected requests and index paths instead of 
 
 ## Stage 4: retention · `sec:collectionjournal:stage-4`
 
-Implementation status and remaining work: (`prob:door:collection-retires-terminal-rows-to-archive-segments`). The following earlier retention sketch remains a proposal, not the chosen file layout. The serial record uses retained immutable evidence, permanent occupied identities and explicit offline repacking (`alg:requeststore:serial-retirement`); its custody and conversion procedure supersede the sketch's segment and tombstone paths.
+Implementation status and remaining work: (`prob:door:a-request-commands-work-follows-its-change-and-not-the-collections-size`). The following earlier retention sketch remains a proposal, not the chosen file layout. The serial record uses retained immutable evidence, permanent occupied identities and explicit offline repacking (`alg:requeststore:serial-retirement`); its custody and conversion procedure supersede the sketch's segment and tombstone paths.
 
 Kept hot:
 
