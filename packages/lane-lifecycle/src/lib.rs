@@ -2503,7 +2503,7 @@ fn execute_with_clock(
     let refusal = policy_refusal
         .as_deref()
         .or_else(|| match &child_result {
-            Err(cause) => cause.strip_prefix("command build: "),
+            Err(cause) => Some(cause.strip_prefix("command build: ").unwrap_or(cause)),
             _ => None,
         })
         .and_then(|reason| backend.refusal_token(reason));
@@ -6072,6 +6072,103 @@ mod tests {
             _run_dir: &Path,
         ) -> Result<(), Option<String>> {
             Ok(())
+        }
+    }
+
+    /// # Panics
+    /// Panics if a child-input refusal loses its durable token or reaches command construction.
+    /// ´claim:lifecycle:child-input-refusal-publishes-durable-token´
+    /// ´test:unit:child-input-refusal-publishes-durable-token´
+    #[test]
+    fn child_input_refusal_publishes_durable_token() {
+        struct RefusingInput(&'static str);
+        impl Backend for RefusingInput {
+            fn name(&self) -> &'static str {
+                "refusing-input"
+            }
+            fn program(&self) -> Option<OsString> {
+                None
+            }
+            fn command(&self, _config: &Config, _run_dir: &Path) -> Result<Command, String> {
+                panic!("command must not be constructed after child-input refusal")
+            }
+            fn child_input(
+                &self,
+                _config: &Config,
+                _run_dir: &Path,
+                _default_input: &Path,
+            ) -> Result<PathBuf, String> {
+                Err(self.0.into())
+            }
+            fn refusal_token(&self, reason: &str) -> Option<String> {
+                reason
+                    .strip_prefix("test-input-too-large:")
+                    .map(|_| "test-input-too-large".into())
+            }
+            fn thread_id(&self, _events: &[u8]) -> Option<String> {
+                None
+            }
+            fn last_message(&self, _events: &[u8]) -> Option<Vec<u8>> {
+                None
+            }
+            fn terminal_result(&self, _events: &[u8]) -> Option<TerminalResult> {
+                None
+            }
+            fn rate_limit_rejection(&self, _events: &[u8]) -> Option<RateLimitRejection> {
+                None
+            }
+            fn rate_limit_state(&self, _events: &[u8]) -> Option<RateLimitState> {
+                None
+            }
+            fn config_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn lock_file(&self) -> &'static str {
+                ".refusing-input.lock"
+            }
+            fn configure_pure(
+                &self,
+                _config: &mut Config,
+                _run_dir: &Path,
+            ) -> Result<(), Option<String>> {
+                Ok(())
+            }
+        }
+        for (reason, token) in [
+            ("test-input-too-large: input exceeds limit", true),
+            ("io: boom", false),
+        ] {
+            let fixture = FreshRunFixture::new("child-input-refusal");
+            let run_dir = fixture.0.join("dispatch");
+            let config = Config {
+                budget: 60,
+                pool_threshold: DEFAULT_POOL_THRESHOLD,
+                ignore_pool: true,
+                gateway_lane: None,
+                workdir: fixture.0.clone(),
+                sandbox: OsString::from("workspace-write"),
+                model: None,
+                effort: None,
+                name: String::from("dispatch"),
+                session: None,
+                resume_dir: Some(run_dir.clone()),
+                crash_recovery: None,
+                pure: false,
+                prompt: Prompt::Argument(OsString::from("prompt")),
+                step_letter: None,
+            };
+            let result = super::execute(&RefusingInput(reason), &config, b"prompt");
+            assert_eq!(result.status(), 1);
+            let report =
+                fs::read_to_string(run_dir.join("run-report.txt")).expect("durable report");
+            if token {
+                assert!(
+                    report.contains(" refusal=test-input-too-large\n"),
+                    "{report}"
+                );
+            } else {
+                assert!(!report.contains(" refusal="), "{report}");
+            }
         }
     }
 
