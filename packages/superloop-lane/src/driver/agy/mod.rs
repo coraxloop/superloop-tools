@@ -610,12 +610,7 @@ impl Backend for AgyBackend {
                 command.args(["--agent", "superloop-pure"]);
             }
             (false, Some("workspace-write")) => {
-                command.args([
-                    "--mode",
-                    "accept-edits",
-                    "--sandbox",
-                    "--disable-slash-commands",
-                ]);
+                command.args(["--mode", "auto", "--sandbox", "--disable-slash-commands"]);
             }
             (false, Some("danger-full-access")) => {
                 command.args([
@@ -718,6 +713,20 @@ impl Backend for AgyBackend {
 
     fn stream_policy_refusal(&self, config: &Config, events: &[u8]) -> Option<String> {
         if !config.pure() {
+            if config.sandbox().to_str() == Some("workspace-write")
+                && events.split(|byte| *byte == b'\n').any(|line| {
+                    event(line, "init").is_some_and(|value| {
+                        value["init"]["permission_mode"]
+                            .as_str()
+                            .is_some_and(|mode| mode != "auto")
+                    })
+                })
+            {
+                return Some(
+                    "agy-unexpected-permission-mode: workspace-write run initialized outside auto"
+                        .into(),
+                );
+            }
             return None;
         }
         let mut seen = false;

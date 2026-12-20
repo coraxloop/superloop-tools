@@ -64,11 +64,12 @@ case "$MOCK_INIT_CASE" in
   plan) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"superloop-pure","permission_mode":"request-review","expanded_commands":[{"name":"plan","type":"system"}]}}' ;;
   compact) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"superloop-pure","permission_mode":"request-review","expanded_commands":[{"name":"compact","type":"system"}]}}' ;;
   always) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"superloop-pure","permission_mode":"always-proceed"}}' ;;
+  wrong-nonpure) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"request-review"}}' ;;
   missing-mode) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"superloop-pure"}}' ;;
   missing-agent) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"request-review"}}' ;;
   wrong-agent) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"other","permission_mode":"request-review"}}' ;;
   no-init) : ;;
-  *) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"superloop-pure","permission_mode":"request-review"}}' ;;
+  *) if grep -qx auto "$MOCK_ROOT/argv"; then printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"auto"}}'; else printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"superloop-pure","permission_mode":"request-review"}}'; fi ;;
 esac
 printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","text_delta":"delta answer"}}'
 MOCK_RESULT=success
@@ -209,7 +210,7 @@ fn host_argv_prompt_and_environment() {
     for (mode, flags) in [
         (
             "workspace-write",
-            "--mode\naccept-edits\n--sandbox\n--disable-slash-commands\n",
+            "--mode\nauto\n--sandbox\n--disable-slash-commands\n",
         ),
         (
             "danger-full-access",
@@ -748,6 +749,35 @@ fn agy_stream_policy_refusal_reaches_durable_report() {
             assert!(!report.contains(" refusal="), "{report}");
         }
     }
+}
+
+/// # Panics
+/// Panics if a workspace-write step accepts a different reported permission mode.
+/// ´test:integration:agy-workspace-mode-refuses-reported-drift´
+#[test]
+fn agy_workspace_mode_refuses_reported_drift() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join("init-case"), "wrong-nonpure").expect("init marker");
+    let output = fixture.run(
+        "start",
+        &[
+            "-t60",
+            "-nstep",
+            "-C",
+            fixture.work.to_str().expect("work"),
+            "-s",
+            "workspace-write",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = fs::read_to_string(fixture.fresh_run_dir("step").join("run-report.txt"))
+        .expect("durable report");
+    assert!(
+        report.contains("refusal=agy-unexpected-permission-mode"),
+        "{report}"
+    );
 }
 
 /// # Panics
