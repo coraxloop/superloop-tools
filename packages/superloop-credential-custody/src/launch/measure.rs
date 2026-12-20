@@ -6,11 +6,16 @@ use super::{
 };
 use crate::{identity::hash, receipt, record};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CString;
 use std::fs::File;
-use std::io::Seek as _;
+use std::io::ErrorKind;
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::FileExt as _;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -32,32 +37,151 @@ pub(super) struct HeldArtifact {
     pub id: String,
     pub role: ArtifactRole,
     pub file: File,
+    path: PathBuf,
     pub object: ObjectIdentity,
     pub sha256: String,
     pub length: u64,
+    owner: u32,
+    mode: u32,
     stamp: (i64, i64, i64, i64),
+    accepted_ctime: Mutex<(i64, i64)>,
+    xattrs: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 impl HeldArtifact {
+    fn held_bytes(&self) -> Result<Vec<u8>> {
+        let length = usize::try_from(self.length).map_err(|_| "file-read")?;
+        let mut bytes = vec![0; length];
+        let mut offset = 0;
+        while offset < length {
+            match self.file.read_at(&mut bytes[offset..], offset as u64) {
+                Ok(0) => return Err("file-read"),
+                Ok(n) => offset += n,
+                Err(error) if error.kind() == ErrorKind::Interrupted => (),
+                Err(_) => return Err("file-read"),
+            }
+        }
+        Ok(bytes)
+    }
     pub fn verify_bytes(&self) -> Result<()> {
         self.unchanged()?;
-        let mut file = self
-            .file
-            .try_clone()
-            .map_err(|error| crate::process::io_failure("file-read", error))?;
-        file.rewind().map_err(|_| "file-read")?;
-        let bytes = receipt::read_file(file, self.length, false)?;
+        let bytes = self.held_bytes()?;
         require(hash(&bytes) == self.sha256, "launch-artifact-drift")?;
         self.unchanged()
     }
     pub fn unchanged(&self) -> Result<()> {
+        self.unchanged_with_hook(|| {})
+    }
+    pub(super) fn unchanged_with_hook(&self, hook: impl FnOnce()) -> Result<()> {
+        let started = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "launch-artifact-changed")?;
         let m = self.file.metadata().map_err(|_| "file-metadata")?;
         require(
             ObjectIdentity::of(&self.file)? == self.object
                 && m.len() == self.length
-                && (m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()) == self.stamp,
+                && m.nlink() > 0
+                && m.uid() == self.owner
+                && m.mode() == self.mode
+                && (m.mtime(), m.mtime_nsec()) == (self.stamp.0, self.stamp.1),
             "launch-artifact-changed",
-        )
+        )?;
+        let mut accepted_ctime = self
+            .accepted_ctime
+            .lock()
+            .map_err(|_| "launch-artifact-changed")?;
+        if (m.ctime(), m.ctime_nsec()) == *accepted_ctime {
+            return Ok(());
+        }
+        // Path binding is checked on this slow path only; execution rebinds by inode.
+        // A link or unlink changes ctime without changing this held inode's bytes.
+        // Recheck the bytes and custody before accepting that metadata-only change.
+        let bytes = self.held_bytes()?;
+        require(hash(&bytes) == self.sha256, "launch-artifact-changed")?;
+        require(
+            file_xattrs(&self.file)? == self.xattrs,
+            "launch-artifact-changed",
+        )?;
+        let current_path =
+            receipt::walk(&self.path, false, true).map_err(|_| "launch-artifact-changed")?;
+        require(
+            ObjectIdentity::of(&current_path)? == self.object,
+            "launch-artifact-changed",
+        )?;
+        hook();
+        let after = self.file.metadata().map_err(|_| "file-metadata")?;
+        require(
+            ObjectIdentity::of(&self.file)? == self.object
+                && after.len() == self.length
+                && after.nlink() > 0
+                && after.uid() == self.owner
+                && after.mode() == self.mode
+                && (after.mtime(), after.mtime_nsec()) == (self.stamp.0, self.stamp.1)
+                && (after.ctime(), after.ctime_nsec()) == (m.ctime(), m.ctime_nsec()),
+            "launch-artifact-changed",
+        )?;
+        // A recent ctime may share a filesystem timestamp tick with a later change.
+        // Keep remeasuring until it is safely older than this check's start.
+        if ctime_old_enough(m.ctime(), started) {
+            *accepted_ctime = (m.ctime(), m.ctime_nsec());
+        }
+        drop(accepted_ctime);
+        Ok(())
     }
+    #[cfg(test)]
+    pub(super) fn cached_ctime(&self) -> Result<(i64, i64)> {
+        self.accepted_ctime
+            .lock()
+            .map(|stamp| *stamp)
+            .map_err(|_| "launch-artifact-changed")
+    }
+}
+
+const RECENT_CTIME: (i64, i64) = (i64::MIN, -1);
+
+fn ctime_old_enough(ctime_seconds: i64, started: std::time::Duration) -> bool {
+    ctime_seconds < i64::try_from(started.as_secs()).unwrap_or(i64::MAX) - 1
+}
+
+pub(super) fn xattr_list_size(result: isize, errno: Option<i32>) -> Result<Option<usize>> {
+    if result >= 0 {
+        return usize::try_from(result).map(Some).map_err(|_| "file-xattr");
+    }
+    if matches!(errno, Some(code) if code == nix::libc::ENOTSUP || code == nix::libc::EOPNOTSUPP) {
+        return Ok(None);
+    }
+    Err("file-xattr")
+}
+
+#[allow(unsafe_code)]
+fn file_xattrs(file: &File) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+    let fd = file.as_raw_fd();
+    // Both calls use the held descriptor. A concurrent metadata change makes the
+    // second call fail closed; admission and remeasurement then refuse the file.
+    let names_len = unsafe { nix::libc::flistxattr(fd, std::ptr::null_mut(), 0) };
+    let Some(names_len) =
+        xattr_list_size(names_len, std::io::Error::last_os_error().raw_os_error())?
+    else {
+        return Ok(BTreeMap::new());
+    };
+    let mut names = vec![0u8; names_len];
+    let read = unsafe { nix::libc::flistxattr(fd, names.as_mut_ptr().cast(), names.len()) };
+    require(usize::try_from(read).ok() == Some(names_len), "file-xattr")?;
+    let mut attributes = BTreeMap::new();
+    for name in names
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+    {
+        let name = CString::new(name).map_err(|_| "file-xattr")?;
+        let length = unsafe { nix::libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0) };
+        let length = usize::try_from(length).map_err(|_| "file-xattr")?;
+        let mut value = vec![0u8; length];
+        let read = unsafe {
+            nix::libc::fgetxattr(fd, name.as_ptr(), value.as_mut_ptr().cast(), value.len())
+        };
+        require(usize::try_from(read).ok() == Some(length), "file-xattr")?;
+        attributes.insert(name.as_bytes().to_vec(), value);
+    }
+    Ok(attributes)
 }
 pub(super) struct CaseMeasurement {
     pub id: String,
@@ -202,6 +326,9 @@ fn measure_artifact(
     owner: u32,
     objects: &mut BTreeSet<(u64, u64)>,
 ) -> Result<HeldArtifact> {
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "launch-artifact-custody")?;
     let file = receipt::walk(&expected.path, false, true)?;
     let m = file.metadata().map_err(|_| "file-metadata")?;
     require(
@@ -225,14 +352,24 @@ fn measure_artifact(
     )?;
     let sha256 = hash(&content);
     require(sha256 == expected.expected_sha256, "launch-artifact-drift")?;
+    let xattrs = file_xattrs(&file)?;
     let held = HeldArtifact {
         id: expected.id.clone(),
         role: expected.role,
         object: ObjectIdentity::of(&file)?,
         file,
+        path: expected.path.clone(),
         sha256,
         length: m.len(),
+        owner: m.uid(),
+        mode: m.mode(),
         stamp: (m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()),
+        accepted_ctime: Mutex::new(if ctime_old_enough(m.ctime(), started) {
+            (m.ctime(), m.ctime_nsec())
+        } else {
+            RECENT_CTIME
+        }),
+        xattrs,
     };
     held.unchanged()?;
     Ok(held)
