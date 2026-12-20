@@ -1479,8 +1479,15 @@ fn materialize_parts(
                     .ok_or_else(|| refuse(RefusalClass::Map, RefusalReason::PartField, part_index))
             })
             .transpose()?;
-        let base = load_repository_file(base_root, base_path)
-            .map_err(|(class, reason)| refuse(class, reason, part_index))?;
+        let base = load_repository_file(base_root, base_path).map_err(|(class, reason)| {
+            let class =
+                if request.shape_root.is_some() && reason == RefusalReason::InvalidRelativePath {
+                    RefusalClass::Source
+                } else {
+                    class
+                };
+            refuse(class, reason, part_index)
+        })?;
         source_identities.push(base.identity);
         let rendered = if let Some(overlay_path) = overlay_path {
             let overlay = load_repository_file(request.repository_root, overlay_path)

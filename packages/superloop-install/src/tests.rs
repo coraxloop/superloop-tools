@@ -212,6 +212,16 @@ fn ordered_parts_install_exact_bytes_and_repeat_unchanged() {
     let mut report = Vec::new();
     write_report(&Err(error), Duration::ZERO, &mut report).expect("part refusal report");
     assert!(String::from_utf8_lossy(&report).contains("target=1 part=1 outcome=refused"));
+    let escaped = parts_map("{ base = \"../outside.md\" }", 1000);
+    fs::write(&fixture.map, escaped).expect("escape map");
+    let error = install(InstallRequest {
+        shape_root: Some(&fixture.repository),
+        ..fixture.request(false)
+    })
+    .expect_err("part base escapes shape root");
+    assert_eq!(error.class(), RefusalClass::Source);
+    assert_eq!(error.reason(), RefusalReason::InvalidRelativePath);
+    assert_eq!(error.part_index(), Some(1));
 }
 
 /// # Panics
