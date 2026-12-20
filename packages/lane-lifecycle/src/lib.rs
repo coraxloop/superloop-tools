@@ -2498,14 +2498,18 @@ fn execute_with_clock(
         &child_result,
         Ok(ChildResult::Natural(_) | ChildResult::Terminal(_))
     );
-    let policy_refusal = (matches!(&child_result, Ok(ChildResult::Natural(exit)) if exit.success())
-        || matches!(&child_result, Ok(ChildResult::Terminal(result)) if !result.is_error()))
-    .then(|| backend.stream_policy_refusal(&effective, step_region.as_deref().unwrap_or_default()))
-    .flatten();
+    let policy_eligible = matches!(&child_result, Ok(ChildResult::Natural(exit)) if exit.success())
+        || matches!(&child_result, Ok(ChildResult::Terminal(result)) if !result.is_error());
+    let policy_refusal = policy_eligible
+        .then(|| {
+            backend.stream_policy_refusal(&effective, step_region.as_deref().unwrap_or_default())
+        })
+        .flatten();
     if let Some(reason) = &policy_refusal {
         child_result = Err(reason.clone());
-    } else if let Some(notice) =
-        backend.stream_policy_notice(step_region.as_deref().unwrap_or_default())
+    } else if policy_eligible
+        && let Some(notice) =
+            backend.stream_policy_notice(step_region.as_deref().unwrap_or_default())
     {
         let _ignored = OpenOptions::new()
             .create(true)

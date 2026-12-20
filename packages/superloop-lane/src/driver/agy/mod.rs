@@ -738,7 +738,7 @@ impl Backend for AgyBackend {
             if let Some(value) = event(line, "result")
                 && let Some(response) = value["result"]["response"]
                     .as_str()
-                    .filter(|text| !text.is_empty())
+                    .filter(|text| !text.bytes().all(|byte| byte.is_ascii_whitespace()))
             {
                 result = Some(response.as_bytes().to_vec());
             }
@@ -763,7 +763,9 @@ impl Backend for AgyBackend {
                 deltas.push_str(delta);
             }
         }
-        result.or_else(|| (!deltas.is_empty()).then(|| deltas.into_bytes()))
+        result.or_else(|| {
+            (!deltas.bytes().all(|byte| byte.is_ascii_whitespace())).then(|| deltas.into_bytes())
+        })
     }
 
     fn terminal_result(&self, events: &[u8]) -> Option<TerminalResult> {
@@ -1210,6 +1212,10 @@ mod tests {
         assert_eq!(
             backend.refusal_token("agy-auth-absent: absent"),
             Some("agy-auth-absent".into())
+        );
+        assert_eq!(
+            backend.refusal_token("agy-denied-action-empty-result: detail"),
+            Some("agy-denied-action-empty-result".into())
         );
         for reason in [
             "claude-auth-absent: no",

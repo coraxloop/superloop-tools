@@ -73,7 +73,10 @@ case "$MOCK_INIT_CASE" in
 esac
 MOCK_RESULT=success
 if [ -f "$MOCK_ROOT/result-case" ]; then MOCK_RESULT=$(cat "$MOCK_ROOT/result-case"); fi
-if [ "$MOCK_RESULT" != empty-denied ]; then printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","text_delta":"delta answer"}}'; fi
+case "$MOCK_RESULT" in
+  empty-denied|whitespace-denied|empty-allowed) ;;
+  *) printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","text_delta":"delta answer"}}' ;;
+esac
 case "$MOCK_RESULT" in
   success) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer\n","duration_seconds":1.25}}' ;;
   empty-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file"}]}}' ;;
@@ -81,6 +84,7 @@ case "$MOCK_RESULT" in
   delta-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file"}]}}' ;;
   empty-allowed) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"","denied_actions":[]}}' ;;
   answered-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer","denied_actions":[{"action":"read_file"}]}}' ;;
+  error-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"ERROR","response":"failure","denied_actions":[{"action":"read_file"}]}}' ;;
   undenied) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"write_file"}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer"}}' ;;
   manage-task) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","tool_name":"manage_task","state":"DONE","output":"No background tasks are currently running."}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer"}}' ;;
   denied) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"write_file"}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer","denied_actions":[{"action":"write_file"}]}}' ;;
@@ -1022,6 +1026,12 @@ fn agy_empty_denied_result_refuses() {
         b"",
     );
     assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = fs::read_to_string(whitespace.fresh_run_dir("step").join("run-report.txt"))
+        .expect("whitespace report");
+    assert!(
+        report.contains(" refusal=agy-denied-action-empty-result\n"),
+        "{report}"
+    );
     assert!(
         !whitespace
             .fresh_run_dir("step")
@@ -1085,7 +1095,6 @@ fn agy_empty_denied_result_refuses() {
     for (case, expected_message) in [
         ("delta-denied", b"delta answer".as_slice()),
         ("answered-denied", b"final answer".as_slice()),
-        ("empty-allowed", b"delta answer".as_slice()),
     ] {
         let fixture = Fixture::new();
         fs::write(fixture.root.path().join("result-case"), case).expect("result marker");
@@ -1108,14 +1117,57 @@ fn agy_empty_denied_result_refuses() {
             fs::read(run_dir.join("last-message.txt")).expect("message"),
             expected_message
         );
-        if case != "empty-allowed" {
-            let stderr = fs::read_to_string(run_dir.join("stderr.txt")).expect("stderr");
-            assert!(
-                stderr.contains("denied_actions=[read_file]"),
-                "{case}: {stderr}"
-            );
-        }
+        let stderr = fs::read_to_string(run_dir.join("stderr.txt")).expect("stderr");
+        assert!(
+            stderr.contains("denied_actions=[read_file]"),
+            "{case}: {stderr}"
+        );
     }
+
+    let empty = Fixture::new();
+    fs::write(empty.root.path().join("result-case"), b"empty-allowed").expect("empty marker");
+    let output = empty.run(
+        "start",
+        &[
+            "-t60",
+            "-nstep",
+            "-C",
+            empty.work.to_str().expect("work"),
+            "-s",
+            "workspace-write",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let run_dir = empty.fresh_run_dir("step");
+    assert!(!run_dir.join("last-message.txt").exists());
+    let stderr = fs::read_to_string(run_dir.join("stderr.txt")).unwrap_or_default();
+    assert!(!stderr.contains("denied_actions="), "{stderr}");
+
+    let failed = Fixture::new();
+    fs::write(failed.root.path().join("result-case"), b"error-denied").expect("error marker");
+    let output = failed.run(
+        "start",
+        &[
+            "-t60",
+            "-nstep",
+            "-C",
+            failed.work.to_str().expect("work"),
+            "-s",
+            "workspace-write",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr =
+        fs::read_to_string(failed.fresh_run_dir("step").join("stderr.txt")).unwrap_or_default();
+    assert!(!stderr.contains("denied_actions="), "{stderr}");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout)
+            .contains("child stderr: agy-lane: denied_actions=")
+    );
 
     let danger = Fixture::new();
     fs::write(danger.root.path().join("result-case"), b"empty-denied").expect("danger marker");
