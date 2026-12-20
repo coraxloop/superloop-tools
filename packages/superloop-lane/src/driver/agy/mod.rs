@@ -241,13 +241,12 @@ fn event(line: &[u8], kind: &str) -> Option<Value> {
     (value.get("event")?.as_str()? == kind).then_some(value)
 }
 
-fn nonpure_stream_policy_refusal(config: &Config, events: &[u8]) -> Option<String> {
+fn denied_action_names(events: &[u8]) -> Option<String> {
     if let Some(line) = last_complete_line(events)
         && let Some(value) = event(line, "result")
     {
         let result = &value["result"];
         if result["status"] == "SUCCESS"
-            && result["response"].as_str().is_none_or(str::is_empty)
             && let Some(actions) = result["denied_actions"].as_array()
             && !actions.is_empty()
         {
@@ -256,32 +255,51 @@ fn nonpure_stream_policy_refusal(config: &Config, events: &[u8]) -> Option<Strin
                 .map(|action| {
                     action["action"]
                         .as_str()
+                        .filter(|name| !name.is_empty())
                         .unwrap_or("<unnamed>")
                         .escape_debug()
                         .to_string()
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            return Some(format!(
-                "agy-denied-action-empty-result: terminal success has an empty response and denied_actions=[{names}]"
-            ));
+            return Some(names);
         }
     }
-    if config.sandbox().to_str() == Some("workspace-write")
-        && events.split(|byte| *byte == b'\n').any(|line| {
-            event(line, "init").is_some_and(|value| {
-                value["init"]["permission_mode"]
-                    .as_str()
-                    .is_some_and(|mode| mode != "request-review")
-            })
-        })
-    {
-        return Some(
-            "agy-unexpected-permission-mode: workspace-write run initialized outside request-review"
-                .into(),
-        );
+    None
+}
+
+fn workspace_mode_refusal(config: &Config, events: &[u8]) -> Option<String> {
+    if config.sandbox().to_str() == Some("workspace-write") {
+        let mut seen = false;
+        for line in events.split(|byte| *byte == b'\n') {
+            if let Some(value) = event(line, "init") {
+                seen = true;
+                if value["init"]["permission_mode"].as_str() != Some("request-review") {
+                    return Some("agy-unexpected-permission-mode: workspace-write run initialized outside request-review".into());
+                }
+            }
+        }
+        if !seen {
+            return Some(
+                "agy-unexpected-permission-mode: workspace-write run emitted no init frame".into(),
+            );
+        }
     }
     None
+}
+
+fn empty_denied_refusal(backend: &AgyBackend, events: &[u8]) -> Option<String> {
+    let names = denied_action_names(events)?;
+    if backend
+        .last_message(events)
+        .is_none_or(|message| message.iter().all(u8::is_ascii_whitespace))
+    {
+        Some(format!(
+            "agy-denied-action-empty-result: terminal success settled no message and denied_actions=[{names}]"
+        ))
+    } else {
+        None
+    }
 }
 
 fn authority_directory(home: &Path) -> Result<OwnedFd, String> {
@@ -757,7 +775,8 @@ impl Backend for AgyBackend {
 
     fn stream_policy_refusal(&self, config: &Config, events: &[u8]) -> Option<String> {
         if !config.pure() {
-            return nonpure_stream_policy_refusal(config, events);
+            return workspace_mode_refusal(config, events)
+                .or_else(|| empty_denied_refusal(self, events));
         }
         let mut seen = false;
         let mut completed_actions = Vec::new();
@@ -849,7 +868,14 @@ impl Backend for AgyBackend {
                 return Some("agy-pure-undenied-action: pure working directory modified or inaccessible after step".into());
             }
         }
-        None
+        empty_denied_refusal(self, events)
+    }
+
+    fn stream_policy_notice(&self, events: &[u8]) -> Option<String> {
+        let names = denied_action_names(events)?;
+        self.last_message(events)
+            .filter(|message| !message.iter().all(u8::is_ascii_whitespace))
+            .map(|_| format!("denied_actions=[{names}] (turn settled a message)"))
     }
 
     fn rate_limit_rejection(&self, _events: &[u8]) -> Option<lane_lifecycle::RateLimitRejection> {
@@ -1010,7 +1036,7 @@ pub(super) use entry::main as command;
 
 #[cfg(test)]
 mod tests {
-    use super::{AgyBackend, Backend as _, TerminalResult};
+    use super::{AgyBackend, Backend as _, TerminalResult, denied_action_names};
 
     /// # Panics
     /// Panics if the Agy user envelope ceiling changes or its boundary is miscounted.
@@ -1177,6 +1203,10 @@ mod tests {
     #[test]
     fn agy_refusal_tokens_stay_scoped_to_classed_codes() {
         let backend = AgyBackend::default();
+        assert_eq!(
+            denied_action_names(br#"{"event":"result","result":{"status":"SUCCESS","denied_actions":[{"action":""},{"action":"read_file"},{"action":"line\nfeed"}]}}"#),
+            Some("<unnamed>,read_file,line\\nfeed".into())
+        );
         assert_eq!(
             backend.refusal_token("agy-auth-absent: absent"),
             Some("agy-auth-absent".into())

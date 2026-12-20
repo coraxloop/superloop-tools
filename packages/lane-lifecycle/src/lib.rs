@@ -276,6 +276,11 @@ pub trait Backend {
         None
     }
 
+    /// Return a non-refusing notice from this step's event stream for durable stderr evidence.
+    fn stream_policy_notice(&self, _events: &[u8]) -> Option<String> {
+        None
+    }
+
     /// Interpret one completed event line without estimating context from
     /// cumulative billing counters.
     fn context_use(&self, _event: &[u8]) -> Option<ContextUse> {
@@ -2499,6 +2504,14 @@ fn execute_with_clock(
     .flatten();
     if let Some(reason) = &policy_refusal {
         child_result = Err(reason.clone());
+    } else if let Some(notice) =
+        backend.stream_policy_notice(step_region.as_deref().unwrap_or_default())
+    {
+        let _ignored = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(run_dir.join("stderr.txt"))
+            .and_then(|mut file| writeln!(file, "{}: {notice}", backend.name()));
     }
     let refusal = policy_refusal
         .as_deref()
@@ -2576,7 +2589,7 @@ fn execute_with_clock(
         }
     };
 
-    if finished {
+    if finished && policy_refusal.is_none() {
         match settle_last_message(backend, &run_dir, step_region.as_deref()) {
             MessageSettlement::Settled => {}
             MessageSettlement::Withheld => stderr_diagnostic
