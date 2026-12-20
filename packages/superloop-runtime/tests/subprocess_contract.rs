@@ -11,6 +11,7 @@ root=pathlib.Path(os.environ['FIXTURE'])
 args=sys.argv[1:]
 with (root/'calls').open('a') as f: f.write(json.dumps(args)+'\n')
 with (root/'programs').open('a') as f: f.write(pathlib.Path(sys.argv[0]).name+'\n')
+with (root/'environments').open('a') as f: f.write(json.dumps({'claude_config_dir':os.environ.get('CLAUDE_CONFIG_DIR')})+'\n')
 state=root/'state'
 s=json.loads(state.read_text()) if state.exists() else {}
 def save(): state.write_text(json.dumps(s,sort_keys=True))
@@ -305,6 +306,15 @@ fn run_toolbox_selects_host_or_portal_executable() {
             "two words".to_owned(),
         ]);
         assert_eq!(fixture.calls(), vec![json!(expected)]);
+        let environment: Value = serde_json::from_str(
+            fs::read_to_string(fixture.0.path().join("environments"))
+                .expect("client environment")
+                .lines()
+                .next()
+                .expect("client invocation"),
+        )
+        .expect("environment record");
+        assert!(environment["claude_config_dir"].is_null());
     }
 }
 

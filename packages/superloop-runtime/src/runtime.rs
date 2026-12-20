@@ -415,7 +415,8 @@ pub fn run_toolbox(args: &[OsString]) -> Result<()> {
     };
     command
         .env_remove("HOST_NICENESS_CHAIN")
-        .env_remove("SUPERLOOP_NICE_TARGET");
+        .env_remove("SUPERLOOP_NICE_TARGET")
+        .env_remove("CLAUDE_CONFIG_DIR");
     command
         .args(["run", "-c"])
         .arg(toolbox)
