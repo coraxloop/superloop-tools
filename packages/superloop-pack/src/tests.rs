@@ -35,6 +35,33 @@ fn write_executable(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()>
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
+/// ´test:unit:cut-manifest-classifies-generated-provenance´
+#[test]
+fn cut_manifest_classifies_generated_provenance() {
+    let source = br#"[include]
+rows = [{ pattern = "public-set.toml" }, { pattern = "docs/public-pack-provenance.toml", reserved = true }]
+[exclude]
+rows = []
+[public]
+readme = "README.md"
+"#;
+    for paths in [
+        vec!["public-set.toml".to_owned()],
+        vec![
+            "public-set.toml".to_owned(),
+            crate::MANIFEST_PATH.to_owned(),
+        ],
+    ] {
+        let bytes = crate::cut::public_manifest(source, paths.iter()).expect("public manifest");
+        let manifest: toml::Value = toml::from_str(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        let rows = manifest["include"]["rows"].as_array().unwrap();
+        assert!(rows.iter().any(|row| {
+            row["pattern"].as_str() == Some(crate::MANIFEST_PATH)
+                && row["reserved"].as_bool() == Some(true)
+        }));
+    }
+}
+
 #[allow(dead_code)]
 fn spawn_serialized(command: &mut Command) -> std::io::Result<Child> {
     let _guard = STUB_PROCESS_LOCK
