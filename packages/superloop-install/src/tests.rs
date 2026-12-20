@@ -4,7 +4,7 @@
 //! |---|---:|---|
 //! | Copy transaction | 7 | New, unchanged, changed, idempotent, wrong mode, source alias, and fixture map |
 //! | Preflight boundaries | 12 | Escape, duplicate, missing input, destination symlinks, backup identity, mode, schema exclusivity and root normalization |
-//! | Rendering | 13 | Determinism, order, section bijection, uniqueness, base conflict, leftovers, overlay shape, parts, and cap |
+//! | Rendering | 17 | Determinism, order, section bijection, uniqueness, base conflict, leftovers, overlay shape, parts, and cap |
 //! | Dry-run and reporting | 4 | Zero mutation, stable statuses, terminal framing, and refusal summaries |
 //! | Build, provenance and registry | 10 | Build records and refusals, staged and live domains, commit-sensitive provenance, inherited Git isolation, release identity, registry roots and collisions |
 
@@ -222,6 +222,110 @@ fn ordered_parts_install_exact_bytes_and_repeat_unchanged() {
     assert_eq!(error.class(), RefusalClass::Source);
     assert_eq!(error.reason(), RefusalReason::InvalidRelativePath);
     assert_eq!(error.part_index(), Some(1));
+}
+
+/// # Panics
+/// Panics only if the registry fixture or its rendered target fails.
+/// ´test:unit:ordered-parts-render-through-registry-map´
+#[test]
+fn ordered_parts_render_through_registry_map() {
+    let fixture = Fixture::new();
+    fixture.source("one.md", b"# One \xc2\xb7 `spec:part:one`\n");
+    fixture.source("two.md", b"# Two \xc2\xb7 `spec:part:two`\n");
+    let registry = fixture.temporary.path().join("registry.toml");
+    fs::write(&registry, include_str!("../tests/fixtures/registry.toml"))
+        .expect("registry fixture");
+    let roots = fixture.temporary.path().join("registry-roots");
+    fs::create_dir_all(roots.join("alpha")).expect("alpha root");
+    fs::create_dir_all(roots.join("beta")).expect("beta root");
+    let map = parts_map("{ base = \"one.md\" }, { base = \"two.md\" }", 1000).replacen(
+        &format!("root = \"{MAP_ROOT}\""),
+        concat!(
+            "[registry]\npath = \"~/.config/loops/registry.toml\"\nroot = \"~/.claude-",
+            "{",
+            "name}",
+            "\""
+        ),
+        1,
+    );
+    fs::write(&fixture.map, map).expect("registry map");
+    let mut request = fixture.request(false);
+    request.root_override = Some(&roots);
+    request.registry_override = Some(&registry);
+    let report = install(request).expect("registry parts");
+    assert_eq!(report.count(TargetOutcome::New), 2);
+    let expected = b"# One \xc2\xb7 `spec:part:one`\n\n# Two \xc2\xb7 `spec:part:two`\n";
+    for name in ["alpha", "beta"] {
+        assert_eq!(
+            fs::read(roots.join(name).join("combined.md")).expect("rendered target"),
+            expected
+        );
+    }
+}
+
+/// # Panics
+/// Panics only if a differing existing target is not backed up and replaced.
+/// ´test:unit:ordered-parts-replace-handwritten-target-with-backup´
+#[test]
+fn ordered_parts_replace_handwritten_target_with_backup() {
+    let fixture = Fixture::new();
+    fixture.source("one.md", b"# One \xc2\xb7 `spec:part:one`\n");
+    fixture.target("combined.md", b"hand-written\n", 0o644);
+    let report = fixture
+        .run(&parts_map("{ base = \"one.md\" }", 1000), false)
+        .expect("replace with backup");
+    assert_eq!(report.targets[0].outcome, TargetOutcome::Changed);
+    assert_eq!(
+        fs::read(fixture.root.join("combined.md.pre-deploy")).expect("backup"),
+        b"hand-written\n"
+    );
+    assert_eq!(
+        fs::read(fixture.root.join("combined.md")).expect("new target"),
+        b"# One \xc2\xb7 `spec:part:one`\n"
+    );
+}
+
+/// # Panics
+/// Panics only if repeated labelled second-level headings are admitted.
+/// ´test:unit:parts-refuse-nested-heading-twice-within-one-part´
+#[test]
+fn parts_refuse_nested_heading_twice_within_one_part() {
+    let fixture = Fixture::new();
+    fixture.source("one.md", b"# One \xc2\xb7 `spec:part:one`\n## Rule \xc2\xb7 `rule:part:repeat`\n## Again \xc2\xb7 `rule:part:repeat`\n");
+    let error = fixture
+        .run(&parts_map("{ base = \"one.md\" }", 1000), false)
+        .expect_err("nested duplicate");
+    assert_eq!(error.reason(), RefusalReason::DuplicateHeadingInPart);
+    assert_eq!(error.part_index(), Some(1));
+}
+
+/// # Panics
+/// Panics only if an overlay heading repeated in another part is admitted.
+/// ´test:unit:parts-refuse-nested-overlay-heading-across-parts´
+#[test]
+fn parts_refuse_nested_overlay_heading_across_parts() {
+    let fixture = Fixture::new();
+    fixture.source(
+        "one.md",
+        b"# One \xc2\xb7 `spec:part:one`\n{{overlay:sec:part:shared}}\n",
+    );
+    fixture.source(
+        "two.md",
+        b"# Two \xc2\xb7 `spec:part:two`\n{{overlay:sec:part:shared}}\n",
+    );
+    fixture.source(
+        "overlay.md",
+        b"## Shared \xc2\xb7 `sec:part:shared`\ntext\n",
+    );
+    let map = parts_map(
+        "{ base = \"one.md\", overlay = \"overlay.md\" }, { base = \"two.md\", overlay = \"overlay.md\" }",
+        1000,
+    );
+    let error = fixture
+        .run(&map, false)
+        .expect_err("cross-part nested duplicate");
+    assert_eq!(error.reason(), RefusalReason::DuplicateHeadingAcrossParts);
+    assert_eq!(error.part_index(), Some(2));
 }
 
 /// # Panics

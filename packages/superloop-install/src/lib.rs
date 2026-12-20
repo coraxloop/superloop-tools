@@ -1531,7 +1531,7 @@ fn materialize_parts(
         }
         let mut own_heads = BTreeSet::new();
         for line in lines(&rendered) {
-            if let Some((1, label)) = heading(&rendered[line.start..line.body_end]) {
+            if let Some((_level, label)) = heading(&rendered[line.start..line.body_end]) {
                 if !own_heads.insert(label.clone()) {
                     return Err(refuse(
                         RefusalClass::Render,

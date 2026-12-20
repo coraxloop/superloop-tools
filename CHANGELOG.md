@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- Render one installation target from ordered `parts`, each with its own base and optional overlay. The combined UTF-8 output is size-bounded and checked for repeated labelled top-level headings; a differing existing regular destination retains its outgoing bytes in `.pre-deploy` before replacement.
+- Render one installation target from ordered `parts`, each with its own base and optional overlay. The combined UTF-8 output is size-bounded and checked for repeated labelled headings at any level; a differing existing regular destination retains its outgoing bytes in `.pre-deploy` before replacement.
 
 ### Changed
 
