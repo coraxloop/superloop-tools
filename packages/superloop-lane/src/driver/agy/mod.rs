@@ -241,6 +241,49 @@ fn event(line: &[u8], kind: &str) -> Option<Value> {
     (value.get("event")?.as_str()? == kind).then_some(value)
 }
 
+fn nonpure_stream_policy_refusal(config: &Config, events: &[u8]) -> Option<String> {
+    if let Some(line) = last_complete_line(events)
+        && let Some(value) = event(line, "result")
+    {
+        let result = &value["result"];
+        if result["status"] == "SUCCESS"
+            && result["response"].as_str().is_none_or(str::is_empty)
+            && let Some(actions) = result["denied_actions"].as_array()
+            && !actions.is_empty()
+        {
+            let names = actions
+                .iter()
+                .map(|action| {
+                    action["action"]
+                        .as_str()
+                        .unwrap_or("<unnamed>")
+                        .escape_debug()
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            return Some(format!(
+                "agy-denied-action-empty-result: terminal success has an empty response and denied_actions=[{names}]"
+            ));
+        }
+    }
+    if config.sandbox().to_str() == Some("workspace-write")
+        && events.split(|byte| *byte == b'\n').any(|line| {
+            event(line, "init").is_some_and(|value| {
+                value["init"]["permission_mode"]
+                    .as_str()
+                    .is_some_and(|mode| mode != "request-review")
+            })
+        })
+    {
+        return Some(
+            "agy-unexpected-permission-mode: workspace-write run initialized outside request-review"
+                .into(),
+        );
+    }
+    None
+}
+
 fn authority_directory(home: &Path) -> Result<OwnedFd, String> {
     let root = nix::fcntl::open(
         home,
@@ -714,46 +757,7 @@ impl Backend for AgyBackend {
 
     fn stream_policy_refusal(&self, config: &Config, events: &[u8]) -> Option<String> {
         if !config.pure() {
-            if let Some(line) = last_complete_line(events)
-                && let Some(value) = event(line, "result")
-            {
-                let result = &value["result"];
-                if result["status"] == "SUCCESS"
-                    && result["response"].as_str().is_none_or(str::is_empty)
-                    && let Some(actions) = result["denied_actions"].as_array()
-                    && !actions.is_empty()
-                {
-                    let names = actions
-                        .iter()
-                        .map(|action| {
-                            action["action"]
-                                .as_str()
-                                .unwrap_or("<unnamed>")
-                                .escape_debug()
-                                .to_string()
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    return Some(format!(
-                        "agy-denied-action-empty-result: terminal success has an empty response and denied_actions=[{names}]"
-                    ));
-                }
-            }
-            if config.sandbox().to_str() == Some("workspace-write")
-                && events.split(|byte| *byte == b'\n').any(|line| {
-                    event(line, "init").is_some_and(|value| {
-                        value["init"]["permission_mode"]
-                            .as_str()
-                            .is_some_and(|mode| mode != "request-review")
-                    })
-                })
-            {
-                return Some(
-                    "agy-unexpected-permission-mode: workspace-write run initialized outside request-review"
-                        .into(),
-                );
-            }
-            return None;
+            return nonpure_stream_policy_refusal(config, events);
         }
         let mut seen = false;
         let mut completed_actions = Vec::new();
