@@ -1204,7 +1204,7 @@ mod tests {
     fn agy_refusal_tokens_stay_scoped_to_classed_codes() {
         let backend = AgyBackend::default();
         assert_eq!(
-            denied_action_names(br#"{"event":"result","result":{"status":"SUCCESS","denied_actions":[{"action":""},{"action":"read_file"},{"action":"line\nfeed"}]}}"#),
+            denied_action_names(&[br#"{"event":"result","result":{"status":"SUCCESS","denied_actions":[{"action":""},{"action":"read_file"},{"action":"line\nfeed"}]}}"#.as_slice(), b"\n"].concat()),
             Some("<unnamed>,read_file,line\\nfeed".into())
         );
         assert_eq!(
