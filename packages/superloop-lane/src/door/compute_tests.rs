@@ -1203,7 +1203,8 @@ fn door_node_retirement_marker_lock_and_removal_evidence() {
             .arg(include_str!("retire_node_tests.py"))
             .arg(include_str!("retire_node.py"))
             .arg(compute::NODE_SCRIPT)
-            .arg(fixture.path()),
+            .arg(fixture.path())
+            .stdin(Stdio::null()),
     )
     .expect("retirement helper fixture");
     writeln!(io::stdout(), "{}", String::from_utf8_lossy(&result.stdout)).expect("fixture wall");
