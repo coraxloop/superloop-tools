@@ -4,7 +4,7 @@
 //! |---|---:|---|
 //! | Copy transaction | 7 | New, unchanged, changed, idempotent, wrong mode, source alias, and fixture map |
 //! | Preflight boundaries | 12 | Escape, duplicate, missing input, destination symlinks, backup identity, mode, schema exclusivity and root normalization |
-//! | Rendering | 10 | Determinism, order, section bijection, uniqueness, base conflict, leftovers, overlay shape, and cap |
+//! | Rendering | 17 | Determinism, order, section bijection, uniqueness, base conflict, leftovers, overlay shape, parts, and cap |
 //! | Dry-run and reporting | 4 | Zero mutation, stable statuses, terminal framing, and refusal summaries |
 //! | Build, provenance and registry | 10 | Build records and refusals, staged and live domains, commit-sensitive provenance, inherited Git isolation, release identity, registry roots and collisions |
 
@@ -151,6 +151,259 @@ fn render_map(base: &str, overlay: &str, destination: &str, max_bytes: u64) -> S
     format!(
         "root = \"{MAP_ROOT}\"\n\n[[targets]]\nkind = \"render\"\nbase = \"{base}\"\noverlay = \"{overlay}\"\ndestination = \"{destination}\"\nmode = \"0644\"\nmax_bytes = {max_bytes}\n"
     )
+}
+
+fn parts_map(parts: &str, cap: u64) -> String {
+    format!(
+        "root = \"{MAP_ROOT}\"\n\n[[targets]]\nkind = \"render\"\ndestination = \"combined.md\"\nmode = \"0644\"\nmax_bytes = {cap}\nparts = [{parts}]\n"
+    )
+}
+
+/// # Panics
+/// Panics only if the fixture cannot be built or the ordered render contract fails.
+/// ´test:unit:ordered-parts-install-exact-bytes-and-repeat-unchanged´
+#[test]
+fn ordered_parts_install_exact_bytes_and_repeat_unchanged() {
+    let fixture = Fixture::new();
+    fixture.source(
+        "first.md",
+        b"# First \xc2\xb7 `spec:part:first`\n\n{{overlay:sec:part:first}}\n",
+    );
+    fixture.source(
+        "first-overlay.md",
+        b"## Body \xc2\xb7 `sec:part:first`\nfilled\n",
+    );
+    fixture.source(
+        "second.md",
+        b"# Second \xc2\xb7 `spec:part:second`\nplain\n",
+    );
+    let parts = "{ base = \"first.md\", overlay = \"first-overlay.md\" }, { base = \"second.md\" }";
+    let expected = b"# First \xc2\xb7 `spec:part:first`\n\n## Body \xc2\xb7 `sec:part:first`\nfilled\n\n# Second \xc2\xb7 `spec:part:second`\nplain\n";
+    let map = parts_map(parts, expected.len() as u64);
+    assert_eq!(
+        fixture.run(&map, false).expect("first install").targets[0].outcome,
+        TargetOutcome::New
+    );
+    assert_eq!(
+        fs::read(fixture.root.join("combined.md")).expect("combined bytes"),
+        expected
+    );
+    assert_eq!(
+        fixture.run(&map, false).expect("repeat install").targets[0].outcome,
+        TargetOutcome::Unchanged
+    );
+    assert_eq!(
+        fixture
+            .run(&parts_map(parts, expected.len() as u64 - 1), false)
+            .expect_err("combined cap")
+            .reason(),
+        RefusalReason::RenderedSize
+    );
+    fixture.source(
+        "wrong-overlay.md",
+        b"## Other \xc2\xb7 `sec:part:other`\nwrong\n",
+    );
+    let wrong = parts.replace("first-overlay.md", "wrong-overlay.md");
+    let error = fixture
+        .run(&parts_map(&wrong, 1000), false)
+        .expect_err("wrong pair overlay");
+    assert_eq!(error.reason(), RefusalReason::MissingOverlaySection);
+    assert_eq!(error.part_index(), Some(1));
+    let mut report = Vec::new();
+    write_report(&Err(error), Duration::ZERO, &mut report).expect("part refusal report");
+    assert!(String::from_utf8_lossy(&report).contains("target=1 part=1 outcome=refused"));
+    let escaped = parts_map("{ base = \"../outside.md\" }", 1000);
+    fs::write(&fixture.map, escaped).expect("escape map");
+    let error = install(InstallRequest {
+        shape_root: Some(&fixture.repository),
+        ..fixture.request(false)
+    })
+    .expect_err("part base escapes shape root");
+    assert_eq!(error.class(), RefusalClass::Source);
+    assert_eq!(error.reason(), RefusalReason::InvalidRelativePath);
+    assert_eq!(error.part_index(), Some(1));
+}
+
+/// # Panics
+/// Panics only if the registry fixture or its rendered target fails.
+/// ´test:unit:ordered-parts-render-through-registry-map´
+#[test]
+fn ordered_parts_render_through_registry_map() {
+    let fixture = Fixture::new();
+    fixture.source("one.md", b"# One \xc2\xb7 `spec:part:one`\n");
+    fixture.source("two.md", b"# Two \xc2\xb7 `spec:part:two`\n");
+    let registry = fixture.temporary.path().join("registry.toml");
+    fs::write(&registry, include_str!("../tests/fixtures/registry.toml"))
+        .expect("registry fixture");
+    let roots = fixture.temporary.path().join("registry-roots");
+    fs::create_dir_all(roots.join("alpha")).expect("alpha root");
+    fs::create_dir_all(roots.join("beta")).expect("beta root");
+    let map = parts_map("{ base = \"one.md\" }, { base = \"two.md\" }", 1000).replacen(
+        &format!("root = \"{MAP_ROOT}\""),
+        concat!(
+            "[registry]\npath = \"~/.config/loops/registry.toml\"\nroot = \"~/.claude-",
+            "{",
+            "name}",
+            "\""
+        ),
+        1,
+    );
+    fs::write(&fixture.map, map).expect("registry map");
+    let mut request = fixture.request(false);
+    request.root_override = Some(&roots);
+    request.registry_override = Some(&registry);
+    let report = install(request).expect("registry parts");
+    assert_eq!(report.count(TargetOutcome::New), 2);
+    let expected = b"# One \xc2\xb7 `spec:part:one`\n\n# Two \xc2\xb7 `spec:part:two`\n";
+    for name in ["alpha", "beta"] {
+        assert_eq!(
+            fs::read(roots.join(name).join("combined.md")).expect("rendered target"),
+            expected
+        );
+    }
+}
+
+/// # Panics
+/// Panics only if a differing existing target is not backed up and replaced.
+/// ´test:unit:ordered-parts-replace-handwritten-target-with-backup´
+#[test]
+fn ordered_parts_replace_handwritten_target_with_backup() {
+    let fixture = Fixture::new();
+    fixture.source("one.md", b"# One \xc2\xb7 `spec:part:one`\n");
+    fixture.target("combined.md", b"hand-written\n", 0o644);
+    let report = fixture
+        .run(&parts_map("{ base = \"one.md\" }", 1000), false)
+        .expect("replace with backup");
+    assert_eq!(report.targets[0].outcome, TargetOutcome::Changed);
+    assert_eq!(
+        fs::read(fixture.root.join("combined.md.pre-deploy")).expect("backup"),
+        b"hand-written\n"
+    );
+    assert_eq!(
+        fs::read(fixture.root.join("combined.md")).expect("new target"),
+        b"# One \xc2\xb7 `spec:part:one`\n"
+    );
+}
+
+/// # Panics
+/// Panics only if repeated labelled second-level headings are admitted.
+/// ´test:unit:parts-refuse-nested-heading-twice-within-one-part´
+#[test]
+fn parts_refuse_nested_heading_twice_within_one_part() {
+    let fixture = Fixture::new();
+    fixture.source("one.md", b"# One \xc2\xb7 `spec:part:one`\n## Rule \xc2\xb7 `rule:part:repeat`\n## Again \xc2\xb7 `rule:part:repeat`\n");
+    let error = fixture
+        .run(&parts_map("{ base = \"one.md\" }", 1000), false)
+        .expect_err("nested duplicate");
+    assert_eq!(error.reason(), RefusalReason::DuplicateHeadingInPart);
+    assert_eq!(error.part_index(), Some(1));
+}
+
+/// # Panics
+/// Panics only if an overlay heading repeated in another part is admitted.
+/// ´test:unit:parts-refuse-nested-overlay-heading-across-parts´
+#[test]
+fn parts_refuse_nested_overlay_heading_across_parts() {
+    let fixture = Fixture::new();
+    fixture.source(
+        "one.md",
+        b"# One \xc2\xb7 `spec:part:one`\n{{overlay:sec:part:shared}}\n",
+    );
+    fixture.source(
+        "two.md",
+        b"# Two \xc2\xb7 `spec:part:two`\n{{overlay:sec:part:shared}}\n",
+    );
+    fixture.source(
+        "overlay.md",
+        b"## Shared \xc2\xb7 `sec:part:shared`\ntext\n",
+    );
+    let map = parts_map(
+        "{ base = \"one.md\", overlay = \"overlay.md\" }, { base = \"two.md\", overlay = \"overlay.md\" }",
+        1000,
+    );
+    let error = fixture
+        .run(&map, false)
+        .expect_err("cross-part nested duplicate");
+    assert_eq!(error.reason(), RefusalReason::DuplicateHeadingAcrossParts);
+    assert_eq!(error.part_index(), Some(2));
+}
+
+/// # Panics
+/// Panics only if a malformed part is accepted or misclassified.
+/// ´test:unit:parts-refuse-invalid-fields-and-mixed-forms´
+#[test]
+fn parts_refuse_invalid_fields_and_mixed_forms() {
+    let fixture = Fixture::new();
+    for (parts, reason, part) in [
+        ("", RefusalReason::EmptyParts, None),
+        (
+            "{ overlay = \"one.md\" }",
+            RefusalReason::PartField,
+            Some(1),
+        ),
+        ("{ base = 1 }", RefusalReason::PartField, Some(1)),
+        (
+            "{ base = \"one.md\", extra = \"x\" }",
+            RefusalReason::PartField,
+            Some(1),
+        ),
+    ] {
+        let error = fixture
+            .run(&parts_map(parts, 100), false)
+            .expect_err("invalid part");
+        assert_eq!(error.reason(), reason);
+        assert_eq!(error.part_index(), part);
+    }
+    let mixed =
+        parts_map("{ base = \"one.md\" }", 100).replace("parts =", "base = \"one.md\"\nparts =");
+    assert_eq!(
+        fixture
+            .run(&mixed, false)
+            .expect_err("mixed forms")
+            .reason(),
+        RefusalReason::PartsWithBase
+    );
+}
+
+/// # Panics
+/// Panics only if malformed rendered part boundaries or headings are accepted.
+/// ´test:unit:parts-refuse-invalid-bytes-newlines-and-duplicate-heads´
+#[test]
+fn parts_refuse_invalid_bytes_newlines_and_duplicate_heads() {
+    let fixture = Fixture::new();
+    let map = parts_map("{ base = \"one.md\" }, { base = \"two.md\" }", 1000);
+    for (one, two, reason, part) in [
+        (
+            &b"\xff\n"[..],
+            &b"# Other \xc2\xb7 `spec:part:other`\n"[..],
+            RefusalReason::PartNotUtf8,
+            1,
+        ),
+        (
+            &b"# One \xc2\xb7 `spec:part:one`"[..],
+            &b"# Other \xc2\xb7 `spec:part:other`\n"[..],
+            RefusalReason::PartMissingFinalNewline,
+            1,
+        ),
+        (
+            &b"# One \xc2\xb7 `spec:part:one`\n# Again \xc2\xb7 `spec:part:one`\n"[..],
+            &b"# Other \xc2\xb7 `spec:part:other`\n"[..],
+            RefusalReason::DuplicateHeadingInPart,
+            1,
+        ),
+        (
+            &b"# One \xc2\xb7 `spec:part:one`\n"[..],
+            &b"# Again \xc2\xb7 `spec:part:one`\n"[..],
+            RefusalReason::DuplicateHeadingAcrossParts,
+            2,
+        ),
+    ] {
+        fixture.source("one.md", one);
+        fixture.source("two.md", two);
+        let error = fixture.run(&map, false).expect_err("invalid rendered part");
+        assert_eq!(error.reason(), reason);
+        assert_eq!(error.part_index(), Some(part));
+    }
 }
 
 fn set_mode(path: &Path, mode: u32) {

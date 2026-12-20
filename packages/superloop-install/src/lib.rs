@@ -87,6 +87,9 @@ pub enum RefusalReason {
     MapUtf8,
     MapSyntax,
     TargetShape,
+    PartsWithBase,
+    EmptyParts,
+    PartField,
     InvalidMode,
     InvalidRoot,
     InvalidRelativePath,
@@ -104,6 +107,10 @@ pub enum RefusalReason {
     BaseHeadingConflict,
     LeftoverSlot,
     RenderedSize,
+    PartNotUtf8,
+    PartMissingFinalNewline,
+    DuplicateHeadingAcrossParts,
+    DuplicateHeadingInPart,
     RootUnavailable,
     RootSymlink,
     RootNotDirectory,
@@ -144,6 +151,9 @@ impl RefusalReason {
             Self::MapUtf8 => "map_utf8",
             Self::MapSyntax => "map_syntax",
             Self::TargetShape => "target_shape",
+            Self::PartsWithBase => "parts_with_base",
+            Self::EmptyParts => "empty_parts",
+            Self::PartField => "part_field",
             Self::InvalidMode => "invalid_mode",
             Self::InvalidRoot => "invalid_root",
             Self::InvalidRelativePath => "invalid_relative_path",
@@ -161,6 +171,10 @@ impl RefusalReason {
             Self::BaseHeadingConflict => "base_heading_conflict",
             Self::LeftoverSlot => "leftover_slot",
             Self::RenderedSize => "rendered_size",
+            Self::PartNotUtf8 => "part_not_utf8",
+            Self::PartMissingFinalNewline => "part_missing_final_newline",
+            Self::DuplicateHeadingAcrossParts => "duplicate_heading_across_parts",
+            Self::DuplicateHeadingInPart => "duplicate_heading_in_part",
             Self::RootUnavailable => "root_unavailable",
             Self::RootSymlink => "root_symlink",
             Self::RootNotDirectory => "root_not_directory",
@@ -277,6 +291,12 @@ impl InstallError {
     #[must_use]
     pub const fn target_index(&self) -> Option<usize> {
         self.target_index
+    }
+
+    /// Return the one-based render part implicated by this refusal.
+    #[must_use]
+    pub const fn part_index(&self) -> Option<usize> {
+        self.registry.part_index
     }
 
     /// Return reports for targets completed before the refusal.
@@ -456,6 +476,7 @@ enum MissingRoot {
 
 #[derive(Debug, Default)]
 struct RegistryOutcomes {
+    part_index: Option<usize>,
     unavailable_roots: Vec<RegistryRoot>,
     skipped_roots: Vec<RegistryRoot>,
     unreached_roots: Vec<(PathBuf, String)>,
@@ -481,6 +502,7 @@ struct MapTarget {
     provenance: Option<bool>,
     base: Option<PathBuf>,
     overlay: Option<PathBuf>,
+    parts: Option<Vec<toml::Value>>,
     destination: PathBuf,
     mode: String,
     max_bytes: Option<u64>,
@@ -1167,6 +1189,7 @@ fn materialize_target(
                 && target.domain.is_none()
                 && target.base.is_none()
                 && target.overlay.is_none()
+                && target.parts.is_none()
                 && target.max_bytes.is_none() =>
         {
             let source = target.source.as_deref().ok_or_else(refuse_map)?;
@@ -1206,7 +1229,8 @@ fn materialize_target(
                 && target.domain.is_none()
                 && target.provenance.is_none()
                 && target.base.is_some()
-                && target.overlay.is_some() =>
+                && target.overlay.is_some()
+                && target.parts.is_none() =>
         {
             let base_path = target.base.as_deref().ok_or_else(refuse_map)?;
             let overlay_path = target.overlay.as_deref().ok_or_else(refuse_map)?;
@@ -1255,12 +1279,22 @@ fn materialize_target(
                 domain_mismatch: false,
             })
         }
+        "render"
+            if target.source.is_none()
+                && target.output.is_none()
+                && target.domain.is_none()
+                && target.provenance.is_none()
+                && target.parts.is_some() =>
+        {
+            materialize_parts(request, target, index, target_count)
+        }
         "build"
             if target.output.is_some()
                 && target.domain.is_some()
                 && target.source.is_none()
                 && target.base.is_none()
                 && target.overlay.is_none()
+                && target.parts.is_none()
                 && target.max_bytes.is_none()
                 && target.provenance.is_none() =>
         {
@@ -1381,6 +1415,160 @@ fn materialize_target(
         }
         _ => Err(refuse_map()),
     }
+}
+
+#[allow(clippy::too_many_lines)]
+fn materialize_parts(
+    request: InstallRequest<'_>,
+    target: &MapTarget,
+    index: usize,
+    target_count: usize,
+) -> Result<MaterializedTarget, InstallError> {
+    let refuse = |class, reason, part_index| {
+        let mut error = InstallError::preflight(
+            class,
+            reason,
+            Some(index),
+            target_count,
+            request.dry_run,
+            "map_validated",
+        );
+        error.registry.part_index = part_index;
+        error
+    };
+    if target.base.is_some() || target.overlay.is_some() {
+        return Err(refuse(
+            RefusalClass::Map,
+            RefusalReason::PartsWithBase,
+            None,
+        ));
+    }
+    let Some(parts) = target.parts.as_ref() else {
+        return Err(refuse(RefusalClass::Map, RefusalReason::TargetShape, None));
+    };
+    if parts.is_empty() {
+        return Err(refuse(RefusalClass::Map, RefusalReason::EmptyParts, None));
+    }
+    let base_root = request.shape_root.unwrap_or(request.repository_root);
+    let mut bytes = Vec::new();
+    let mut source_identities = Vec::new();
+    let mut seen_heads = BTreeSet::new();
+    for (offset, part) in parts.iter().enumerate() {
+        let part_index = Some(offset + 1);
+        let fields = part
+            .as_table()
+            .ok_or_else(|| refuse(RefusalClass::Map, RefusalReason::PartField, part_index))?;
+        if fields.keys().any(|key| key != "base" && key != "overlay") {
+            return Err(refuse(
+                RefusalClass::Map,
+                RefusalReason::PartField,
+                part_index,
+            ));
+        }
+        let base_path = fields
+            .get("base")
+            .and_then(toml::Value::as_str)
+            .map(Path::new)
+            .ok_or_else(|| refuse(RefusalClass::Map, RefusalReason::PartField, part_index))?;
+        let overlay_path = fields
+            .get("overlay")
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(Path::new)
+                    .ok_or_else(|| refuse(RefusalClass::Map, RefusalReason::PartField, part_index))
+            })
+            .transpose()?;
+        let base = load_repository_file(base_root, base_path).map_err(|(class, reason)| {
+            let class =
+                if request.shape_root.is_some() && reason == RefusalReason::InvalidRelativePath {
+                    RefusalClass::Source
+                } else {
+                    class
+                };
+            refuse(class, reason, part_index)
+        })?;
+        source_identities.push(base.identity);
+        let rendered = if let Some(overlay_path) = overlay_path {
+            let overlay = load_repository_file(request.repository_root, overlay_path)
+                .map_err(|(class, reason)| refuse(class, reason, part_index))?;
+            source_identities.push(overlay.identity);
+            render(&base.bytes, &overlay.bytes, None)
+                .map_err(|error| refuse(RefusalClass::Render, error.reason(), part_index))?
+        } else {
+            if lines(&base.bytes)
+                .iter()
+                .any(|line| slot_label(&base.bytes[line.start..line.body_end]).is_some())
+            {
+                return Err(refuse(
+                    RefusalClass::Render,
+                    RefusalReason::MissingOverlaySection,
+                    part_index,
+                ));
+            }
+            if contains_bytes(&base.bytes, b"{{overlay:") {
+                return Err(refuse(
+                    RefusalClass::Render,
+                    RefusalReason::LeftoverSlot,
+                    part_index,
+                ));
+            }
+            base.bytes
+        };
+        if std::str::from_utf8(&rendered).is_err() {
+            return Err(refuse(
+                RefusalClass::Render,
+                RefusalReason::PartNotUtf8,
+                part_index,
+            ));
+        }
+        if !rendered.ends_with(b"\n") {
+            return Err(refuse(
+                RefusalClass::Render,
+                RefusalReason::PartMissingFinalNewline,
+                part_index,
+            ));
+        }
+        let mut own_heads = BTreeSet::new();
+        for line in lines(&rendered) {
+            if let Some((_level, label)) = heading(&rendered[line.start..line.body_end]) {
+                if !own_heads.insert(label.clone()) {
+                    return Err(refuse(
+                        RefusalClass::Render,
+                        RefusalReason::DuplicateHeadingInPart,
+                        part_index,
+                    ));
+                }
+                if !seen_heads.insert(label) {
+                    return Err(refuse(
+                        RefusalClass::Render,
+                        RefusalReason::DuplicateHeadingAcrossParts,
+                        part_index,
+                    ));
+                }
+            }
+        }
+        if offset > 0 {
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(&rendered);
+    }
+    if target
+        .max_bytes
+        .is_some_and(|limit| u64::try_from(bytes.len()).map_or(true, |length| length > limit))
+    {
+        return Err(refuse(
+            RefusalClass::Render,
+            RefusalReason::RenderedSize,
+            None,
+        ));
+    }
+    Ok(MaterializedTarget {
+        bytes,
+        source_identities,
+        provenance: None,
+        domain_mismatch: false,
+    })
 }
 
 #[derive(Debug)]
@@ -2575,7 +2763,15 @@ fn write_refusal_report<W: io::Write>(
         };
         writeln!(
             output,
-            "target={index} outcome=refused class={class} reason={reason} touched={}{}",
+            "target={index}{} outcome=refused class={class} reason={reason} touched={}{}",
+            if primary {
+                error
+                    .registry
+                    .part_index
+                    .map_or(String::new(), |part| format!(" part={part}"))
+            } else {
+                String::new()
+            },
             yes_no(error.touched.contains(&index)),
             if primary {
                 error

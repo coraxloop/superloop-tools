@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-20
+
+### Added
+
+- Render one installation target from ordered `parts`, each with its own base and optional overlay. The combined UTF-8 output is size-bounded and checked for repeated labelled headings at any level; a differing existing regular destination retains its outgoing bytes in `.pre-deploy` before replacement.
+
+### Changed
+
+- Select `superloop-lint` v0.27.1 for tools builds and checks. Its allowance rows are typed, unused capacity refuses, and diagnostic records include labels; the tools' empty allowance table remains valid. Compatibility: build consumers supply the selected checker through `SUPERLOOP_LINTER_BINARY`, with all linter-repository dependencies resolved from its tag.
+
+### Fixed
+
+- Keep `CLAUDE_CONFIG_DIR` out of the `toolbox` client's inherited environment while passing it into the container explicitly, so a newly started container monitor does not retain the selected Claude home.
+
 ## [0.26.0] - 2026-12-20
 
 ### Changed
@@ -1574,7 +1588,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.26.0...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.27.0...HEAD
+[0.27.0]: https://github.com/coraxloop/superloop-tools/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/coraxloop/superloop-tools/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/coraxloop/superloop-tools/compare/v0.24.1...v0.25.0
 [0.24.1]: https://github.com/coraxloop/superloop-tools/compare/v0.24.0...v0.24.1

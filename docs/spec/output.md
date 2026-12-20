@@ -338,6 +338,8 @@ This is the complete planned helper map. A row fixes one mode, native consumer, 
 |`superloop-lane bound-roots --runs-root DIR PATH [PATH...]`|Close-out automation and agents|`machine-json`|Standard output|0 clear; 3 `clearance-refused` with a complete finding-bearing result; 1 runtime failure and 2 usage or terminal stdout refusal with no stdout result.|
 |`superloop-lane render-routes`|Owner staging and agents|`machine-json`|Standard output|Shared statuses; success declares `fields.output` as the staging path, and refusals carry `class` on standard error.|
 
+For a render target with ordered `parts`, a part-attributable refusal adds one-based `part=N` immediately after `target=N`; whole-target refusals omit it. The reason remains the package guide's stable refusal token.
+
 The Antigravity `pre-invocation` injection row follows the rulebook size bound (`[ORCHESTRATION-rule:hooks:rulebook-size-bound]`), scope marker (`[ORCHESTRATION-sig:hooks:scope-marker]`), change notice (`[ORCHESTRATION-proto:hooks:rulebook-change-notice]`), snapshot rotation (`[ORCHESTRATION-req:hooks:snapshot-rotation]`), prompt deduplication (`[ORCHESTRATION-proto:hooks:prompt-deduplication]`), and atomic state write (`[ORCHESTRATION-req:hooks:atomic-state-write]`). Its audience, disable, mail, direct-graph, refusal and internal-error paths follow (`[ORCHESTRATION-rule:hooks:top-level-only]`), (`[ORCHESTRATION-rule:hooks:disable-precedence]`), (`[ORCHESTRATION-rule:hooks:letters-context]`), (`[ORCHESTRATION-rule:hooks:direct-state-graph]`), and (`[ORCHESTRATION-inv:hooks:fail-open-safety]`); acceptance follows (`[ORCHESTRATION-gate:hooks:hook-conformance]`).
 
 **Requirement (Failure-class naming)** · `req:output:failure-class-naming`
