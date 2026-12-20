@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Select `superloop-lint` v0.27.1 for tools builds and checks. Its allowance rows are typed, unused capacity refuses, and diagnostic records include labels; the tools' empty allowance table remains valid. Compatibility: build consumers supply the selected checker through `SUPERLOOP_LINTER_BINARY`, with all linter-repository dependencies resolved from its tag.
+
 ## [0.26.0] - 2026-12-20
 
 ### Changed
