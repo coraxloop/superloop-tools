@@ -241,6 +241,67 @@ fn event(line: &[u8], kind: &str) -> Option<Value> {
     (value.get("event")?.as_str()? == kind).then_some(value)
 }
 
+fn denied_action_names(events: &[u8]) -> Option<String> {
+    if let Some(line) = last_complete_line(events)
+        && let Some(value) = event(line, "result")
+    {
+        let result = &value["result"];
+        if result["status"] == "SUCCESS"
+            && let Some(actions) = result["denied_actions"].as_array()
+            && !actions.is_empty()
+        {
+            let names = actions
+                .iter()
+                .map(|action| {
+                    action["action"]
+                        .as_str()
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or("<unnamed>")
+                        .escape_debug()
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            return Some(names);
+        }
+    }
+    None
+}
+
+fn workspace_mode_refusal(config: &Config, events: &[u8]) -> Option<String> {
+    if config.sandbox().to_str() == Some("workspace-write") {
+        let mut seen = false;
+        for line in events.split(|byte| *byte == b'\n') {
+            if let Some(value) = event(line, "init") {
+                seen = true;
+                if value["init"]["permission_mode"].as_str() != Some("request-review") {
+                    return Some("agy-unexpected-permission-mode: workspace-write run initialized outside request-review".into());
+                }
+            }
+        }
+        if !seen {
+            return Some(
+                "agy-unexpected-permission-mode: workspace-write run emitted no init frame".into(),
+            );
+        }
+    }
+    None
+}
+
+fn empty_denied_refusal(backend: &AgyBackend, events: &[u8]) -> Option<String> {
+    let names = denied_action_names(events)?;
+    if backend
+        .last_message(events)
+        .is_none_or(|message| message.iter().all(u8::is_ascii_whitespace))
+    {
+        Some(format!(
+            "agy-denied-action-empty-result: terminal success settled no message and denied_actions=[{names}]"
+        ))
+    } else {
+        None
+    }
+}
+
 fn authority_directory(home: &Path) -> Result<OwnedFd, String> {
     let root = nix::fcntl::open(
         home,
@@ -551,6 +612,7 @@ impl Backend for AgyBackend {
                 | "agy-unexpected-permission-mode"
                 | "agy-pure-unmeasured-version"
                 | "agy-pure-undenied-action"
+                | "agy-denied-action-empty-result"
                 | "agy-input-too-large"
         )
         .then(|| code.to_owned())
@@ -610,12 +672,7 @@ impl Backend for AgyBackend {
                 command.args(["--agent", "superloop-pure"]);
             }
             (false, Some("workspace-write")) => {
-                command.args([
-                    "--mode",
-                    "accept-edits",
-                    "--sandbox",
-                    "--disable-slash-commands",
-                ]);
+                command.args(["--mode", "auto", "--sandbox", "--disable-slash-commands"]);
             }
             (false, Some("danger-full-access")) => {
                 command.args([
@@ -681,7 +738,7 @@ impl Backend for AgyBackend {
             if let Some(value) = event(line, "result")
                 && let Some(response) = value["result"]["response"]
                     .as_str()
-                    .filter(|text| !text.is_empty())
+                    .filter(|text| !text.bytes().all(|byte| byte.is_ascii_whitespace()))
             {
                 result = Some(response.as_bytes().to_vec());
             }
@@ -706,7 +763,9 @@ impl Backend for AgyBackend {
                 deltas.push_str(delta);
             }
         }
-        result.or_else(|| (!deltas.is_empty()).then(|| deltas.into_bytes()))
+        result.or_else(|| {
+            (!deltas.bytes().all(|byte| byte.is_ascii_whitespace())).then(|| deltas.into_bytes())
+        })
     }
 
     fn terminal_result(&self, events: &[u8]) -> Option<TerminalResult> {
@@ -718,7 +777,8 @@ impl Backend for AgyBackend {
 
     fn stream_policy_refusal(&self, config: &Config, events: &[u8]) -> Option<String> {
         if !config.pure() {
-            return None;
+            return workspace_mode_refusal(config, events)
+                .or_else(|| empty_denied_refusal(self, events));
         }
         let mut seen = false;
         let mut completed_actions = Vec::new();
@@ -810,7 +870,14 @@ impl Backend for AgyBackend {
                 return Some("agy-pure-undenied-action: pure working directory modified or inaccessible after step".into());
             }
         }
-        None
+        empty_denied_refusal(self, events)
+    }
+
+    fn stream_policy_notice(&self, events: &[u8]) -> Option<String> {
+        let names = denied_action_names(events)?;
+        self.last_message(events)
+            .filter(|message| !message.iter().all(u8::is_ascii_whitespace))
+            .map(|_| format!("denied_actions=[{names}] (turn settled a message)"))
     }
 
     fn rate_limit_rejection(&self, _events: &[u8]) -> Option<lane_lifecycle::RateLimitRejection> {
@@ -971,7 +1038,7 @@ pub(super) use entry::main as command;
 
 #[cfg(test)]
 mod tests {
-    use super::{AgyBackend, Backend as _, TerminalResult};
+    use super::{AgyBackend, Backend as _, TerminalResult, denied_action_names};
 
     /// # Panics
     /// Panics if the Agy user envelope ceiling changes or its boundary is miscounted.
@@ -1139,8 +1206,16 @@ mod tests {
     fn agy_refusal_tokens_stay_scoped_to_classed_codes() {
         let backend = AgyBackend::default();
         assert_eq!(
+            denied_action_names(&[br#"{"event":"result","result":{"status":"SUCCESS","denied_actions":[{"action":""},{"action":"read_file"},{"action":"line\nfeed"}]}}"#.as_slice(), b"\n"].concat()),
+            Some("<unnamed>,read_file,line\\nfeed".into())
+        );
+        assert_eq!(
             backend.refusal_token("agy-auth-absent: absent"),
             Some("agy-auth-absent".into())
+        );
+        assert_eq!(
+            backend.refusal_token("agy-denied-action-empty-result: detail"),
+            Some("agy-denied-action-empty-result".into())
         );
         for reason in [
             "claude-auth-absent: no",

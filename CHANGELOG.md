@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-20
+
+### Fixed
+
+- Let agy `workspace-write` run commands inside agy's sandbox with `--mode auto --sandbox`; refuse a missing or different `init` permission mode; and fail a pure or non-pure terminal `SUCCESS` turn with denied actions but no settled message as `agy-denied-action-empty-result`. Denied action names remain in stderr evidence, including as a notice when the turn settles a message. Compatibility: no agy mode combines workspace edits with denied commands; callers needing command denial use pure mode without workspace access or another backend. Reads remain open to the host account's view. Operations installs the lane binary and entry together as usual, with no home, settings or map change; no other migration is owed.
+
 ## [0.27.0] - 2026-12-20
 
 ### Added
@@ -1588,7 +1594,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.27.0...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.27.1...HEAD
+[0.27.1]: https://github.com/coraxloop/superloop-tools/compare/v0.27.0...v0.27.1
 [0.27.0]: https://github.com/coraxloop/superloop-tools/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/coraxloop/superloop-tools/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/coraxloop/superloop-tools/compare/v0.24.1...v0.25.0

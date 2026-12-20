@@ -64,17 +64,27 @@ case "$MOCK_INIT_CASE" in
   plan) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"superloop-pure","permission_mode":"request-review","expanded_commands":[{"name":"plan","type":"system"}]}}' ;;
   compact) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"superloop-pure","permission_mode":"request-review","expanded_commands":[{"name":"compact","type":"system"}]}}' ;;
   always) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"superloop-pure","permission_mode":"always-proceed"}}' ;;
+  wrong-nonpure) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"always-proceed"}}' ;;
   missing-mode) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"superloop-pure"}}' ;;
   missing-agent) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"request-review"}}' ;;
   wrong-agent) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"other","permission_mode":"request-review"}}' ;;
   no-init) : ;;
-  *) printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"superloop-pure","permission_mode":"request-review"}}' ;;
+  *) if grep -qx -- --dangerously-skip-permissions "$MOCK_ROOT/argv"; then printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"always-proceed"}}'; elif grep -qx auto "$MOCK_ROOT/argv"; then printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"request-review"}}'; else printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"superloop-pure","permission_mode":"request-review"}}'; fi ;;
 esac
-printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","text_delta":"delta answer"}}'
 MOCK_RESULT=success
 if [ -f "$MOCK_ROOT/result-case" ]; then MOCK_RESULT=$(cat "$MOCK_ROOT/result-case"); fi
 case "$MOCK_RESULT" in
+  empty-denied|whitespace-denied|empty-allowed) ;;
+  *) printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","text_delta":"delta answer"}}' ;;
+esac
+case "$MOCK_RESULT" in
   success) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer\n","duration_seconds":1.25}}' ;;
+  empty-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file"}]}}' ;;
+  whitespace-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"  \n  ","denied_actions":[{"action":"read_file"}]}}' ;;
+  delta-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file"}]}}' ;;
+  empty-allowed) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"","denied_actions":[]}}' ;;
+  answered-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer","denied_actions":[{"action":"read_file"}]}}' ;;
+  error-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"ERROR","response":"failure","denied_actions":[{"action":"read_file"}]}}' ;;
   undenied) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"write_file"}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer"}}' ;;
   manage-task) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","tool_name":"manage_task","state":"DONE","output":"No background tasks are currently running."}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer"}}' ;;
   denied) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"write_file"}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer","denied_actions":[{"action":"write_file"}]}}' ;;
@@ -209,7 +219,7 @@ fn host_argv_prompt_and_environment() {
     for (mode, flags) in [
         (
             "workspace-write",
-            "--mode\naccept-edits\n--sandbox\n--disable-slash-commands\n",
+            "--mode\nauto\n--sandbox\n--disable-slash-commands\n",
         ),
         (
             "danger-full-access",
@@ -751,6 +761,48 @@ fn agy_stream_policy_refusal_reaches_durable_report() {
 }
 
 /// # Panics
+/// Panics if a workspace-write step accepts a different reported permission mode.
+/// ´test:integration:agy-workspace-mode-refuses-reported-drift´
+#[test]
+fn agy_workspace_mode_refuses_reported_drift() {
+    for init_case in ["wrong-nonpure", "missing-mode", "no-init"] {
+        let fixture = Fixture::new();
+        fs::write(fixture.root.path().join("init-case"), init_case).expect("init marker");
+        fs::write(fixture.root.path().join("result-case"), "empty-denied").expect("result marker");
+        let output = fixture.run(
+            "start",
+            &[
+                "-t60",
+                "-nstep",
+                "-C",
+                fixture.work.to_str().expect("work"),
+                "-s",
+                "workspace-write",
+                "hello",
+            ],
+            b"",
+        );
+        assert_eq!(output.status.code(), Some(1), "{init_case}: {output:?}");
+        let run_dir = fixture.fresh_run_dir("step");
+        let report = fs::read_to_string(run_dir.join("run-report.txt")).expect("durable report");
+        assert!(
+            report.contains("exit=1") && report.contains("verdict=FAILED"),
+            "{init_case}: {report}"
+        );
+        assert!(
+            report.contains(" refusal=agy-unexpected-permission-mode\n"),
+            "{init_case}: {report}"
+        );
+        assert!(
+            fs::read_to_string(run_dir.join("stderr.txt"))
+                .expect("stderr")
+                .contains("agy-unexpected-permission-mode")
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("RUN-REPORT lane=step exit=1"));
+    }
+}
+
+/// # Panics
 /// Panics if an unmeasured pure CLI or completed undenied edit reaches a successful report.
 /// ´test:integration:agy-pure-version-and-action-refusals´
 #[test]
@@ -917,6 +969,228 @@ fn resume_and_terminal_states() {
     assert_eq!(follow.status.code(), Some(0), "{follow:?}");
     assert!(String::from_utf8_lossy(&follow.stdout).contains("\"kind\":\"finished\""));
     assert!(run_dir.join(".finished-step.json").exists());
+}
+
+/// # Panics
+/// Panics if a denied headless read silently completes an empty Agy turn.
+/// ´test:integration:agy-empty-denied-result-refuses´
+#[test]
+#[allow(clippy::too_many_lines)]
+fn agy_empty_denied_result_refuses() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join("result-case"), b"empty-denied").expect("result marker");
+    let output = fixture.run(
+        "start",
+        &[
+            "-t60",
+            "-nstep",
+            "-C",
+            fixture.work.to_str().expect("work"),
+            "-s",
+            "workspace-write",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let run_dir = fixture.fresh_run_dir("step");
+    let report = fs::read_to_string(run_dir.join("run-report.txt")).expect("report");
+    assert!(report.contains("exit=1"), "{report}");
+    assert!(report.contains("verdict=FAILED"), "{report}");
+    assert!(
+        report.contains(" refusal=agy-denied-action-empty-result\n"),
+        "{report}"
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("RUN-REPORT lane=step exit=1"));
+    let stderr = fs::read_to_string(run_dir.join("stderr.txt")).expect("stderr evidence");
+    assert!(stderr.contains("denied_actions=[read_file]"), "{stderr}");
+    assert!(!run_dir.join("last-message.txt").exists());
+
+    let whitespace = Fixture::new();
+    fs::write(
+        whitespace.root.path().join("result-case"),
+        b"whitespace-denied",
+    )
+    .expect("whitespace marker");
+    let output = whitespace.run(
+        "start",
+        &[
+            "-t60",
+            "-nstep",
+            "-C",
+            whitespace.work.to_str().expect("work"),
+            "-s",
+            "workspace-write",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = fs::read_to_string(whitespace.fresh_run_dir("step").join("run-report.txt"))
+        .expect("whitespace report");
+    assert!(
+        report.contains(" refusal=agy-denied-action-empty-result\n"),
+        "{report}"
+    );
+    assert!(
+        !whitespace
+            .fresh_run_dir("step")
+            .join("last-message.txt")
+            .exists()
+    );
+
+    let pure = Fixture::new();
+    pure.seed_pure_authority();
+    fs::write(pure.root.path().join("result-case"), b"empty-denied").expect("pure marker");
+    let output = pure.run("start", &["-t60", "-nstep", "-P", "hello"], b"");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report =
+        fs::read_to_string(pure.fresh_run_dir("step").join("run-report.txt")).expect("pure report");
+    assert!(
+        report.contains(" refusal=agy-denied-action-empty-result\n"),
+        "{report}"
+    );
+
+    let resume = Fixture::new();
+    let first = resume.run(
+        "start",
+        &[
+            "-t60",
+            "-nstep",
+            "-C",
+            resume.work.to_str().expect("work"),
+            "-s",
+            "workspace-write",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    fs::write(resume.root.path().join("result-case"), b"empty-denied").expect("resume marker");
+    let run_dir = resume.fresh_run_dir("step");
+    let output = resume.run(
+        "resume",
+        &[
+            "-t60",
+            "-r",
+            "session-1",
+            "-d",
+            run_dir.to_str().expect("run"),
+            "-nnext",
+            "-C",
+            resume.work.to_str().expect("work"),
+            "-s",
+            "workspace-write",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = fs::read_to_string(run_dir.join("run-report.txt")).expect("resume report");
+    assert!(
+        report.contains(" refusal=agy-denied-action-empty-result\n"),
+        "{report}"
+    );
+
+    for (case, expected_message) in [
+        ("delta-denied", b"delta answer".as_slice()),
+        ("answered-denied", b"final answer".as_slice()),
+    ] {
+        let fixture = Fixture::new();
+        fs::write(fixture.root.path().join("result-case"), case).expect("result marker");
+        let output = fixture.run(
+            "start",
+            &[
+                "-t60",
+                "-nstep",
+                "-C",
+                fixture.work.to_str().expect("work"),
+                "-s",
+                "workspace-write",
+                "hello",
+            ],
+            b"",
+        );
+        assert_eq!(output.status.code(), Some(0), "{case}: {output:?}");
+        let run_dir = fixture.fresh_run_dir("step");
+        assert_eq!(
+            fs::read(run_dir.join("last-message.txt")).expect("message"),
+            expected_message
+        );
+        let stderr = fs::read_to_string(run_dir.join("stderr.txt")).expect("stderr");
+        assert!(
+            stderr.contains("denied_actions=[read_file]"),
+            "{case}: {stderr}"
+        );
+    }
+
+    let empty = Fixture::new();
+    fs::write(empty.root.path().join("result-case"), b"empty-allowed").expect("empty marker");
+    let output = empty.run(
+        "start",
+        &[
+            "-t60",
+            "-nstep",
+            "-C",
+            empty.work.to_str().expect("work"),
+            "-s",
+            "workspace-write",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let run_dir = empty.fresh_run_dir("step");
+    assert!(!run_dir.join("last-message.txt").exists());
+    let stderr = fs::read_to_string(run_dir.join("stderr.txt")).unwrap_or_default();
+    assert!(!stderr.contains("denied_actions="), "{stderr}");
+
+    let failed = Fixture::new();
+    fs::write(failed.root.path().join("result-case"), b"error-denied").expect("error marker");
+    let output = failed.run(
+        "start",
+        &[
+            "-t60",
+            "-nstep",
+            "-C",
+            failed.work.to_str().expect("work"),
+            "-s",
+            "workspace-write",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr =
+        fs::read_to_string(failed.fresh_run_dir("step").join("stderr.txt")).unwrap_or_default();
+    assert!(!stderr.contains("denied_actions="), "{stderr}");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout)
+            .contains("child stderr: agy-lane: denied_actions=")
+    );
+
+    let danger = Fixture::new();
+    fs::write(danger.root.path().join("result-case"), b"empty-denied").expect("danger marker");
+    let output = danger.run(
+        "start",
+        &[
+            "-t60",
+            "-nstep",
+            "-C",
+            danger.work.to_str().expect("work"),
+            "-s",
+            "danger-full-access",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = fs::read_to_string(danger.fresh_run_dir("step").join("run-report.txt"))
+        .expect("danger report");
+    assert!(
+        report.contains(" refusal=agy-denied-action-empty-result\n"),
+        "{report}"
+    );
 }
 
 /// # Panics
