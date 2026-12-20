@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Select `superloop-lint` v0.26.0 for tools builds and checks. Its command work is recorded as tracing spans; `ungoverned_activation` carries `policies`, `policy_import` carries `crateless`, and list-entry refusals name the entry more precisely. Compatibility: build consumers supply the checker through `SUPERLOOP_LINTER_BINARY` and resolve both linter-repository dependencies from the selected tag.
+- Recheck a held launch artifact's bytes, owner, mode, size, inode, mtime, link count, path binding and extended attributes when only ctime changes. A filesystem without xattr support contributes an empty attribute set. Compatibility: package transactions that re-link an unchanged system library no longer refuse custody; changed bytes or custody still refuse.
+- Define `settings_sha256` over the settings path, driver vector, backend map and host settings path. A changed host backend map changes the digest.
+- Classify generated `docs/public-pack-provenance.toml` in a cut's public manifest, so the replayed archive's own manifest admits its generated member.
+- Reconcile the door's serial request-store status, remaining work and operations observations in the design and backlog; no installed door behavior changes.
+
+### Fixed
+
+- Give the door retirement fixture a null stdin so a closed test runner descriptor cannot create a premature disconnect refusal.
+
 ## [0.25.0] - 2026-12-19
 
 ### Added
