@@ -71,11 +71,12 @@ case "$MOCK_INIT_CASE" in
   no-init) : ;;
   *) if grep -qx auto "$MOCK_ROOT/argv"; then printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"permission_mode":"request-review"}}'; else printf '%s\n' '{"event":"init","conversation_id":"session-1","init":{"agent":"superloop-pure","permission_mode":"request-review"}}'; fi ;;
 esac
-printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","text_delta":"delta answer"}}'
 MOCK_RESULT=success
 if [ -f "$MOCK_ROOT/result-case" ]; then MOCK_RESULT=$(cat "$MOCK_ROOT/result-case"); fi
+if [ "$MOCK_RESULT" != empty-denied ]; then printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","text_delta":"delta answer"}}'; fi
 case "$MOCK_RESULT" in
   success) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer\n","duration_seconds":1.25}}' ;;
+  empty-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file"}]}}' ;;
   undenied) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"write_file"}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer"}}' ;;
   manage-task) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","tool_name":"manage_task","state":"DONE","output":"No background tasks are currently running."}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer"}}' ;;
   denied) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"write_file"}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer","denied_actions":[{"action":"write_file"}]}}' ;;
@@ -947,6 +948,40 @@ fn resume_and_terminal_states() {
     assert_eq!(follow.status.code(), Some(0), "{follow:?}");
     assert!(String::from_utf8_lossy(&follow.stdout).contains("\"kind\":\"finished\""));
     assert!(run_dir.join(".finished-step.json").exists());
+}
+
+/// # Panics
+/// Panics if a denied headless read silently completes an empty Agy turn.
+/// ´test:integration:agy-empty-denied-result-refuses´
+#[test]
+fn agy_empty_denied_result_refuses() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join("result-case"), b"empty-denied").expect("result marker");
+    let output = fixture.run(
+        "start",
+        &[
+            "-t60",
+            "-nstep",
+            "-C",
+            fixture.work.to_str().expect("work"),
+            "-s",
+            "workspace-write",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let run_dir = fixture.fresh_run_dir("step");
+    let report = fs::read_to_string(run_dir.join("run-report.txt")).expect("report");
+    assert!(report.contains("exit=1"), "{report}");
+    assert!(report.contains("verdict=FAILED"), "{report}");
+    assert!(
+        report.contains("refusal=agy-denied-action-empty-result"),
+        "{report}"
+    );
+    let stderr = fs::read_to_string(run_dir.join("stderr.txt")).expect("stderr evidence");
+    assert!(stderr.contains("denied_actions=[read_file]"), "{stderr}");
+    assert!(!run_dir.join("last-message.txt").exists());
 }
 
 /// # Panics
