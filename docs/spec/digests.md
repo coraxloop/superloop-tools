@@ -334,7 +334,7 @@ This index locates every matching line in the tracked corpus outside this docume
 |Source and matching lines|Classification context|
 |-------------------------|----------------------|
 |``.linter/imports/orchestration.toml:113``|Prose/schema convention or imported label declaration: binding only with the named independent reference; otherwise handle, with current widths and follow-ups in the package’s definition rows. Imported policy changes require its owner.|
-|``.linter/imports/superloop-lint.toml:60,302,303,309,336,339,341,347,354,355,356,493,834,865,998,999,1000,1001,1002,1003,1282,1383,1446,1735,1736,1764,1765,2002,2188,2191,2216``|Imported linter labels name the external repository's definitions; these rows supply no digest authority in tools.|
+|``.linter/imports/superloop-lint.toml:60,302,303,309,336,339,341,347,354,355,356,493,832,863,996,997,998,999,1000,1001,1285,1393,1463,1784,1785,1816,1817,1818,2075,2267,2270,2300``|Imported linter labels name the external repository's definitions; these rows supply no digest authority in tools.|
 |``CHANGELOG.md:99,131,150,170,185,188,190,197,236,276,282,292,296,314,328,336,338,350,352,360,372,398,408,420,424,494,514,524,530,540,574,580,592,604,674,722,726,746,758,778,906,930,942,1008,1046,1056,1128,1130,1132,1154,1158,1194,1292,1498,1500``|Change and work records repeat the named producer or reader contracts; these mentions introduce no independent digest authority or representation.|
 |``CONTRIBUTING.md:21,91,93``|D174; the procedure for refreshing ledger scope identities inherits the reviewed ledger convention and introduces no digest authority.|
 |``CONTRIBUTING.md:21,91,93``|The release procedure repeats the door package’s built-artifact digest review; it introduces no digest authority.|
