@@ -718,12 +718,12 @@ impl Backend for AgyBackend {
                     event(line, "init").is_some_and(|value| {
                         value["init"]["permission_mode"]
                             .as_str()
-                            .is_some_and(|mode| mode != "auto")
+                            .is_some_and(|mode| mode != "request-review")
                     })
                 })
             {
                 return Some(
-                    "agy-unexpected-permission-mode: workspace-write run initialized outside auto"
+                    "agy-unexpected-permission-mode: workspace-write run initialized outside request-review"
                         .into(),
                 );
             }
