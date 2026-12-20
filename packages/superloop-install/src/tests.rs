@@ -4,7 +4,7 @@
 //! |---|---:|---|
 //! | Copy transaction | 7 | New, unchanged, changed, idempotent, wrong mode, source alias, and fixture map |
 //! | Preflight boundaries | 12 | Escape, duplicate, missing input, destination symlinks, backup identity, mode, schema exclusivity and root normalization |
-//! | Rendering | 10 | Determinism, order, section bijection, uniqueness, base conflict, leftovers, overlay shape, and cap |
+//! | Rendering | 13 | Determinism, order, section bijection, uniqueness, base conflict, leftovers, overlay shape, parts, and cap |
 //! | Dry-run and reporting | 4 | Zero mutation, stable statuses, terminal framing, and refusal summaries |
 //! | Build, provenance and registry | 10 | Build records and refusals, staged and live domains, commit-sensitive provenance, inherited Git isolation, release identity, registry roots and collisions |
 
@@ -151,6 +151,145 @@ fn render_map(base: &str, overlay: &str, destination: &str, max_bytes: u64) -> S
     format!(
         "root = \"{MAP_ROOT}\"\n\n[[targets]]\nkind = \"render\"\nbase = \"{base}\"\noverlay = \"{overlay}\"\ndestination = \"{destination}\"\nmode = \"0644\"\nmax_bytes = {max_bytes}\n"
     )
+}
+
+fn parts_map(parts: &str, cap: u64) -> String {
+    format!(
+        "root = \"{MAP_ROOT}\"\n\n[[targets]]\nkind = \"render\"\ndestination = \"combined.md\"\nmode = \"0644\"\nmax_bytes = {cap}\nparts = [{parts}]\n"
+    )
+}
+
+/// # Panics
+/// Panics only if the fixture cannot be built or the ordered render contract fails.
+/// ´test:unit:ordered-parts-install-exact-bytes-and-repeat-unchanged´
+#[test]
+fn ordered_parts_install_exact_bytes_and_repeat_unchanged() {
+    let fixture = Fixture::new();
+    fixture.source(
+        "first.md",
+        b"# First \xc2\xb7 `spec:part:first`\n\n{{overlay:sec:part:first}}\n",
+    );
+    fixture.source(
+        "first-overlay.md",
+        b"## Body \xc2\xb7 `sec:part:first`\nfilled\n",
+    );
+    fixture.source(
+        "second.md",
+        b"# Second \xc2\xb7 `spec:part:second`\nplain\n",
+    );
+    let parts = "{ base = \"first.md\", overlay = \"first-overlay.md\" }, { base = \"second.md\" }";
+    let expected = b"# First \xc2\xb7 `spec:part:first`\n\n## Body \xc2\xb7 `sec:part:first`\nfilled\n\n# Second \xc2\xb7 `spec:part:second`\nplain\n";
+    let map = parts_map(parts, expected.len() as u64);
+    assert_eq!(
+        fixture.run(&map, false).expect("first install").targets[0].outcome,
+        TargetOutcome::New
+    );
+    assert_eq!(
+        fs::read(fixture.root.join("combined.md")).expect("combined bytes"),
+        expected
+    );
+    assert_eq!(
+        fixture.run(&map, false).expect("repeat install").targets[0].outcome,
+        TargetOutcome::Unchanged
+    );
+    assert_eq!(
+        fixture
+            .run(&parts_map(parts, expected.len() as u64 - 1), false)
+            .expect_err("combined cap")
+            .reason(),
+        RefusalReason::RenderedSize
+    );
+    fixture.source(
+        "wrong-overlay.md",
+        b"## Other \xc2\xb7 `sec:part:other`\nwrong\n",
+    );
+    let wrong = parts.replace("first-overlay.md", "wrong-overlay.md");
+    let error = fixture
+        .run(&parts_map(&wrong, 1000), false)
+        .expect_err("wrong pair overlay");
+    assert_eq!(error.reason(), RefusalReason::MissingOverlaySection);
+    assert_eq!(error.part_index(), Some(1));
+    let mut report = Vec::new();
+    write_report(&Err(error), Duration::ZERO, &mut report).expect("part refusal report");
+    assert!(String::from_utf8_lossy(&report).contains("target=1 part=1 outcome=refused"));
+}
+
+/// # Panics
+/// Panics only if a malformed part is accepted or misclassified.
+/// ´test:unit:parts-refuse-invalid-fields-and-mixed-forms´
+#[test]
+fn parts_refuse_invalid_fields_and_mixed_forms() {
+    let fixture = Fixture::new();
+    for (parts, reason, part) in [
+        ("", RefusalReason::EmptyParts, None),
+        (
+            "{ overlay = \"one.md\" }",
+            RefusalReason::PartField,
+            Some(1),
+        ),
+        ("{ base = 1 }", RefusalReason::PartField, Some(1)),
+        (
+            "{ base = \"one.md\", extra = \"x\" }",
+            RefusalReason::PartField,
+            Some(1),
+        ),
+    ] {
+        let error = fixture
+            .run(&parts_map(parts, 100), false)
+            .expect_err("invalid part");
+        assert_eq!(error.reason(), reason);
+        assert_eq!(error.part_index(), part);
+    }
+    let mixed =
+        parts_map("{ base = \"one.md\" }", 100).replace("parts =", "base = \"one.md\"\nparts =");
+    assert_eq!(
+        fixture
+            .run(&mixed, false)
+            .expect_err("mixed forms")
+            .reason(),
+        RefusalReason::PartsWithBase
+    );
+}
+
+/// # Panics
+/// Panics only if malformed rendered part boundaries or headings are accepted.
+/// ´test:unit:parts-refuse-invalid-bytes-newlines-and-duplicate-heads´
+#[test]
+fn parts_refuse_invalid_bytes_newlines_and_duplicate_heads() {
+    let fixture = Fixture::new();
+    let map = parts_map("{ base = \"one.md\" }, { base = \"two.md\" }", 1000);
+    for (one, two, reason, part) in [
+        (
+            &b"\xff\n"[..],
+            &b"# Other \xc2\xb7 `spec:part:other`\n"[..],
+            RefusalReason::PartNotUtf8,
+            1,
+        ),
+        (
+            &b"# One \xc2\xb7 `spec:part:one`"[..],
+            &b"# Other \xc2\xb7 `spec:part:other`\n"[..],
+            RefusalReason::PartMissingFinalNewline,
+            1,
+        ),
+        (
+            &b"# One \xc2\xb7 `spec:part:one`\n# Again \xc2\xb7 `spec:part:one`\n"[..],
+            &b"# Other \xc2\xb7 `spec:part:other`\n"[..],
+            RefusalReason::DuplicateHeadingInPart,
+            1,
+        ),
+        (
+            &b"# One \xc2\xb7 `spec:part:one`\n"[..],
+            &b"# Again \xc2\xb7 `spec:part:one`\n"[..],
+            RefusalReason::DuplicateHeadingAcrossParts,
+            2,
+        ),
+    ] {
+        fixture.source("one.md", one);
+        fixture.source("two.md", two);
+        let error = fixture.run(&map, false).expect_err("invalid rendered part");
+        assert_eq!(error.reason(), reason);
+        assert_eq!(error.part_index(), Some(part));
+    }
 }
 
 fn set_mode(path: &Path, mode: u32) {
