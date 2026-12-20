@@ -77,6 +77,7 @@ if [ "$MOCK_RESULT" != empty-denied ]; then printf '%s\n' '{"event":"step_update
 case "$MOCK_RESULT" in
   success) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer\n","duration_seconds":1.25}}' ;;
   empty-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file"}]}}' ;;
+  whitespace-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"  \n  ","denied_actions":[{"action":"read_file"}]}}' ;;
   delta-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"","denied_actions":[{"action":"read_file"}]}}' ;;
   empty-allowed) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"","denied_actions":[]}}' ;;
   answered-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer","denied_actions":[{"action":"read_file"}]}}' ;;
@@ -1000,6 +1001,33 @@ fn agy_empty_denied_result_refuses() {
     let stderr = fs::read_to_string(run_dir.join("stderr.txt")).expect("stderr evidence");
     assert!(stderr.contains("denied_actions=[read_file]"), "{stderr}");
     assert!(!run_dir.join("last-message.txt").exists());
+
+    let whitespace = Fixture::new();
+    fs::write(
+        whitespace.root.path().join("result-case"),
+        b"whitespace-denied",
+    )
+    .expect("whitespace marker");
+    let output = whitespace.run(
+        "start",
+        &[
+            "-t60",
+            "-nstep",
+            "-C",
+            whitespace.work.to_str().expect("work"),
+            "-s",
+            "workspace-write",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        !whitespace
+            .fresh_run_dir("step")
+            .join("last-message.txt")
+            .exists()
+    );
 
     let pure = Fixture::new();
     pure.seed_pure_authority();
