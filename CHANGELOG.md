@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- Let agy `workspace-write` run commands inside agy's sandbox with `--mode auto --sandbox`; refuse a missing or different `init` permission mode; and fail a pure or non-pure terminal turn with denied actions but no settled message as `agy-denied-action-empty-result`. Denied action names remain in stderr evidence, including as a notice when the turn settles a message. Compatibility: no agy mode combines workspace edits with denied commands; callers needing command denial use pure mode without workspace access or another backend. Reads remain open to the host account's view. Operations installs the lane binary and entry together as usual, with no home, settings or map change; no other migration is owed.
+- Let agy `workspace-write` run commands inside agy's sandbox with `--mode auto --sandbox`; refuse a missing or different `init` permission mode; and fail a pure or non-pure terminal `SUCCESS` turn with denied actions but no settled message as `agy-denied-action-empty-result`. Denied action names remain in stderr evidence, including as a notice when the turn settles a message. Compatibility: no agy mode combines workspace edits with denied commands; callers needing command denial use pure mode without workspace access or another backend. Reads remain open to the host account's view. Operations installs the lane binary and entry together as usual, with no home, settings or map change; no other migration is owed.
 
 ## [0.27.0] - 2026-12-20
 
