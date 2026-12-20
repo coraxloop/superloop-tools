@@ -7,9 +7,12 @@ use super::{
 };
 use crate::identity::hash;
 use serde_json::{Value, json};
+use std::ffi::CString;
 use std::fs;
 use std::io::Write as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::time::{Duration, Instant};
 
 pub(super) struct Fixture {
     pub(super) dir: tempfile::TempDir,
@@ -344,6 +347,7 @@ fn launch_roles_require_the_reviewed_property_matrix() {
 
 /// ´test:unit:launch-measurement-uses-held-artifact-bytes´
 #[test]
+#[allow(unsafe_code)]
 fn launch_measurement_uses_held_artifact_bytes() {
     let _case = crate::launch::test_support::case_guard();
     let f = Fixture::new();
@@ -354,10 +358,40 @@ fn launch_measurement_uses_held_artifact_bytes() {
         assert_eq!(held.sha256, hash(held.id.as_bytes()));
         held.unchanged().unwrap();
     }
+    let held = a.artifacts().iter().find(|a| a.id == "launcher").unwrap();
+    let extra_link = f.dir.path().join("launcher-link");
     let path = f.dir.path().join("launcher");
+    let cached_before_link = held.cached_ctime().unwrap();
+    assert_eq!(cached_before_link, (i64::MIN, -1));
+    let before = held.file.metadata().unwrap();
+    let initial_ctime = (before.ctime(), before.ctime_nsec());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        fs::hard_link(&path, &extra_link).unwrap();
+        let current = held.file.metadata().unwrap();
+        if (current.ctime(), current.ctime_nsec()) != initial_ctime {
+            break;
+        }
+        fs::remove_file(&extra_link).unwrap();
+        assert!(Instant::now() < deadline, "hard link did not move ctime");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    held.unchanged().unwrap();
+    assert_eq!(held.cached_ctime().unwrap(), cached_before_link);
+    fs::remove_file(&extra_link).unwrap();
+    held.unchanged().unwrap();
+    std::thread::sleep(Duration::from_millis(2100));
+    held.unchanged().unwrap();
+    let stable = held.file.metadata().unwrap();
+    assert_eq!(
+        held.cached_ctime().unwrap(),
+        (stable.ctime(), stable.ctime_nsec())
+    );
     fs::rename(&path, f.dir.path().join("old-launcher")).unwrap();
+    err(held.unchanged(), "launch-artifact-changed");
     fs::write(&path, b"replacement").unwrap();
-    // Holding binds the measured inode; a future use verifies before execution.
+    err(held.unchanged(), "launch-artifact-changed");
+    // Holding binds the measured inode and its path; a future use verifies both.
     err(
         measure::admit_for_owner(&f.bytes(), nix::unistd::geteuid().as_raw()),
         "launch-artifact-drift",
@@ -370,11 +404,113 @@ fn launch_measurement_uses_held_artifact_bytes() {
     .unwrap();
     fs::write(f.dir.path().join("old-launcher"), b"changed").unwrap();
     err(held.unchanged(), "launch-artifact-changed");
+    let f = Fixture::new();
+    let a = f.admit();
+    let held = a.artifacts().iter().find(|a| a.id == "launcher").unwrap();
+    fs::remove_file(f.dir.path().join("launcher")).unwrap();
+    assert_eq!(held.file.metadata().unwrap().nlink(), 0);
+    err(held.unchanged(), "launch-artifact-changed");
+
+    let f = Fixture::new();
+    let a = f.admit();
+    let held = a.artifacts().iter().find(|a| a.id == "launcher").unwrap();
+    let path = f.dir.path().join("launcher");
+    let path_bytes = CString::new(path.as_os_str().as_bytes()).unwrap();
+    let name = CString::new("user.custody-test").unwrap();
+    let value = b"changed";
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let result = unsafe {
+        nix::libc::setxattr(
+            path_bytes.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    assert_eq!(result, 0, "test filesystem must allow user xattrs");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    err(held.unchanged(), "launch-artifact-changed");
+
+    let f = Fixture::new();
+    let a = f.admit();
+    let held = a.artifacts().iter().find(|a| a.id == "launcher").unwrap();
+    let path = f.dir.path().join("launcher");
+    let modified = held.file.metadata().unwrap().modified().unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&path, b"launchEr").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::File::open(&path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), held.length);
+    err(held.unchanged(), "launch-artifact-changed");
+    ctime_and_xattr_race_refusals();
     assert_ne!(a.code_sha256(), a.policy_sha256());
     err(
         measure::root_admission(std::path::Path::new("/nonexistent")),
         "launch-privilege-required",
     );
+}
+
+#[allow(unsafe_code)]
+fn ctime_and_xattr_race_refusals() {
+    assert_eq!(
+        measure::xattr_list_size(-1, Some(nix::libc::ENOTSUP)),
+        Ok(None)
+    );
+    assert_eq!(
+        measure::xattr_list_size(-1, Some(nix::libc::EOPNOTSUPP)),
+        Ok(None)
+    );
+    assert_eq!(measure::xattr_list_size(0, None), Ok(Some(0)));
+    err(
+        measure::xattr_list_size(-1, Some(nix::libc::EIO)),
+        "file-xattr",
+    );
+
+    let f = Fixture::new();
+    let a = f.admit();
+    let held = a.artifacts().iter().find(|a| a.id == "launcher").unwrap();
+    let path = f.dir.path().join("launcher");
+    let extra_link = f.dir.path().join("launcher-link");
+    let before = held.file.metadata().unwrap();
+    let initial_ctime = (before.ctime(), before.ctime_nsec());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        fs::hard_link(&path, &extra_link).unwrap();
+        let current = held.file.metadata().unwrap();
+        if (current.ctime(), current.ctime_nsec()) != initial_ctime {
+            break;
+        }
+        fs::remove_file(&extra_link).unwrap();
+        assert!(Instant::now() < deadline, "hard link did not move ctime");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let name = CString::new("user.custody-race").unwrap();
+    let path_bytes = CString::new(path.as_os_str().as_bytes()).unwrap();
+    err(
+        held.unchanged_with_hook(|| {
+            // Change the xattr after it was read, before the final metadata check.
+            std::thread::sleep(Duration::from_millis(1100));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            let value = b"late";
+            let result = unsafe {
+                nix::libc::setxattr(
+                    path_bytes.as_ptr(),
+                    name.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                )
+            };
+            assert_eq!(result, 0);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        }),
+        "launch-artifact-changed",
+    );
+    err(held.unchanged(), "launch-artifact-changed");
 }
 
 /// ´test:unit:launch-artifact-custody-and-alias-refuse´

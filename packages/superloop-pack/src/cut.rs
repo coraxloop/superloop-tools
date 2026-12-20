@@ -2212,17 +2212,31 @@ pub fn public_manifest<'a>(
     let text = std::str::from_utf8(content).map_err(|_| refuse("manifest must be UTF-8"))?;
     let mut public: toml::Value =
         toml::from_str(text).map_err(|error| CutError(error.to_string()))?;
+    let provenance_reserved = public["include"]["rows"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row.get("reserved").and_then(toml::Value::as_bool) == Some(true)
+                && row.get("pattern").and_then(toml::Value::as_str) == Some(crate::MANIFEST_PATH)
+        })
+    });
     public["exclude"]["rows"] = toml::Value::Array(Vec::new());
     if let Some(table) = public.as_table_mut() {
         table.remove("scope");
         table.remove("relocations");
     }
     public["public"]["readme"] = toml::Value::String("README.md".to_owned());
+    let mut selected = paths.cloned().collect::<std::collections::BTreeSet<_>>();
+    if provenance_reserved {
+        selected.insert(crate::MANIFEST_PATH.to_owned());
+    }
     public["include"]["rows"] = toml::Value::Array(
-        paths
+        selected
+            .into_iter()
             .map(|path| {
                 let mut row = toml::map::Map::new();
                 row.insert("pattern".to_owned(), toml::Value::String(path.clone()));
+                if provenance_reserved && path == crate::MANIFEST_PATH {
+                    row.insert("reserved".to_owned(), toml::Value::Boolean(true));
+                }
                 toml::Value::Table(row)
             })
             .collect(),
