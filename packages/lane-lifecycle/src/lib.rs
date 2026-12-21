@@ -11,7 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -280,6 +280,7 @@ pub trait Backend {
     fn reconstructed_stream_policy_refusal(
         &self,
         config: &Config,
+        _run_dir: &Path,
         events: &[u8],
     ) -> Option<String> {
         self.stream_policy_refusal(config, events)
@@ -845,6 +846,10 @@ enum ResumeRefusal {
         path: PathBuf,
         pid: Option<u32>,
     },
+    StepPolicy {
+        path: PathBuf,
+        cause: String,
+    },
     ContextRecord(String),
     MissingEvents(PathBuf),
     UnreadableEvents(PathBuf),
@@ -894,6 +899,11 @@ impl ResumeRefusal {
             Self::CrashRecovery { path, pid: None } => writeln!(
                 &mut diagnostic,
                 "{backend_name}: resume_crash_recovery: failed to undo an unfinished preparation: {}",
+                path.display()
+            ),
+            Self::StepPolicy { path, cause } => writeln!(
+                &mut diagnostic,
+                "{backend_name}: resume_step_policy_missing: cannot reconstruct the prior step's mode ({cause}): {}; retire this run before starting a replacement",
                 path.display()
             ),
             Self::ContextRecord(detail) => writeln!(
@@ -1754,6 +1764,20 @@ fn recover_dead_lock(
             pid: Some(pid),
         })?;
     if let Some((events, result)) = transcript_terminal_result(backend, run_dir, false) {
+        if backend.reconstruction_requires_recorded_mode()
+            && let Err(error) = recorded_step_policy(run_dir, &prior_name)
+        {
+            fs::remove_file(&path)
+                .and_then(|()| sync_directory(run_dir))
+                .map_err(|_error| ResumeRefusal::CrashRecovery {
+                    path: path.clone(),
+                    pid: Some(pid),
+                })?;
+            return Err(ResumeRefusal::StepPolicy {
+                path,
+                cause: error.to_string(),
+            });
+        }
         reconstruct_finish(
             backend,
             run_dir,
@@ -2008,10 +2032,10 @@ fn charter_observation(
     pure: bool,
     backend_version: &str,
     form: &str,
-) -> io::Result<serde_json::Value> {
+) -> serde_json::Value {
     use sha2::{Digest as _, Sha256};
 
-    let at_utc = utc_stamp().ok_or_else(|| io::Error::other("charter observation clock"))?;
+    let at_utc = utc_stamp();
     let mut record = serde_json::json!({
         "meaning": "observed_for_launch",
         "loaded": "unknown",
@@ -2020,13 +2044,18 @@ fn charter_observation(
         "backend_version_source": "driver_package",
         "form": form,
     });
+    if at_utc.is_none() {
+        record["state"] = "observation_error".into();
+        record["error_kind"] = "clock_unavailable".into();
+        return record;
+    }
     if pure {
         record["state"] = "excluded_pure".into();
-        return Ok(record);
+        return record;
     }
     let Some(source) = source else {
         record["state"] = "absent_source".into();
-        return Ok(record);
+        return record;
     };
     record["source_path"] = source.to_string_lossy().into_owned().into();
     record["source_path_bytes"] = serde_json::json!(source.as_os_str().as_bytes());
@@ -2034,20 +2063,62 @@ fn charter_observation(
         record["link_target"] = target.to_string_lossy().into_owned().into();
         record["link_target_bytes"] = serde_json::json!(target.as_os_str().as_bytes());
     }
-    let mut file = match File::open(source) {
+    let opened_path = match fs::read_link(source) {
+        Ok(target) if target.is_absolute() => target,
+        Ok(target) => source
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(target),
+        Err(_) => source.to_path_buf(),
+    };
+    // req:output:charter-observation-never-refuses-launch: a FIFO must not
+    // wait for a writer, and a second symlink is evidence rather than a read.
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&opened_path)
+    {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             record["state"] = "absent_source".into();
-            return Ok(record);
+            return record;
         }
-        Err(error) => return Err(error),
+        Err(error) => {
+            record["state"] = "observation_error".into();
+            record["error_kind"] = format!("{:?}", error.kind()).into();
+            record["raw_os_error"] = serde_json::json!(error.raw_os_error());
+            return record;
+        }
     };
-    let metadata = file.metadata()?;
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            record["state"] = "observation_error".into();
+            record["error_kind"] = format!("{:?}", error.kind()).into();
+            return record;
+        }
+    };
     if !metadata.is_file() {
-        return Err(io::Error::other("charter source is not a regular file"));
+        record["state"] = "non_regular".into();
+        record["file_type"] = if metadata.file_type().is_fifo() {
+            "fifo"
+        } else {
+            "other"
+        }
+        .into();
+        return record;
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    if let Err(error) = file.take(1_048_577).read_to_end(&mut bytes) {
+        record["state"] = "observation_error".into();
+        record["error_kind"] = format!("{:?}", error.kind()).into();
+        return record;
+    }
+    if bytes.len() > 1_048_576 {
+        record["state"] = "capped".into();
+        record["byte_length_seen"] = bytes.len().into();
+        return record;
+    }
     record["state"] = "observed".into();
     record["opened_file"] = serde_json::json!({
         "dev": metadata.dev(), "ino": metadata.ino(), "uid": metadata.uid(),
@@ -2056,12 +2127,15 @@ fn charter_observation(
         "ctime_nsec": metadata.ctime_nsec(),
     });
     let mut sha256 = String::with_capacity(64);
+    // The full digest is a stored checksum of the opened bytes for later
+    // comparison, not proof that the vendor loaded them. The file identity
+    // and observation time delimit what this checksum describes.
     for byte in Sha256::digest(&bytes) {
         let _ = write!(sha256, "{byte:02x}");
     }
     record["sha256"] = sha256.into();
     record["byte_length"] = bytes.len().into();
-    Ok(record)
+    record
 }
 
 fn record_charter_observation(
@@ -2070,17 +2144,34 @@ fn record_charter_observation(
     run_dir: &Path,
 ) -> io::Result<()> {
     let path = run_dir.join("backend-settings.json");
-    let mut evidence = backend_settings_record(&path)?;
-    evidence["charter_observation"] = charter_observation(
-        backend.charter_path().as_deref(),
-        config.pure(),
-        backend.backend_version(),
-        if config.session.is_some() {
-            "resume"
-        } else {
-            "fresh"
-        },
-    )?;
+    let mut evidence = match backend_settings_record(&path) {
+        Ok(evidence) => evidence,
+        Err(error) => serde_json::json!({
+            "observation_record_error": format!("{:?}", error.kind()),
+        }),
+    };
+    evidence["charter_observation"] = if backend.boxed_runtime() {
+        serde_json::json!({
+            "state": "not_observable_from_driver",
+            "reason": "boxed vendor reads from its own runtime home",
+            "loaded": "unknown",
+            "backend_version": backend.backend_version(),
+            "backend_version_source": "driver_package",
+            "form": if config.session.is_some() { "resume" } else { "fresh" },
+            "at_utc": utc_stamp(),
+        })
+    } else {
+        charter_observation(
+            backend.charter_path().as_deref(),
+            config.pure(),
+            backend.backend_version(),
+            if config.session.is_some() {
+                "resume"
+            } else {
+                "fresh"
+            },
+        )
+    };
     atomic_write(&path, evidence.to_string().as_bytes())
 }
 
@@ -2148,7 +2239,7 @@ fn reconstruct_finish(
     let (mut status, mut verdict) = result.finish();
     let policy_refusal = if status == 0 {
         match recorded_step_policy(run_dir, prior_name) {
-            Ok(prior) => backend.reconstructed_stream_policy_refusal(&prior, events),
+            Ok(prior) => backend.reconstructed_stream_policy_refusal(&prior, run_dir, events),
             Err(_error) if !backend.reconstruction_requires_recorded_mode() => None,
             Err(error) => return Err(error),
         }
@@ -4369,9 +4460,8 @@ fn run_child(
     if stop_before_spawn && let Some(signal) = forwarded_signal() {
         return Ok(ChildResult::NotStarted(signal));
     }
-    record_step_policy(config, run_dir).map_err(|error| format!("step policy record: {error}"))?;
-    record_charter_observation(backend, config, run_dir)
-        .map_err(|error| format!("charter observation: {error}"))?;
+    let _observation_write = record_charter_observation(backend, config, run_dir);
+    let _policy_write = record_step_policy(config, run_dir);
     let mut child = command
         .stdin(Stdio::from(input))
         .stdout(Stdio::from(events))
@@ -8107,8 +8197,7 @@ mod tests {
             fs::write(&target, b"charter bytes\n").expect("target");
             std::os::unix::fs::symlink(&target, &source).expect("link");
             for form in ["fresh", "resume"] {
-                let observed = super::charter_observation(Some(&source), false, "0.28.0", form)
-                    .expect("observation");
+                let observed = super::charter_observation(Some(&source), false, "0.28.0", form);
                 assert_eq!(observed["state"], "observed");
                 assert_eq!(observed["form"], form);
                 assert_eq!(observed["loaded"], "unknown");
@@ -8117,14 +8206,48 @@ mod tests {
                 assert_eq!(observed["link_target"].as_str(), target.to_str());
             }
             fs::remove_file(&source).expect("remove link");
-            let absent = super::charter_observation(Some(&source), false, "0.28.0", "fresh")
-                .expect("absent");
+            let absent = super::charter_observation(Some(&source), false, "0.28.0", "fresh");
             assert_eq!(absent["state"], "absent_source");
-            let pure = super::charter_observation(Some(&target), true, "0.28.0", "resume")
-                .expect("pure exclusion");
+            let pure = super::charter_observation(Some(&target), true, "0.28.0", "resume");
             assert_eq!(pure["state"], "excluded_pure");
             assert!(pure.get("sha256").is_none());
         }
+    }
+
+    /// ´claim:lanelifecycle:charter-observation-bounds-file-reads´
+    /// ´test:unit:charter-observation-records-fifo-and-cap´
+    #[test]
+    fn charter_observation_records_fifo_and_cap() {
+        let fixture = FreshRunFixture::new("charter-observation-bounds");
+        let fifo = fixture.0.join("charter-fifo");
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("FIFO command")
+                .success()
+        );
+        let observed = super::charter_observation(Some(&fifo), false, "0.28.0", "fresh");
+        assert_eq!(observed["state"], "non_regular");
+        assert_eq!(observed["file_type"], "fifo");
+
+        let large = fixture.0.join("large-charter");
+        fs::write(&large, vec![b'a'; 1_048_577]).expect("large charter");
+        let observed = super::charter_observation(Some(&large), false, "0.28.0", "resume");
+        assert_eq!(observed["state"], "capped");
+        assert_eq!(observed["byte_length_seen"], 1_048_577);
+    }
+
+    /// ´claim:lanelifecycle:charter-observation-records-open-failure´
+    /// ´test:unit:charter-observation-records-link-loop´
+    #[test]
+    fn charter_observation_records_link_loop() {
+        let fixture = FreshRunFixture::new("charter-observation-error");
+        let source = fixture.0.join("loop-charter");
+        std::os::unix::fs::symlink(&source, &source).expect("link loop");
+        let observed = super::charter_observation(Some(&source), false, "0.28.0", "fresh");
+        assert_eq!(observed["state"], "observation_error");
+        assert!(observed["raw_os_error"].is_number());
     }
 
     /// ´claim:lanelifecycle:a-settled-report-outlives-the-lock-of-the-driver-that-published-it´

@@ -876,10 +876,17 @@ impl Backend for AgyBackend {
     fn reconstructed_stream_policy_refusal(
         &self,
         config: &Config,
+        run_dir: &Path,
         events: &[u8],
     ) -> Option<String> {
         if !config.pure() {
             return self.stream_policy_refusal(config, events);
+        }
+        if config.workdir() != run_dir.join("cwd") {
+            return Some(
+                "agy-pure-custody-incomplete: recorded working directory differs from run cwd"
+                    .into(),
+            );
         }
         let Ok(mut paths) = self.pure_cwds.lock() else {
             return Some("agy-pure-custody-incomplete: pure cwd record unavailable".into());
