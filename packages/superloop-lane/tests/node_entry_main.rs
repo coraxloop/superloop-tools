@@ -18,7 +18,7 @@ fn built_node_entry_refuses_fictional_identity_with_a_typed_frame() {
         .expect("built entry");
     let mut input = child.stdin.take().expect("entry input");
     let body = serde_json::to_vec(
-        &json!({"protocol":1,"request_id":"R:1","nonce":"0123456789abcdef",
+        &json!({"protocol":2,"request_id":"R:1","nonce":"0123456789abcdef",
             "node":"fictional-node-that-is-not-installed","grant":{},
             "placement":{},"envelope":{}}),
     )
