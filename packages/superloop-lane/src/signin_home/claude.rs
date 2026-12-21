@@ -243,6 +243,14 @@ fn findings(
             }
         }
     }
+    for pointer in [
+        "/sandbox/filesystem/denyRead",
+        "/sandbox/filesystem/allowRead",
+    ] {
+        if current.as_ref().and_then(|value| value.pointer(pointer)) != expected.pointer(pointer) {
+            findings.push(json!({"name":"owner-settings-drift","field":pointer,"expected":expected.pointer(pointer)}));
+        }
+    }
     let metadata = |name| {
         home.map(|home| home.metadata(name))
             .transpose()
@@ -349,6 +357,64 @@ fn observed_plan_digest(plan: &mut serde_json::Value, rows: &[Row]) -> String {
     digest(plan.to_string().as_bytes())
 }
 
+fn narrowed_settings(before: Option<&[u8]>, rendered: &str) -> Result<Option<Vec<u8>>> {
+    let expected: Value = serde_json::from_str(rendered).map_err(|error| error.to_string())?;
+    let mut desired = before
+        .map(serde_json::from_slice::<Value>)
+        .transpose()
+        .map_err(|_| "claude-home-settings: invalid JSON")?
+        .unwrap_or_else(|| expected.clone());
+    if !desired.is_object() {
+        return Err("claude-home-settings: object required".into());
+    }
+    let narrowing = &expected["sandbox"]["filesystem"];
+    if before.is_some() && desired.pointer("/sandbox/filesystem") == Some(narrowing) {
+        return Ok(None);
+    }
+    if !desired["sandbox"].is_object() {
+        desired["sandbox"] = json!({});
+    }
+    desired["sandbox"]["filesystem"] = narrowing.clone();
+    Ok(Some(format!("{desired}\n").into_bytes()))
+}
+
+fn apply_plan(
+    options: &Options,
+    home: Option<&Directory>,
+    parent: Option<&Directory>,
+    files: &BTreeMap<&str, Vec<u8>>,
+    before: &BTreeMap<&str, Option<Vec<u8>>>,
+    preview_digest: &str,
+) -> Result<()> {
+    if options
+        .digest
+        .as_ref()
+        .map(|value| value.to_ascii_lowercase())
+        .as_deref()
+        != Some(preview_digest)
+    {
+        return Err("claude-home-digest: repeat --dry-run".into());
+    }
+    if let Some(home) = home {
+        for (name, bytes) in before {
+            if home.read(name)? != *bytes {
+                return Err(format!("claude-home-input-changed: {name}"));
+            }
+        }
+        for (name, bytes) in files {
+            if before[name].as_ref() != Some(bytes) {
+                home.replace(name, bytes)?;
+            }
+        }
+        home.ensure_charter_link(&options.charter)?;
+    } else {
+        create(options, files, parent)?;
+        let prepared = Directory::open(&options.owner, &options.home, false)?;
+        prepared.ensure_charter_link(&options.charter)?;
+    }
+    Ok(())
+}
+
 pub(super) fn run(args: &[String], check: bool) -> Result<String> {
     let options = options(args, check)?;
     if let Some(source) = &options.move_from {
@@ -372,6 +438,7 @@ pub(super) fn run(args: &[String], check: bool) -> Result<String> {
         .transpose()?;
     if let Some(home) = &home {
         home.check_home()?;
+        home.charter_link_matches(&options.charter)?;
     }
     let (mut rows, retired) = selected(&options)?;
     let all_routes = routes::render(&rows, &options.owner, &options.name);
@@ -406,15 +473,19 @@ pub(super) fn run(args: &[String], check: bool) -> Result<String> {
         ("ssh_config", before_ssh),
         ("known_hosts.routes", before_known),
     ]);
-    if !exists {
-        files.insert(
-            "settings.json",
-            rendered["claude.owner-settings.json"].as_bytes().to_vec(),
-        );
-        before.insert("settings.json", None);
+    if let Some(after) =
+        narrowed_settings(settings.as_deref(), &rendered["claude.owner-settings.json"])?
+    {
+        files.insert("settings.json", after);
+        before.insert("settings.json", settings.clone());
     }
     let changes = files.iter().filter(|(name, bytes)| before[*name].as_ref() != Some(*bytes)).map(|(name, bytes)| json!({"path":name,"before":before[name].as_ref().map(|bytes| digest(bytes)),"after":digest(bytes)})).collect::<Vec<_>>();
-    let mut plan = json!({"charter":options.charter,"loop":options.name,"home":options.home,"identity":home.as_ref().map(Directory::identity).transpose()?,"create":!exists,"files":changes,"settings_digest":settings.as_ref().map(|bytes| digest(bytes))});
+    let charter_link_change = !home
+        .as_ref()
+        .map(|home| home.charter_link_matches(&options.charter))
+        .transpose()?
+        .unwrap_or(false);
+    let mut plan = json!({"charter":options.charter,"charter_link_change":charter_link_change,"loop":options.name,"home":options.home,"identity":home.as_ref().map(Directory::identity).transpose()?,"create":!exists,"files":changes,"settings_digest":settings.as_ref().map(|bytes| digest(bytes))});
     let preview_digest = observed_plan_digest(&mut plan, &rows);
     plan["file_digests"] = json!(changes);
     plan["files"] = json!(file_previews(&options.home, &files, &before)?);
@@ -425,31 +496,16 @@ pub(super) fn run(args: &[String], check: bool) -> Result<String> {
         &rows,
     )?;
     if !options.dry_run {
-        if options
-            .digest
-            .as_ref()
-            .map(|value| value.to_ascii_lowercase())
-            .as_deref()
-            != Some(&preview_digest)
-        {
-            return Err("claude-home-digest: repeat --dry-run".into());
-        }
-        if let Some(home) = &home {
-            for (name, bytes) in &before {
-                if home.read(name)? != *bytes {
-                    return Err(format!("claude-home-input-changed: {name}"));
-                }
-            }
-            for (name, bytes) in &files {
-                if before[name].as_ref() != Some(bytes) {
-                    home.replace(name, bytes)?;
-                }
-            }
-        } else {
-            create(&options, &files, parent.as_ref())?;
-        }
+        apply_plan(
+            &options,
+            home.as_ref(),
+            parent.as_ref(),
+            &files,
+            &before,
+            &preview_digest,
+        )?;
     }
-    Ok(json!({"charter":options.charter,"plan":plan,"digest":preview_digest,"changed":changes.len() + usize::from(!exists),"report":report,"outcome":if options.dry_run {"preview"} else {"applied"}}).to_string())
+    Ok(json!({"charter":options.charter,"plan":plan,"digest":preview_digest,"changed":changes.len() + usize::from(!exists) + usize::from(charter_link_change),"report":report,"outcome":if options.dry_run {"preview"} else {"applied"}}).to_string())
 }
 
 #[cfg(test)]

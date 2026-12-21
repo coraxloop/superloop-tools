@@ -331,6 +331,11 @@ pub trait Backend {
         None
     }
 
+    /// Path whose presence replaces the ordinary charter for this backend.
+    fn charter_override_path(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Version of the backend implementation making the observation.
     fn backend_version(&self) -> &'static str {
         env!("CARGO_PKG_VERSION")
@@ -2236,7 +2241,7 @@ fn record_charter_observation(
             "at_utc": utc_stamp(),
         })
     } else {
-        charter_observation(
+        let mut observation = charter_observation(
             backend.charter_path().as_deref(),
             config.pure(),
             backend.backend_version(),
@@ -2245,7 +2250,12 @@ fn record_charter_observation(
             } else {
                 "fresh"
             },
-        )
+        );
+        if let Some(override_path) = backend.charter_override_path() {
+            observation["override_path"] = override_path.to_string_lossy().into_owned().into();
+            observation["override_present"] = fs::symlink_metadata(&override_path).is_ok().into();
+        }
+        observation
     };
     atomic_write(&path, evidence.to_string().as_bytes())
 }

@@ -77,6 +77,10 @@ impl Backend for ClaudeBackend {
     }
 
     fn command(&self, config: &Config, run_dir: &Path) -> Result<Command, String> {
+        if !config.pure() && std::env::var_os("LANE_RUN_DIR").is_none() {
+            let home = self.home.as_deref().ok_or("claude-home-absent")?;
+            crate::signin_home::prepare_claude_charter(home)?;
+        }
         let session_settings = run_dir.join("claude-session-settings.json");
         lane_lifecycle::atomic_write(&session_settings, SESSION_SETTINGS.as_bytes())
             .map_err(|error| format!("session settings: {error}"))?;

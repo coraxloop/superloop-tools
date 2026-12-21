@@ -331,6 +331,11 @@ impl Backend for CodexBackend {
         self.config_dir().map(|home| home.join("AGENTS.md"))
     }
 
+    fn charter_override_path(&self) -> Option<PathBuf> {
+        self.config_dir()
+            .map(|home| home.join("AGENTS.override.md"))
+    }
+
     fn backend_version(&self) -> &'static str {
         env!("CARGO_PKG_VERSION")
     }

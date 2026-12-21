@@ -394,7 +394,8 @@ pub(super) fn render(rows: &[Row], owner: &Path, name: &str) -> BTreeMap<String,
         .iter()
         .map(|command| format!("Bash({command})"))
         .collect();
-    files.insert(String::from("claude.owner-settings.json"), format!("{}\n", serde_json::json!({"permissions":{"allow":allows},"sandbox":{"excludedCommands":commands}})));
+    let claude_home = crate::signin_home::claude_home(owner, name);
+    files.insert(String::from("claude.owner-settings.json"), format!("{}\n", serde_json::json!({"permissions":{"allow":allows},"sandbox":{"excludedCommands":commands,"filesystem":{"denyRead":[owner.join(".config/loops"),owner.join(".claude-pure")],"allowRead":[claude_home]}}})));
     files
 }
 

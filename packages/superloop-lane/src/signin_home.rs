@@ -576,6 +576,17 @@ pub(crate) fn validate_charter(path: &Path) -> Result<()> {
     }
 }
 
+pub(crate) fn prepare_claude_charter(home: &Path) -> Result<()> {
+    let owner = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("HOME is absent")?;
+    let charter = charter(&owner, None)?;
+    validate_charter(&charter)?;
+    let directory = claude_fs::Directory::open(&owner, home, false)?;
+    directory.check_home()?;
+    directory.ensure_charter_link(&charter)
+}
+
 fn owner_uid() -> u32 {
     #[cfg(debug_assertions)]
     if let Some(uid) = std::env::var("SUPERLOOP_SIGNIN_TEST_OWNER_UID")
@@ -1082,6 +1093,15 @@ pub fn command(args: &[String], check: bool) -> u8 {
             return verify(settings);
         }
         validate_charter(&settings.charter)?;
+        match fs::symlink_metadata(settings.home.join("AGENTS.override.md")) {
+            Ok(_) => {
+                return Err(
+                    "codex-charter-override: remove AGENTS.override.md before preparation".into(),
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("codex-charter-override: {error}")),
+        }
         let expected = lane_home(&settings.owner, &settings.name);
         if settings.home != expected {
             return Err(format!(

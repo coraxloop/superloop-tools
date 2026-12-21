@@ -115,7 +115,6 @@ use support::{Harness, argument};
 fn claude_launch_records_charter_observation_forms() {
     let fresh = Harness::new("charter-observation-fresh");
     let charter = fresh.config().join("CLAUDE.md");
-    fs::write(&charter, b"charter bytes\n").expect("charter source");
     let result = fresh.run(&[
         OsStr::new("-t60"),
         OsStr::new("-nfresh"),

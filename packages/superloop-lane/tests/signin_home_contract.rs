@@ -422,6 +422,23 @@ fn codex_home_links_the_selected_charter_publication() {
 }
 
 /// # Panics
+/// Panics only if the fixture or override refusal contract fails.
+/// ´test:integration:codex-home-refuses-charter-override´
+#[test]
+fn codex_home_refuses_charter_override() {
+    let fixture = CodexHomeFixture::new();
+    fixture.prepare();
+    std::fs::write(fixture.home().join("AGENTS.override.md"), "replacement\n").expect("override");
+    let result = fixture.invoke(
+        "prepare-signin-home",
+        None,
+        nix::unistd::Uid::effective().as_raw(),
+    );
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("codex-charter-override"));
+}
+
+/// # Panics
 /// Panics only if fixture setup or the command violates the no-write charter contract.
 /// ´test:integration:codex-home-refuses-missing-or-nonfile-charter-before-creation´
 #[test]
