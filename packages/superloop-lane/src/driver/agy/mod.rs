@@ -635,6 +635,7 @@ impl Backend for AgyBackend {
         lane_lifecycle::execution_settings::evidence("agy").map(Some)
     }
 
+    #[allow(unsafe_code)]
     fn command(&self, config: &Config, run_dir: &Path) -> Result<Command, String> {
         let home = self.home.as_ref().ok_or("agy-home-unregistered-loop")?;
         self.cleanup
