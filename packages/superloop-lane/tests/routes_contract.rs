@@ -710,7 +710,7 @@ fn claude_home_charter_copy_rollout() {
         report["report"]["findings"]
             .as_array()
             .expect("findings")
-            .contains(&serde_json::json!({"name":"charter-not-a-link","path":home.join("CLAUDE.md"),"matches_publication":true}))
+            .contains(&serde_json::json!({"name":"charter-not-a-link","path":home.join("CLAUDE.md"),"matches_publication":true,"safe":true}))
     );
     claude_apply(root.path(), &[]);
     assert_eq!(
@@ -727,7 +727,7 @@ fn claude_home_charter_copy_rollout() {
             .as_array()
             .expect("findings")
             .contains(
-                &serde_json::json!({"name":"charter-not-a-link","path":home.join("CLAUDE.md"),"matches_publication":false})
+                &serde_json::json!({"name":"charter-not-a-link","path":home.join("CLAUDE.md"),"matches_publication":false,"safe":false})
             )
     );
     let refused = claude_call(
@@ -740,6 +740,14 @@ fn claude_home_charter_copy_rollout() {
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("regular file differs"));
     fs::remove_file(home.join("CLAUDE.md")).expect("mismatching copy");
+    let linked_copy = root.path().join("linked-copy.md");
+    fs::copy(&charter, &linked_copy).expect("owner copy");
+    fs::hard_link(&linked_copy, home.join("CLAUDE.md")).expect("two-link copy");
+    let preview = claude_call(root.path(), &["--dry-run"]);
+    assert!(preview.status.success(), "{preview:?}");
+    let report: serde_json::Value = serde_json::from_slice(&preview.stdout).expect("preview");
+    assert!(report["report"]["findings"].as_array().expect("findings").contains(&serde_json::json!({"name":"charter-not-a-link","path":home.join("CLAUDE.md"),"matches_publication":true,"safe":false})));
+    fs::remove_file(home.join("CLAUDE.md")).expect("two-link copy");
     let alias = root.path().join("publication-alias.md");
     std::os::unix::fs::symlink(&charter, &alias).expect("publication alias");
     std::os::unix::fs::symlink(&alias, home.join("CLAUDE.md")).expect("unmanaged link");

@@ -164,8 +164,21 @@ fn claude_launch_records_charter_observation_forms() {
 /// ´test:integration:claude-launch-refuses-regular-charter-and-missing-publication´
 #[test]
 fn claude_launch_refuses_regular_charter_and_missing_publication() {
+    let absent = Harness::new("charter-absent");
+    fs::remove_file(absent.config().join("CLAUDE.md")).expect("managed link");
+    let result = absent.run(&[
+        OsStr::new("-t60"),
+        OsStr::new("-nabsent"),
+        OsStr::new("prompt"),
+    ]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("refusal=claude-charter-link"));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("prepare-signin-home"));
+    assert!(!absent.config().join("CLAUDE.md").exists());
+
     let regular = Harness::new("charter-regular");
     let charter = regular.config().join("CLAUDE.md");
+    fs::remove_file(&charter).expect("managed link");
     fs::write(&charter, "charter bytes\n").expect("matching regular copy");
     let result = regular.run(&[
         OsStr::new("-t60"),
@@ -178,6 +191,7 @@ fn claude_launch_refuses_regular_charter_and_missing_publication() {
         "{result:?}"
     );
     assert!(fs::metadata(&charter).expect("regular retained").is_file());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("prepare-signin-home"));
 
     let missing = Harness::new("charter-source-missing");
     fs::remove_file(
@@ -196,6 +210,21 @@ fn claude_launch_refuses_regular_charter_and_missing_publication() {
         String::from_utf8_lossy(&result.stdout).contains("refusal=claude-charter-source"),
         "{result:?}"
     );
+    let empty = Harness::new("charter-source-empty");
+    fs::write(
+        empty
+            .home()
+            .join(".local/share/orchestration-instance/docs/tools/worker-charter.md"),
+        b"",
+    )
+    .expect("empty publication");
+    let result = empty.run(&[
+        OsStr::new("-t60"),
+        OsStr::new("-nempty"),
+        OsStr::new("prompt"),
+    ]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("refusal=claude-charter-source"));
 }
 
 const USAGE_DIAGNOSTIC: &[u8] = b"claude-lane: usage_error: invalid command-line arguments\n";
@@ -2759,6 +2788,7 @@ fn claude_resume_refuses_conflicting_and_unregistered_run_roots() {
 fn pure_mode_constructs_and_refuses_contaminated_homes() {
     let harness = Harness::new("pure");
     let lane_charter = harness.config().join("CLAUDE.md");
+    fs::remove_file(&lane_charter).expect("managed link");
     fs::write(&lane_charter, "lane charter sentinel").expect("lane charter");
     let charter_before = fs::symlink_metadata(&lane_charter).expect("lane charter metadata");
     let result = harness.run(&[

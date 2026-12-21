@@ -87,7 +87,7 @@ fn options(args: &[String], check: bool) -> Result<Options> {
         return Err("claude-home-arguments: move excludes reconcile and nodes".into());
     }
     let charter = super::charter(&owner, None)?;
-    super::validate_charter(&charter).map_err(|_| format!(
+    super::validate_claude_charter(&charter).map_err(|_| format!(
         "claude-charter-source: instance publication unavailable at {}; install the instance publication",
         charter.display()
     ))?;
@@ -290,7 +290,7 @@ fn findings(
         .transpose()?
         .flatten()
     {
-        findings.push(json!({"name":"charter-not-a-link","path":home_path.join("CLAUDE.md"),"matches_publication":matches}));
+        findings.push(json!({"name":"charter-not-a-link","path":home_path.join("CLAUDE.md"),"matches_publication":matches,"safe":home.ok_or("claude-home-absent")?.charter_copy_safe(charter)?}));
     }
     if keys
         .as_ref()
@@ -491,6 +491,25 @@ fn append_json_member(
     bytes.splice(at..at, entry.bytes());
 }
 
+fn validate_merged_settings(bytes: &[u8], narrowing: &Value) -> Result<()> {
+    let merged: Value =
+        serde_json::from_slice(bytes).map_err(|_| "claude-home-settings: merged JSON invalid")?;
+    for field in ["denyRead", "allowRead"] {
+        let present = merged["sandbox"]["filesystem"][field]
+            .as_array()
+            .ok_or("claude-home-settings: merged entries invalid")?;
+        if !narrowing[field]
+            .as_array()
+            .ok_or("claude-home-settings: rendered entries")?
+            .iter()
+            .all(|entry| present.contains(entry))
+        {
+            return Err("claude-home-settings: merged entries absent".into());
+        }
+    }
+    Ok(())
+}
+
 fn narrowed_settings(before: Option<&[u8]>, rendered: &str) -> Result<Option<Vec<u8>>> {
     let expected: Value = serde_json::from_str(rendered).map_err(|error| error.to_string())?;
     let Some(before) = before else {
@@ -577,6 +596,7 @@ fn narrowed_settings(before: Option<&[u8]>, rendered: &str) -> Result<Option<Vec
     if bytes == before {
         Ok(None)
     } else {
+        validate_merged_settings(&bytes, narrowing)?;
         Ok(Some(bytes))
     }
 }
@@ -620,12 +640,15 @@ fn apply_plan(
 
 fn refuse_mismatched_copy(home: Option<&Directory>, charter: &Path) -> Result<()> {
     if home
-        .map(|home| home.charter_copy_matches(charter))
+        .map(|home| home.charter_copy_safe(charter))
         .transpose()?
         .flatten()
         == Some(false)
     {
-        Err("claude-charter-link: regular file differs from publication".into())
+        Err(
+            "claude-charter-link: regular file differs from or is unsafe for the publication"
+                .into(),
+        )
     } else {
         Ok(())
     }
@@ -701,7 +724,13 @@ pub(super) fn run(args: &[String], check: bool) -> Result<String> {
         .map(|home| home.charter_link_matches(&options.charter))
         .transpose()?
         .unwrap_or(false);
-    let mut plan = json!({"charter":options.charter,"charter_link_change":charter_link_change,"loop":options.name,"home":options.home,"identity":home.as_ref().map(Directory::identity).transpose()?,"create":!exists,"files":changes,"settings_digest":settings.as_ref().map(|bytes| digest(bytes))});
+    let charter_kind = home
+        .as_ref()
+        .map(|home| home.metadata("CLAUDE.md"))
+        .transpose()?
+        .flatten()
+        .map(|meta| meta["kind"].clone());
+    let mut plan = json!({"charter":options.charter,"charter_link_change":charter_link_change,"charter_kind":charter_kind,"loop":options.name,"home":options.home,"identity":home.as_ref().map(Directory::identity).transpose()?,"create":!exists,"files":changes,"settings_digest":settings.as_ref().map(|bytes| digest(bytes))});
     let preview_digest = observed_plan_digest(&mut plan, &rows);
     plan["file_digests"] = json!(changes);
     plan["files"] = json!(file_previews(&options.home, &files, &before)?);

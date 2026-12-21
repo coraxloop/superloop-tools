@@ -576,17 +576,34 @@ pub(crate) fn validate_charter(path: &Path) -> Result<()> {
     }
 }
 
+pub(crate) fn validate_claude_charter(path: &Path) -> Result<()> {
+    validate_charter(path)?;
+    if fs::metadata(path).map_err(|error| error.to_string())?.len() == 0 {
+        return Err(format!("empty instance publication at {}", path.display()));
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare_claude_charter(home: &Path) -> Result<()> {
     let owner = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("HOME is absent")?;
     let charter = charter(&owner, None)?;
-    validate_charter(&charter).map_err(|_| format!(
+    validate_claude_charter(&charter).map_err(|_| format!(
         "claude-charter-source: instance publication unavailable at {}; install the instance publication",
         charter.display()
     ))?;
     let directory = claude_fs::Directory::open(&owner, home, false)?;
     directory.check_home()?;
+    if directory
+        .metadata("CLAUDE.md")?
+        .is_some_and(|meta| meta["kind"].as_u64() == Some(u64::from(libc::S_IFREG)))
+    {
+        return Err(format!(
+            "claude-charter-link: {} is a regular file; run prepare-signin-home --backend claude LOOP --dry-run, then apply its digest",
+            home.join("CLAUDE.md").display()
+        ));
+    }
     directory.ensure_charter_link(&charter, false)
 }
 
@@ -734,8 +751,13 @@ fn check_location(settings: &mut Settings) {
 }
 
 fn verify(mut settings: Settings) -> Result<(u8, String)> {
-    if fs::symlink_metadata(settings.home.join("AGENTS.override.md")).is_ok() {
-        settings.missing.push("codex-charter-override".into());
+    match fs::symlink_metadata(settings.home.join("AGENTS.override.md")) {
+        Ok(_) => settings.missing.push("codex-charter-override".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => settings.missing.push(format!(
+            "codex-charter-override-inspection:{:?}",
+            error.kind()
+        )),
     }
     if let Some(refusal) = &settings.route_refusal {
         settings.missing.push(refusal.clone());

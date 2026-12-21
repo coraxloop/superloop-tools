@@ -150,6 +150,11 @@ impl Harness {
         fs::create_dir_all(&publication).expect("instance publication");
         fs::write(publication.join("worker-charter.md"), b"charter bytes\n")
             .expect("published charter");
+        std::os::unix::fs::symlink(
+            publication.join("worker-charter.md"),
+            config.join("CLAUDE.md"),
+        )
+        .expect("prepared charter link");
         let runs = repo.join("runs");
         fs::write(home.join(".config/loops/registry.toml"), format!("namespace = \"org.superloop-tools.loophome.registry\"\nversion = [1, 0, 0]\nloops = [{{ name = \"alpha\", uid = 41001, launch = \"dev/alpha\", runs_root = \"{}\" }}]\n", runs.display())).expect("registry");
         fs::create_dir(&tools).expect("create fake-tool directory");

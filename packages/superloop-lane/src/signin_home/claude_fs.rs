@@ -73,6 +73,23 @@ fn protected(fd: &impl std::os::fd::AsFd, exact: bool) -> Result<()> {
 }
 
 impl Directory {
+    fn read_charter_leaf(&self, name: &str) -> Result<Vec<u8>> {
+        let fd = openat2(
+            &*self.file,
+            name,
+            OpenHow::new()
+                .flags(OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)
+                .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
+        )
+        .map_err(|error| format!("claude-charter-link: {error}"))?;
+        let mut bytes = Vec::new();
+        File::from(fd)
+            .take(4_194_305)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("claude-charter-link: {error}"))?;
+        Ok(bytes)
+    }
+
     fn check_matching_charter_copy(&self, charter: &Path, stat: &FileStat) -> Result<()> {
         let fd = openat2(
             &*self.file,
@@ -138,6 +155,16 @@ impl Directory {
         ))
     }
 
+    pub fn charter_copy_safe(&self, charter: &Path) -> Result<Option<bool>> {
+        match fstatat(&*self.file, "CLAUDE.md", AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFREG => Ok(Some(
+                self.check_matching_charter_copy(charter, &stat).is_ok(),
+            )),
+            Ok(_) | Err(nix::errno::Errno::ENOENT) => Ok(None),
+            Err(error) => Err(format!("claude-charter-link: {error}")),
+        }
+    }
+
     pub fn charter_link_matches(&self, charter: &Path) -> Result<bool> {
         match fstatat(&*self.file, "CLAUDE.md", AtFlags::AT_SYMLINK_NOFOLLOW) {
             Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFLNK => {
@@ -196,7 +223,10 @@ impl Directory {
                     RenameFlags::RENAME_EXCHANGE
                 }
                 Ok(_) => return Err("claude-charter-link: unexpected object".into()),
-                Err(nix::errno::Errno::ENOENT) => RenameFlags::RENAME_NOREPLACE,
+                Err(nix::errno::Errno::ENOENT) if allow_copy => RenameFlags::RENAME_NOREPLACE,
+                Err(nix::errno::Errno::ENOENT) => {
+                    return Err("claude-charter-link: missing CLAUDE.md; run prepare-signin-home --backend claude LOOP --dry-run, then apply its digest".into());
+                }
                 Err(error) => return Err(format!("claude-charter-link: {error}")),
             };
             renameat2(
@@ -214,8 +244,9 @@ impl Directory {
                     && !(allow_copy
                         && displaced.st_mode & libc::S_IFMT == libc::S_IFREG
                         && original_regular == Some((displaced.st_dev, displaced.st_ino))
-                        && std::fs::read(self.path.join(staged.as_str())).ok()
-                            == std::fs::read(charter).ok())
+                        && self.read_charter_leaf(&staged).is_ok_and(|bytes| {
+                            std::fs::read(charter).is_ok_and(|published| bytes == published)
+                        }))
                 {
                     renameat2(
                         &*self.file,
