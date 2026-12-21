@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-21
+
 ### Added
 
 - Add host-owned mode-0700 `tmp/session/` beneath each loop's temporary cache root for host session files. Ordinary entry and provisioning create or check it; inspection remains read-only. Compatibility: `superloop verify` reports status 3 for an existing loop missing the tier until its next ordinary entry or provisioning. Entry does not move files from `tmp/lanes/session/`; a correctly owned tier with another mode is corrected to 0700 without replacing its contents.
@@ -1629,7 +1631,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.28.0...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.29.0...HEAD
+[0.29.0]: https://github.com/coraxloop/superloop-tools/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/coraxloop/superloop-tools/compare/v0.27.1...v0.28.0
 [0.27.1]: https://github.com/coraxloop/superloop-tools/compare/v0.27.0...v0.27.1
 [0.27.0]: https://github.com/coraxloop/superloop-tools/compare/v0.26.0...v0.27.0
