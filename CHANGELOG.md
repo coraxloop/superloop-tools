@@ -22,8 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- Correct workspace `judgement_wall_ms`, which in 0.28.0 included execution: the commands-work reader now takes it only from `judgement_wall_seconds`. It is unavailable for older records and for learned, quick-rule, allow-alongside or otherwise unobserved judgements; workspace `mediation_wall_seconds` is always null in record and reply. These values do not compare across 0.28.0 and 0.29.0. Keep one durable ending on judged early-stop paths.
-- Wait for complete compute PID markers in the node fixture, avoiding an intermittent assertion on a partially written marker.
+- Correct workspace `judgement_wall_ms`, which in 0.28.0 included execution: the commands-work reader now takes it only from `judgement_wall_seconds`. It is unavailable for older records and for learned, quick-rule, allow-alongside or otherwise unobserved judgements; workspace `mediation_wall_seconds` is always null in record and reply. These values do not compare across 0.28.0 and 0.29.0.
 
 ## [0.28.0] - 2026-12-21
 
