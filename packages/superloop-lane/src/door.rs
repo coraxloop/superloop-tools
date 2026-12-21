@@ -249,7 +249,7 @@ impl RequestWait {
         self.ending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)["workspace_route"] = json!({"receipt_ms":0,"node_start_ms":null,"terminal_ms":null,
-                "final_frame_ms":null,"final_frame_attempts":0,"final_frame_successes":0});
+                "final_frame_ms":null,"final_frame_attempts":null,"final_frame_successes":null});
         self
     }
 
@@ -412,10 +412,15 @@ impl RequestWait {
         // An observed full close has no final reader. Record the deliberate
         // absence of a write separately from a lost write observation.
         if self.cause.get() == Some(lifetime::Cause::Disconnect) {
-            self.ending
+            let mut ending = self
+                .ending
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)["final_write"] =
-                json!("not-attempted");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ending["final_write"] = json!("not-attempted");
+            if self.workspace_receipt.is_some() {
+                ending["workspace_route"]["final_frame_attempts"] = json!(0);
+                ending["workspace_route"]["final_frame_successes"] = json!(0);
+            }
             return Ok(());
         }
         if self.workspace_receipt.is_some() {
@@ -427,6 +432,7 @@ impl RequestWait {
                 .as_u64()
                 .unwrap_or(0);
             ending["workspace_route"]["final_frame_attempts"] = json!(attempts.saturating_add(1));
+            ending["workspace_route"]["final_frame_successes"] = json!(0);
         }
         #[cfg(test)]
         BEFORE_TERMINAL_WRITE.with(|slot| {

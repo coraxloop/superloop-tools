@@ -574,10 +574,29 @@ fn valid_ending(value: &Value) -> bool {
             || !["node_start_ms", "terminal_ms", "final_frame_ms"]
                 .iter()
                 .all(|key| route[*key].is_null() || route[*key].as_u64().is_some())
-            || route["final_frame_attempts"].as_u64().is_none()
-            || route["final_frame_successes"].as_u64().is_none()
-            || route["final_frame_successes"].as_u64() > route["final_frame_attempts"].as_u64()
-            || (route["final_frame_ms"].is_null() != (route["final_frame_successes"] == 0))
+            || !match value["final_write"].as_str() {
+                Some("unknown") => {
+                    route["final_frame_attempts"].is_null()
+                        && route["final_frame_successes"].is_null()
+                        && route["final_frame_ms"].is_null()
+                }
+                Some("not-attempted") => {
+                    route["final_frame_attempts"] == 0
+                        && route["final_frame_successes"] == 0
+                        && route["final_frame_ms"].is_null()
+                }
+                Some("failed") => {
+                    route["final_frame_attempts"] == 1
+                        && route["final_frame_successes"] == 0
+                        && route["final_frame_ms"].is_null()
+                }
+                Some("succeeded-locally") => {
+                    route["final_frame_attempts"] == 1
+                        && route["final_frame_successes"] == 1
+                        && route["final_frame_ms"].as_u64().is_some()
+                }
+                _ => false,
+            }
             || (route["terminal_ms"].as_u64().is_some_and(|terminal| {
                 route["node_start_ms"]
                     .as_u64()
@@ -1346,7 +1365,26 @@ pub(crate) mod tests {
         ending["workspace_route"] = json!({"receipt_ms":0,"node_start_ms":10,
             "terminal_ms":20,"final_frame_ms":30,
             "final_frame_attempts":1,"final_frame_successes":1});
+        ending["final_write"] = json!("succeeded-locally");
         assert!(super::valid_ending(&ending));
+        ending["final_write"] = json!("failed");
+        assert!(!super::valid_ending(&ending));
+        ending["workspace_route"]["final_frame_ms"] = Value::Null;
+        ending["workspace_route"]["final_frame_successes"] = json!(0);
+        assert!(super::valid_ending(&ending));
+        ending["final_write"] = json!("unknown");
+        assert!(!super::valid_ending(&ending));
+        ending["workspace_route"]["final_frame_attempts"] = Value::Null;
+        ending["workspace_route"]["final_frame_successes"] = Value::Null;
+        assert!(super::valid_ending(&ending));
+        ending["final_write"] = json!("not-attempted");
+        ending["workspace_route"]["final_frame_attempts"] = json!(0);
+        ending["workspace_route"]["final_frame_successes"] = json!(0);
+        assert!(super::valid_ending(&ending));
+        ending["final_write"] = json!("succeeded-locally");
+        ending["workspace_route"]["final_frame_ms"] = json!(30);
+        ending["workspace_route"]["final_frame_attempts"] = json!(1);
+        ending["workspace_route"]["final_frame_successes"] = json!(1);
         ending["workspace_route"]["final_frame_successes"] = json!(2);
         assert!(!super::valid_ending(&ending));
         ending["workspace_route"]["final_frame_successes"] = json!(1);
