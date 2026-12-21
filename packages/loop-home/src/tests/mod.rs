@@ -2782,10 +2782,16 @@ fn ensure_preserves_session_working_files() {
     let (counts, report) = run_fixture(&rows, uid);
     assert_eq!(counts, crate::ensure::EnsureCounts::default());
     assert_eq!(report, "");
-    assert_eq!(fs::read(&file).expect("read session file"), b"session contents");
+    assert_eq!(
+        fs::read(&file).expect("read session file"),
+        b"session contents"
+    );
     let inspection = crate::ensure::inspect_roots(&rows, (uid, uid), (uid, uid));
     assert_eq!(inspection.status(), 0);
-    assert_eq!(fs::read(&file).expect("read after inspection"), b"session contents");
+    assert_eq!(
+        fs::read(&file).expect("read after inspection"),
+        b"session contents"
+    );
 }
 
 /// Each complete row contributes one descriptor open and one stat, plus the caller's config root.

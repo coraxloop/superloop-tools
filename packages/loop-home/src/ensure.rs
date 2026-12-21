@@ -430,7 +430,10 @@ fn junction_names(row: &StandardRoot) -> Option<&'static [&'static str]> {
 fn junction_children(fd: &OwnedFd, row: &StandardRoot) -> Result<(), EnsureFailure> {
     let allowed = junction_names(row).ok_or_else(|| refused(&row.path, "not a junction"))?;
     scan_directory(fd, &row.path, |name| {
-        if !allowed.iter().any(|allowed_name| OsStr::new(*allowed_name) == name) {
+        if !allowed
+            .iter()
+            .any(|allowed_name| OsStr::new(*allowed_name) == name)
+        {
             return Err(refused(
                 &row.path.join(name),
                 format!("unexpected junction child under {}", row.path.display()),
