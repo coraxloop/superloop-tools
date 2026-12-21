@@ -430,7 +430,14 @@ pub(crate) fn count_uid_processes(proc_root: &Path, uid: u32) -> Result<usize> {
         }
         let status = match std::fs::read_to_string(entry.path().join("status")) {
             Ok(status) => status,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            // A process may disappear after read_dir. /proc can report either
+            // ENOENT on open or ESRCH on the subsequent read.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue;
+            }
             Err(error) => return Err(error.into()),
         };
         let uids = status
@@ -1543,6 +1550,9 @@ mod tests {
         assert!(worker_quiet(&fixture.root, 3000).is_err());
         fs::write(process.join("status"), "Uid:\t1000\t1000\t1000\t1000\n").expect("released");
         worker_quiet(&fixture.root, 3000).expect("quiet UID");
+        std::os::unix::fs::symlink(fixture.root.join("gone"), fixture.root.join("124"))
+            .expect("vanished process entry");
+        worker_quiet(&fixture.root, 3000).expect("vanished process is absent from census");
     }
 
     /// ´claim:loophome:receipt-reads-stop-at-the-implementation-bound´
