@@ -173,7 +173,7 @@ fn claude_launch_refuses_regular_charter_and_missing_publication() {
     ]);
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stdout).contains("refusal=claude-charter-link"));
-    assert!(String::from_utf8_lossy(&result.stderr).contains("prepare-signin-home"));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("prepare-signin-home"));
     assert!(!absent.config().join("CLAUDE.md").exists());
 
     let regular = Harness::new("charter-regular");
@@ -191,7 +191,7 @@ fn claude_launch_refuses_regular_charter_and_missing_publication() {
         "{result:?}"
     );
     assert!(fs::metadata(&charter).expect("regular retained").is_file());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("prepare-signin-home"));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("prepare-signin-home"));
 
     let missing = Harness::new("charter-source-missing");
     fs::remove_file(
