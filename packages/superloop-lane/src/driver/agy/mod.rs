@@ -893,6 +893,10 @@ impl Backend for AgyBackend {
         refusal
     }
 
+    fn reconstruction_requires_recorded_mode(&self) -> bool {
+        true
+    }
+
     fn stream_policy_notice(&self, events: &[u8]) -> Option<String> {
         let names = denied_action_names(events)?;
         self.last_message(events)

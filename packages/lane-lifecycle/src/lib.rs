@@ -111,7 +111,6 @@ const DEFAULT_NAME: &str = "lane";
 const MAX_FRESH_RUN_DIR_ATTEMPTS: u32 = 32;
 const DEFAULT_SANDBOX: &str = "workspace-write";
 const STEP_NAME_FILE: &str = ".step-name";
-const STEP_POLICY_FILE: &str = ".step-policy.json";
 const EVENT_START_FILE: &str = ".event-start";
 const STARTED_AT_FILE: &str = ".started-at";
 const THREAD_ID_FILE: &str = "thread-id.txt";
@@ -284,6 +283,11 @@ pub trait Backend {
         events: &[u8],
     ) -> Option<String> {
         self.stream_policy_refusal(config, events)
+    }
+
+    /// Whether recovery needs a recorded mode to judge this backend's stream.
+    fn reconstruction_requires_recorded_mode(&self) -> bool {
+        false
     }
 
     /// Return a non-refusing notice from this step's event stream for durable stderr evidence.
@@ -1976,16 +1980,27 @@ fn attempt_events(path: &Path, start: u64) -> Option<Vec<u8>> {
 }
 
 fn record_step_policy(config: &Config, run_dir: &Path) -> io::Result<()> {
-    let record = serde_json::json!({
+    let path = run_dir.join("backend-settings.json");
+    let mut evidence = backend_settings_record(&path)?;
+    evidence["step_policy"] = serde_json::json!({
         "name": config.name(),
         "pure": config.pure(),
         "sandbox": config.sandbox().as_bytes(),
         "workdir": config.workdir().as_os_str().as_bytes(),
     });
-    atomic_write(
-        &run_dir.join(STEP_POLICY_FILE),
-        record.to_string().as_bytes(),
-    )
+    atomic_write(&path, evidence.to_string().as_bytes())
+}
+
+fn backend_settings_record(path: &Path) -> io::Result<serde_json::Value> {
+    let evidence: serde_json::Value = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(error) => return Err(error),
+    };
+    if !evidence.is_object() {
+        return Err(io::Error::other("backend evidence is not an object"));
+    }
+    Ok(evidence)
 }
 
 fn charter_observation(
@@ -2002,6 +2017,7 @@ fn charter_observation(
         "loaded": "unknown",
         "at_utc": at_utc,
         "backend_version": backend_version,
+        "backend_version_source": "driver_package",
         "form": form,
     });
     if pure {
@@ -2054,14 +2070,7 @@ fn record_charter_observation(
     run_dir: &Path,
 ) -> io::Result<()> {
     let path = run_dir.join("backend-settings.json");
-    let mut evidence: serde_json::Value = match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(error) => return Err(error),
-    };
-    if !evidence.is_object() {
-        return Err(io::Error::other("backend evidence is not an object"));
-    }
+    let mut evidence = backend_settings_record(&path)?;
     evidence["charter_observation"] = charter_observation(
         backend.charter_path().as_deref(),
         config.pure(),
@@ -2076,8 +2085,8 @@ fn record_charter_observation(
 }
 
 fn recorded_step_policy(run_dir: &Path, name: &str) -> io::Result<Config> {
-    let record: serde_json::Value =
-        serde_json::from_slice(&fs::read(run_dir.join(STEP_POLICY_FILE))?)?;
+    let evidence = backend_settings_record(&run_dir.join("backend-settings.json"))?;
+    let record = &evidence["step_policy"];
     let bytes = |key| -> io::Result<OsString> {
         let values = record[key]
             .as_array()
@@ -2137,10 +2146,15 @@ fn reconstruct_finish(
     result: TerminalResult,
 ) -> io::Result<()> {
     let (mut status, mut verdict) = result.finish();
-    let prior = recorded_step_policy(run_dir, prior_name)?;
-    let policy_refusal = (status == 0)
-        .then(|| backend.reconstructed_stream_policy_refusal(&prior, events))
-        .flatten();
+    let policy_refusal = if status == 0 {
+        match recorded_step_policy(run_dir, prior_name) {
+            Ok(prior) => backend.reconstructed_stream_policy_refusal(&prior, events),
+            Err(_error) if !backend.reconstruction_requires_recorded_mode() => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
     if policy_refusal.is_some() {
         status = 1;
         verdict = Verdict::Failed;
@@ -8014,7 +8028,18 @@ mod tests {
             prompt: Prompt::Stdin,
             step_letter: None,
         };
+        fs::write(
+            fixture.0.join("backend-settings.json"),
+            br#"{"keep":"value"}"#,
+        )
+        .expect("existing backend evidence");
         super::record_step_policy(&config, &fixture.0).expect("prior mode");
+        let settings: serde_json::Value = serde_json::from_slice(
+            &fs::read(fixture.0.join("backend-settings.json")).expect("backend evidence"),
+        )
+        .expect("settings record");
+        assert_eq!(settings["step_policy"]["pure"], true);
+        assert_eq!(settings["keep"], "value");
         let lock = fixture.0.join(".test-lane.lock");
         fs::write(&lock, b"9\n").expect("prior lock");
         super::reconstruct_finish(
@@ -8047,6 +8072,26 @@ mod tests {
             fs::read_to_string(fixture.0.join("stderr.txt"))
                 .expect("stderr")
                 .contains("prior denied action recovered")
+        );
+
+        // A pre-upgrade step has no recorded mode. Backends whose recovery
+        // policy does not need it still reconstruct their terminal result.
+        let legacy = FreshRunFixture::new("legacy-reconstruction");
+        fs::write(legacy.0.join(".test-lane.lock"), b"9\n").expect("legacy lock");
+        super::reconstruct_finish(
+            &TestBackend,
+            &legacy.0,
+            9,
+            "step",
+            legacy.0.to_str().expect("legacy path"),
+            b"policy-notice",
+            TerminalResult::new(false, None),
+        )
+        .expect("legacy reconstruction");
+        assert!(
+            fs::read_to_string(legacy.0.join("run-report.txt"))
+                .expect("legacy report")
+                .contains("verdict=OK")
         );
 
         // The same evidence route observes each backend's ordinary charter
