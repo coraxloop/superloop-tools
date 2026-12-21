@@ -1376,10 +1376,24 @@ pub fn prepare_private_claude_source() -> Result<PathBuf, LaneError> {
     prepare_private_claude_source_at(&home)
 }
 
+fn entered_claude_home(home: &Path) -> Result<(crate::home::PrivateHomeGuard, OwnedFd), LaneError> {
+    let owner = owner_identity().0;
+    let held = crate::home::pin_parent_beneath(home, home, owner)?;
+    let stat = fstat(&held).map_err(|error| failure("credential-path", error.to_string()))?;
+    if stat.st_mode & 0o7777 != 0o700 {
+        return Err(failure(
+            "credential-path",
+            "entered Claude home mode is not 0700",
+        ));
+    }
+    let guard = crate::home::activate_private_home(home, &held, owner)?;
+    Ok((guard, held))
+}
+
 fn prepare_private_claude_source_at(home: &Path) -> Result<PathBuf, LaneError> {
+    let (_guard, home_dir) = entered_claude_home(home)?;
     let tier = home.join("lanes");
     let owner = owner_identity().0;
-    let home_dir = open_dir(home, owner, owner, 0o700)?;
     match mkdirat(&home_dir, "lanes", Mode::S_IRWXU) {
         Ok(()) | Err(Errno::EEXIST) => {}
         Err(error) => return Err(failure("credential-path", error.to_string())),
@@ -1407,6 +1421,7 @@ pub fn inspect_private_claude_source() -> Result<Value, LaneError> {
 }
 
 fn inspect_private_claude_source_at(home: &Path) -> Result<Value, LaneError> {
+    let (_guard, _home_dir) = entered_claude_home(home)?;
     let source = home.join("lanes/claude");
     with_claude_authority_mode(
         ClaudeMode::Read,
