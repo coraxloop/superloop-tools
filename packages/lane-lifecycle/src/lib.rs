@@ -1775,7 +1775,9 @@ fn recover_dead_lock(
                 .create(true)
                 .append(true)
                 .open(run_dir.join("stderr.txt"))
-                .and_then(|mut file| writeln!(file, "{}: dead holder pid {pid}: {cause}", backend.name()));
+                .and_then(|mut file| {
+                    writeln!(file, "{}: dead holder pid {pid}: {cause}", backend.name())
+                });
             atomic_write(&run_dir.join("run-report.txt"), &report).map_err(|_error| {
                 ResumeRefusal::CrashRecovery {
                     path: path.clone(),
@@ -8265,7 +8267,10 @@ mod tests {
                 assert_eq!(observed["form"], form);
                 assert_eq!(observed["loaded"], "unknown");
                 assert_eq!(observed["byte_length"], 14);
-                assert_eq!(observed["sha256_prefix"].as_str().expect("handle").len(), 16);
+                assert_eq!(
+                    observed["sha256_prefix"].as_str().expect("handle").len(),
+                    16
+                );
                 assert!(observed["opened_file"]["ino"].is_number());
                 assert_eq!(observed["link_target"].as_str(), target.to_str());
             }
