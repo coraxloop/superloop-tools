@@ -1768,32 +1768,9 @@ fn recover_dead_lock(
             && backend.reconstruction_requires_recorded_mode()
             && let Err(error) = recorded_step_policy(run_dir, &prior_name)
         {
-            let cause = error.to_string();
-            let mut report = report_bytes(&prior_name, 1, 0, 0, Verdict::Failed, 0, run_text);
-            annotate_refusal(&mut report, "agy-step-policy-missing");
-            let _ignored = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(run_dir.join("stderr.txt"))
-                .and_then(|mut file| {
-                    writeln!(file, "{}: dead holder pid {pid}: {cause}", backend.name())
-                });
-            atomic_write(&run_dir.join("run-report.txt"), &report).map_err(|_error| {
-                ResumeRefusal::CrashRecovery {
-                    path: path.clone(),
-                    pid: Some(pid),
-                }
-            })?;
-            fs::remove_file(&path)
-                .and_then(|()| sync_directory(run_dir))
-                .map_err(|_error| ResumeRefusal::CrashRecovery {
-                    path: path.clone(),
-                    pid: Some(pid),
-                })?;
-            return Err(ResumeRefusal::StepPolicy {
-                path,
-                cause: format!("dead holder pid {pid}: {cause}"),
-            });
+            return Err(settle_missing_step_policy(
+                backend, run_dir, path, pid, &prior_name, run_text, &error.to_string(),
+            ));
         }
         reconstruct_finish(
             backend,
@@ -1820,6 +1797,38 @@ fn recover_dead_lock(
             pid: Some(pid),
         })?;
     Ok(Some(CrashRecovery::Crashed { path, pid }))
+}
+
+fn settle_missing_step_policy(
+    backend: &dyn Backend,
+    run_dir: &Path,
+    path: PathBuf,
+    pid: u32,
+    prior_name: &str,
+    run_text: &str,
+    cause: &str,
+) -> ResumeRefusal {
+    let mut report = report_bytes(prior_name, 1, 0, 0, Verdict::Failed, 0, run_text);
+    annotate_refusal(&mut report, "agy-step-policy-missing");
+    let _ignored = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(run_dir.join("stderr.txt"))
+        .and_then(|mut file| writeln!(file, "{}: dead holder pid {pid}: {cause}", backend.name()));
+    if atomic_write(&run_dir.join("run-report.txt"), &report).is_err()
+        || fs::remove_file(&path)
+            .and_then(|()| sync_directory(run_dir))
+            .is_err()
+    {
+        return ResumeRefusal::CrashRecovery {
+            path,
+            pid: Some(pid),
+        };
+    }
+    ResumeRefusal::StepPolicy {
+        path,
+        cause: format!("dead holder pid {pid}: {cause}"),
+    }
 }
 
 /// Undo a preparation that never reached the step it was starting.
