@@ -409,23 +409,19 @@ pub(crate) fn check_no_acl(fd: &OwnedFd, row_path: &Path) -> Result<(), EnsureFa
     Ok(())
 }
 
-fn junction_names(row: &StandardRoot) -> Option<Vec<&'static OsStr>> {
+fn junction_names(row: &StandardRoot) -> Option<&'static [&'static str]> {
     if row.acl != RootAclPolicy::Absent {
         return None;
     }
     let parent = row.path.parent()?;
     if parent.ends_with(".cache/loops") {
-        Some(vec![OsStr::new("cache"), OsStr::new("tmp")])
+        Some(&["cache", "tmp"])
     } else if row.path.file_name() == Some(OsStr::new("tmp"))
         && parent
             .parent()
             .is_some_and(|path| path.ends_with(".cache/loops"))
     {
-        Some(vec![
-            OsStr::new("files"),
-            OsStr::new("lanes"),
-            OsStr::new("session"),
-        ])
+        Some(&["files", "lanes", "session"])
     } else {
         None
     }
@@ -434,7 +430,7 @@ fn junction_names(row: &StandardRoot) -> Option<Vec<&'static OsStr>> {
 fn junction_children(fd: &OwnedFd, row: &StandardRoot) -> Result<(), EnsureFailure> {
     let allowed = junction_names(row).ok_or_else(|| refused(&row.path, "not a junction"))?;
     scan_directory(fd, &row.path, |name| {
-        if !allowed.contains(&name) {
+        if !allowed.iter().any(|allowed_name| OsStr::new(*allowed_name) == name) {
             return Err(refused(
                 &row.path.join(name),
                 format!("unexpected junction child under {}", row.path.display()),

@@ -1338,6 +1338,50 @@ pub(crate) mod tests {
             crate::ensure::inspect_roots(&rows, (0, 0), (LOOP_UID, LOOP_UID)).status(),
             0
         );
+        let session = old.join("tmp/session");
+        fs::remove_dir(&session).expect("replace empty session tier");
+        fs::create_dir(&session).expect("hand-made session tier");
+        mode(&session, 0o755);
+        let session_file = session.join("owner-written");
+        fs::write(&session_file, b"host session").expect("host writes session file");
+        assert_eq!(
+            crate::ensure::inspect_roots(&rows, (0, 0), (LOOP_UID, LOOP_UID)).status(),
+            3,
+            "inspection predicts correction without changing the hand-made tier"
+        );
+        assert_eq!(fs::metadata(&session).expect("session mode").mode() & 0o7777, 0o755);
+        let corrected = crate::ensure::ensure_roots(
+            &rows,
+            (0, 0),
+            (LOOP_UID, LOOP_UID),
+            &mut Vec::new(),
+        )
+        .expect("correct hand-made session tier");
+        assert_eq!((corrected.created, corrected.corrected), (0, 1));
+        let metadata = fs::metadata(&session).expect("corrected session tier");
+        assert_eq!((metadata.uid(), metadata.gid(), metadata.mode() & 0o7777), (0, 0, 0o700));
+        assert_eq!(fs::read(&session_file).expect("preserved session content"), b"host session");
+        for uid in [41001, 41002] {
+            let attempt = Command::new("/usr/bin/setpriv")
+                .args([
+                    format!("--reuid={uid}"),
+                    format!("--regid={uid}"),
+                    String::from("--clear-groups"),
+                    String::from("/usr/bin/touch"),
+                    session.join(format!("uid-{uid}")).to_string_lossy().into_owned(),
+                ])
+                .output()
+                .expect("non-owner write attempt");
+            assert!(!attempt.status.success(), "uid {uid} wrote host session tier");
+        }
+        let near_miss = old.join("tmp/sessions");
+        fs::create_dir(&near_miss).expect("near-miss junction child");
+        assert_eq!(
+            crate::ensure::inspect_roots(&rows, (0, 0), (LOOP_UID, LOOP_UID)).status(),
+            4,
+            "unknown child still refuses inspection"
+        );
+        fs::remove_dir(&near_miss).expect("remove near-miss fixture");
         let junction = old.join("tmp");
         crate::mail::acl::install(
             &fs::File::open(&junction).expect("junction"),
