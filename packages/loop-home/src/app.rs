@@ -22,7 +22,7 @@ use crate::verify::{
 };
 use crate::{CommandSpec, LoopError, LoopRecord, Runner, load_registry, registry_path};
 
-const USAGE: &str = "usage: superloop [--json] {enter <name> [--] <cmd> [args...]|driver-host LOOP --backend {codex|claude|agy} [--host-settings ABSOLUTE_PATH] -- ARGS...|driver-launch LOOP RUN --driver-bin PATH --run-dir DIR --backend {codex|claude} -- ARGS...|provision <name>|migrate-cache <name> {--dry-run|--expect-digest HEX}|run-bridge gpg|ssh <name> [--] [args...]|verify <name>|show <name>}";
+const USAGE: &str = "usage: superloop [--json] {enter <name> [--] <cmd> [args...]|driver-host LOOP --backend {codex|claude|agy} [--host-settings ABSOLUTE_PATH] -- ARGS...|driver-launch LOOP RUN --driver-bin PATH --run-dir DIR --backend {codex|claude} -- ARGS...|driver-credential LOOP --driver-bin PATH --request {prepare|inspect}|provision <name>|migrate-cache <name> {--dry-run|--expect-digest HEX}|run-bridge gpg|ssh <name> [--] [args...]|verify <name>|show <name>}";
 static NEXT_REPORT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct ReportFile {
@@ -110,6 +110,11 @@ pub(crate) enum Action {
         backend: crate::driver_launch::DriverBackend,
         arguments: Vec<String>,
     },
+    DriverCredential {
+        name: String,
+        driver_bin: PathBuf,
+        request: String,
+    },
     Provision {
         name: String,
     },
@@ -131,6 +136,7 @@ impl Action {
         match self {
             Self::Enter { name, .. }
             | Self::DriverLaunch { name, .. }
+            | Self::DriverCredential { name, .. }
             | Self::Provision { name }
             | Self::Bridge { name, .. }
             | Self::Verify { name }
@@ -262,6 +268,7 @@ where
             }
         }
         "driver-launch" => parse_driver_launch(&arguments)?,
+        "driver-credential" => parse_driver_credential(&arguments)?,
         "provision" => parse_provision(&mut arguments, &mut json)?,
         "run-bridge" => {
             take_json_options(&mut arguments, &mut json);
@@ -342,6 +349,25 @@ fn parse_driver_launch(arguments: &[String]) -> Result<Action, LoopError> {
         run_dir: PathBuf::from(&arguments[5]),
         backend,
         arguments: arguments[9..].to_vec(),
+    })
+}
+
+fn parse_driver_credential(arguments: &[String]) -> Result<Action, LoopError> {
+    let [name, flag, driver_bin, request_flag, request] = arguments else {
+        return Err(LoopError::refusal(
+            "driver-credential requires LOOP --driver-bin PATH --request prepare|inspect",
+        ));
+    };
+    if flag != "--driver-bin"
+        || request_flag != "--request"
+        || !matches!(request.as_str(), "prepare" | "inspect")
+    {
+        return Err(LoopError::refusal("driver-credential form is invalid"));
+    }
+    Ok(Action::DriverCredential {
+        name: name.clone(),
+        driver_bin: PathBuf::from(driver_bin),
+        request: request.clone(),
     })
 }
 
@@ -781,6 +807,42 @@ fn execute<R: Runner, W: io::Write>(
                 custody,
                 podman,
                 command,
+                locale,
+            )?;
+            let (status, wall) = run_entry(runner, &plan)?;
+            Ok((status, wall, report_file.read()?, None))
+        }
+        Action::DriverCredential {
+            driver_bin,
+            request,
+            ..
+        } => {
+            let settings = crate::workers_settings::read_execution_settings(
+                caller_home,
+                record,
+                runs_root,
+                Some("claude"),
+            )?;
+            if Path::new(&settings.driver_argv[0]) != driver_bin {
+                return Err(LoopError::refusal(
+                    "driver-credential program differs from the validated driver path",
+                ));
+            }
+            let command = vec![
+                driver_bin.to_string_lossy().into_owned(),
+                "_claude-provider".into(),
+                request.clone(),
+                record.name.clone(),
+            ];
+            let plan = ordinary_entry_plan(
+                record,
+                runs_root,
+                executable,
+                caller_home,
+                &report_file.path,
+                custody,
+                podman,
+                &command,
                 locale,
             )?;
             let (status, wall) = run_entry(runner, &plan)?;

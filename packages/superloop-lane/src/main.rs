@@ -1010,6 +1010,28 @@ fn main() -> std::process::ExitCode {
         option_env!("SUPERLOOP_TOOLS_COMMIT"),
     );
     let raw = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if raw.first().is_some_and(|word| word == "_claude-provider") {
+        let result = match raw.as_slice() {
+            [_, request, _loop_name] if request == "prepare" => {
+                superloop_lane::credential::prepare_private_claude_source()
+                    .map(|_| serde_json::json!({"prepared":true}))
+            }
+            [_, request, _loop_name] if request == "inspect" => {
+                superloop_lane::credential::inspect_private_claude_source()
+            }
+            _ => return std::process::ExitCode::from(2),
+        };
+        return match result {
+            Ok(report) => {
+                println!("{report}");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::ExitCode::from(2)
+            }
+        };
+    }
     if raw.first().is_some_and(|argument| {
         argument == "_mail-worker-birth"
             || argument == "_mail-worker-state"

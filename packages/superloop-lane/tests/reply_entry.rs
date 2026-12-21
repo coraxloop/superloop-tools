@@ -733,7 +733,7 @@ fn resume_plan(home: &Path, runtime: &Path) -> (PathBuf, Vec<u8>) {
     fs::write(
         &probe,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' 'superloop-driver-entry {} 1'\n",
+            "#!/bin/sh\nprintf '%s\\n' 'superloop-driver-entry {} 2'\n",
             env!("CARGO_PKG_VERSION")
         ),
     )

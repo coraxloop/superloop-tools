@@ -891,6 +891,78 @@ fn driver_launch_forwards_argv_and_child_status() {
     );
 }
 
+/// # Panics
+/// Panics if the versioned provider entry takes a caller-selected path or
+/// dispatches a malformed request.
+/// ´claim:entry:driver-credential-binds-loop-and-fixed-private-request´
+/// ´test:integration:driver-credential-binds-loop-and-fixed-private-request´
+#[test]
+fn driver_credential_binds_loop_and_fixed_private_request() {
+    let directory = TestDir::new_safe("driver-credential");
+    let (root, stub) = directory.prepare();
+    let (_, driver, settings, _) = driver_fixture(&directory);
+    let configured = fs::read_to_string(&settings).expect("workers settings");
+    fs::write(
+        &settings,
+        configured.replace(
+            "backend_argv = { codex = [\"/usr/bin/codex\"] }",
+            "backend_argv = { codex = [\"/usr/bin/codex\"], claude = [\"/usr/bin/claude\"] }",
+        ),
+    )
+    .expect("Claude vendor configuration");
+    let log = root.join("credential-podman.log");
+    let program = driver.to_str().expect("driver path");
+    let accepted = run(
+        &root,
+        &stub,
+        &log,
+        0,
+        &[
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            program,
+            "--request",
+            "prepare",
+        ],
+    );
+    assert_eq!(accepted.status.code(), Some(0), "{accepted:?}");
+    let argv = fs::read_to_string(&log).expect("entered command");
+    assert!(argv.contains(&format!("{program} _claude-provider prepare alpha")));
+    for words in [
+        vec![
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            program,
+            "--request",
+            "publish",
+        ],
+        vec![
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            program,
+            "--request",
+            "inspect",
+            "extra",
+        ],
+        vec![
+            "driver-credential",
+            "beta",
+            "--driver-bin",
+            program,
+            "--request",
+            "prepare",
+        ],
+    ] {
+        let refusal_log = root.join("refused-credential-podman.log");
+        let refused = run(&root, &stub, &refusal_log, 0, &words);
+        assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+        assert!(!refusal_log.exists());
+    }
+}
+
 /// ´claim:loophome:entry-refuses-absent-settings-root-before-launch´
 /// ´test:integration:driver-launch-missing-root-setting-refuses-by-name´
 #[test]

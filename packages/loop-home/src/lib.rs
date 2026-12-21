@@ -22,9 +22,9 @@ pub mod verify;
 pub mod workers_settings;
 
 /// Version of the protected boxed driver-entry argument interface.
-pub const DRIVER_ENTRY_INTERFACE_VERSION: u32 = 1;
+pub const DRIVER_ENTRY_INTERFACE_VERSION: u32 = 2;
 
-/// Version one fixes the private argument positions, selector and tail boundary.
+/// Version two retains the original private form and adds bounded provider requests.
 /// ´claim:loophome:driver-entry-interface-version-pins-private-form´
 /// ´test:unit:driver-entry-interface-one-pins-private-form´
 #[cfg(test)]
@@ -34,7 +34,7 @@ fn driver_entry_interface_one_pins_private_form() {
     use std::path::PathBuf;
 
     assert_eq!(
-        DRIVER_ENTRY_INTERFACE_VERSION, 1,
+        DRIVER_ENTRY_INTERFACE_VERSION, 2,
         "update the versioned argument contract with the interface version"
     );
     let parse = |words: Vec<&str>| {
@@ -45,6 +45,65 @@ fn driver_entry_interface_one_pins_private_form() {
             Some(OsStr::new("/fixture/owner")),
         )
     };
+    let provider = parse(vec![
+        "driver-credential",
+        "alpha",
+        "--driver-bin",
+        "/fixture/driver",
+        "--request",
+        "prepare",
+    ])
+    .expect("version two credential form");
+    assert_eq!(
+        provider.action,
+        app::Action::DriverCredential {
+            name: "alpha".into(),
+            driver_bin: PathBuf::from("/fixture/driver"),
+            request: "prepare".into(),
+        }
+    );
+    parse(vec![
+        "driver-credential",
+        "alpha",
+        "--driver-bin",
+        "/fixture/driver",
+        "--request",
+        "publish",
+        "--run",
+        "R",
+        "--purpose",
+        "pure",
+        "--budget",
+        "3600",
+    ])
+    .expect_err("publication waits for protected launch binding");
+    for words in [
+        vec![
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            "/fixture/driver",
+        ],
+        vec![
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            "/fixture/driver",
+            "--request",
+            "publish",
+        ],
+        vec![
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            "/fixture/driver",
+            "--request",
+            "inspect",
+            "extra",
+        ],
+    ] {
+        assert!(parse(words).is_err());
+    }
     for backend in [
         driver_launch::DriverBackend::Codex,
         driver_launch::DriverBackend::Claude,
