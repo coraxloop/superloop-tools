@@ -6656,6 +6656,67 @@ pub(crate) mod tests {
         RequestRecord::decode(value).expect("fixture request")
     }
 
+    /// Build requests-helper and bind SUPERLOOP_TEST_REQUESTS_HELPER before running this ignored test.
+    /// This fixture measures the production requests status and triage command paths.
+    /// ´test:unit:door-p0-measurement-b-fixture´
+    #[test]
+    #[ignore = "operator measurement fixture; constructs independent request histories"]
+    fn door_p0_measurement_b_fixture() {
+        use std::io::Write as _;
+
+        let mut roots = Vec::new();
+        let mut addressed = Vec::new();
+        for unrelated in [8_usize, 80] {
+            let fixture = Fixture::new();
+            roots.push(fixture.home.clone());
+            let store = fixture.store();
+            let target = fixture_request("R", "1a", 3000, Mode::Audit, "undecided");
+            addressed.push(serde_json::to_vec(target.value()).expect("target bytes"));
+            store.file(target).expect("addressed request");
+            let mut unrelated_payload_bytes = 0_usize;
+            for index in 0..unrelated {
+                let nonce = format!("{index:04x}");
+                let row = fixture_request("S", &nonce, 3001, Mode::Audit, "undecided");
+                unrelated_payload_bytes +=
+                    serde_json::to_vec(row.value()).expect("row bytes").len();
+                store.file(row).expect("unrelated request");
+            }
+            let started = std::time::Instant::now();
+            let read = fixture
+                .command(&["status", "alpha"], b"")
+                .expect("status command");
+            let read_us = started.elapsed().as_micros();
+            assert_eq!(
+                read["door_judgements"]
+                    .as_array()
+                    .expect("status rows")
+                    .len(),
+                unrelated + 1
+            );
+            let decision = json!([{"id":"R:1a","action":"mark","reason":"measurement fixture"}]);
+            let input = serde_json::to_vec(&decision).expect("decision bytes");
+            let started = std::time::Instant::now();
+            let changed = fixture
+                .command(&["triage", "alpha", "R"], &input)
+                .expect("triage command");
+            let change_us = started.elapsed().as_micros();
+            assert_eq!(changed["changed"], 1);
+            let target_rows = store.list_run("R").expect("target read");
+            assert_eq!(target_rows.len(), 1);
+            assert_eq!(target_rows[0].value()["state"], "marked");
+            writeln!(std::io::stderr().lock(), "B_FIXTURE {}", json!({
+                "kind":"request-command-fixture","request_count":unrelated + 1,
+                "unrelated_records":unrelated,"unrelated_payload_bytes":unrelated_payload_bytes,
+                "addressed_payload_bytes":addressed.last().expect("target").len(),
+                "read_command":"requests status alpha","read_us":read_us,
+                "change_command":"requests triage alpha R < DECISION_JSON","change_us":change_us,
+                "decision_bytes":input.len(),"root":fixture.home
+            })).expect("measurement output");
+        }
+        assert_ne!(roots[0], roots[1]);
+        assert_eq!(addressed[0], addressed[1]);
+    }
+
     /// ´test:unit:snapshot-failure-preserves-durable-door-filings´
     #[test]
     fn snapshot_failure_preserves_durable_door_filings() {
