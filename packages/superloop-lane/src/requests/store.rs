@@ -6659,6 +6659,51 @@ pub(crate) mod tests {
         RequestRecord::decode(value).expect("fixture request")
     }
 
+    /// ´test:unit:triage-hash-bytes-grow-with-unrelated-waiting-records´
+    #[test]
+    fn triage_hash_bytes_grow_with_unrelated_waiting_records() {
+        let mut counts = Vec::new();
+        for unrelated in [1_usize, 3] {
+            let fixture = Fixture::new();
+            let store = fixture.store();
+            store
+                .file(fixture_request("R", "1a", 3000, Mode::Audit, "undecided"))
+                .expect("addressed request");
+            for index in 0..unrelated {
+                store
+                    .file(fixture_request(
+                        "S",
+                        &format!("{index:04x}"),
+                        3001,
+                        Mode::Audit,
+                        "undecided",
+                    ))
+                    .expect("unrelated request");
+            }
+            let decision = json!([{"id":"R:1a","action":"mark","reason":"hash witness"}]);
+            let changed = fixture
+                .command(
+                    &["triage", "alpha", "R"],
+                    &serde_json::to_vec(&decision).expect("decision"),
+                )
+                .expect("triage");
+            assert_eq!(changed["changed"], 1);
+            let line = super::hold::take_last_release().expect("triage hold release");
+            let observation: serde_json::Value = serde_json::from_str(
+                line.strip_prefix("door-request-lock ")
+                    .expect("lock prefix")
+                    .trim_end(),
+            )
+            .expect("lock observation");
+            assert_eq!(observation["path"], "collection_triage");
+            counts.push(observation["hashed_bytes"].as_u64().expect("hashed bytes"));
+        }
+        assert!(
+            counts[1] >= counts[0] + 4 * b"door\0alpha\0S:0000".len() as u64,
+            "one to three unrelated records must add at least two request-id digests per record: {counts:?}"
+        );
+    }
+
     /// Build requests-helper and bind `SUPERLOOP_TEST_REQUESTS_HELPER` before running this ignored test.
     /// This fixture measures the production requests status and triage command paths.
     /// ´test:unit:door-p0-measurement-b-fixture´
@@ -6670,6 +6715,14 @@ pub(crate) mod tests {
         const SAMPLES_PER_POPULATION: usize = 4;
         let build_profile = std::env::current_exe()
             .expect("test executable")
+            .ancestors()
+            .filter_map(|path| path.file_name().and_then(|name| name.to_str()))
+            .find(|name| matches!(*name, "debug" | "release" | "gate"))
+            .unwrap_or("unknown")
+            .to_owned();
+        let helper_executable = std::env::var("SUPERLOOP_TEST_REQUESTS_HELPER")
+            .expect("registered requests helper path");
+        let helper_build_profile = std::path::Path::new(&helper_executable)
             .ancestors()
             .filter_map(|path| path.file_name().and_then(|name| name.to_str()))
             .find(|name| matches!(*name, "debug" | "release" | "gate"))
@@ -6724,6 +6777,7 @@ pub(crate) mod tests {
                 writeln!(std::io::stderr().lock(), "B_FIXTURE {}", json!({
                 "kind":"request-command-fixture","request_count":unrelated + 1,
                 "build_profile":build_profile,"debug_assertions":cfg!(debug_assertions),
+                    "helper_executable":helper_executable,"helper_build_profile":helper_build_profile,
                 "sample_index":sample_index,"samples_per_population":SAMPLES_PER_POPULATION,
                 "unrelated_records":unrelated,"unrelated_payload_bytes":unrelated_payload_bytes,
                 "addressed_payload_bytes":addressed.last().expect("target").len(),

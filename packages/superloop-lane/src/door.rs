@@ -4205,6 +4205,15 @@ fn serve_request_with_agent_at_context(
         let mut reply = transport::refusal(registration, peer, reason, started);
         reply["schema"] = json!(3);
         reply["request_record_error"] = json!(detail);
+        if let Some(effect) = wait
+            .observed_effect
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            reply["mediation_wall_seconds"] = effect["mediation_wall_seconds"].clone();
+            reply["compute_wall_seconds"] = effect["compute_wall_seconds"].clone();
+        }
         wait.report(&mut reply);
         wait.write_final(&reply, admission_deadline)?;
         return Ok((reply, Vec::new()));
@@ -7770,10 +7779,16 @@ mod tests {
                 assert!(
                     effect["judgement_wall_seconds"]
                         .as_f64()
-                        .is_some_and(|wall| wall < 1.5),
-                    "judgement={} compute={}",
+                        .zip(effect["ending"]["workspace_route"]["node_start_ms"].as_u64())
+                        .is_some_and(|(wall, start)| {
+                            Duration::try_from_secs_f64(wall)
+                                .ok()
+                                .and_then(|span| u64::try_from(span.as_millis()).ok())
+                                .is_some_and(|milliseconds| milliseconds <= start)
+                        }),
+                    "judgement={} node_start={}",
                     effect["judgement_wall_seconds"],
-                    effect["compute_wall_seconds"]
+                    effect["ending"]["workspace_route"]["node_start_ms"]
                 );
                 assert!(effect["mediation_wall_seconds"].is_null());
                 assert_eq!(
@@ -7822,6 +7837,14 @@ mod tests {
                     "door-request-deadline"
                 );
                 assert_eq!(workspace.value()["effect"]["ending"]["cause"], "deadline");
+                assert_eq!(
+                    reply["mediation_wall_seconds"],
+                    workspace.value()["effect"]["mediation_wall_seconds"]
+                );
+                assert_eq!(
+                    reply["compute_wall_seconds"],
+                    workspace.value()["effect"]["compute_wall_seconds"]
+                );
             }
             if retake_blocked {
                 assert_eq!(reply["retry_after_seconds"], 30);

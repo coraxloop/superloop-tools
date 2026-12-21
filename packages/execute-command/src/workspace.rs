@@ -57,6 +57,7 @@ pub fn canonical_digest<T: Serialize>(value: &T) -> Result<String, Refusal> {
     }
     let value = sorted(serde_json::to_value(value).map_err(|e| protocol(e.to_string()))?);
     let bytes = serde_json::to_vec(&value).map_err(|e| protocol(e.to_string()))?;
+    crate::rubric::observe_digest(bytes.len());
     let mut hex = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {
         let _written = write!(hex, "{byte:02x}");

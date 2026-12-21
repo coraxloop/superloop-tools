@@ -193,6 +193,13 @@ impl std::fmt::Write for Line {
 }
 
 thread_local! { static ACTIVE: RefCell<Weak<Mutex<Hold>>> = const { RefCell::new(Weak::new()) }; }
+#[cfg(test)]
+thread_local! { static LAST_RELEASE: RefCell<Option<String>> = const { RefCell::new(None) }; }
+
+#[cfg(test)]
+pub(super) fn take_last_release() -> Option<String> {
+    LAST_RELEASE.with(|slot| slot.borrow_mut().take())
+}
 
 /// Storage is allocated before flock; ownership permits a guard to be released
 /// by another thread. Phase updates use only its fixed counters and a mutex.
@@ -225,6 +232,7 @@ impl Guard {
             hold.active = true;
         }
         execute_command::rubric::set_thread_digest_observer(Some(hashed_bytes));
+        request_core::set_thread_digest_observer(Some(hashed_bytes));
     }
     pub fn waited(&mut self, started: Instant) {
         if let Ok(hold) = self.hold.lock() {
@@ -255,6 +263,17 @@ impl Drop for Guard {
         // StoreLock's file field has already closed. Journal backpressure must
         // not extend the request flock; the bounded line was prepared under it.
         if let Some(line) = &self.line {
+            #[cfg(test)]
+            if self
+                .hold
+                .lock()
+                .is_ok_and(|hold| hold.path == "collection_triage")
+            {
+                LAST_RELEASE.with(|slot| {
+                    *slot.borrow_mut() =
+                        Some(String::from_utf8_lossy(&line.bytes[..line.len]).into_owned());
+                });
+            }
             #[cfg(not(test))]
             let _logged = std::io::stderr().lock().write_all(&line.bytes[..line.len]);
             #[cfg(test)]
