@@ -397,7 +397,7 @@ labels = [
   { label = "proto:dispatch:external-interruption-resume", head = "Protocol (External interruption resumes one thread)", kind = "proto", file = "docs/spec/dispatch.md" },
   { label = "proto:dispatch:heartbeat-supervision", head = "Protocol (Heartbeat supervision)", kind = "proto", file = "docs/spec/dispatch.md" },
   { label = "proto:dispatch:inbox-watcher", head = "Protocol (Loop inbox watcher)", kind = "proto", file = "docs/spec/dispatch.md" },
-  { label = "proto:dispatch:log-eater-callback", head = "Protocol (Sonnet watcher callback)", kind = "proto", file = "docs/spec/dispatch.md" },
+  { label = "proto:dispatch:log-eater-callback", head = "Protocol (Lane watcher callback)", kind = "proto", file = "docs/spec/dispatch.md" },
   { label = "proto:dispatch:normal-tier-probe", head = "Protocol (Normal-tier probe)", kind = "proto", file = "docs/spec/dispatch.md" },
   { label = "proto:dispatch:owner-questions", head = "Protocol (Questions to the owner)", kind = "proto", file = "docs/spec/dispatch.md" },
   { label = "proto:dispatch:read-back-gate", head = "Protocol (Read-back gate)", kind = "proto", file = "docs/spec/dispatch.md" },
@@ -568,7 +568,7 @@ labels = [
   { label = "rule:dispatch:explicit-model", head = "Rule (Explicit model)", kind = "rule", file = "docs/spec/dispatch.md" },
   { label = "rule:dispatch:explicit-read-back", head = "Rule (Explicit read-back policy)", kind = "rule", file = "docs/spec/dispatch.md" },
   { label = "rule:dispatch:explicit-reasoning", head = "Rule (Explicit reasoning depth)", kind = "rule", file = "docs/spec/dispatch.md" },
-  { label = "rule:dispatch:follower-exception", head = "Rule (Sonnet watcher exception)", kind = "rule", file = "docs/spec/dispatch.md" },
+  { label = "rule:dispatch:follower-exception", head = "Rule (Watcher exception)", kind = "rule", file = "docs/spec/dispatch.md" },
   { label = "rule:dispatch:gated-tier-audit", head = "Rule (Gated-tier audit)", kind = "rule", file = "docs/spec/dispatch.md" },
   { label = "rule:dispatch:host-removal-authority", head = "Rule (Removal authority follows the place)", kind = "rule", file = "docs/spec/dispatch.md" },
   { label = "rule:dispatch:lane-branch-merge-in", head = "Rule (Lane branches merge in, never rewrite)", kind = "rule", file = "docs/spec/dispatch.md" },
@@ -610,7 +610,7 @@ labels = [
   { label = "rule:hooks:unprompted-arm-violation", head = "Rule (Unprompted-arm violation)", kind = "rule", file = "docs/spec/hooks.md" },
   { label = "rule:lanes:append-only-events", head = "Rule (Append-only events)", kind = "rule", file = "docs/spec/lanes.md" },
   { label = "rule:lanes:budget-overrun", head = "Rule (Budget overrun)", kind = "rule", file = "docs/spec/lanes.md" },
-  { label = "rule:lanes:log-eater-replacement", head = "Rule (Sonnet watcher replacement)", kind = "rule", file = "docs/spec/lanes.md" },
+  { label = "rule:lanes:log-eater-replacement", head = "Rule (Lane watcher replacement)", kind = "rule", file = "docs/spec/lanes.md" },
   { label = "rule:lanes:producer-liveness-contradicts-stall", head = "Rule (Producer liveness contradicts stall)", kind = "rule", file = "docs/spec/lanes.md" },
   { label = "rule:lanes:run-isolation", head = "Rule (Run isolation)", kind = "rule", file = "docs/spec/lanes.md" },
   { label = "rule:lanes:runaway-termination", head = "Rule (Runaway termination)", kind = "rule", file = "docs/spec/lanes.md" },
@@ -682,7 +682,7 @@ labels = [
   { label = "scenario:coreos:restate-rehearsal", head = "Scenario (Cluster identity restoration)", kind = "scenario", file = "docs/coreos/data-services.md" },
   { label = "scenario:coreos:restic-rehearsal", head = "Scenario (Practice backup and restore)", kind = "scenario", file = "docs/coreos/data-services.md" },
   { label = "scenario:coreos:window-reboot", head = "Scenario (First scheduled update reboot)", kind = "scenario", file = "docs/coreos/operations.md" },
-  { label = "scenario:dispatch:log-eater-loss", head = "Scenario (Sonnet watcher loss)", kind = "scenario", file = "docs/spec/dispatch.md" },
+  { label = "scenario:dispatch:log-eater-loss", head = "Scenario (Lane watcher loss)", kind = "scenario", file = "docs/spec/dispatch.md" },
   { label = "scenario:dispatch:read-back-correction", head = "Scenario (Read-back correction)", kind = "scenario", file = "docs/spec/dispatch.md" },
   { label = "scenario:dispatch:stalled-worker", head = "Scenario (Stalled worker)", kind = "scenario", file = "docs/spec/dispatch.md" },
   { label = "scenario:dispatch:terminal-worker-failure", head = "Scenario (Terminal worker failure)", kind = "scenario", file = "docs/spec/dispatch.md" },
@@ -1096,7 +1096,7 @@ labels = [
   { label = "spec:harness:user-channels", head = "Operator-visible message channels in the Claude Code harness", kind = "spec", file = "docs/harness-user-channels.md" },
   { label = "spec:hooks:hook-state-machines", head = "Hook state machines", kind = "spec", file = "docs/spec/hooks.md" },
   { label = "spec:lanes:final-lane-report", head = "Specification (Final lane report)", kind = "spec", file = "docs/spec/lanes.md" },
-  { label = "spec:lanes:watcher-verdicts", head = "Specification (Watcher verdicts)", kind = "spec", file = "docs/spec/lanes.md" },
+  { label = "spec:lanes:watcher-verdicts", head = "Specification (Lane-watch verdicts)", kind = "spec", file = "docs/spec/lanes.md" },
   { label = "spec:lanes:worker-lane-lifecycle", head = "Worker-lane lifecycle", kind = "spec", file = "docs/spec/lanes.md" },
   { label = "spec:mail:superloop-mail-system", head = "Superloop mail system", kind = "spec", file = "docs/spec/mail.md" },
   { label = "spec:nodemail:node-mail-system", head = "Mail among compute-node accounts", kind = "spec", file = "docs/spec/node-mail.md" },
@@ -1124,7 +1124,7 @@ labels = [
   { label = "term:architecture:evidence", head = "Terminology (Evidence)", kind = "term", file = "docs/spec/architecture.md" },
   { label = "term:conformance:green-check", head = "Terminology (Green check)", kind = "term", file = "docs/spec/conformance.md" },
   { label = "term:dispatch:degraded-mode", head = "Terminology (Degraded mode)", kind = "term", file = "docs/spec/dispatch.md" },
-  { label = "term:dispatch:follower-task", head = "Terminology (Sonnet watcher task)", kind = "term", file = "docs/spec/dispatch.md" },
+  { label = "term:dispatch:follower-task", head = "Terminology (Watcher role)", kind = "term", file = "docs/spec/dispatch.md" },
   { label = "term:dispatch:normal-mode", head = "Terminology (Normal mode)", kind = "term", file = "docs/spec/dispatch.md" },
   { label = "term:lanes:fresh-launch", head = "Terminology (Fresh launch)", kind = "term", file = "docs/spec/lanes.md" },
   { label = "term:lanes:gated-resume", head = "Terminology (Gated resume)", kind = "term", file = "docs/spec/lanes.md" },
@@ -1170,7 +1170,7 @@ labels = [
 
 [source]
 owner = "ORCHESTRATION"
-commit = "d38a7304ffc5b3b1e9d13838bc0ac40eb5b9a10f"
+commit = "acf5ffdb862fe2148cb9ee949cf7bcfe5d5be8c2"
 
 [kinds]
 environments = [
