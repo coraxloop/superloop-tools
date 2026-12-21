@@ -502,6 +502,12 @@ fn run_with_observer(
     request: &Request,
     mut measure_observer: impl FnMut(&Value, &Path) -> Result<Value, LaneError>,
 ) -> Result<Value, LaneError> {
+    if crate::home::private_is_active() || Uid::effective().is_root() {
+        return Err(LaneError::input(
+            "repin-door-context",
+            "run the preview or apply form from the owning host account outside superloop enter",
+        ));
+    }
     let started = std::time::Instant::now();
     let owner = Uid::effective().as_raw();
     let config = owner_home.join(".config/loops").join(&request.loop_name);

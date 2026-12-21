@@ -1200,13 +1200,15 @@ fn host_door_group(owner_home: &Path, door_path: &Path, owner: u32) -> Result<u3
     let directory = pinned::open_protected(owner_home, door_path, owner)?;
     let stat = fstat(&directory)
         .map_err(|error| LaneError::input("install-door-generation", error.to_string()))?;
-    if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR
-        || stat.st_uid != owner
-        || stat.st_mode & 0o7777 != 0o750
-    {
+    let differences = crate::plan::door_directory_differences(&stat, owner, stat.st_gid);
+    if !differences.is_empty() {
         return Err(LaneError::input(
             "install-door-generation",
-            "registered socket directory differs",
+            format!(
+                "{}: {}; reconcile the current installation before retrying",
+                door_path.display(),
+                differences.join("; ")
+            ),
         ));
     }
     Ok(stat.st_gid)
@@ -4163,21 +4165,101 @@ mod tests {
         let refusal = crate::plan::door_pin(home, "alpha", &template, &sockets, owner, group)
             .expect_err("recorded group must match directory");
         assert_eq!(refusal.kind, "door-generation");
-        assert_eq!(refusal.detail, "registered socket directory differs");
+        assert!(
+            refusal
+                .detail
+                .contains(&sockets.join("door").display().to_string())
+        );
+        assert!(refusal.detail.contains(&format!(
+            "group gid expected {}, observed {observed}",
+            observed.wrapping_add(1)
+        )));
+        assert!(
+            refusal
+                .detail
+                .contains("reconcile the current installation before retrying")
+        );
+        generation["host_door_gid"] = json!(observed);
+        file(
+            &path,
+            &serde_json::to_vec(&generation).expect("restored group"),
+            0o600,
+        );
+        assert_door_directory_refusals(home, &template, &sockets, owner, group, observed);
+        assert_malformed_group_refusal(
+            home,
+            &path,
+            &template,
+            &sockets,
+            owner,
+            group,
+            &mut generation,
+        );
+    }
+
+    fn assert_malformed_group_refusal(
+        home: &Path,
+        path: &Path,
+        template: &Path,
+        sockets: &Path,
+        owner: u32,
+        group: u32,
+        generation: &mut serde_json::Value,
+    ) {
         generation["host_door_gid"] = json!("bad");
         generation["template_dir"] = json!(home.join("other-template"));
         file(
-            &path,
+            path,
             &serde_json::to_vec(&generation).expect("malformed other-root generation"),
             0o600,
         );
         let malformed_other_root =
-            crate::plan::door_pin(home, "alpha", &template, &sockets, owner, group)
+            crate::plan::door_pin(home, "alpha", template, sockets, owner, group)
                 .expect_err("malformed group refuses before other roots");
         assert_eq!(malformed_other_root.kind, "door-generation");
         assert_eq!(
             malformed_other_root.detail,
             "recorded host door group is absent"
+        );
+    }
+
+    fn assert_door_directory_refusals(
+        home: &Path,
+        template: &Path,
+        sockets: &Path,
+        owner: u32,
+        group: u32,
+        observed: u32,
+    ) {
+        let door_directory = sockets.join("door");
+        let mut wrong_owner = nix::sys::stat::stat(&door_directory).expect("door metadata");
+        wrong_owner.st_uid = owner.wrapping_add(1);
+        let owner_differences =
+            crate::plan::door_directory_differences(&wrong_owner, owner, observed);
+        assert!(owner_differences.iter().any(|difference| difference
+            == &format!(
+                "owner uid expected {owner}, observed {}",
+                wrong_owner.st_uid
+            )));
+        fs::set_permissions(&door_directory, fs::Permissions::from_mode(0o700))
+            .expect("wrong mode");
+        let mode_refusal = crate::plan::door_pin(home, "alpha", template, sockets, owner, group)
+            .expect_err("wrong mode refuses");
+        assert!(
+            mode_refusal
+                .detail
+                .contains("mode expected 0750, observed 0700")
+        );
+        fs::set_permissions(&door_directory, fs::Permissions::from_mode(0o750))
+            .expect("restore mode");
+        fs::remove_dir_all(&door_directory).expect("remove door directory");
+        file(&door_directory, b"wrong type", 0o750);
+        let type_refusal = crate::plan::door_pin(home, "alpha", template, sockets, owner, group)
+            .expect_err("wrong type refuses");
+        assert!(
+            type_refusal
+                .detail
+                .contains("type expected directory, observed")
         );
     }
 

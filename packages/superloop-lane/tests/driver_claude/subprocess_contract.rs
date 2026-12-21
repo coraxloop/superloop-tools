@@ -108,6 +108,58 @@ use std::time::{Duration, Instant};
 
 use support::{Harness, argument};
 
+/// # Panics
+/// Panics if fresh and resumed Claude launches omit charter evidence.
+/// ´test:integration:claude-launch-records-charter-observation-forms´
+#[test]
+fn claude_launch_records_charter_observation_forms() {
+    let fresh = Harness::new("charter-observation-fresh");
+    let charter = fresh.config().join("CLAUDE.md");
+    fs::write(&charter, b"charter bytes\n").expect("charter source");
+    let result = fresh.run(&[
+        OsStr::new("-t60"),
+        OsStr::new("-nfresh"),
+        OsStr::new("prompt"),
+    ]);
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    let saved: serde_json::Value = serde_json::from_slice(
+        &fs::read(fresh.run_dir("fresh").join("backend-settings.json")).expect("fresh evidence"),
+    )
+    .expect("fresh JSON");
+    assert_eq!(saved["charter_observation"]["form"], "fresh");
+    assert_eq!(saved["charter_observation"]["loaded"], "unknown");
+    assert_eq!(saved["charter_observation"]["state"], "observed");
+    assert_eq!(
+        saved["charter_observation"]["source_path"],
+        charter.to_string_lossy().as_ref()
+    );
+    assert_eq!(saved["charter_observation"]["byte_length"], 14);
+    let start: serde_json::Value = serde_json::from_slice(
+        &fs::read(fresh.run_dir("fresh").join("session-load.json"))
+            .expect("session start evidence"),
+    )
+    .expect("start JSON");
+    assert_eq!(start["charter_observation"], saved["charter_observation"]);
+
+    let resumed = Harness::new("charter-observation-resume");
+    let run_dir = resumed.seed_resume("run", "session-1");
+    let result = resumed.run(&[
+        OsStr::new("-t60"),
+        OsStr::new("-r"),
+        OsStr::new("session-1"),
+        OsStr::new("-d"),
+        argument(&run_dir),
+        OsStr::new("-nnext"),
+        OsStr::new("prompt"),
+    ]);
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    let saved: serde_json::Value = serde_json::from_slice(
+        &fs::read(run_dir.join("backend-settings.json")).expect("resume evidence"),
+    )
+    .expect("resume JSON");
+    assert_eq!(saved["charter_observation"]["form"], "resume");
+}
+
 const USAGE_DIAGNOSTIC: &[u8] = b"claude-lane: usage_error: invalid command-line arguments\n";
 
 /// Missing executable settings refuse before any run directory is allocated.

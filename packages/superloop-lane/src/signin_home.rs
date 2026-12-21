@@ -551,7 +551,7 @@ pub(super) fn lane_home(owner: &Path, name: &str) -> PathBuf {
     owner.join(".config/loops").join(name).join("codex")
 }
 
-fn charter(owner: &Path, supplied: Option<&String>) -> Result<PathBuf> {
+pub(crate) fn charter(owner: &Path, supplied: Option<&String>) -> Result<PathBuf> {
     let path = supplied.map_or_else(
         || owner.join(".local/share/orchestration-instance/docs/tools/worker-charter.md"),
         PathBuf::from,
@@ -559,7 +559,7 @@ fn charter(owner: &Path, supplied: Option<&String>) -> Result<PathBuf> {
     std::path::absolute(path).map_err(|error| format!("--charter: {error}"))
 }
 
-fn validate_charter(path: &Path) -> Result<()> {
+pub(crate) fn validate_charter(path: &Path) -> Result<()> {
     let readable = fs::OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NONBLOCK)

@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-21
+
+### Added
+
+- Deliver the instance publication to ordinary Agy homes through a managed `.gemini/AGENTS.md` link, and document the one-part installer render bound of 22,000 bytes. Compatibility: every ordinary Agy step now needs the instance publication installed and readable. Operations must check each Agy home and `.gemini` for caller ownership and no group or other write; a missing publication reports `agy-charter-source`, an unsafe home `agy-home-unsafe`, and an unsafe `.gemini` `agy-gemini-unsafe`. Before installing, operations must replace any regular file or directory at `<agy home>/.gemini/AGENTS.md`; the driver refuses that object with `agy-charter-link` and never removes it. No per-loop charter registration is owed.
+- Record a bounded per-step charter observation or failure kind in `backend-settings.json` and session-start evidence, with a 16-hex byte handle, file identity, UTC time, driver package version and fresh or resume form; pure steps record exclusion, and boxed Codex records `not_observable_from_driver`. Compatibility: `backend-settings.json` gains `step_policy`; these are new record members, not proof of vendor loading. An Agy run from before mode recording whose successful prior step lacks `step_policy` settles FAILED with `refusal=agy-step-policy-missing` when first resumed, with the dead pid and cause in stderr evidence; a repeated resume proceeds as a new step; an ERROR result remains failed without that record. Reconstruction now reapplies the Agy stream policy, so a step previously settled `ok` can settle FAILED with a classed refusal.
+- Record the boxed-production acceptance and dependency order in the backlog; this changes no installed door behavior.
+
+### Changed
+
+- Select `superloop-lint` v0.28.0 for tools builds and checks. Its regenerated label export adds that release's labels; `build-sync` reads imports through `normalized_imports()`, and Meson admits only a checker whose embedded commit is the selected revision. Compatibility: operations installs `superloop-lint` v0.28.0 before building tools 0.28.0; a 0.27.x checker stops the build and release suites. Build consumers supply the selected checker through `SUPERLOOP_LINTER_BINARY` and resolve the linter repository at its tagged commit.
+
+### Fixed
+
+- Skip processes that vanish during `loop-home`'s UID census, so retirement and migration quiescence do not refuse on their `ENOENT` or `ESRCH` reads.
+- Name observed directory metadata when a door installation or repin preview refuses, and direct host-only door repinning to the owning host account. Compatibility: operators run a repin preview or apply from the owning host account outside `superloop enter`; no key enrollment or estate-map change is owed.
+- Start Agy vendor and preflight children with umask 0022 so their new files exclude group and world write while retaining reads another account may need. Compatibility: the earlier Agy 1.6.1 sandboxed shell probe created a mode 0666 file with umask 0000; operations must remeasure the sandbox shell after this driver change because Agy may reset the child's mask.
+
 ## [0.27.1] - 2026-12-20
 
 ### Fixed
@@ -1594,7 +1612,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.27.1...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.28.0...HEAD
+[0.28.0]: https://github.com/coraxloop/superloop-tools/compare/v0.27.1...v0.28.0
 [0.27.1]: https://github.com/coraxloop/superloop-tools/compare/v0.27.0...v0.27.1
 [0.27.0]: https://github.com/coraxloop/superloop-tools/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/coraxloop/superloop-tools/compare/v0.25.0...v0.26.0

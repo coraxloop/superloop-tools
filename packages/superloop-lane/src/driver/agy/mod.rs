@@ -424,6 +424,17 @@ fn isolated_environment(
     Ok(())
 }
 
+#[allow(unsafe_code)]
+fn set_vendor_umask(command: &mut Command) {
+    // SAFETY: the child hook captures nothing and calls only async-signal-safe umask.
+    unsafe {
+        command.pre_exec(|| {
+            nix::sys::stat::umask(Mode::from_bits_truncate(0o022));
+            Ok(())
+        });
+    }
+}
+
 struct PreflightChild(Child);
 
 impl Drop for PreflightChild {
@@ -445,6 +456,7 @@ fn pure_version(selected: &Path, cwd: &Path, run_dir: &Path) -> Result<(), Strin
         .stderr(Stdio::null())
         .process_group(0);
     isolated_environment(&mut command, selected, run_dir)?;
+    set_vendor_umask(&mut command);
     let mut child = PreflightChild(
         command
             .spawn()
@@ -528,6 +540,7 @@ fn auth_status(selected: &Path, cwd: &Path, run_dir: &Path) -> Result<(), String
         .stderr(Stdio::piped())
         .process_group(0);
     isolated_environment(&mut command, selected, run_dir)?;
+    set_vendor_umask(&mut command);
     let child = command
         .spawn()
         .map_err(|error| format!("agy-auth-preflight-spawn: {error}"))?;
@@ -607,6 +620,10 @@ impl Backend for AgyBackend {
         matches!(
             code,
             "agy-auth-absent"
+                | "agy-charter-source"
+                | "agy-home-unsafe"
+                | "agy-gemini-unsafe"
+                | "agy-charter-link"
                 | "agy-pure-custody-incomplete"
                 | "agy-auth-preflight-spawn"
                 | "agy-unexpected-permission-mode"
@@ -638,6 +655,7 @@ impl Backend for AgyBackend {
             .map_err(|error| error.to_string())?
             .push(run_dir.to_path_buf());
         if !config.pure() {
+            home::prepare(home)?;
             clean_pure_credentials_and_runtime(run_dir)
                 .map_err(|error| format!("agy-pure-custody-incomplete: {error}"))?;
         }
@@ -666,6 +684,7 @@ impl Backend for AgyBackend {
             .arg(&session_settings)
             .current_dir(config.workdir());
         isolated_environment(&mut command, &selected, run_dir)?;
+        set_vendor_umask(&mut command);
         match (config.pure(), config.sandbox().to_str()) {
             (true, _) => {
                 command.args(["--mode", "plan", "--sandbox", "--disable-slash-commands"]);
@@ -873,6 +892,37 @@ impl Backend for AgyBackend {
         empty_denied_refusal(self, events)
     }
 
+    fn reconstructed_stream_policy_refusal(
+        &self,
+        config: &Config,
+        run_dir: &Path,
+        events: &[u8],
+    ) -> Option<String> {
+        if !config.pure() {
+            return self.stream_policy_refusal(config, events);
+        }
+        if config.workdir() != run_dir.join("cwd") {
+            return Some(
+                "agy-pure-custody-incomplete: recorded working directory differs from run cwd"
+                    .into(),
+            );
+        }
+        let Ok(mut paths) = self.pure_cwds.lock() else {
+            return Some("agy-pure-custody-incomplete: pure cwd record unavailable".into());
+        };
+        paths.push(config.workdir().to_path_buf());
+        drop(paths);
+        let refusal = self.stream_policy_refusal(config, events);
+        if let Ok(mut paths) = self.pure_cwds.lock() {
+            paths.retain(|path| path != config.workdir());
+        }
+        refusal
+    }
+
+    fn reconstruction_requires_recorded_mode(&self) -> bool {
+        true
+    }
+
     fn stream_policy_notice(&self, events: &[u8]) -> Option<String> {
         let names = denied_action_names(events)?;
         self.last_message(events)
@@ -890,6 +940,14 @@ impl Backend for AgyBackend {
 
     fn config_dir(&self) -> Option<PathBuf> {
         self.home.clone()
+    }
+
+    fn charter_path(&self) -> Option<PathBuf> {
+        self.config_dir().map(|home| home.join(".gemini/AGENTS.md"))
+    }
+
+    fn backend_version(&self) -> &'static str {
+        env!("CARGO_PKG_VERSION")
     }
 
     fn lock_file(&self) -> &'static str {

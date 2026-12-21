@@ -840,6 +840,7 @@ pub(crate) fn private_entry<W: io::Write, E: io::Write>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::io::Write as _;
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{PermissionsExt as _, chown};
     use std::process::Command;
@@ -1556,6 +1557,42 @@ pub(crate) mod tests {
         }
     }
 
+    struct NamespaceFixtureCleanup(PathBuf);
+
+    impl Drop for NamespaceFixtureCleanup {
+        fn drop(&mut self) {
+            let result = Command::new("/usr/bin/podman")
+                .args(["unshare", "/usr/bin/rm", "-rf"])
+                .arg(&self.0)
+                .output();
+            if std::thread::panicking() {
+                match result {
+                    Ok(output) if output.status.success() => {}
+                    Ok(output) => {
+                        drop(writeln!(
+                            std::io::stderr().lock(),
+                            "namespace fixture cleanup failed: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        ));
+                    }
+                    Err(error) => {
+                        drop(writeln!(
+                            std::io::stderr().lock(),
+                            "namespace fixture cleanup failed: {error}"
+                        ));
+                    }
+                }
+            } else {
+                let result = result.expect("namespace fixture cleanup");
+                assert!(
+                    result.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+        }
+    }
+
     pub fn exercise_migration_fixture() {
         if let Some(home) = std::env::var_os(CHILD) {
             assert_eq!(
@@ -1572,6 +1609,7 @@ pub(crate) mod tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&root).expect("fixture root");
+        let _cleanup = NamespaceFixtureCleanup(root.clone());
         exercise_parent_quiescence(&root);
         exercise_public_scan(&root);
         let home = root.join("home");
@@ -1602,15 +1640,5 @@ pub(crate) mod tests {
         )
         .expect("host writes through held scratch descriptor");
         nix::unistd::write(&file, b"owner scratch").expect("scratch bytes");
-        let cleanup = Command::new("/usr/bin/podman")
-            .args(["unshare", "/usr/bin/rm", "-rf"])
-            .arg(&root)
-            .output()
-            .expect("fixture cleanup");
-        assert!(
-            cleanup.status.success(),
-            "{}",
-            String::from_utf8_lossy(&cleanup.stderr)
-        );
     }
 }

@@ -4,7 +4,7 @@
 //! |---|---:|---|
 //! | Copy transaction | 7 | New, unchanged, changed, idempotent, wrong mode, source alias, and fixture map |
 //! | Preflight boundaries | 12 | Escape, duplicate, missing input, destination symlinks, backup identity, mode, schema exclusivity and root normalization |
-//! | Rendering | 17 | Determinism, order, section bijection, uniqueness, base conflict, leftovers, overlay shape, parts, and cap |
+//! | Rendering | 18 | Determinism, order, section bijection, uniqueness, base conflict, leftovers, overlay shape, parts, and cap |
 //! | Dry-run and reporting | 4 | Zero mutation, stable statuses, terminal framing, and refusal summaries |
 //! | Build, provenance and registry | 10 | Build records and refusals, staged and live domains, commit-sensitive provenance, inherited Git isolation, release identity, registry roots and collisions |
 
@@ -980,6 +980,31 @@ fn rendered_size_cap_is_inclusive_and_refuses_before_target_touch() {
     assert!(!target.with_file_name("target.md.pre-deploy").exists());
 }
 
+/// # Panics
+/// Panics if the charter publication bound changes accepted bytes or touches an oversized target.
+/// ´test:unit:single-part-charter-bound-preserves-source-and-prior-target´
+#[test]
+fn single_part_charter_bound_preserves_source_and_prior_target() {
+    let fixture = Fixture::new();
+    let mut charter = b"# Charter\n".to_vec();
+    charter.resize(21_999, b'x');
+    charter.push(b'\n');
+    fixture.source("charter.md", &charter);
+    let map = parts_map("{ base = \"charter.md\" }", 22_000);
+    fixture.run(&map, false).expect("exact bound");
+    let target = fixture.root.join("combined.md");
+    assert_eq!(fs::read(&target).expect("published charter"), charter);
+
+    let before = stamp(&target);
+    charter.insert(charter.len() - 1, b'x');
+    fixture.source("charter.md", &charter);
+    let error = fixture.run(&map, false).expect_err("oversized charter");
+    assert_eq!(error.reason(), RefusalReason::RenderedSize);
+    assert_eq!(stamp(&target), before);
+}
+
+/// # Panics
+/// Panics if the fixture or dry-run contract fails.
 /// ´test:unit:dry-run-plans-new-and-changed-targets-with-zero-mutation´
 #[test]
 fn dry_run_plans_new_and_changed_targets_with_zero_mutation() {

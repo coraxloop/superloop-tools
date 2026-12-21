@@ -10,11 +10,13 @@ use std::process::{Command, Output, Stdio};
 const MOCK: &[u8] = br#"#!/bin/sh
 MOCK_ROOT=${0%/*}
 if [ "$1" = --version ]; then
+  umask > "$MOCK_ROOT/version-umask"
   if [ -f "$MOCK_ROOT/version-descendant" ]; then (sleep 30) & fi
   if [ -f "$MOCK_ROOT/version-case" ]; then cat "$MOCK_ROOT/version-case"; else printf '%s\n' '1.6.0'; fi
   exit 0
 fi
 if [ "$1" = login ] && [ "$2" = --status ]; then
+  umask > "$MOCK_ROOT/auth-umask"
   cat /proc/$$/environ > "$MOCK_ROOT/auth-env0"
   printf '%s\n' "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$BROWSER" "$SUPERLOOP_HEADLESS_LANE" "${ANTIGRAVITY_CSRF_TOKEN:-}" "${ANTIGRAVITY_OTHER:-}" "$XDG_RUNTIME_DIR" "$TMPDIR" "${DBUS_SESSION_BUS_ADDRESS:-}" "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "${GOOGLE_APPLICATION_CREDENTIALS:-}" "${GEMINI_API_KEY:-}" "${AGY_ADC_AUTH:-}" > "$MOCK_ROOT/auth-environment"
   if [ -f "$MOCK_ROOT/login-delay" ]; then sleep 10; fi
@@ -23,6 +25,7 @@ if [ "$1" = login ] && [ "$2" = --status ]; then
   exit 0
 fi
 printf '%s\n' "$@" > "$MOCK_ROOT/argv"
+umask > "$MOCK_ROOT/step-umask"
 cat /proc/$$/environ > "$MOCK_ROOT/step-env0"
 stat -c '%a' "$XDG_RUNTIME_DIR" "$TMPDIR" > "$MOCK_ROOT/runtime-modes"
 stat -c '%a' "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR" "$TMPDIR" > "$MOCK_ROOT/all-modes"
@@ -85,6 +88,7 @@ case "$MOCK_RESULT" in
   empty-allowed) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"","denied_actions":[]}}' ;;
   answered-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer","denied_actions":[{"action":"read_file"}]}}' ;;
   error-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"ERROR","response":"failure","denied_actions":[{"action":"read_file"}]}}' ;;
+  nonzero-success-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer","denied_actions":[{"action":"read_file"}]}}' ;;
   undenied) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"write_file"}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer"}}' ;;
   manage-task) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","tool_name":"manage_task","state":"DONE","output":"No background tasks are currently running."}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer"}}' ;;
   denied) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"write_file"}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer","denied_actions":[{"action":"write_file"}]}}' ;;
@@ -94,10 +98,255 @@ case "$MOCK_RESULT" in
   error) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"ERROR","response":"failure","duration_seconds":0.5}}' ;;
   truncated) printf '%s' '{"event":"result"' ;;
 esac
+if [ "$MOCK_RESULT" = nonzero-success-denied ]; then exit 1; fi
 "#;
 
 fn driver() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_superloop-lane"))
+}
+
+/// # Panics
+/// Panics if launched Agy steps omit fresh or resume charter evidence.
+/// ´test:integration:agy-launch-records-charter-observation-forms´
+#[test]
+fn agy_launch_records_charter_observation_forms() {
+    let fixture = Fixture::new();
+    let charter = fixture.agy_home.join(".gemini/AGENTS.md");
+    let publication = fixture
+        .home
+        .join(".local/share/orchestration-instance/docs/tools/worker-charter.md");
+    fs::write(&publication, b"charter bytes\n").expect("charter publication");
+    let fresh = fixture.run("start", &["-t60", "-nfirst", "hello"], b"");
+    assert_eq!(fresh.status.code(), Some(0), "{fresh:?}");
+    let run_dir = fixture.fresh_run_dir("first");
+    let saved: serde_json::Value = serde_json::from_slice(
+        &fs::read(run_dir.join("backend-settings.json")).expect("fresh evidence"),
+    )
+    .expect("fresh JSON");
+    assert_eq!(saved["charter_observation"]["form"], "fresh");
+    assert_eq!(saved["charter_observation"]["loaded"], "unknown");
+    assert_eq!(saved["charter_observation"]["state"], "observed");
+    assert_eq!(
+        saved["charter_observation"]["source_path"],
+        charter.to_string_lossy().as_ref()
+    );
+    assert_eq!(saved["charter_observation"]["byte_length"], 14);
+    let resumed = fixture.run(
+        "resume",
+        &[
+            "-t60",
+            "-r",
+            "session-1",
+            "-d",
+            run_dir.to_str().expect("run path"),
+            "-nsecond",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(resumed.status.code(), Some(0), "{resumed:?}");
+    let saved: serde_json::Value = serde_json::from_slice(
+        &fs::read(run_dir.join("backend-settings.json")).expect("resume evidence"),
+    )
+    .expect("resume JSON");
+    assert_eq!(saved["charter_observation"]["form"], "resume");
+    assert_eq!(saved["charter_observation"]["state"], "observed");
+}
+
+/// # Panics
+/// Panics if a pure Agy launch hashes or names the ordinary-home charter.
+/// ´test:integration:agy-pure-launch-excludes-ordinary-charter-observation´
+#[test]
+fn agy_pure_launch_excludes_ordinary_charter_observation() {
+    let fixture = Fixture::new();
+    fixture.seed_pure_authority();
+    let result = fixture.run("start", &["-t60", "-nstep", "-P", "hello"], b"");
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    let saved: serde_json::Value = serde_json::from_slice(
+        &fs::read(fixture.fresh_run_dir("step").join("backend-settings.json"))
+            .expect("pure evidence"),
+    )
+    .expect("pure JSON");
+    assert_eq!(saved["charter_observation"]["state"], "excluded_pure");
+    assert!(saved["charter_observation"].get("sha256_prefix").is_none());
+    assert!(saved["charter_observation"].get("source_path").is_none());
+}
+
+/// # Panics
+/// Panics if a prior Agy step without its mode is reconstructed as success or keeps a stale lock.
+/// ´test:integration:agy-reconstruction-refuses-missing-mode-and-clears-dead-lock´
+#[test]
+fn agy_reconstruction_refuses_missing_mode_and_clears_dead_lock() {
+    let fixture = Fixture::new();
+    let first = fixture.run("start", &["-t60", "-nfirst", "hello"], b"");
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    let run_dir = fixture.fresh_run_dir("first");
+    let settings = run_dir.join("backend-settings.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings).expect("settings")).expect("JSON");
+    saved.as_object_mut().expect("object").remove("step_policy");
+    fs::write(&settings, saved.to_string()).expect("legacy settings");
+    fs::remove_file(run_dir.join("run-report.txt")).expect("simulate lost report");
+    let lock = run_dir.join(".agy-lane.lock");
+    fs::write(&lock, b"4294967295\n").expect("dead holder");
+    let resumed = fixture.run(
+        "resume",
+        &[
+            "-t60",
+            "-r",
+            "session-1",
+            "-d",
+            run_dir.to_str().expect("run path"),
+            "-nsecond",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(resumed.status.code(), Some(2), "{resumed:?}");
+    let diagnostic = format!(
+        "{}{}",
+        String::from_utf8_lossy(&resumed.stdout),
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert!(
+        diagnostic.contains("resume_step_policy_missing"),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains("retire a loop run"), "{diagnostic}");
+    assert!(!lock.exists(), "dead lock remained");
+    let report = fs::read_to_string(run_dir.join("run-report.txt")).expect("settled refusal");
+    assert!(report.contains("verdict=FAILED"), "{report}");
+    assert!(
+        report.contains("refusal=agy-step-policy-missing"),
+        "{report}"
+    );
+    let stderr = fs::read_to_string(run_dir.join("stderr.txt")).expect("recovery evidence");
+    assert!(stderr.contains("dead holder pid 4294967295"), "{stderr}");
+}
+
+/// # Panics
+/// Panics if an ERROR finish needs a missing prior mode to reconstruct failure.
+/// ´test:integration:agy-error-reconstruction-needs-no-prior-mode´
+#[test]
+fn agy_error_reconstruction_needs_no_prior_mode() {
+    let fixture = Fixture::new();
+    let first = fixture.run("start", &["-t60", "-nfirst", "hello"], b"");
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    let run_dir = fixture.fresh_run_dir("first");
+    let settings = run_dir.join("backend-settings.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings).expect("settings")).expect("JSON");
+    saved.as_object_mut().expect("object").remove("step_policy");
+    fs::write(&settings, saved.to_string()).expect("legacy settings");
+    let events_path = run_dir.join("events.jsonl");
+    let events = fs::read_to_string(&events_path).expect("events");
+    assert!(events.contains("\"status\":\"SUCCESS\""));
+    fs::write(
+        &events_path,
+        events.replace("\"status\":\"SUCCESS\"", "\"status\":\"ERROR\""),
+    )
+    .expect("error result");
+    fs::remove_file(run_dir.join("run-report.txt")).expect("simulate lost report");
+    fs::write(run_dir.join(".agy-lane.lock"), b"4294967295\n").expect("dead holder");
+    let resumed = fixture.run(
+        "resume",
+        &[
+            "-t60",
+            "-r",
+            "session-1",
+            "-d",
+            run_dir.to_str().expect("run path"),
+            "-nsecond",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(resumed.status.code(), Some(0), "{resumed:?}");
+    let report = fs::read_to_string(run_dir.join("steps/first/run-report.txt"))
+        .expect("archived failed report");
+    assert!(report.contains("verdict=FAILED"), "{report}");
+}
+
+/// # Panics
+/// Panics if recovery publishes a denied terminal turn as a successful prior step.
+/// ´test:integration:agy-reconstruction-reapplies-denied-turn-refusal´
+#[test]
+fn agy_reconstruction_reapplies_denied_turn_refusal() {
+    let fixture = Fixture::new();
+    let first = fixture.run("start", &["-t60", "-nfirst", "hello"], b"");
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    let run_dir = fixture.fresh_run_dir("first");
+    fs::remove_file(run_dir.join("run-report.txt")).expect("simulate lost report");
+    fs::write(run_dir.join(".agy-lane.lock"), b"4294967295\n").expect("dead holder");
+    fs::write(
+        run_dir.join("events.jsonl"),
+        b"{\"event\":\"init\",\"conversation_id\":\"session-1\",\"init\":{\"permission_mode\":\"request-review\"}}\n{\"event\":\"result\",\"result\":{\"conversation_id\":\"session-1\",\"status\":\"SUCCESS\",\"response\":\"\",\"denied_actions\":[{\"action\":\"read_file\"}]}}\n",
+    )
+    .expect("finished denied stream");
+    let resumed = fixture.run(
+        "resume",
+        &[
+            "-t60",
+            "-r",
+            "session-1",
+            "-d",
+            run_dir.to_str().expect("run path"),
+            "-nsecond",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(resumed.status.code(), Some(0), "{resumed:?}");
+    let prior = fs::read_to_string(run_dir.join("steps/first/run-report.txt"))
+        .expect("reconstructed prior report");
+    assert!(prior.contains("verdict=FAILED"), "{prior}");
+    assert!(
+        prior.contains("refusal=agy-denied-action-empty-result"),
+        "{prior}"
+    );
+    assert!(!run_dir.join("steps/first/last-message.txt").exists());
+}
+
+/// # Panics
+/// Panics if a reconstructed pure step checks a recorded path outside its run directory.
+/// ´test:integration:agy-reconstruction-binds-pure-cwd-to-run-directory´
+#[test]
+fn agy_reconstruction_binds_pure_cwd_to_run_directory() {
+    let fixture = Fixture::new();
+    fixture.seed_pure_authority();
+    let first = fixture.run("start", &["-t60", "-nfirst", "-P", "hello"], b"");
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    let run_dir = fixture.fresh_run_dir("first");
+    let settings = run_dir.join("backend-settings.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings).expect("settings")).expect("JSON");
+    saved["step_policy"]["workdir"] =
+        serde_json::json!(run_dir.join("other-cwd").as_os_str().as_encoded_bytes());
+    fs::write(&settings, saved.to_string()).expect("changed prior mode");
+    fs::remove_file(run_dir.join("run-report.txt")).expect("simulate lost report");
+    fs::write(run_dir.join(".agy-lane.lock"), b"4294967295\n").expect("dead holder");
+    let resumed = fixture.run(
+        "resume",
+        &[
+            "-t60",
+            "-r",
+            "session-1",
+            "-d",
+            run_dir.to_str().expect("run path"),
+            "-nsecond",
+            "-P",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(resumed.status.code(), Some(0), "{resumed:?}");
+    let prior = fs::read_to_string(run_dir.join("steps/first/run-report.txt"))
+        .expect("reconstructed prior report");
+    assert!(prior.contains("verdict=FAILED"), "{prior}");
+    assert!(
+        prior.contains("refusal=agy-pure-custody-incomplete"),
+        "{prior}"
+    );
 }
 
 #[allow(unsafe_code)]
@@ -123,7 +372,13 @@ impl Fixture {
         let runs = root.path().join("runs");
         let work = root.path().join("work");
         fs::create_dir_all(&agy_home).expect("agy home");
+        let charter = home.join(".local/share/orchestration-instance/docs/tools/worker-charter.md");
+        fs::create_dir_all(charter.parent().expect("charter parent")).expect("charter directory");
+        fs::write(&charter, b"synthetic charter\n").expect("charter");
         fs::create_dir_all(agy_home.join(".gemini/antigravity-cli")).expect("auth directory");
+        fs::set_permissions(&agy_home, fs::Permissions::from_mode(0o700)).expect("agy home mode");
+        fs::set_permissions(agy_home.join(".gemini"), fs::Permissions::from_mode(0o700))
+            .expect("gemini mode");
         fs::write(
             agy_home.join(".gemini/antigravity-cli/antigravity-oauth-token-unified"),
             b"synthetic-token",
@@ -145,8 +400,10 @@ impl Fixture {
 
     fn command(&self, action: &str) -> Command {
         let driver = driver();
-        let mut command = Command::new(driver);
+        let mut command = Command::new("/bin/sh");
         command
+            .args(["-c", "umask 077; exec \"$@\"", "sh"])
+            .arg(driver)
             .args(["driver", action, "--backend", "agy"])
             .env_clear()
             .env("HOME", &self.home)
@@ -533,6 +790,10 @@ fn agy_pure_resume_resets_config() {
     fixture.seed_pure_authority();
     let first = fixture.run("start", &["-t60", "-nstep", "-P", "-"], b"first");
     assert_eq!(first.status.code(), Some(0), "{first:?}");
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join("version-umask")).expect("version umask"),
+        "0022\n"
+    );
     let run_dir = fixture.fresh_run_dir("step");
     let pure = run_dir.join("agy-pure-home");
     let brain = pure.join(".gemini/antigravity-cli/brain/memory");
@@ -928,6 +1189,125 @@ fn agy_home_selection_refusals_stay_classed() {
 }
 
 /// # Panics
+/// Panics if ordinary charter delivery fails to refuse or repair its boundary cases.
+/// ´test:integration:agy-ordinary-charter-link-is-managed´
+#[test]
+fn agy_ordinary_charter_link_is_managed() {
+    let fixture = Fixture::new();
+    let charter = fixture
+        .home
+        .join(".local/share/orchestration-instance/docs/tools/worker-charter.md");
+    let link = fixture.agy_home.join(".gemini/AGENTS.md");
+    let first = fixture.run("start", &["-t60", "-nfirst", "hello"], b"");
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join("step-umask")).expect("child umask"),
+        "0022\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join("auth-umask")).expect("auth umask"),
+        "0022\n"
+    );
+    assert_eq!(fs::read_link(&link).expect("managed link"), charter);
+
+    fs::remove_file(&link).expect("remove managed link");
+    std::os::unix::fs::symlink("/missing/old-charter", &link).expect("stale link");
+    let repaired = fixture.run("start", &["-t60", "-nsecond", "hello"], b"");
+    assert_eq!(repaired.status.code(), Some(0), "{repaired:?}");
+    assert_eq!(fs::read_link(&link).expect("repaired link"), charter);
+
+    fs::remove_file(&charter).expect("remove source");
+    let absent = fixture.run("start", &["-t60", "-nthird", "hello"], b"");
+    assert_ne!(absent.status.code(), Some(0));
+    assert!(
+        fs::read_to_string(fixture.fresh_run_dir("third").join("run-report.txt"))
+            .expect("report")
+            .contains("refusal=agy-charter-source")
+    );
+    assert_eq!(fs::read_link(&link).expect("retained link"), charter);
+
+    fs::write(&charter, b"restored\n").expect("restore source");
+    fs::remove_file(&link).expect("remove link");
+    fs::write(&link, b"unexpected\n").expect("wrong object");
+    let wrong = fixture.run("start", &["-t60", "-nfourth", "hello"], b"");
+    assert_ne!(wrong.status.code(), Some(0));
+    assert!(
+        fs::read_to_string(fixture.fresh_run_dir("fourth").join("run-report.txt"))
+            .expect("report")
+            .contains("refusal=agy-charter-link")
+    );
+    assert_eq!(fs::read(&link).expect("retained object"), b"unexpected\n");
+
+    fs::remove_file(&link).expect("remove wrong object");
+    fs::set_permissions(&charter, fs::Permissions::from_mode(0o000)).expect("unreadable charter");
+    let unreadable = fixture.run("start", &["-t60", "-nfifth", "hello"], b"");
+    assert_ne!(unreadable.status.code(), Some(0));
+    assert!(
+        fs::read_to_string(fixture.fresh_run_dir("fifth").join("run-report.txt"))
+            .expect("report")
+            .contains("refusal=agy-charter-source")
+    );
+
+    fs::set_permissions(&charter, fs::Permissions::from_mode(0o644)).expect("restore mode");
+    fs::set_permissions(
+        fixture.agy_home.join(".gemini"),
+        fs::Permissions::from_mode(0o770),
+    )
+    .expect("unsafe mode");
+    let unsafe_mode = fixture.run("start", &["-t60", "-nsixth", "hello"], b"");
+    assert_ne!(unsafe_mode.status.code(), Some(0));
+    assert!(
+        fs::read_to_string(fixture.fresh_run_dir("sixth").join("run-report.txt"))
+            .expect("report")
+            .contains("refusal=agy-gemini-unsafe")
+    );
+    fs::set_permissions(
+        fixture.agy_home.join(".gemini"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("restore gemini mode");
+
+    let substituted = fixture.home.join("custom-worker-charter.md");
+    fs::write(&substituted, b"substituted\n").expect("alternate charter");
+    let codex = fixture.agy_home.with_file_name("codex");
+    fs::create_dir_all(&codex).expect("codex home");
+    std::os::unix::fs::symlink(&substituted, codex.join("AGENTS.md")).expect("alternate link");
+    let seventh = fixture.run("start", &["-t60", "-nseventh", "hello"], b"");
+    assert_eq!(seventh.status.code(), Some(0), "{seventh:?}");
+    assert_eq!(fs::read_link(&link).expect("instance link"), charter);
+    fs::set_permissions(&fixture.agy_home, fs::Permissions::from_mode(0o770))
+        .expect("unsafe home mode");
+    let unsafe_home = fixture.run("start", &["-t60", "-neighth", "hello"], b"");
+    assert_ne!(unsafe_home.status.code(), Some(0));
+    assert!(
+        fs::read_to_string(fixture.fresh_run_dir("eighth").join("run-report.txt"))
+            .expect("report")
+            .contains("refusal=agy-home-unsafe")
+    );
+}
+
+/// # Panics
+/// Panics if pure preparation reads or seeds the ordinary charter.
+/// ´test:integration:agy-pure-excludes-ordinary-charter´
+#[test]
+fn agy_pure_excludes_ordinary_charter() {
+    let fixture = Fixture::new();
+    let charter = fixture
+        .home
+        .join(".local/share/orchestration-instance/docs/tools/worker-charter.md");
+    fs::remove_file(charter).expect("remove ordinary source");
+    fixture.seed_pure_authority();
+    let output = fixture.run("start", &["-t60", "-npure", "-P", "hello"], b"");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        !fixture
+            .fresh_run_dir("pure")
+            .join("agy-pure-home/.gemini/AGENTS.md")
+            .exists()
+    );
+}
+
+/// # Panics
 /// Panics if a resume loses its conversation, or a terminal error succeeds.
 /// ´test:integration:resume-and-terminal-states´
 #[test]
@@ -1163,6 +1543,40 @@ fn agy_empty_denied_result_refuses() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr =
         fs::read_to_string(failed.fresh_run_dir("step").join("stderr.txt")).unwrap_or_default();
+    assert!(!stderr.contains("denied_actions="), "{stderr}");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout)
+            .contains("child stderr: agy-lane: denied_actions=")
+    );
+
+    let nonzero = Fixture::new();
+    fs::write(
+        nonzero.root.path().join("result-case"),
+        b"nonzero-success-denied",
+    )
+    .expect("nonzero marker");
+    let output = nonzero.run(
+        "start",
+        &[
+            "-t60",
+            "-nstep",
+            "-C",
+            nonzero.work.to_str().expect("work"),
+            "-s",
+            "workspace-write",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr =
+        fs::read_to_string(nonzero.fresh_run_dir("step").join("stderr.txt")).unwrap_or_default();
+    let events = fs::read_to_string(nonzero.fresh_run_dir("step").join("events.jsonl"))
+        .expect("nonzero terminal events");
+    assert!(events.contains("\"status\":\"SUCCESS\""), "{events}");
+    let report = fs::read_to_string(nonzero.fresh_run_dir("step").join("run-report.txt"))
+        .expect("nonzero report");
+    assert!(!report.contains("refusal="), "{report}");
     assert!(!stderr.contains("denied_actions="), "{stderr}");
     assert!(
         !String::from_utf8_lossy(&output.stdout)

@@ -10,8 +10,8 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
-use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -276,6 +276,21 @@ pub trait Backend {
         None
     }
 
+    /// Reapply the prior step's policy after a dead driver is recovered.
+    fn reconstructed_stream_policy_refusal(
+        &self,
+        config: &Config,
+        _run_dir: &Path,
+        events: &[u8],
+    ) -> Option<String> {
+        self.stream_policy_refusal(config, events)
+    }
+
+    /// Whether recovery needs a recorded mode to judge this backend's stream.
+    fn reconstruction_requires_recorded_mode(&self) -> bool {
+        false
+    }
+
     /// Return a non-refusing notice from this step's event stream for durable stderr evidence.
     fn stream_policy_notice(&self, _events: &[u8]) -> Option<String> {
         None
@@ -310,6 +325,16 @@ pub trait Backend {
     /// Several lane homes can sign into one account and share one window, so
     /// the home a step dispatched from is where its observation belongs.
     fn config_dir(&self) -> Option<PathBuf>;
+
+    /// Path of the ordinary charter which the vendor may read at launch.
+    fn charter_path(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Version of the backend implementation making the observation.
+    fn backend_version(&self) -> &'static str {
+        env!("CARGO_PKG_VERSION")
+    }
 
     /// Name of the per-backend exclusive step lock.
     fn lock_file(&self) -> &'static str;
@@ -821,6 +846,10 @@ enum ResumeRefusal {
         path: PathBuf,
         pid: Option<u32>,
     },
+    StepPolicy {
+        path: PathBuf,
+        cause: String,
+    },
     ContextRecord(String),
     MissingEvents(PathBuf),
     UnreadableEvents(PathBuf),
@@ -870,6 +899,11 @@ impl ResumeRefusal {
             Self::CrashRecovery { path, pid: None } => writeln!(
                 &mut diagnostic,
                 "{backend_name}: resume_crash_recovery: failed to undo an unfinished preparation: {}",
+                path.display()
+            ),
+            Self::StepPolicy { path, cause } => writeln!(
+                &mut diagnostic,
+                "{backend_name}: resume_step_policy_missing: cannot reconstruct the prior step's mode ({cause}): {}; retire a loop run before replacing it, or start a fresh standalone run",
                 path.display()
             ),
             Self::ContextRecord(detail) => writeln!(
@@ -1730,6 +1764,20 @@ fn recover_dead_lock(
             pid: Some(pid),
         })?;
     if let Some((events, result)) = transcript_terminal_result(backend, run_dir, false) {
+        if !result.is_error()
+            && backend.reconstruction_requires_recorded_mode()
+            && let Err(error) = recorded_step_policy(run_dir, &prior_name)
+        {
+            return Err(settle_missing_step_policy(
+                backend,
+                run_dir,
+                path,
+                pid,
+                &prior_name,
+                run_text,
+                &error.to_string(),
+            ));
+        }
         reconstruct_finish(
             backend,
             run_dir,
@@ -1755,6 +1803,38 @@ fn recover_dead_lock(
             pid: Some(pid),
         })?;
     Ok(Some(CrashRecovery::Crashed { path, pid }))
+}
+
+fn settle_missing_step_policy(
+    backend: &dyn Backend,
+    run_dir: &Path,
+    path: PathBuf,
+    pid: u32,
+    prior_name: &str,
+    run_text: &str,
+    cause: &str,
+) -> ResumeRefusal {
+    let mut report = report_bytes(prior_name, 1, 0, 0, Verdict::Failed, 0, run_text);
+    annotate_refusal(&mut report, "agy-step-policy-missing");
+    let _ignored = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(run_dir.join("stderr.txt"))
+        .and_then(|mut file| writeln!(file, "{}: dead holder pid {pid}: {cause}", backend.name()));
+    if atomic_write(&run_dir.join("run-report.txt"), &report).is_err()
+        || fs::remove_file(&path)
+            .and_then(|()| sync_directory(run_dir))
+            .is_err()
+    {
+        return ResumeRefusal::CrashRecovery {
+            path,
+            pid: Some(pid),
+        };
+    }
+    ResumeRefusal::StepPolicy {
+        path,
+        cause: format!("dead holder pid {pid}: {cause}"),
+    }
 }
 
 /// Undo a preparation that never reached the step it was starting.
@@ -1955,6 +2035,263 @@ fn attempt_events(path: &Path, start: u64) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+fn record_step_policy(config: &Config, run_dir: &Path) -> io::Result<()> {
+    let path = run_dir.join("backend-settings.json");
+    let mut evidence = backend_settings_record(&path)?;
+    evidence["step_policy"] = serde_json::json!({
+        "name": config.name(),
+        "pure": config.pure(),
+        "sandbox": config.sandbox().as_bytes(),
+        "workdir": config.workdir().as_os_str().as_bytes(),
+    });
+    atomic_write(&path, evidence.to_string().as_bytes())
+}
+
+fn backend_settings_record(path: &Path) -> io::Result<serde_json::Value> {
+    let evidence: serde_json::Value = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => {
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "backend evidence is not a regular file",
+                ));
+            }
+            let mut bytes = Vec::new();
+            file.take(1_048_577).read_to_end(&mut bytes)?;
+            if bytes.len() > 1_048_576 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "backend evidence exceeds observation bound",
+                ));
+            }
+            serde_json::from_slice(&bytes)?
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(error) => return Err(error),
+    };
+    if !evidence.is_object() {
+        return Err(io::Error::other("backend evidence is not an object"));
+    }
+    Ok(evidence)
+}
+
+fn charter_observation(
+    source: Option<&Path>,
+    pure: bool,
+    backend_version: &str,
+    form: &str,
+) -> serde_json::Value {
+    let stamp = utc_stamp();
+    charter_observation_at(source, pure, backend_version, form, stamp.as_deref())
+}
+
+fn charter_observation_at(
+    source: Option<&Path>,
+    pure: bool,
+    backend_version: &str,
+    form: &str,
+    at_utc: Option<&str>,
+) -> serde_json::Value {
+    let mut record = serde_json::json!({
+        "meaning": "observed_for_launch",
+        "loaded": "unknown",
+        "at_utc": at_utc,
+        "backend_version": backend_version,
+        "backend_version_source": "driver_package",
+        "form": form,
+    });
+    if pure {
+        record["state"] = "excluded_pure".into();
+        return record;
+    }
+    if at_utc.is_none() {
+        record["state"] = "observation_error".into();
+        record["error_kind"] = "clock_unavailable".into();
+        record["error_stage"] = "clock".into();
+        return record;
+    }
+    let Some(source) = source else {
+        record["state"] = "absent_source".into();
+        return record;
+    };
+    record["source_path"] = source.to_string_lossy().into_owned().into();
+    record["source_path_bytes"] = serde_json::json!(source.as_os_str().as_bytes());
+    let link_target = fs::read_link(source).ok();
+    if let Some(target) = &link_target {
+        record["link_target"] = target.to_string_lossy().into_owned().into();
+        record["link_target_bytes"] = serde_json::json!(target.as_os_str().as_bytes());
+    }
+    let opened_path = match link_target {
+        Some(target) if target.is_absolute() => target,
+        Some(target) => source
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(target),
+        None => source.to_path_buf(),
+    };
+    // req:output:charter-observation-never-refuses-launch: a FIFO must not
+    // wait for a writer, and a second symlink is evidence rather than a read.
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&opened_path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            record["state"] = "absent_source".into();
+            return record;
+        }
+        Err(error) => {
+            record["state"] = "observation_error".into();
+            record["error_kind"] = format!("{:?}", error.kind()).into();
+            record["error_stage"] = "open".into();
+            record["raw_os_error"] = serde_json::json!(error.raw_os_error());
+            return record;
+        }
+    };
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            record["state"] = "observation_error".into();
+            record["error_kind"] = format!("{:?}", error.kind()).into();
+            record["error_stage"] = "fstat".into();
+            return record;
+        }
+    };
+    if !metadata.is_file() {
+        record["state"] = "non_regular".into();
+        record["file_type"] = if metadata.file_type().is_fifo() {
+            "fifo"
+        } else {
+            "other"
+        }
+        .into();
+        return record;
+    }
+    let mut bytes = Vec::new();
+    if let Err(error) = file.take(1_048_577).read_to_end(&mut bytes) {
+        record["state"] = "observation_error".into();
+        record["error_kind"] = format!("{:?}", error.kind()).into();
+        record["error_stage"] = "read".into();
+        return record;
+    }
+    if bytes.len() > 1_048_576 {
+        record["state"] = "capped".into();
+        record["byte_length_seen"] = bytes.len().into();
+        record["file_size"] = metadata.len().into();
+        return record;
+    }
+    record["state"] = "observed".into();
+    record["opened_file"] = serde_json::json!({
+        "dev": metadata.dev(), "ino": metadata.ino(), "uid": metadata.uid(),
+        "gid": metadata.gid(), "mode": metadata.mode(), "mtime": metadata.mtime(),
+        "mtime_nsec": metadata.mtime_nsec(), "ctime": metadata.ctime(),
+        "ctime_nsec": metadata.ctime_nsec(),
+    });
+    record["sha256_prefix"] = charter_handle(&bytes).into();
+    record["byte_length"] = bytes.len().into();
+    record
+}
+
+fn charter_handle(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut handle = String::with_capacity(16);
+    // This 16-hex SHA-256 prefix is a visual handle for the bytes observed
+    // from this descriptor. It binds nothing and does not prove loading.
+    for byte in Sha256::digest(bytes).iter().take(8) {
+        let _ = write!(handle, "{byte:02x}");
+    }
+    handle
+}
+
+fn record_charter_observation(
+    backend: &dyn Backend,
+    config: &Config,
+    run_dir: &Path,
+) -> io::Result<()> {
+    let path = run_dir.join("backend-settings.json");
+    let mut evidence = match backend_settings_record(&path) {
+        Ok(evidence) => evidence,
+        Err(error) => {
+            let _preserved = fs::rename(&path, run_dir.join("backend-settings.unusable.json"));
+            serde_json::json!({
+                "observation_record_error": format!("{:?}", error.kind()),
+            })
+        }
+    };
+    evidence["charter_observation"] = if backend.boxed_runtime() {
+        serde_json::json!({
+            "meaning": "observed_for_launch",
+            "state": "not_observable_from_driver",
+            "reason": "boxed vendor reads from its own runtime home",
+            "loaded": "unknown",
+            "backend_version": backend.backend_version(),
+            "backend_version_source": "driver_package",
+            "form": if config.session.is_some() { "resume" } else { "fresh" },
+            "at_utc": utc_stamp(),
+        })
+    } else {
+        charter_observation(
+            backend.charter_path().as_deref(),
+            config.pure(),
+            backend.backend_version(),
+            if config.session.is_some() {
+                "resume"
+            } else {
+                "fresh"
+            },
+        )
+    };
+    atomic_write(&path, evidence.to_string().as_bytes())
+}
+
+fn recorded_step_policy(run_dir: &Path, name: &str) -> io::Result<Config> {
+    let evidence = backend_settings_record(&run_dir.join("backend-settings.json"))?;
+    let record = &evidence["step_policy"];
+    let bytes = |key| -> io::Result<OsString> {
+        let values = record[key]
+            .as_array()
+            .ok_or_else(|| io::Error::other("step policy bytes absent"))?;
+        let bytes = values
+            .iter()
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|byte| u8::try_from(byte).ok())
+                    .ok_or_else(|| io::Error::other("step policy byte invalid"))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok(OsString::from_vec(bytes))
+    };
+    if record["name"].as_str() != Some(name) {
+        return Err(io::Error::other("step policy name differs"));
+    }
+    Ok(Config {
+        budget: 0,
+        pool_threshold: 0.0,
+        ignore_pool: false,
+        gateway_lane: None,
+        workdir: PathBuf::from(bytes("workdir")?),
+        sandbox: bytes("sandbox")?,
+        model: None,
+        effort: None,
+        name: name.to_owned(),
+        session: None,
+        resume_dir: None,
+        crash_recovery: None,
+        pure: record["pure"]
+            .as_bool()
+            .ok_or_else(|| io::Error::other("step policy mode absent"))?,
+        prompt: Prompt::Stdin,
+        step_letter: None,
+    })
+}
+
 /// Settle the finish the dead driver reached but never published.
 ///
 /// The child's own result event supplies the exit and verdict, so the step
@@ -1974,7 +2311,28 @@ fn reconstruct_finish(
     events: &[u8],
     result: TerminalResult,
 ) -> io::Result<()> {
-    let (status, verdict) = result.finish();
+    let (mut status, mut verdict) = result.finish();
+    let policy_refusal = if status == 0 {
+        match recorded_step_policy(run_dir, prior_name) {
+            Ok(prior) => backend.reconstructed_stream_policy_refusal(&prior, run_dir, events),
+            Err(_error) if !backend.reconstruction_requires_recorded_mode() => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    if policy_refusal.is_some() {
+        status = 1;
+        verdict = Verdict::Failed;
+    } else if status == 0
+        && let Some(notice) = backend.stream_policy_notice(events)
+    {
+        let mut stderr = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(run_dir.join("stderr.txt"))?;
+        writeln!(stderr, "{}: {notice}", backend.name())?;
+    }
     let (wall, derivation) =
         result
             .duration_ms()
@@ -1985,15 +2343,23 @@ fn reconstruct_finish(
                 )
             });
     let stamp = utc_stamp().unwrap_or_else(|| String::from("unknown"));
-    publish_last_message(backend, run_dir, events)?;
+    if policy_refusal.is_some() {
+        remove_optional(run_dir.join("last-message.txt"))?;
+    } else {
+        publish_last_message(backend, run_dir, events)?;
+    }
     atomic_write(
         &run_dir.join(RECONSTRUCTED_FILE),
         &reconstructed_sidecar_bytes(result, derivation, wall, pid, &stamp),
     )?;
-    atomic_write(
-        &run_dir.join("run-report.txt"),
-        &report_bytes(prior_name, status, wall, 0, verdict, 0, run_text),
-    )?;
+    let mut report = report_bytes(prior_name, status, wall, 0, verdict, 0, run_text);
+    if let Some(token) = policy_refusal
+        .as_deref()
+        .and_then(|reason| backend.refusal_token(reason))
+    {
+        annotate_refusal(&mut report, &token);
+    }
+    atomic_write(&run_dir.join("run-report.txt"), &report)?;
     fs::remove_file(run_dir.join(backend.lock_file()))?;
     sync_directory(run_dir)
 }
@@ -2524,7 +2890,17 @@ fn execute_with_clock(
             _ => None,
         })
         .and_then(|reason| backend.refusal_token(reason));
-    let session_load = backend.session_start_evidence(step_region.as_deref().unwrap_or_default());
+    let session_load = backend
+        .session_start_evidence(step_region.as_deref().unwrap_or_default())
+        .map(|mut evidence| {
+            if let Ok(bytes) = fs::read(run_dir.join("backend-settings.json"))
+                && let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(observation) = settings.get("charter_observation")
+            {
+                evidence["charter_observation"] = observation.clone();
+            }
+            evidence
+        });
     let session_load_written = session_load.as_ref().is_none_or(|evidence| {
         atomic_write(
             &run_dir.join(SESSION_LOAD_FILE),
@@ -3098,6 +3474,11 @@ fn prepare_resume_with_size<F: FnOnce(&Path) -> io::Result<u64>>(
     archive_optional(
         &run_dir.join("backend-settings.json"),
         &history.join("backend-settings.json"),
+    )
+    .map_err(|_error| PreparationFailure::Runtime { live: false })?;
+    archive_optional(
+        &run_dir.join("backend-settings.unusable.json"),
+        &history.join("backend-settings.unusable.json"),
     )
     .map_err(|_error| PreparationFailure::Runtime { live: false })?;
     archive_optional(
@@ -4159,6 +4540,8 @@ fn run_child(
     if stop_before_spawn && let Some(signal) = forwarded_signal() {
         return Ok(ChildResult::NotStarted(signal));
     }
+    let _observation_write = record_charter_observation(backend, config, run_dir);
+    let _policy_write = record_step_policy(config, run_dir);
     let mut child = command
         .stdin(Stdio::from(input))
         .stdout(Stdio::from(events))
@@ -6062,6 +6445,21 @@ mod tests {
             None
         }
 
+        fn stream_policy_refusal(&self, config: &Config, events: &[u8]) -> Option<String> {
+            (config.pure() && events == b"policy-refuse")
+                .then(|| "test-policy-refusal: prior pure mode".into())
+        }
+
+        fn stream_policy_notice(&self, events: &[u8]) -> Option<String> {
+            (events == b"policy-notice").then(|| "prior denied action recovered".into())
+        }
+
+        fn refusal_token(&self, reason: &str) -> Option<String> {
+            reason
+                .strip_prefix("test-policy-refusal:")
+                .map(|_| "test-policy-refusal".into())
+        }
+
         fn context_use(&self, event: &[u8]) -> Option<ContextUse> {
             (event == br#"{"type":"turn.completed"}"#)
                 .then_some(ContextUse::measured(50, 100, "test-field").expect("window"))
@@ -7781,6 +8179,251 @@ mod tests {
             )
             .into_bytes()
         );
+
+        let fixture = FreshRunFixture::new("reconstructed-policy");
+        let config = Config {
+            budget: 60,
+            pool_threshold: DEFAULT_POOL_THRESHOLD,
+            ignore_pool: false,
+            gateway_lane: None,
+            workdir: fixture.0.join("cwd"),
+            sandbox: OsString::from("workspace-write"),
+            model: None,
+            effort: None,
+            name: String::from("step"),
+            session: None,
+            resume_dir: None,
+            crash_recovery: None,
+            pure: true,
+            prompt: Prompt::Stdin,
+            step_letter: None,
+        };
+        fs::write(
+            fixture.0.join("backend-settings.json"),
+            br#"{"keep":"value"}"#,
+        )
+        .expect("existing backend evidence");
+        super::record_step_policy(&config, &fixture.0).expect("prior mode");
+        let settings: serde_json::Value = serde_json::from_slice(
+            &fs::read(fixture.0.join("backend-settings.json")).expect("backend evidence"),
+        )
+        .expect("settings record");
+        assert_eq!(settings["step_policy"]["pure"], true);
+        assert_eq!(settings["keep"], "value");
+        let lock = fixture.0.join(".test-lane.lock");
+        fs::write(&lock, b"9\n").expect("prior lock");
+        super::reconstruct_finish(
+            &TestBackend,
+            &fixture.0,
+            9,
+            "step",
+            fixture.0.to_str().expect("run path"),
+            b"policy-refuse",
+            TerminalResult::new(false, None),
+        )
+        .expect("prior pure refusal");
+        let report = fs::read_to_string(fixture.0.join("run-report.txt")).expect("report");
+        assert!(report.contains("verdict=FAILED"), "{report}");
+        assert!(report.contains("refusal=test-policy-refusal"), "{report}");
+        assert!(!fixture.0.join("last-message.txt").exists());
+
+        fs::write(&lock, b"9\n").expect("next lock");
+        super::reconstruct_finish(
+            &TestBackend,
+            &fixture.0,
+            9,
+            "step",
+            fixture.0.to_str().expect("run path"),
+            b"policy-notice",
+            TerminalResult::new(false, None),
+        )
+        .expect("prior notice");
+        assert!(
+            fs::read_to_string(fixture.0.join("stderr.txt"))
+                .expect("stderr")
+                .contains("prior denied action recovered")
+        );
+
+        // A pre-upgrade step has no recorded mode. Backends whose recovery
+        // policy does not need it still reconstruct their terminal result.
+        let legacy = FreshRunFixture::new("legacy-reconstruction");
+        fs::write(legacy.0.join(".test-lane.lock"), b"9\n").expect("legacy lock");
+        super::reconstruct_finish(
+            &TestBackend,
+            &legacy.0,
+            9,
+            "step",
+            legacy.0.to_str().expect("legacy path"),
+            b"policy-notice",
+            TerminalResult::new(false, None),
+        )
+        .expect("legacy reconstruction");
+        assert!(
+            fs::read_to_string(legacy.0.join("run-report.txt"))
+                .expect("legacy report")
+                .contains("verdict=ok")
+        );
+
+        assert_charter_observations(&fixture.0);
+    }
+
+    fn assert_charter_observations(root: &Path) {
+        // The same evidence route observes each backend's ordinary charter
+        // immediately before either kind of launch, without claiming loading.
+        for leaf in ["AGENTS.md", "CLAUDE.md", ".gemini/AGENTS.md"] {
+            let source = root.join(leaf);
+            fs::create_dir_all(source.parent().expect("charter parent")).expect("parent");
+            let target = root.join("published-charter");
+            fs::write(&target, b"charter bytes\n").expect("target");
+            std::os::unix::fs::symlink(&target, &source).expect("link");
+            for form in ["fresh", "resume"] {
+                let observed = super::charter_observation(Some(&source), false, "0.28.0", form);
+                assert_eq!(observed["state"], "observed");
+                assert_eq!(observed["form"], form);
+                assert_eq!(observed["loaded"], "unknown");
+                assert_eq!(observed["byte_length"], 14);
+                assert_eq!(
+                    observed["sha256_prefix"].as_str().expect("handle").len(),
+                    16
+                );
+                assert!(observed["opened_file"]["ino"].is_number());
+                assert_eq!(observed["link_target"].as_str(), target.to_str());
+            }
+            fs::remove_file(&source).expect("remove link");
+            let absent = super::charter_observation(Some(&source), false, "0.28.0", "fresh");
+            assert_eq!(absent["state"], "absent_source");
+            let pure = super::charter_observation(Some(&target), true, "0.28.0", "resume");
+            assert_eq!(pure["state"], "excluded_pure");
+            assert!(pure.get("sha256_prefix").is_none());
+        }
+    }
+
+    /// ´claim:lanelifecycle:charter-observation-bounds-file-reads´
+    /// ´test:unit:charter-observation-records-fifo-and-cap´
+    #[test]
+    fn charter_observation_records_fifo_and_cap() {
+        let fixture = FreshRunFixture::new("charter-observation-bounds");
+        let fifo = fixture.0.join("charter-fifo");
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("FIFO command")
+                .success()
+        );
+        let observed = super::charter_observation(Some(&fifo), false, "0.28.0", "fresh");
+        assert_eq!(observed["state"], "non_regular");
+        assert_eq!(observed["file_type"], "fifo");
+
+        let large = fixture.0.join("large-charter");
+        fs::write(&large, vec![b'a'; 1_048_577]).expect("large charter");
+        let observed = super::charter_observation(Some(&large), false, "0.28.0", "resume");
+        assert_eq!(observed["state"], "capped");
+        assert_eq!(observed["byte_length_seen"], 1_048_577);
+        assert_eq!(observed["file_size"], 1_048_577);
+    }
+
+    /// ´claim:lanelifecycle:charter-observation-records-open-failure´
+    /// ´test:unit:charter-observation-records-link-loop´
+    #[test]
+    fn charter_observation_records_link_loop() {
+        let fixture = FreshRunFixture::new("charter-observation-error");
+        let source = fixture.0.join("loop-charter");
+        std::os::unix::fs::symlink(&source, &source).expect("link loop");
+        let observed = super::charter_observation(Some(&source), false, "0.28.0", "fresh");
+        assert_eq!(observed["state"], "observation_error");
+        assert!(observed["raw_os_error"].is_number());
+    }
+
+    /// ´claim:lanelifecycle:charter-observation-records-clock-failure´
+    /// ´test:unit:charter-observation-records-clock-failure´
+    #[test]
+    fn charter_observation_records_clock_failure() {
+        let observed = super::charter_observation_at(None, false, "0.28.0", "fresh", None);
+        assert_eq!(observed["state"], "observation_error");
+        assert_eq!(observed["error_stage"], "clock");
+        let pure = super::charter_observation_at(None, true, "0.28.0", "fresh", None);
+        assert_eq!(pure["state"], "excluded_pure");
+    }
+
+    /// ´claim:lanelifecycle:charter-observation-records-permission-failure´
+    /// ´test:unit:charter-observation-records-permission-failure´
+    #[test]
+    fn charter_observation_records_permission_failure() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fixture = FreshRunFixture::new("charter-permission-error");
+        let source = fixture.0.join("restricted-charter");
+        fs::write(&source, b"charter").expect("source");
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o000)).expect("restrict source");
+        let observed = super::charter_observation(Some(&source), false, "0.28.0", "fresh");
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).expect("restore source");
+        assert_eq!(observed["state"], "observation_error");
+        assert_eq!(observed["error_stage"], "open");
+    }
+
+    /// ´claim:lanelifecycle:charter-observation-records-read-failure´
+    /// ´test:unit:charter-observation-records-read-failure´
+    #[test]
+    fn charter_observation_records_read_failure() {
+        let observed =
+            super::charter_observation(Some(Path::new("/proc/self/mem")), false, "0.28.0", "fresh");
+        assert_eq!(observed["state"], "observation_error");
+        assert_eq!(observed["error_stage"], "read");
+    }
+
+    /// ´claim:lanelifecycle:charter-observation-records-invalid-or-nonregular-settings-evidence´
+    /// ´test:unit:charter-observation-records-invalid-or-nonregular-settings-evidence´
+    #[test]
+    fn charter_observation_records_invalid_or_nonregular_settings_evidence() {
+        let fixture = FreshRunFixture::new("charter-invalid-settings");
+        fs::write(fixture.0.join("backend-settings.json"), b"not JSON")
+            .expect("invalid prior evidence");
+        let config = Config {
+            budget: 60,
+            pool_threshold: DEFAULT_POOL_THRESHOLD,
+            ignore_pool: false,
+            gateway_lane: None,
+            workdir: fixture.0.join("cwd"),
+            sandbox: OsString::from("workspace-write"),
+            model: None,
+            effort: None,
+            name: String::from("step"),
+            session: None,
+            resume_dir: None,
+            crash_recovery: None,
+            pure: false,
+            prompt: Prompt::Stdin,
+            step_letter: None,
+        };
+        super::record_charter_observation(&TestBackend, &config, &fixture.0)
+            .expect("record observation error");
+        let saved: serde_json::Value = serde_json::from_slice(
+            &fs::read(fixture.0.join("backend-settings.json")).expect("saved evidence"),
+        )
+        .expect("saved JSON");
+        assert_eq!(saved["observation_record_error"], "InvalidData");
+        assert_eq!(saved["charter_observation"]["loaded"], "unknown");
+        assert_eq!(
+            fs::read(fixture.0.join("backend-settings.unusable.json"))
+                .expect("preserved unusable evidence"),
+            b"not JSON"
+        );
+
+        let settings = fixture.0.join("backend-settings.json");
+        fs::remove_file(&settings).expect("replace prior evidence");
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(&settings)
+                .status()
+                .expect("FIFO command")
+                .success()
+        );
+        super::record_charter_observation(&TestBackend, &config, &fixture.0)
+            .expect("record nonregular evidence error");
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&settings).expect("replaced evidence"))
+                .expect("saved JSON");
+        assert_eq!(saved["observation_record_error"], "InvalidData");
     }
 
     /// ´claim:lanelifecycle:a-settled-report-outlives-the-lock-of-the-driver-that-published-it´

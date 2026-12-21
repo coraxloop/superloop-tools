@@ -460,6 +460,41 @@ fn refuse_vendor_credential_environment(document: &Value, words: &[&str]) -> Res
     Ok(())
 }
 
+pub(crate) fn door_directory_differences(
+    stat: &nix::sys::stat::FileStat,
+    owner: u32,
+    recorded_group: u32,
+) -> Vec<String> {
+    let mut differences = Vec::new();
+    let kind =
+        nix::sys::stat::SFlag::from_bits_truncate(stat.st_mode) & nix::sys::stat::SFlag::S_IFMT;
+    if kind != nix::sys::stat::SFlag::S_IFDIR {
+        differences.push(format!(
+            "type expected directory, observed {:06o}",
+            stat.st_mode & nix::libc::S_IFMT
+        ));
+    }
+    if stat.st_uid != owner {
+        differences.push(format!(
+            "owner uid expected {owner}, observed {}",
+            stat.st_uid
+        ));
+    }
+    if stat.st_gid != recorded_group {
+        differences.push(format!(
+            "group gid expected {recorded_group}, observed {}",
+            stat.st_gid
+        ));
+    }
+    if stat.st_mode & 0o7777 != 0o750 {
+        differences.push(format!(
+            "mode expected 0750, observed {:04o}",
+            stat.st_mode & 0o7777
+        ));
+    }
+    differences
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn door_pin(
     owner_home: &Path,
@@ -534,15 +569,15 @@ pub(crate) fn door_pin(
             crate::pinned::open_protected(owner_home, &sockets.join("door"), owner)?;
         let stat = nix::sys::stat::fstat(&door_directory)
             .map_err(|error| LaneError::input("door-generation", error.to_string()))?;
-        if nix::sys::stat::SFlag::from_bits_truncate(stat.st_mode) & nix::sys::stat::SFlag::S_IFMT
-            != nix::sys::stat::SFlag::S_IFDIR
-            || stat.st_uid != owner
-            || stat.st_gid != recorded_group
-            || stat.st_mode & 0o7777 != 0o750
-        {
+        let differences = door_directory_differences(&stat, owner, recorded_group);
+        if !differences.is_empty() {
             return Err(LaneError::input(
                 "door-generation",
-                "registered socket directory differs",
+                format!(
+                    "{}: {}; reconcile the current installation before retrying",
+                    sockets.join("door").display(),
+                    differences.join("; ")
+                ),
             ));
         }
         // The host sees the row group through the owner's subordinate mapping.
