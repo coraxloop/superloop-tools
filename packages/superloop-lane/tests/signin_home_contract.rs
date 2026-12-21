@@ -436,6 +436,15 @@ fn codex_home_refuses_charter_override() {
     );
     assert_eq!(result.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&result.stderr).contains("codex-charter-override"));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains(
+            &fixture
+                .home()
+                .join("AGENTS.override.md")
+                .display()
+                .to_string()
+        )
+    );
     let checked = fixture.invoke(
         "check-signin-home",
         None,

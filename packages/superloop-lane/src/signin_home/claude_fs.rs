@@ -144,12 +144,10 @@ impl Directory {
                 let target =
                     readlinkat(&*self.file, "CLAUDE.md").map_err(|error| error.to_string())?;
                 if target != charter.as_os_str()
-                    && std::fs::canonicalize(charter)
-                        .ok()
-                        .is_some_and(|publication| {
-                            std::fs::canonicalize(self.path.join("CLAUDE.md"))
-                                .is_ok_and(|candidate| candidate == publication)
-                        })
+                    && std::fs::canonicalize(charter).is_ok_and(|publication| {
+                        std::fs::canonicalize(self.path.join("CLAUDE.md"))
+                            .is_ok_and(|candidate| candidate == publication)
+                    })
                 {
                     return Err(
                         "claude-charter-link: publication reached through an unmanaged link".into(),

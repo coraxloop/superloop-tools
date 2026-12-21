@@ -87,7 +87,10 @@ fn options(args: &[String], check: bool) -> Result<Options> {
         return Err("claude-home-arguments: move excludes reconcile and nodes".into());
     }
     let charter = super::charter(&owner, None)?;
-    super::validate_charter(&charter).map_err(|error| format!("claude-charter-source: {error}"))?;
+    super::validate_charter(&charter).map_err(|_| format!(
+        "claude-charter-source: instance publication unavailable at {}; install the instance publication",
+        charter.display()
+    ))?;
     Ok(Options {
         charter,
         home: super::claude_home(&owner, &name),
@@ -220,6 +223,7 @@ fn findings(
     expected: &str,
     rows: &[Row],
     charter: &Path,
+    home_path: &Path,
 ) -> Result<Value> {
     let mut findings = Vec::new();
     let current = settings
@@ -286,7 +290,7 @@ fn findings(
         .transpose()?
         .flatten()
     {
-        findings.push(json!({"name":"charter-not-a-link","matches_publication":matches}));
+        findings.push(json!({"name":"charter-not-a-link","path":home_path.join("CLAUDE.md"),"matches_publication":matches}));
     }
     if keys
         .as_ref()
@@ -694,6 +698,7 @@ pub(super) fn run(args: &[String], check: bool) -> Result<String> {
         &rendered["claude.owner-settings.json"],
         &rows,
         &options.charter,
+        &options.home,
     )?;
     if !options.dry_run {
         if home

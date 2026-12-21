@@ -581,7 +581,10 @@ pub(crate) fn prepare_claude_charter(home: &Path) -> Result<()> {
         .map(PathBuf::from)
         .ok_or("HOME is absent")?;
     let charter = charter(&owner, None)?;
-    validate_charter(&charter).map_err(|error| format!("claude-charter-source: {error}"))?;
+    validate_charter(&charter).map_err(|_| format!(
+        "claude-charter-source: instance publication unavailable at {}; install the instance publication",
+        charter.display()
+    ))?;
     let directory = claude_fs::Directory::open(&owner, home, false)?;
     directory.check_home()?;
     directory.ensure_charter_link(&charter, false)
@@ -1096,11 +1099,13 @@ pub fn command(args: &[String], check: bool) -> u8 {
             return verify(settings);
         }
         validate_charter(&settings.charter)?;
-        match fs::symlink_metadata(settings.home.join("AGENTS.override.md")) {
+        let override_path = settings.home.join("AGENTS.override.md");
+        match fs::symlink_metadata(&override_path) {
             Ok(_) => {
-                return Err(
-                    "codex-charter-override: remove AGENTS.override.md before preparation".into(),
-                );
+                return Err(format!(
+                    "codex-charter-override: {}: remove before preparation",
+                    override_path.display()
+                ));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("codex-charter-override: {error}")),

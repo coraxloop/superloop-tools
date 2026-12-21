@@ -74,6 +74,7 @@ impl Backend for ClaudeBackend {
                 | "claude-charter-link"
                 | "claude-home-path"
                 | "claude-home-owner-mode"
+                | "claude-home-locked"
         )
         .then(|| code.to_owned())
     }

@@ -660,7 +660,7 @@ fn claude_home_requires_selected_charter_before_preparation() {
     let missing = claude_call(owner, &["--dry-run"]);
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains(&format!(
-        "worker charter not found at {}; pass --charter or install the instance publication",
+        "instance publication unavailable at {}; install the instance publication",
         default.display()
     )));
     assert!(!owner.join(".config/loops/alpha/claude").exists());
@@ -685,7 +685,9 @@ fn claude_home_requires_selected_charter_before_preparation() {
     fs::remove_file(&default).expect("remove publication");
     let missing = claude_call(owner, &["--reconcile", "--dry-run"]);
     assert!(!missing.status.success());
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("worker charter not found at"));
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("instance publication unavailable at")
+    );
 }
 
 /// # Panics
@@ -708,7 +710,7 @@ fn claude_home_charter_copy_rollout() {
         report["report"]["findings"]
             .as_array()
             .expect("findings")
-            .contains(&serde_json::json!({"name":"charter-not-a-link","matches_publication":true}))
+            .contains(&serde_json::json!({"name":"charter-not-a-link","path":home.join("CLAUDE.md"),"matches_publication":true}))
     );
     claude_apply(root.path(), &[]);
     assert_eq!(
@@ -725,7 +727,7 @@ fn claude_home_charter_copy_rollout() {
             .as_array()
             .expect("findings")
             .contains(
-                &serde_json::json!({"name":"charter-not-a-link","matches_publication":false})
+                &serde_json::json!({"name":"charter-not-a-link","path":home.join("CLAUDE.md"),"matches_publication":false})
             )
     );
     let refused = claude_call(
