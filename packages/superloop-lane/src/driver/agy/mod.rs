@@ -671,6 +671,13 @@ impl Backend for AgyBackend {
             .arg(&session_settings)
             .current_dir(config.workdir());
         isolated_environment(&mut command, &selected, run_dir)?;
+        // SAFETY: umask is an async-signal-safe process-local setting in the child.
+        unsafe {
+            command.pre_exec(|| {
+                nix::sys::stat::umask(Mode::from_bits_truncate(0o077));
+                Ok(())
+            });
+        }
         match (config.pure(), config.sandbox().to_str()) {
             (true, _) => {
                 command.args(["--mode", "plan", "--sandbox", "--disable-slash-commands"]);

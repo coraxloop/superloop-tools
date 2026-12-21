@@ -23,6 +23,7 @@ if [ "$1" = login ] && [ "$2" = --status ]; then
   exit 0
 fi
 printf '%s\n' "$@" > "$MOCK_ROOT/argv"
+umask > "$MOCK_ROOT/step-umask"
 cat /proc/$$/environ > "$MOCK_ROOT/step-env0"
 stat -c '%a' "$XDG_RUNTIME_DIR" "$TMPDIR" > "$MOCK_ROOT/runtime-modes"
 stat -c '%a' "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR" "$TMPDIR" > "$MOCK_ROOT/all-modes"
@@ -1188,6 +1189,10 @@ fn agy_ordinary_charter_link_is_managed() {
     let link = fixture.agy_home.join(".gemini/AGENTS.md");
     let first = fixture.run("start", &["-t60", "-nfirst", "hello"], b"");
     assert_eq!(first.status.code(), Some(0), "{first:?}");
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join("step-umask")).expect("child umask"),
+        "0077\n"
+    );
     assert_eq!(fs::read_link(&link).expect("managed link"), charter);
 
     fs::remove_file(&link).expect("remove managed link");
