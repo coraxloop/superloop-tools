@@ -926,6 +926,12 @@ impl RequestRecord {
         }
         if value["operation"] == "compute-workspace" {
             effect_keys.push("workspace");
+            if let Some(wall) = value["effect"].get("judgement_wall_seconds") {
+                effect_keys.push("judgement_wall_seconds");
+                if !(wall.is_null() || wall.as_f64().is_some_and(|seconds| seconds >= 0.0)) {
+                    return Err(refusal("requests-record-refusal", "judgement wall differs"));
+                }
+            }
             validate_workspace_effect(&value)?;
             if value["effect"].get("workspace_node").is_some() {
                 effect_keys.push("workspace_node");
@@ -1038,7 +1044,8 @@ impl RequestRecord {
             || ["mediation_wall_seconds", "compute_wall_seconds"]
                 .iter()
                 .any(|key| {
-                    !(interrupted && value["effect"][key].is_null())
+                    !((interrupted || value["operation"] == "compute-workspace")
+                        && value["effect"][key].is_null())
                         && value["effect"][key].as_f64().is_none_or(|wall| wall < 0.0)
                 })
         {

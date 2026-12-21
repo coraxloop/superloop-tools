@@ -202,6 +202,7 @@ pub(crate) struct RequestWait {
     workspace_receipt: Option<Instant>,
     ending: std::sync::Mutex<Value>,
     observed_effect: std::sync::Mutex<Option<Value>>,
+    judgement_wall: std::sync::Mutex<Option<Duration>>,
     lifetime: Option<lifetime::Lifetime>,
     cause: Arc<lifetime::FirstCause>,
 }
@@ -233,6 +234,7 @@ impl RequestWait {
             workspace_receipt: None,
             ending: std::sync::Mutex::new(ending),
             observed_effect: std::sync::Mutex::new(None),
+            judgement_wall: std::sync::Mutex::new(None),
             lifetime: None,
             cause: Arc::new(lifetime::FirstCause::default()),
         })
@@ -2243,6 +2245,9 @@ pub(crate) fn workspace_record(
     value["operation"] = json!("compute-workspace");
     value["shape_key"] = key[2].clone();
     value["matched_rule"] = matched_rule;
+    value["effect"]["mediation_wall_seconds"] = Value::Null;
+    value["effect"]["compute_wall_seconds"] = Value::Null;
+    value["effect"]["judgement_wall_seconds"] = Value::Null;
     value["effect"]["workspace"] = json!({
         "envelope":envelope,
         "grant":grant,
@@ -3055,10 +3060,6 @@ impl workspace_adapter::WorkspaceOutputSink for WorkspaceWorkerSink<'_> {
     }
 }
 
-fn workspace_mediation_wall(receipt: Instant, compute_wall_seconds: Option<f64>) -> f64 {
-    (receipt.elapsed().as_secs_f64() - compute_wall_seconds.unwrap_or(0.0)).max(0.0)
-}
-
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_claimed_workspace(
     _stream: &mut UnixStream,
@@ -3116,6 +3117,12 @@ fn run_claimed_workspace(
         stopped_ending["local_child"] = json!("not-started");
         stopped_ending["remote"]["state"] = json!("not-started");
         effect["ending"] = stopped_ending.clone();
+        effect["judgement_wall_seconds"] = json!(
+            wait.judgement_wall
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .map(|wall| wall.as_secs_f64())
+        );
         wait.remember_effect(effect.clone());
         let finished = store.finish_request(id, Some(effect), &stopped_ending);
         finished?;
@@ -3218,10 +3225,7 @@ fn run_claimed_workspace(
         effect["ref_check"] = json!("not-applicable");
         effect["stdout_bytes"] = json!(sink.stdout);
         effect["stderr_bytes"] = json!(sink.stderr);
-        effect["mediation_wall_seconds"] = json!(workspace_mediation_wall(
-            started,
-            result.result.wall_seconds,
-        ));
+        effect["mediation_wall_seconds"] = Value::Null;
         effect["compute_wall_seconds"] = json!(result.result.wall_seconds);
         effect["workspace"]["result"] = json!(result.result);
         effect["workspace"]["steps"] = json!(result.steps);
@@ -3233,7 +3237,7 @@ fn run_claimed_workspace(
         effect["ref_check"] = json!("not-applicable");
         effect["stdout_bytes"] = json!(sink.stdout);
         effect["stderr_bytes"] = json!(sink.stderr);
-        effect["mediation_wall_seconds"] = json!(workspace_mediation_wall(started, None));
+        effect["mediation_wall_seconds"] = Value::Null;
         effect["workspace_node"] = json!({
             "node_reason":"unobserved","entry_version":"unobserved",
             "entry_version_differs":false,"output_incomplete":true,
@@ -3259,6 +3263,14 @@ fn run_claimed_workspace(
             }
         }
     }
+    effect["judgement_wall_seconds"] = json!(
+        wait.judgement_wall
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map(|wall| wall.as_secs_f64())
+    );
+    reply["mediation_wall_seconds"] = effect["mediation_wall_seconds"].clone();
+    reply["compute_wall_seconds"] = effect["compute_wall_seconds"].clone();
     wait.cause.select(lifetime::Cause::for_reply(
         reply["reason"].as_str().unwrap_or_default(),
     ));
@@ -3303,11 +3315,19 @@ fn finish_waiting_without_run(
     effect["state"] = json!("refused");
     effect["reason"] = json!(reason);
     effect["ref_check"] = json!("not-applicable");
+    effect["judgement_wall_seconds"] = json!(
+        wait.judgement_wall
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map(|wall| wall.as_secs_f64())
+    );
     effect["ending"] = ending.clone();
     wait.remember_effect(effect.clone());
     store.record_effect(id, effect)?;
     let mut reply = transport::refusal(registration, peer, reason, started);
     reply["schema"] = json!(3);
+    reply["mediation_wall_seconds"] = Value::Null;
+    reply["compute_wall_seconds"] = Value::Null;
     reply["request_id"] = json!(id);
     reply["request_record_error"] = json!(detail);
     if reason == "door-request-concurrent" {
@@ -3653,6 +3673,7 @@ fn serve_request_with_agent_at_context(
                 let judgement_deadline =
                     Instant::now() + Duration::from_millis(context.judgement_wait_ms);
                 let budget = judgement_deadline.saturating_duration_since(Instant::now());
+                let judgement_started = Instant::now();
                 let returned = runner.judge_request_controlled(
                     &bytes,
                     budget,
@@ -3675,6 +3696,11 @@ fn serve_request_with_agent_at_context(
                 };
                 let binding = store.request(&id)?.into_value();
                 let _verdict = result.apply_judgement(&binding);
+                *wait
+                    .judgement_wall
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(judgement_started.elapsed());
                 store.record_agent(
                     &id,
                     &result,
@@ -6626,19 +6652,6 @@ mod tests {
         );
     }
 
-    /// # Panics
-    /// Panics if the monotonic clock has less than 305 seconds of history.
-    /// ´test:unit:door-workspace-judgement-wall-excludes-node-execution´
-    #[test]
-    fn door_workspace_judgement_wall_excludes_node_execution() {
-        let receipt = Instant::now()
-            .checked_sub(Duration::from_secs(305))
-            .expect("monotonic clock spans fixture duration");
-        let mediation = super::workspace_mediation_wall(receipt, Some(300.0));
-        assert!((5.0..6.0).contains(&mediation), "{mediation}");
-        assert!(super::workspace_mediation_wall(receipt, None) >= 305.0);
-    }
-
     /// ´test:unit:door-workspace-quick-rule-runs-from-stub-to-recorded-effect´
     #[test]
     #[allow(clippy::too_many_lines)]
@@ -7263,14 +7276,21 @@ mod tests {
         );
         let rows = fixture.store().list().expect("request rows").0;
         assert_eq!(rows.len(), 6);
-        let completed_route = &rows
+        let completed = rows
             .iter()
             .find(|row| {
                 row.value()["effect"]["state"] == "completed"
                     && row.value()["effect"]["workspace_node"]["ending"] == "completed"
             })
-            .expect("completed route")
-            .value()["effect"]["ending"]["workspace_route"];
+            .expect("completed route");
+        let completed_route = &completed.value()["effect"]["ending"]["workspace_route"];
+        assert!(completed.value()["effect"]["mediation_wall_seconds"].is_null());
+        assert!(completed.value()["effect"]["judgement_wall_seconds"].is_null());
+        assert_eq!(
+            reply["compute_wall_seconds"],
+            completed.value()["effect"]["compute_wall_seconds"]
+        );
+        assert!(reply["mediation_wall_seconds"].is_null());
         assert_eq!(completed_route["receipt_ms"], 0);
         assert!(completed_route["node_start_ms"].as_u64().is_some());
         assert!(completed_route["terminal_ms"].as_u64().is_some());
@@ -7702,6 +7722,16 @@ mod tests {
                 .iter()
                 .find(|row| row.value()["operation"] == "compute-workspace")
                 .expect("workspace record");
+            if mode == Mode::Enforce && agent_enabled {
+                assert!(
+                    workspace.value()["effect"]["judgement_wall_seconds"]
+                        .as_f64()
+                        .is_some(),
+                    "{mode:?} {stop_after_claim} {retake_blocked} {slot_after_claim}"
+                );
+            } else {
+                assert!(workspace.value()["effect"]["judgement_wall_seconds"].is_null());
+            }
             assert_eq!(
                 workspace.value()["effect"]["state"],
                 if agent_enabled && !stop_after_claim && !retake_blocked {
