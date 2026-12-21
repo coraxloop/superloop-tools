@@ -511,8 +511,19 @@ def wait_for(observation, producer=None):
 def hold_process(marker, producer):
     # The child waits for this acknowledgement after writing its PID, so it
     # cannot exit and let the number be reused before pidfd_open succeeds.
-    wait_for(marker.exists, producer)
-    descriptor = os.pidfd_open(int(marker.read_text()))
+    pid = None
+    def complete_pid():
+        nonlocal pid
+        if not marker.exists():
+            return False
+        contents = marker.read_text()
+        digits = contents[:-1]
+        if not contents.endswith("\n") or not digits.isascii() or not digits.isdigit():
+            return False
+        pid = int(digits)
+        return True
+    wait_for(complete_pid, producer)
+    descriptor = os.pidfd_open(pid)
     marker.with_name(marker.name + ".held").touch()
     return descriptor
 
@@ -793,7 +804,7 @@ print("node route survivor case=1: writer keeps lock and next request names it")
 removal_ready = route_root / "removal.ready"
 remover_code = ("import os,pathlib,sys,time; p=pathlib.Path(sys.argv[1]); "
                 "(p/'.git/HEAD').unlink(missing_ok=True); "
-                + f"pathlib.Path({str(removal_ready)!r}).write_text(str(os.getpid())); "
+                + f"pathlib.Path({str(removal_ready)!r}).write_text(str(os.getpid())+'\\n'); "
                 + f"ack=pathlib.Path({str(removal_ready) + '.held'!r}); "
                 + "\nwhile not ack.exists(): time.sleep(0.01)\n"
                 + "time.sleep(30)")
