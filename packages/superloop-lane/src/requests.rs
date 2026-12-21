@@ -551,50 +551,89 @@ pub(crate) fn unknown_effect_measurements(effect: &mut Value) {
 
 fn valid_ending(value: &Value) -> bool {
     let remote = &value["remote"];
-    exact(
-        value,
-        &[
-            "cause",
-            "wall_clock",
-            "final_write",
-            "local_child",
-            "remote",
-        ],
-    ) && matches!(
-        value["wall_clock"].as_str(),
-        Some("monotonic-awake" | "unobserved")
-    ) && matches!(
-        value["cause"].as_str(),
-        Some(
-            "unobserved"
-                | "child-exit"
-                | "deadline"
-                | "refusal"
-                | "transport"
-                | "handler-failure"
-                | "observation-failure"
-                | "disconnect"
-                | "abandoned"
+    let mut keys = vec![
+        "cause",
+        "wall_clock",
+        "final_write",
+        "local_child",
+        "remote",
+    ];
+    if let Some(route) = value.get("workspace_route") {
+        keys.push("workspace_route");
+        if !exact(
+            route,
+            &[
+                "receipt_ms",
+                "node_start_ms",
+                "terminal_ms",
+                "final_frame_ms",
+                "final_frame_attempts",
+                "final_frame_successes",
+            ],
+        ) || route["receipt_ms"] != 0
+            || !["node_start_ms", "terminal_ms", "final_frame_ms"]
+                .iter()
+                .all(|key| route[*key].is_null() || route[*key].as_u64().is_some())
+            || route["final_frame_attempts"].as_u64().is_none()
+            || route["final_frame_successes"].as_u64().is_none()
+            || route["final_frame_successes"].as_u64() > route["final_frame_attempts"].as_u64()
+            || (route["final_frame_ms"].is_null() != (route["final_frame_successes"] == 0))
+            || (route["terminal_ms"].as_u64().is_some_and(|terminal| {
+                route["node_start_ms"]
+                    .as_u64()
+                    .is_some_and(|start| terminal < start)
+            }))
+            || (route["final_frame_ms"].as_u64().is_some_and(|end| {
+                route["terminal_ms"]
+                    .as_u64()
+                    .is_some_and(|terminal| end < terminal)
+            }))
+        {
+            return false;
+        }
+    }
+    exact(value, &keys)
+        && matches!(
+            value["wall_clock"].as_str(),
+            Some("monotonic-awake" | "unobserved")
         )
-    ) && matches!(
-        value["final_write"].as_str(),
-        Some("unknown" | "not-attempted" | "failed" | "succeeded-locally")
-    ) && matches!(
-        value["local_child"].as_str(),
-        Some("unobserved" | "not-started" | "spawned" | "reaped")
-    ) && exact(
-        remote,
-        &[
-            "state",
-            "bound_seconds",
-            "configured_seconds",
-            "local_spawn_unix_ns",
-            "start",
-        ],
-    ) && matches!(
-        remote["state"].as_str(),
-        Some("unconfirmed" | "not-started")
-    ) && remote["start"] == "unobserved"
+        && matches!(
+            value["cause"].as_str(),
+            Some(
+                "unobserved"
+                    | "child-exit"
+                    | "deadline"
+                    | "refusal"
+                    | "transport"
+                    | "handler-failure"
+                    | "observation-failure"
+                    | "disconnect"
+                    | "abandoned"
+            )
+        )
+        && matches!(
+            value["final_write"].as_str(),
+            Some("unknown" | "not-attempted" | "failed" | "succeeded-locally")
+        )
+        && matches!(
+            value["local_child"].as_str(),
+            Some("unobserved" | "not-started" | "spawned" | "reaped")
+        )
+        && exact(
+            remote,
+            &[
+                "state",
+                "bound_seconds",
+                "configured_seconds",
+                "local_spawn_unix_ns",
+                "start",
+            ],
+        )
+        && matches!(
+            remote["state"].as_str(),
+            Some("unconfirmed" | "not-started")
+        )
+        && remote["start"] == "unobserved"
         && (remote["configured_seconds"].is_null()
             || remote["configured_seconds"]
                 .as_f64()
@@ -962,6 +1001,8 @@ impl RequestRecord {
         let workspace_state = value["operation"] == "compute-workspace"
             && matches!(effect_state, Some("not-started" | "incomplete" | "unknown"));
         if !valid_ending(&value["effect"]["ending"])
+            || (value["effect"]["ending"].get("workspace_route").is_some()
+                && value["operation"] != "compute-workspace")
             || !exact(&value["effect"], &effect_keys)
             || !(matches!(
                 effect_state,
@@ -1290,6 +1331,24 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
 
     use super::{Mode, ModeSetting, RequestRecord};
+
+    /// ´test:unit:workspace-route-ending-counts-and-order-are-strict´
+    #[test]
+    fn workspace_route_ending_counts_and_order_are_strict() {
+        let mut ending = super::unobserved_ending();
+        ending["workspace_route"] = json!({"receipt_ms":0,"node_start_ms":10,
+            "terminal_ms":20,"final_frame_ms":30,
+            "final_frame_attempts":1,"final_frame_successes":1});
+        assert!(super::valid_ending(&ending));
+        ending["workspace_route"]["final_frame_successes"] = json!(2);
+        assert!(!super::valid_ending(&ending));
+        ending["workspace_route"]["final_frame_successes"] = json!(1);
+        ending["workspace_route"]["terminal_ms"] = json!(5);
+        assert!(!super::valid_ending(&ending));
+        ending["workspace_route"]["terminal_ms"] = json!(20);
+        ending["workspace_route"]["extra"] = json!(true);
+        assert!(!super::valid_ending(&ending));
+    }
 
     /// ´test:unit:request-output-evidence-is-optional-and-strict´
     #[test]

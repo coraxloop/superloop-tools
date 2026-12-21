@@ -345,8 +345,13 @@ pub fn installed_node_name(path: &Path, owner: u32) -> io::Result<String> {
 fn checked_call(frame: &Value, identity: &str) -> io::Result<(NodeCall, Value, Envelope, String)> {
     let call: NodeCall = serde_json::from_value(frame.clone())
         .map_err(|error| refusal("door-workspace-protocol-refusal", error))?;
-    if call.protocol != 1
-        || call.request_id.is_empty()
+    if call.protocol != 2 {
+        return Err(refusal(
+            "door-workspace-version-refusal",
+            "workspace protocol version differs",
+        ));
+    }
+    if call.request_id.is_empty()
         || call.request_id.len() > 160
         || call.nonce.is_empty()
         || call.nonce.len() > 64
@@ -358,7 +363,7 @@ fn checked_call(frame: &Value, identity: &str) -> io::Result<(NodeCall, Value, E
     {
         return Err(refusal(
             "door-workspace-protocol-refusal",
-            "version or call identifier differs",
+            "call identifier differs",
         ));
     }
     if call.node != identity {
@@ -904,6 +909,10 @@ fn serve_with_limits<R: Read + AsRawFd + Send, W: Write + AsRawFd>(
             }
         }
     }
+    write_frame(
+        &mut output,
+        &json!({"schema":1,"type":"started","request_id":call.request_id,"nonce":call.nonce}),
+    )?;
     stream_execution(input, &output, &call, prepared, bounds)
 }
 

@@ -199,6 +199,7 @@ pub(crate) struct RequestWait {
     cap_ms: u64,
     announced: std::sync::Mutex<u64>,
     final_sent: AtomicBool,
+    workspace_receipt: Option<Instant>,
     ending: std::sync::Mutex<Value>,
     observed_effect: std::sync::Mutex<Option<Value>>,
     lifetime: Option<lifetime::Lifetime>,
@@ -229,6 +230,7 @@ impl RequestWait {
             cap_ms,
             announced: std::sync::Mutex::new(0),
             final_sent: AtomicBool::new(false),
+            workspace_receipt: None,
             ending: std::sync::Mutex::new(ending),
             observed_effect: std::sync::Mutex::new(None),
             lifetime: None,
@@ -238,6 +240,30 @@ impl RequestWait {
 
     pub(crate) const fn maximum_credit(&self) -> Duration {
         Duration::from_millis(self.cap_ms)
+    }
+
+    fn with_workspace_receipt(mut self, receipt: Instant) -> Self {
+        self.workspace_receipt = Some(receipt);
+        self.ending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)["workspace_route"] = json!({"receipt_ms":0,"node_start_ms":null,"terminal_ms":null,
+                "final_frame_ms":null,"final_frame_attempts":0,"final_frame_successes":0});
+        self
+    }
+
+    fn record_workspace_route(&self, result: &workspace_adapter::WorkspaceResult) {
+        if let Some(receipt) = self.workspace_receipt {
+            let mut ending = self
+                .ending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ending["workspace_route"]["node_start_ms"] = json!(result.start_ack_at.map(|at| {
+                u64::try_from(at.saturating_duration_since(receipt).as_millis()).unwrap_or(u64::MAX)
+            }));
+            ending["workspace_route"]["terminal_ms"] = json!(result.terminal_at.map(|at| {
+                u64::try_from(at.saturating_duration_since(receipt).as_millis()).unwrap_or(u64::MAX)
+            }));
+        }
     }
 
     pub(crate) fn elapsed(&self) -> Duration {
@@ -390,6 +416,16 @@ impl RequestWait {
                 json!("not-attempted");
             return Ok(());
         }
+        if self.workspace_receipt.is_some() {
+            let mut ending = self
+                .ending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let attempts = ending["workspace_route"]["final_frame_attempts"]
+                .as_u64()
+                .unwrap_or(0);
+            ending["workspace_route"]["final_frame_attempts"] = json!(attempts.saturating_add(1));
+        }
         #[cfg(test)]
         BEFORE_TERMINAL_WRITE.with(|slot| {
             if let Some(action) = slot.borrow_mut().take() {
@@ -403,6 +439,27 @@ impl RequestWait {
             self.final_sent.store(true, Ordering::Relaxed);
             Ok(())
         });
+        if let Some(receipt) = self.workspace_receipt {
+            let mut ending = self
+                .ending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if result.is_ok() {
+                let successes = ending["workspace_route"]["final_frame_successes"]
+                    .as_u64()
+                    .unwrap_or(0);
+                ending["workspace_route"]["final_frame_successes"] =
+                    json!(successes.saturating_add(1));
+                ending["workspace_route"]["final_frame_ms"] = json!(
+                    u64::try_from(
+                        Instant::now()
+                            .saturating_duration_since(receipt)
+                            .as_millis()
+                    )
+                    .unwrap_or(u64::MAX)
+                );
+            }
+        }
         if result.is_err()
             && let Some(life) = &self.lifetime
         {
@@ -3084,6 +3141,9 @@ fn run_claimed_workspace(
         },
         route_lifetime,
     );
+    if let Ok(result) = &result {
+        wait.record_workspace_route(result);
+    }
     done.store(true, Ordering::Release);
     let _joined = watcher.join();
     let mut reply = transport::refusal(registration, peer, "door-workspace-unknown", started);
@@ -3297,9 +3357,13 @@ fn serve_request_with_agent_at_context(
                 | transport::Operation::GitUploadV2
         )
     );
-    let wait = std::sync::Arc::new(
-        RequestWait::new(stream)?.with_lifetime(acceptance, full_close, stream)?,
-    );
+    let wait = RequestWait::new(stream)?.with_lifetime(acceptance, full_close, stream)?;
+    let wait = if is_workspace_request {
+        wait.with_workspace_receipt(started)
+    } else {
+        wait
+    };
+    let wait = std::sync::Arc::new(wait);
     if is_workspace_request
         && peer == registration.worker_uid
         && let Some(context) = workspace.as_ref()
@@ -7160,6 +7224,20 @@ mod tests {
         );
         let rows = fixture.store().list().expect("request rows").0;
         assert_eq!(rows.len(), 6);
+        let completed_route = &rows
+            .iter()
+            .find(|row| {
+                row.value()["effect"]["state"] == "completed"
+                    && row.value()["effect"]["workspace_node"]["ending"] == "completed"
+            })
+            .expect("completed route")
+            .value()["effect"]["ending"]["workspace_route"];
+        assert_eq!(completed_route["receipt_ms"], 0);
+        assert!(completed_route["node_start_ms"].as_u64().is_some());
+        assert!(completed_route["terminal_ms"].as_u64().is_some());
+        assert!(completed_route["final_frame_ms"].as_u64().is_some());
+        assert_eq!(completed_route["final_frame_attempts"], 1);
+        assert_eq!(completed_route["final_frame_successes"], 1);
         let referred = rows
             .iter()
             .find(|row| Some(row.id()) == missed["request_id"].as_str())

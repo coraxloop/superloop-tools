@@ -55,7 +55,7 @@ impl Fixture {
             deadline_ms: 10_000,
         };
         NodeCall {
-            protocol: 1,
+            protocol: 2,
             request_id: "R:1".into(),
             nonce: "0123456789abcdef".into(),
             node: self.grant.node.clone(),
@@ -231,6 +231,7 @@ fn workspace_node_entry_reads_coalesced_control_frames() {
     input.write_all(&bytes).expect("one call and control write");
     let acknowledgement = read_frame(&mut output).expect("acknowledgement");
     assert_eq!(acknowledgement["type"], "ack");
+    assert_eq!(read_frame(&mut output).unwrap()["type"], "started");
     let terminal = read_frame(&mut output).expect("terminal after coalesced start");
     assert_eq!(terminal["type"], "terminal");
     assert_eq!(terminal["reason"], "node-complete");
@@ -459,6 +460,7 @@ fn workspace_node_sibling_exec_does_not_hold_output() {
     );
     assert_eq!(read_frame(&mut output).unwrap()["type"], "ack");
     control(&mut input, "start");
+    assert_eq!(read_frame(&mut output).unwrap()["type"], "started");
     assert_eq!(read_frame(&mut output).unwrap()["type"], "stdout");
     let _sibling = Sibling(
         Command::new("/usr/bin/sleep")
@@ -512,9 +514,9 @@ fn workspace_node_entry_refuses_changed_context_before_open() {
             call.node = "other-node".into();
             call
         }),
-        ("version", "door-workspace-protocol-refusal", {
+        ("version", "door-workspace-version-refusal", {
             let mut call = clean.clone();
-            call.protocol = 2;
+            call.protocol = 1;
             call
         }),
         ("nonce", "door-workspace-protocol-refusal", {
@@ -715,6 +717,7 @@ fn workspace_node_entry_cancels_on_stop_eof_and_silence() {
             fixture.start(&waiting, CONTROL_SILENCE, MAX_OUTPUT_BYTES);
         assert_eq!(read_frame(&mut output).unwrap()["type"], "ack");
         control(&mut input, "start");
+        assert_eq!(read_frame(&mut output).unwrap()["type"], "started");
         assert_eq!(read_frame(&mut output).unwrap()["type"], "stdout");
         if ending == "eof" {
             input.shutdown(Shutdown::Write).unwrap();
@@ -994,6 +997,7 @@ fn workspace_node_entry_bounds_output_and_sequence() {
     let (mut input, mut output, thread) = fixture.start(&call, CONTROL_SILENCE, MAX_OUTPUT_BYTES);
     assert_eq!(read_frame(&mut output).unwrap()["type"], "ack");
     control(&mut input, "start");
+    assert_eq!(read_frame(&mut output).unwrap()["type"], "started");
     assert_eq!(read_frame(&mut output).unwrap()["type"], "stdout");
     control(&mut input, "stop");
     let frames = frames_until_terminal(&mut output);
@@ -1048,6 +1052,7 @@ fn workspace_node_terminal_reasons_stay_separate_from_door_replies() {
     );
     assert_eq!(read_frame(&mut output).unwrap()["type"], "ack");
     control(&mut input, "start");
+    assert_eq!(read_frame(&mut output).unwrap()["type"], "started");
     assert_eq!(read_frame(&mut output).unwrap()["type"], "stdout");
     control(&mut input, "stop");
     let terminal = frames_until_terminal(&mut output).pop().unwrap();

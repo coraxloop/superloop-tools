@@ -1,4 +1,4 @@
-//! Door half of the protocol-one workspace executor call. No serving caller selects it yet.
+//! Door half of the protocol-two workspace executor call.
 
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -99,7 +99,7 @@ impl WorkspaceCall {
                 text
             });
         let frame = NodeCall {
-            protocol: 1,
+            protocol: 2,
             request_id: request_id.to_owned(),
             nonce,
             node: node.name().to_owned(),
@@ -196,6 +196,8 @@ pub(super) struct WorkspaceResult {
     pub(crate) start_failure: Option<StartFailure>,
     pub(crate) build: BuildEvidence,
     pub(crate) door_cause: Option<&'static str>,
+    pub(crate) start_ack_at: Option<Instant>,
+    pub(crate) terminal_at: Option<Instant>,
 }
 
 /// Distinct child streams, never combined with route diagnostics.
@@ -327,6 +329,8 @@ impl WorkspaceResult {
             start_failure: terminal.start_failure,
             build,
             door_cause: None,
+            start_ack_at: None,
+            terminal_at: None,
         };
         let evidence = result.evidence();
         if !crate::requests::workspace_node_result_matches(&evidence, &evidence["ending"])
@@ -389,7 +393,7 @@ pub fn fixture_failed_start(
 fn fixture_terminal_result(frame: Value, execution: &Value) -> Result<WorkspaceResult, LaneError> {
     let call = WorkspaceCall {
         frame: NodeCall {
-            protocol: 1,
+            protocol: 2,
             request_id: "R:1a".to_owned(),
             nonce: "fixture".to_owned(),
             node: "fixture-node".to_owned(),
@@ -633,7 +637,7 @@ pub(super) fn run_command(
     answer
 }
 
-/// Drive protocol one over one already connected pair of descriptors.
+/// Drive protocol two over one already connected pair of descriptors.
 /// The process fixture uses this same driver against a separate test process.
 // The one connection's control, output and terminal progression stays together
 // so a terminal already read wins over a later closed control pipe.
@@ -673,6 +677,7 @@ fn run_stream<I: AsRawFd + Send + 'static, O: AsRawFd + io::Read>(
             "door-workspace-context-differs" => "door-workspace-context-differs",
             "door-workspace-unregistered" => "door-workspace-unregistered",
             "door-workspace-protocol-refusal" => "door-workspace-protocol-refusal",
+            "door-workspace-version-refusal" => "door-workspace-version-refusal",
             _ => {
                 return Err(refusal(
                     "door-workspace-protocol-refusal",
@@ -745,6 +750,21 @@ fn run_stream<I: AsRawFd + Send + 'static, O: AsRawFd + io::Read>(
         }
         return Err(refusal("door-workspace-protocol-refusal", error));
     }
+    let start_frame = read_frame_before(
+        output,
+        bounds.lifetime.min(Instant::now() + START_BOUND),
+        stop.flag,
+    )
+    .map_err(|error| io_refusal(&error))?;
+    let start_ack_at = Instant::now();
+    if start_frame
+        != json!({"schema":1,"type":"started","request_id":call.frame.request_id,"nonce":call.frame.nonce})
+    {
+        return Err(refusal(
+            "door-workspace-version-refusal",
+            "node start acknowledgement differs",
+        ));
+    }
     let terminal_deadline = bounds.lifetime.min(
         Instant::now()
             + Duration::from_millis(call.frame.envelope["deadline_ms"].as_u64().unwrap_or(0))
@@ -756,6 +776,7 @@ fn run_stream<I: AsRawFd + Send + 'static, O: AsRawFd + io::Read>(
     let mut stop_deadline = None;
     let mut frame_fault = None;
     let never_stop = AtomicBool::new(false);
+    let mut terminal_at = None;
     let terminal = loop {
         let check_stop = if sent_stop { &never_stop } else { stop.flag };
         let frame = match read_frame_before(
@@ -785,7 +806,10 @@ fn run_stream<I: AsRawFd + Send + 'static, O: AsRawFd + io::Read>(
             }
         };
         match frame["type"].as_str() {
-            Some("terminal") => break Some(frame),
+            Some("terminal") => {
+                terminal_at = Some(Instant::now());
+                break Some(frame);
+            }
             Some("stdout" | "stderr") => {
                 if frame["schema"] != 1 || frame.as_object().is_none_or(|o| o.len() != 3) {
                     frame_fault = Some("node output frame shape differs");
@@ -853,9 +877,13 @@ fn run_stream<I: AsRawFd + Send + 'static, O: AsRawFd + io::Read>(
             start_failure: None,
             build,
             door_cause: sent_stop.then_some(stop.cause()),
+            start_ack_at: Some(start_ack_at),
+            terminal_at: None,
         });
     };
     let mut result = WorkspaceResult::from_terminal(call, terminal, build)?;
+    result.start_ack_at = Some(start_ack_at);
+    result.terminal_at = terminal_at;
     if result.output_bytes != forwarded {
         return Err(refusal(
             "door-workspace-protocol-refusal",
@@ -966,6 +994,8 @@ pub(super) mod tests {
             }
             crate::workspace_node::write_frame(&mut node_output, &ack).unwrap();
             let _start = crate::workspace_node::read_frame(&mut node_input).unwrap();
+            crate::workspace_node::write_frame(&mut node_output,
+                &json!({"schema":1,"type":"started","request_id":ack["request_id"],"nonce":ack["nonce"]})).unwrap();
             let output = match case {
                 MockOutput::Ceiling => json!({"schema":1,"type":"stdout","bytes":[1,2,3,4,5]}),
                 MockOutput::CountMismatch => {
@@ -1266,6 +1296,8 @@ pub(super) mod tests {
                 crate::workspace_node::read_frame(&mut node_input).unwrap()["type"],
                 "start"
             );
+            crate::workspace_node::write_frame(&mut node_output,
+                &json!({"schema":1,"type":"started","request_id":ack["request_id"],"nonce":ack["nonce"]})).unwrap();
             crate::workspace_node::write_frame(
                 &mut node_output,
                 &json!({"schema":1,"type":"stdout","bytes":[1]}),
@@ -1475,6 +1507,10 @@ pub(super) mod tests {
                 .unwrap();
             let ack = crate::workspace_node::read_frame(&mut output).unwrap();
             let build = call.acknowledge(&ack).unwrap();
+            assert_eq!(
+                crate::workspace_node::read_frame(&mut output).unwrap()["type"],
+                "started"
+            );
             let ready = crate::workspace_node::read_frame(&mut output).unwrap();
             assert_eq!(ready["type"], "stdout");
             if control == "eof" {
@@ -1516,6 +1552,10 @@ pub(super) mod tests {
                 .unwrap();
             let ack = crate::workspace_node::read_frame(&mut output).unwrap();
             let build = call.acknowledge(&ack).unwrap();
+            assert_eq!(
+                crate::workspace_node::read_frame(&mut output).unwrap()["type"],
+                "started"
+            );
             let ready = crate::workspace_node::read_frame(&mut output).unwrap();
             assert_eq!(ready["type"], "stdout");
             let finished = Arc::new(AtomicBool::new(false));
