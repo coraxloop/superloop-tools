@@ -1569,17 +1569,17 @@ pub(crate) mod tests {
                 match result {
                     Ok(output) if output.status.success() => {}
                     Ok(output) => {
-                        let _ = writeln!(
+                        drop(writeln!(
                             std::io::stderr().lock(),
                             "namespace fixture cleanup failed: {}",
                             String::from_utf8_lossy(&output.stderr)
-                        );
+                        ));
                     }
                     Err(error) => {
-                        let _ = writeln!(
+                        drop(writeln!(
                             std::io::stderr().lock(),
                             "namespace fixture cleanup failed: {error}"
-                        );
+                        ));
                     }
                 }
             } else {
