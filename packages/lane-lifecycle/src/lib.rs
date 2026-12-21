@@ -1769,7 +1769,13 @@ fn recover_dead_lock(
             && let Err(error) = recorded_step_policy(run_dir, &prior_name)
         {
             return Err(settle_missing_step_policy(
-                backend, run_dir, path, pid, &prior_name, run_text, &error.to_string(),
+                backend,
+                run_dir,
+                path,
+                pid,
+                &prior_name,
+                run_text,
+                &error.to_string(),
             ));
         }
         reconstruct_finish(
