@@ -4201,7 +4201,7 @@ mod tests {
         generation["host_door_gid"] = json!("bad");
         generation["template_dir"] = json!(home.join("other-template"));
         file(
-            &path,
+            path,
             &serde_json::to_vec(&generation).expect("malformed other-root generation"),
             0o600,
         );
