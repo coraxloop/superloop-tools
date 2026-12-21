@@ -424,6 +424,17 @@ fn isolated_environment(
     Ok(())
 }
 
+#[allow(unsafe_code)]
+fn set_vendor_umask(command: &mut Command) {
+    // SAFETY: the child hook captures nothing and calls only async-signal-safe umask.
+    unsafe {
+        command.pre_exec(|| {
+            nix::sys::stat::umask(Mode::from_bits_truncate(0o022));
+            Ok(())
+        });
+    }
+}
+
 struct PreflightChild(Child);
 
 impl Drop for PreflightChild {
@@ -445,6 +456,7 @@ fn pure_version(selected: &Path, cwd: &Path, run_dir: &Path) -> Result<(), Strin
         .stderr(Stdio::null())
         .process_group(0);
     isolated_environment(&mut command, selected, run_dir)?;
+    set_vendor_umask(&mut command);
     let mut child = PreflightChild(
         command
             .spawn()
@@ -528,6 +540,7 @@ fn auth_status(selected: &Path, cwd: &Path, run_dir: &Path) -> Result<(), String
         .stderr(Stdio::piped())
         .process_group(0);
     isolated_environment(&mut command, selected, run_dir)?;
+    set_vendor_umask(&mut command);
     let child = command
         .spawn()
         .map_err(|error| format!("agy-auth-preflight-spawn: {error}"))?;
@@ -635,7 +648,6 @@ impl Backend for AgyBackend {
         lane_lifecycle::execution_settings::evidence("agy").map(Some)
     }
 
-    #[allow(unsafe_code)]
     fn command(&self, config: &Config, run_dir: &Path) -> Result<Command, String> {
         let home = self.home.as_ref().ok_or("agy-home-unregistered-loop")?;
         self.cleanup
@@ -672,13 +684,7 @@ impl Backend for AgyBackend {
             .arg(&session_settings)
             .current_dir(config.workdir());
         isolated_environment(&mut command, &selected, run_dir)?;
-        // SAFETY: umask is an async-signal-safe process-local setting in the child.
-        unsafe {
-            command.pre_exec(|| {
-                nix::sys::stat::umask(Mode::from_bits_truncate(0o077));
-                Ok(())
-            });
-        }
+        set_vendor_umask(&mut command);
         match (config.pure(), config.sandbox().to_str()) {
             (true, _) => {
                 command.args(["--mode", "plan", "--sandbox", "--disable-slash-commands"]);

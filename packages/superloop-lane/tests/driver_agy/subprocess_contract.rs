@@ -10,11 +10,13 @@ use std::process::{Command, Output, Stdio};
 const MOCK: &[u8] = br#"#!/bin/sh
 MOCK_ROOT=${0%/*}
 if [ "$1" = --version ]; then
+  umask > "$MOCK_ROOT/version-umask"
   if [ -f "$MOCK_ROOT/version-descendant" ]; then (sleep 30) & fi
   if [ -f "$MOCK_ROOT/version-case" ]; then cat "$MOCK_ROOT/version-case"; else printf '%s\n' '1.6.0'; fi
   exit 0
 fi
 if [ "$1" = login ] && [ "$2" = --status ]; then
+  umask > "$MOCK_ROOT/auth-umask"
   cat /proc/$$/environ > "$MOCK_ROOT/auth-env0"
   printf '%s\n' "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$BROWSER" "$SUPERLOOP_HEADLESS_LANE" "${ANTIGRAVITY_CSRF_TOKEN:-}" "${ANTIGRAVITY_OTHER:-}" "$XDG_RUNTIME_DIR" "$TMPDIR" "${DBUS_SESSION_BUS_ADDRESS:-}" "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" "${GOOGLE_APPLICATION_CREDENTIALS:-}" "${GEMINI_API_KEY:-}" "${AGY_ADC_AUTH:-}" > "$MOCK_ROOT/auth-environment"
   if [ -f "$MOCK_ROOT/login-delay" ]; then sleep 10; fi
@@ -783,6 +785,10 @@ fn agy_pure_resume_resets_config() {
     fixture.seed_pure_authority();
     let first = fixture.run("start", &["-t60", "-nstep", "-P", "-"], b"first");
     assert_eq!(first.status.code(), Some(0), "{first:?}");
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join("version-umask")).expect("version umask"),
+        "0022\n"
+    );
     let run_dir = fixture.fresh_run_dir("step");
     let pure = run_dir.join("agy-pure-home");
     let brain = pure.join(".gemini/antigravity-cli/brain/memory");
@@ -1191,7 +1197,11 @@ fn agy_ordinary_charter_link_is_managed() {
     assert_eq!(first.status.code(), Some(0), "{first:?}");
     assert_eq!(
         fs::read_to_string(fixture.root.path().join("step-umask")).expect("child umask"),
-        "0077\n"
+        "0022\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join("auth-umask")).expect("auth umask"),
+        "0022\n"
     );
     assert_eq!(fs::read_link(&link).expect("managed link"), charter);
 
