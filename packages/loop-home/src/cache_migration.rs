@@ -991,6 +991,7 @@ pub(crate) mod tests {
             junction.join("cache").exists(),
             junction.join("tmp/files").exists(),
             junction.join("tmp/lanes").exists(),
+            junction.join("tmp/session").exists(),
         ];
         let mut report = Vec::new();
         let refusal = crate::ensure::ensure_roots(rows, (0, 0), (LOOP_UID, LOOP_UID), &mut report)
@@ -1031,6 +1032,7 @@ pub(crate) mod tests {
                 junction.join("cache").exists(),
                 junction.join("tmp/files").exists(),
                 junction.join("tmp/lanes").exists(),
+                junction.join("tmp/session").exists(),
             ],
             "stage refusal created no root"
         );
@@ -1327,11 +1329,11 @@ pub(crate) mod tests {
 
         let after_move = crate::ensure::inspect_roots(&rows, (0, 0), (LOOP_UID, LOOP_UID));
         assert_eq!(after_move.status(), 3);
-        assert_eq!(after_move.would_counts().created, 1);
+        assert_eq!(after_move.would_counts().created, 2);
         let counts =
             crate::ensure::ensure_roots(&rows, (0, 0), (LOOP_UID, LOOP_UID), &mut Vec::new())
-                .expect("create only lane leaf");
-        assert_eq!((counts.created, counts.corrected), (1, 0));
+                .expect("create lane and session leaves");
+        assert_eq!((counts.created, counts.corrected), (2, 0));
         assert_eq!(
             crate::ensure::inspect_roots(&rows, (0, 0), (LOOP_UID, LOOP_UID)).status(),
             0
