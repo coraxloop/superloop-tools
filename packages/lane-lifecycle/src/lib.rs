@@ -2016,8 +2016,28 @@ fn record_step_policy(config: &Config, run_dir: &Path) -> io::Result<()> {
 }
 
 fn backend_settings_record(path: &Path) -> io::Result<serde_json::Value> {
-    let evidence: serde_json::Value = match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
+    let evidence: serde_json::Value = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => {
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "backend evidence is not a regular file",
+                ));
+            }
+            let mut bytes = Vec::new();
+            file.take(1_048_577).read_to_end(&mut bytes)?;
+            if bytes.len() > 1_048_576 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "backend evidence exceeds observation bound",
+                ));
+            }
+            serde_json::from_slice(&bytes)?
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => serde_json::json!({}),
         Err(error) => return Err(error),
     };
@@ -2033,7 +2053,8 @@ fn charter_observation(
     backend_version: &str,
     form: &str,
 ) -> serde_json::Value {
-    charter_observation_at(source, pure, backend_version, form, utc_stamp())
+    let stamp = utc_stamp();
+    charter_observation_at(source, pure, backend_version, form, stamp.as_deref())
 }
 
 fn charter_observation_at(
@@ -2041,7 +2062,7 @@ fn charter_observation_at(
     pure: bool,
     backend_version: &str,
     form: &str,
-    at_utc: Option<String>,
+    at_utc: Option<&str>,
 ) -> serde_json::Value {
     use sha2::{Digest as _, Sha256};
 
@@ -8297,10 +8318,10 @@ mod tests {
         assert_eq!(observed["error_stage"], "read");
     }
 
-    /// ´claim:lanelifecycle:charter-observation-records-invalid-settings-evidence´
-    /// ´test:unit:charter-observation-records-invalid-settings-evidence´
+    /// ´claim:lanelifecycle:charter-observation-records-invalid-or-nonregular-settings-evidence´
+    /// ´test:unit:charter-observation-records-invalid-or-nonregular-settings-evidence´
     #[test]
-    fn charter_observation_records_invalid_settings_evidence() {
+    fn charter_observation_records_invalid_or_nonregular_settings_evidence() {
         let fixture = FreshRunFixture::new("charter-invalid-settings");
         fs::write(fixture.0.join("backend-settings.json"), b"not JSON")
             .expect("invalid prior evidence");
@@ -8329,6 +8350,22 @@ mod tests {
         .expect("saved JSON");
         assert_eq!(saved["observation_record_error"], "InvalidData");
         assert_eq!(saved["charter_observation"]["loaded"], "unknown");
+
+        let settings = fixture.0.join("backend-settings.json");
+        fs::remove_file(&settings).expect("replace prior evidence");
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(&settings)
+                .status()
+                .expect("FIFO command")
+                .success()
+        );
+        super::record_charter_observation(&TestBackend, &config, &fixture.0)
+            .expect("record nonregular evidence error");
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&settings).expect("replaced evidence"))
+                .expect("saved JSON");
+        assert_eq!(saved["observation_record_error"], "InvalidData");
     }
 
     /// ´claim:lanelifecycle:a-settled-report-outlives-the-lock-of-the-driver-that-published-it´
