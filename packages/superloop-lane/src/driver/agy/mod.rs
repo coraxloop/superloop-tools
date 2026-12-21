@@ -638,6 +638,7 @@ impl Backend for AgyBackend {
             .map_err(|error| error.to_string())?
             .push(run_dir.to_path_buf());
         if !config.pure() {
+            home::prepare(home)?;
             clean_pure_credentials_and_runtime(run_dir)
                 .map_err(|error| format!("agy-pure-custody-incomplete: {error}"))?;
         }

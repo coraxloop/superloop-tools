@@ -559,7 +559,7 @@ fn charter(owner: &Path, supplied: Option<&String>) -> Result<PathBuf> {
     std::path::absolute(path).map_err(|error| format!("--charter: {error}"))
 }
 
-fn validate_charter(path: &Path) -> Result<()> {
+pub(crate) fn validate_charter(path: &Path) -> Result<()> {
     let readable = fs::OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NONBLOCK)

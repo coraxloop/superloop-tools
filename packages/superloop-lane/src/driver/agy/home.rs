@@ -1,5 +1,8 @@
 //! Resolve an owner-side launch from the registered effective runs root.
 
+use nix::fcntl::{AtFlags, OFlag, OpenHow, RenameFlags, ResolveFlag, openat2, renameat2};
+use nix::sys::stat::{Mode, SFlag, fstat, fstatat, mkdirat};
+use nix::unistd::symlinkat;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -59,4 +62,72 @@ fn registered_home(runs: Option<&Path>, arguments: &[OsString]) -> Result<PathBu
         ));
     }
     Ok(crate::signin_home::agy_home(&owner, &name))
+}
+
+/// Prepare the ordinary vendor home after registry selection, before spawn.
+pub(super) fn prepare(home: &Path) -> Result<(), String> {
+    let owner = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("agy-home-unregistered-loop")?;
+    let charter = owner.join(".local/share/orchestration-instance/docs/tools/worker-charter.md");
+    crate::signin_home::validate_charter(&charter)
+        .map_err(|error| format!("agy-charter-source: {error}"))?;
+    let directory = nix::fcntl::open(
+        home,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| format!("agy-home-unsafe: {error}"))?;
+    let stat = fstat(&directory).map_err(|error| format!("agy-home-unsafe: {error}"))?;
+    if stat.st_uid != nix::unistd::Uid::effective().as_raw() {
+        return Err("agy-home-unsafe: wrong owner".into());
+    }
+    match mkdirat(&directory, ".gemini", Mode::S_IRWXU) {
+        Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+        Err(error) => return Err(format!("agy-gemini-unsafe: {error}")),
+    }
+    let gemini = openat2(
+        &directory,
+        ".gemini",
+        OpenHow::new()
+            .flags(OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
+    )
+    .map_err(|error| format!("agy-gemini-unsafe: {error}"))?;
+    let stat = fstat(&gemini).map_err(|error| format!("agy-gemini-unsafe: {error}"))?;
+    if stat.st_uid != nix::unistd::Uid::effective().as_raw() || stat.st_mode & 0o022 != 0 {
+        return Err("agy-gemini-unsafe: owner or mode".into());
+    }
+    match fstatat(&gemini, "AGENTS.md", AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFLNK => {
+            return Err("agy-charter-link: unexpected object".into());
+        }
+        Ok(_) | Err(nix::errno::Errno::ENOENT) => {}
+        Err(error) => return Err(format!("agy-charter-link: {error}")),
+    }
+    let current = std::fs::read_link(format!(
+        "/proc/self/fd/{}/AGENTS.md",
+        std::os::fd::AsRawFd::as_raw_fd(&gemini)
+    ));
+    if current.as_ref().is_ok_and(|target| target == &charter) {
+        return Ok(());
+    }
+    let staged = format!(".AGENTS.md.{}", std::process::id());
+    symlinkat(&charter, &gemini, staged.as_str())
+        .map_err(|error| format!("agy-charter-link: {error}"))?;
+    let result = renameat2(
+        &gemini,
+        staged.as_str(),
+        &gemini,
+        "AGENTS.md",
+        RenameFlags::empty(),
+    );
+    if result.is_err() {
+        let _ = nix::unistd::unlinkat(
+            &gemini,
+            staged.as_str(),
+            nix::unistd::UnlinkatFlags::NoRemoveDir,
+        );
+    }
+    result.map_err(|error| format!("agy-charter-link: {error}"))
 }

@@ -366,6 +366,9 @@ impl Fixture {
         let runs = root.path().join("runs");
         let work = root.path().join("work");
         fs::create_dir_all(&agy_home).expect("agy home");
+        let charter = home.join(".local/share/orchestration-instance/docs/tools/worker-charter.md");
+        fs::create_dir_all(charter.parent().expect("charter parent")).expect("charter directory");
+        fs::write(&charter, b"synthetic charter\n").expect("charter");
         fs::create_dir_all(agy_home.join(".gemini/antigravity-cli")).expect("auth directory");
         fs::write(
             agy_home.join(".gemini/antigravity-cli/antigravity-oauth-token-unified"),
@@ -1168,6 +1171,72 @@ fn agy_home_selection_refusals_stay_classed() {
         .output()
         .expect("root mismatch");
     assert!(String::from_utf8_lossy(&root_mismatch.stderr).contains("agy-home-runs-root-mismatch"));
+}
+
+/// # Panics
+/// Panics if ordinary charter delivery fails to refuse or repair its boundary cases.
+/// ´test:integration:agy-ordinary-charter-link-is-managed´
+#[test]
+fn agy_ordinary_charter_link_is_managed() {
+    let fixture = Fixture::new();
+    let charter = fixture
+        .home
+        .join(".local/share/orchestration-instance/docs/tools/worker-charter.md");
+    let link = fixture.agy_home.join(".gemini/AGENTS.md");
+    let first = fixture.run("start", &["-t60", "-nfirst", "hello"], b"");
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    assert_eq!(fs::read_link(&link).expect("managed link"), charter);
+
+    fs::remove_file(&link).expect("remove managed link");
+    std::os::unix::fs::symlink("/missing/old-charter", &link).expect("stale link");
+    let repaired = fixture.run("start", &["-t60", "-nsecond", "hello"], b"");
+    assert_eq!(repaired.status.code(), Some(0), "{repaired:?}");
+    assert_eq!(fs::read_link(&link).expect("repaired link"), charter);
+
+    fs::remove_file(&charter).expect("remove source");
+    let absent = fixture.run("start", &["-t60", "-nthird", "hello"], b"");
+    assert_ne!(absent.status.code(), Some(0));
+    assert_eq!(fs::read_link(&link).expect("retained link"), charter);
+
+    fs::write(&charter, b"restored\n").expect("restore source");
+    fs::remove_file(&link).expect("remove link");
+    fs::write(&link, b"unexpected\n").expect("wrong object");
+    let wrong = fixture.run("start", &["-t60", "-nfourth", "hello"], b"");
+    assert_ne!(wrong.status.code(), Some(0));
+    assert_eq!(fs::read(&link).expect("retained object"), b"unexpected\n");
+
+    fs::remove_file(&link).expect("remove wrong object");
+    fs::set_permissions(&charter, fs::Permissions::from_mode(0o000)).expect("unreadable charter");
+    let unreadable = fixture.run("start", &["-t60", "-nfifth", "hello"], b"");
+    assert_ne!(unreadable.status.code(), Some(0));
+
+    fs::set_permissions(&charter, fs::Permissions::from_mode(0o644)).expect("restore mode");
+    fs::remove_dir_all(fixture.agy_home.join(".gemini")).expect("remove gemini directory");
+    std::os::unix::fs::symlink(fixture.root.path(), fixture.agy_home.join(".gemini"))
+        .expect("unsafe alias");
+    let alias = fixture.run("start", &["-t60", "-nsixth", "hello"], b"");
+    assert_ne!(alias.status.code(), Some(0));
+}
+
+/// # Panics
+/// Panics if pure preparation reads or seeds the ordinary charter.
+/// ´test:integration:agy-pure-excludes-ordinary-charter´
+#[test]
+fn agy_pure_excludes_ordinary_charter() {
+    let fixture = Fixture::new();
+    let charter = fixture
+        .home
+        .join(".local/share/orchestration-instance/docs/tools/worker-charter.md");
+    fs::remove_file(charter).expect("remove ordinary source");
+    fixture.seed_pure_authority();
+    let output = fixture.run("start", &["-t60", "-npure", "-P", "hello"], b"");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        !fixture
+            .fresh_run_dir("pure")
+            .join("agy-pure-home/.gemini/AGENTS.md")
+            .exists()
+    );
 }
 
 /// # Panics
