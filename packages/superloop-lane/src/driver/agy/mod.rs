@@ -607,6 +607,10 @@ impl Backend for AgyBackend {
         matches!(
             code,
             "agy-auth-absent"
+                | "agy-charter-source"
+                | "agy-home-unsafe"
+                | "agy-gemini-unsafe"
+                | "agy-charter-link"
                 | "agy-pure-custody-incomplete"
                 | "agy-auth-preflight-spawn"
                 | "agy-unexpected-permission-mode"

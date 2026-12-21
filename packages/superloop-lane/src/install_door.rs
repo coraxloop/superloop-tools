@@ -1200,13 +1200,15 @@ fn host_door_group(owner_home: &Path, door_path: &Path, owner: u32) -> Result<u3
     let directory = pinned::open_protected(owner_home, door_path, owner)?;
     let stat = fstat(&directory)
         .map_err(|error| LaneError::input("install-door-generation", error.to_string()))?;
-    if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR
-        || stat.st_uid != owner
-        || stat.st_mode & 0o7777 != 0o750
-    {
+    let differences = crate::plan::door_directory_differences(&stat, owner, stat.st_gid);
+    if !differences.is_empty() {
         return Err(LaneError::input(
             "install-door-generation",
-            "registered socket directory differs",
+            format!(
+                "{}: {}; reconcile the current installation before retrying",
+                door_path.display(),
+                differences.join("; ")
+            ),
         ));
     }
     Ok(stat.st_gid)

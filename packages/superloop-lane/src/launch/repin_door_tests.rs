@@ -821,10 +821,10 @@ fn door_repin_preview_requires_owning_host_context() {
             .expect("private context");
     let refusal = run(Path::new("/absent-owner-home"), &Fixture::request(None))
         .expect_err("entry context refuses before lock or filesystem access");
-    assert_eq!(refusal.kind, "repin-door");
+    assert_eq!(refusal.kind, "repin-door-context");
     assert_eq!(
         refusal.detail,
-        "run the preview from the owning host account outside superloop enter"
+        "run the preview or apply form from the owning host account outside superloop enter"
     );
 }
 

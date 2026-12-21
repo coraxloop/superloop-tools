@@ -504,8 +504,8 @@ fn run_with_observer(
 ) -> Result<Value, LaneError> {
     if crate::home::private_is_active() || Uid::effective().is_root() {
         return Err(LaneError::input(
-            "repin-door",
-            "run the preview from the owning host account outside superloop enter",
+            "repin-door-context",
+            "run the preview or apply form from the owning host account outside superloop enter",
         ));
     }
     let started = std::time::Instant::now();

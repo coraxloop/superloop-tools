@@ -551,7 +551,7 @@ pub(super) fn lane_home(owner: &Path, name: &str) -> PathBuf {
     owner.join(".config/loops").join(name).join("codex")
 }
 
-fn charter(owner: &Path, supplied: Option<&String>) -> Result<PathBuf> {
+pub(crate) fn charter(owner: &Path, supplied: Option<&String>) -> Result<PathBuf> {
     let path = supplied.map_or_else(
         || owner.join(".local/share/orchestration-instance/docs/tools/worker-charter.md"),
         PathBuf::from,

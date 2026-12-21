@@ -4,6 +4,7 @@ use nix::fcntl::{AtFlags, OFlag, OpenHow, RenameFlags, ResolveFlag, openat2, ren
 use nix::sys::stat::{Mode, SFlag, fstat, fstatat, mkdirat};
 use nix::unistd::symlinkat;
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 fn previous(selected: &Path) -> bool {
@@ -69,9 +70,21 @@ pub(super) fn prepare(home: &Path) -> Result<(), String> {
     let owner = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("agy-home-unregistered-loop")?;
-    let charter = owner.join(".local/share/orchestration-instance/docs/tools/worker-charter.md");
-    crate::signin_home::validate_charter(&charter)
+    let default = crate::signin_home::charter(&owner, None)
         .map_err(|error| format!("agy-charter-source: {error}"))?;
+    let codex_link = home.with_file_name("codex").join("AGENTS.md");
+    let charter = match std::fs::read_link(&codex_link) {
+        Ok(path) if path.is_absolute() => path,
+        Ok(_) => return Err("agy-charter-source: configured Codex charter link is relative".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => default,
+        Err(error) => return Err(format!("agy-charter-source: {}: {error}", codex_link.display())),
+    };
+    crate::signin_home::validate_charter(&charter).map_err(|_| {
+        format!(
+            "agy-charter-source: published worker charter at {} is missing or unreadable; restore the configured instance publication before retrying",
+            charter.display()
+        )
+    })?;
     let directory = nix::fcntl::open(
         home,
         OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
@@ -79,8 +92,11 @@ pub(super) fn prepare(home: &Path) -> Result<(), String> {
     )
     .map_err(|error| format!("agy-home-unsafe: {error}"))?;
     let stat = fstat(&directory).map_err(|error| format!("agy-home-unsafe: {error}"))?;
-    if stat.st_uid != nix::unistd::Uid::effective().as_raw() {
-        return Err("agy-home-unsafe: wrong owner".into());
+    if stat.st_uid != nix::unistd::Uid::effective().as_raw() || stat.st_mode & 0o022 != 0 {
+        return Err(format!(
+            "agy-home-unsafe: {} owner uid expected {}, observed {}; mode must exclude group and other write, observed {:04o}",
+            home.display(), nix::unistd::Uid::effective().as_raw(), stat.st_uid, stat.st_mode & 0o7777
+        ));
     }
     match mkdirat(&directory, ".gemini", Mode::S_IRWXU) {
         Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
@@ -96,38 +112,54 @@ pub(super) fn prepare(home: &Path) -> Result<(), String> {
     .map_err(|error| format!("agy-gemini-unsafe: {error}"))?;
     let stat = fstat(&gemini).map_err(|error| format!("agy-gemini-unsafe: {error}"))?;
     if stat.st_uid != nix::unistd::Uid::effective().as_raw() || stat.st_mode & 0o022 != 0 {
-        return Err("agy-gemini-unsafe: owner or mode".into());
+        return Err(format!(
+            "agy-gemini-unsafe: {} owner uid expected {}, observed {}; mode must exclude group and other write, observed {:04o}",
+            home.join(".gemini").display(), nix::unistd::Uid::effective().as_raw(), stat.st_uid, stat.st_mode & 0o7777
+        ));
     }
-    match fstatat(&gemini, "AGENTS.md", AtFlags::AT_SYMLINK_NOFOLLOW) {
-        Ok(stat) if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFLNK => {
-            return Err("agy-charter-link: unexpected object".into());
-        }
-        Ok(_) | Err(nix::errno::Errno::ENOENT) => {}
-        Err(error) => return Err(format!("agy-charter-link: {error}")),
-    }
-    let current = std::fs::read_link(format!(
-        "/proc/self/fd/{}/AGENTS.md",
-        std::os::fd::AsRawFd::as_raw_fd(&gemini)
-    ));
-    if current.as_ref().is_ok_and(|target| target == &charter) {
-        return Ok(());
-    }
-    let staged = format!(".AGENTS.md.{}", std::process::id());
+    let mut nonce = [0_u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut nonce))
+        .map_err(|error| format!("agy-charter-link: temporary name: {error}"))?;
+    let nonce: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+    let staged = format!(".AGENTS.md.{nonce}");
     symlinkat(&charter, &gemini, staged.as_str())
         .map_err(|error| format!("agy-charter-link: {error}"))?;
-    let result = renameat2(
-        &gemini,
-        staged.as_str(),
-        &gemini,
-        "AGENTS.md",
-        RenameFlags::empty(),
-    );
-    if result.is_err() {
-        let _ = nix::unistd::unlinkat(
-            &gemini,
-            staged.as_str(),
-            nix::unistd::UnlinkatFlags::NoRemoveDir,
-        );
+    let result = (|| {
+        let current = fstatat(&gemini, "AGENTS.md", AtFlags::AT_SYMLINK_NOFOLLOW);
+        match current {
+            Ok(stat) if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFLNK => {
+                Err("agy-charter-link: unexpected object".to_owned())
+            }
+            Ok(_) => {
+                let current = std::fs::read_link(format!(
+                    "/proc/self/fd/{}/AGENTS.md",
+                    std::os::fd::AsRawFd::as_raw_fd(&gemini)
+                ));
+                if current.as_ref().is_ok_and(|target| target == &charter) {
+                    return Ok(());
+                }
+                renameat2(&gemini, staged.as_str(), &gemini, "AGENTS.md", RenameFlags::RENAME_EXCHANGE)
+                    .map_err(|error| format!("agy-charter-link: {error}"))?;
+                let displaced = fstatat(&gemini, staged.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
+                    .map_err(|error| format!("agy-charter-link: displaced object: {error}"))?;
+                if SFlag::from_bits_truncate(displaced.st_mode) != SFlag::S_IFLNK {
+                    renameat2(&gemini, staged.as_str(), &gemini, "AGENTS.md", RenameFlags::RENAME_EXCHANGE)
+                        .map_err(|error| format!("agy-charter-link: restore unexpected object: {error}"))?;
+                    return Err("agy-charter-link: unexpected object appeared during replacement".into());
+                }
+                Ok(())
+            }
+            Err(nix::errno::Errno::ENOENT) => renameat2(
+                &gemini, staged.as_str(), &gemini, "AGENTS.md", RenameFlags::RENAME_NOREPLACE,
+            ).map_err(|error| format!("agy-charter-link: {error}")),
+            Err(error) => Err(format!("agy-charter-link: {error}")),
+        }
+    })();
+    if fstatat(&gemini, staged.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
+        .is_ok_and(|stat| SFlag::from_bits_truncate(stat.st_mode) == SFlag::S_IFLNK)
+    {
+        let _ = nix::unistd::unlinkat(&gemini, staged.as_str(), nix::unistd::UnlinkatFlags::NoRemoveDir);
     }
-    result.map_err(|error| format!("agy-charter-link: {error}"))
+    result
 }

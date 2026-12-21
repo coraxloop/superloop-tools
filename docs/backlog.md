@@ -1243,6 +1243,10 @@ Earlier status: OPEN — (2026-11-21, a direction decided; its build running) A 
 
 ### Lanes and their lifecycle · `sec:toolsbacklog:open-lanes`
 
+**Problem (Sandbox mapping effects lack attempted-action measurements)** · `prob:lanes:sandbox-mapping-effects-unmeasured`
+
+**OPEN.** (2026-12-21, driver reading) The generic evidence requirement (`[ORCHESTRATION-req:lanes:sandbox-mode-mapping-evidence]`) calls for dated attempted-action records for each backend mapping. Measure Codex and Claude in every ordinary mode, including Codex's admitted read-only deviation. Measure Agy `danger-full-access`, file-tool writes outside the working root, network effects, and the actual writable roots in each admitted mode. The Agy 2026-12-20T17:34Z `auto --sandbox` probe covered a shell write outside the root, not a file-tool write. An unconfined file-tool write could modify the owner-writable published charter through the managed link, so record that effect explicitly before claiming outside-root write refusal.
+
 **Problem (Reply binding has guarded recovery for older rows)** · `prob:lanes:reply-binding-has-guarded-old-row-recovery`
 
 **OPEN.** (2026-11-27, strict reader landed but not installed) The strict reader and dispatch correction landed at 05091579ae6131601275b6413c711624c776a279 and 5b2059420b7f3d2f77e16ad28ef9fab6a306fabc. Its follow-ups landed at 4f79b158235314f0efd1d846bf2dabf9a4fb31f5 and 7c1b925c7cf447525b6ac767c425281bde9200c7: paused launch names resume, and a `started` record whose writers were never recorded is refused by the rewrite and sent to retirement, whose proof measures their absence. The reader is not installed; installation waits for 2026-11-28 12:00Z and every loop’s census at zero. Guarded recovery, public-path tests, incomplete-identity repair and the refusal text below remain open.

@@ -4,7 +4,7 @@
 //! |---|---:|---|
 //! | Copy transaction | 7 | New, unchanged, changed, idempotent, wrong mode, source alias, and fixture map |
 //! | Preflight boundaries | 12 | Escape, duplicate, missing input, destination symlinks, backup identity, mode, schema exclusivity and root normalization |
-//! | Rendering | 17 | Determinism, order, section bijection, uniqueness, base conflict, leftovers, overlay shape, parts, and cap |
+//! | Rendering | 18 | Determinism, order, section bijection, uniqueness, base conflict, leftovers, overlay shape, parts, and cap |
 //! | Dry-run and reporting | 4 | Zero mutation, stable statuses, terminal framing, and refusal summaries |
 //! | Build, provenance and registry | 10 | Build records and refusals, staged and live domains, commit-sensitive provenance, inherited Git isolation, release identity, registry roots and collisions |
 
