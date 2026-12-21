@@ -1377,19 +1377,19 @@ pub fn prepare_private_claude_source() -> Result<PathBuf, LaneError> {
 }
 
 fn prepare_private_claude_source_at(home: &Path) -> Result<PathBuf, LaneError> {
-    let config = home.join(".config");
+    let tier = home.join("lanes");
     let owner = owner_identity().0;
     let home_dir = open_dir(home, owner, owner, 0o700)?;
-    match mkdirat(&home_dir, ".config", Mode::S_IRWXU) {
+    match mkdirat(&home_dir, "lanes", Mode::S_IRWXU) {
         Ok(()) | Err(Errno::EEXIST) => {}
         Err(error) => return Err(failure("credential-path", error.to_string())),
     }
-    let parent = open_dir(&config, owner, owner, 0o700)?;
-    match mkdirat(&parent, "claude-source", Mode::S_IRWXU) {
+    let parent = open_dir(&tier, owner, owner, 0o700)?;
+    match mkdirat(&parent, "claude", Mode::S_IRWXU) {
         Ok(()) | Err(Errno::EEXIST) => {}
         Err(error) => return Err(failure("credential-path", error.to_string())),
     }
-    let source = config.join("claude-source");
+    let source = tier.join("claude");
     let _directory = open_dir(&source, owner, owner, 0o700)?;
     Ok(source)
 }
@@ -1407,7 +1407,7 @@ pub fn inspect_private_claude_source() -> Result<Value, LaneError> {
 }
 
 fn inspect_private_claude_source_at(home: &Path) -> Result<Value, LaneError> {
-    let source = home.join(".config/claude-source");
+    let source = home.join("lanes/claude");
     with_claude_authority_mode(
         ClaudeMode::Read,
         &source,
@@ -1427,14 +1427,14 @@ fn inspect_private_claude_source_at(home: &Path) -> Result<Value, LaneError> {
 /// launch destination exists. The production entry never exposes this hook.
 #[cfg(test)]
 fn publish_private_claude_source_at(home: &Path, budget: u64) -> Result<Value, LaneError> {
-    let config = home.join(".config");
+    let tier = home.join("lanes");
     let owner = owner_identity().0;
-    let parent = open_dir(&config, owner, owner, 0o700)?;
+    let parent = open_dir(&tier, owner, owner, 0o700)?;
     match mkdirat(&parent, "claude-execution", Mode::S_IRWXU) {
         Ok(()) | Err(Errno::EEXIST) => {}
         Err(error) => return Err(failure("credential-path", error.to_string())),
     }
-    let execution = config.join("claude-execution");
+    let execution = tier.join("claude-execution");
     let _execution_dir = open_dir(&execution, owner, owner, 0o700)?;
     let destination = tempfile::Builder::new()
         .prefix("session-")
@@ -1444,7 +1444,7 @@ fn publish_private_claude_source_at(home: &Path, budget: u64) -> Result<Value, L
     fs::create_dir(&state).map_err(|error| failure("credential-publish", error.to_string()))?;
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700))
         .map_err(|error| failure("credential-publish", error.to_string()))?;
-    let source = config.join("claude-source");
+    let source = tier.join("claude");
     admitted_claude_mode(&source)?;
     let report = with_claude_authority_mode(
         ClaudeMode::Read,
@@ -3056,17 +3056,17 @@ mod tests {
         let root = tempfile::tempdir().expect("private home");
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))
             .expect("private home mode");
-        let config = root.path().join(".config");
+        let tier = root.path().join("lanes");
         let source = prepare_private_claude_source_at(root.path()).expect("source directory");
         assert_eq!(
-            fs::metadata(&config)
-                .expect("created configuration directory")
+            fs::metadata(&tier)
+                .expect("created private tier")
                 .permissions()
                 .mode()
                 & 0o777,
             0o700
         );
-        assert_eq!(source, config.join("claude-source"));
+        assert_eq!(source, tier.join("claude"));
         assert_eq!(
             prepare_private_claude_source_at(root.path()).expect("repeat preparation"),
             source
@@ -3165,7 +3165,7 @@ mod tests {
         fs::hard_link(source.join(".credentials.json"), &alias).expect("hardlink alias");
         assert!(inspect_private_claude_source_at(root.path()).is_err());
         fs::remove_file(alias).expect("remove hardlink alias");
-        let actual = config.join("claude-real");
+        let actual = tier.join("claude-real");
         fs::rename(&source, &actual).expect("rename source");
         std::os::unix::fs::symlink(&actual, &source).expect("source symlink");
         assert!(prepare_private_claude_source_at(root.path()).is_err());
@@ -3174,7 +3174,7 @@ mod tests {
         fs::create_dir(&other_home).expect("other home");
         fs::set_permissions(&other_home, fs::Permissions::from_mode(0o700))
             .expect("other home mode");
-        std::os::unix::fs::symlink(&config, other_home.join(".config")).expect("config symlink");
+        std::os::unix::fs::symlink(&tier, other_home.join("lanes")).expect("tier symlink");
         assert!(prepare_private_claude_source_at(&other_home).is_err());
     }
 
