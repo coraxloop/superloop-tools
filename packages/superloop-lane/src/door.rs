@@ -3045,6 +3045,10 @@ impl workspace_adapter::WorkspaceOutputSink for WorkspaceWorkerSink<'_> {
     }
 }
 
+fn workspace_mediation_wall(receipt: Instant, compute_wall_seconds: Option<f64>) -> f64 {
+    (receipt.elapsed().as_secs_f64() - compute_wall_seconds.unwrap_or(0.0)).max(0.0)
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_claimed_workspace(
     _stream: &mut UnixStream,
@@ -3199,7 +3203,10 @@ fn run_claimed_workspace(
         effect["ref_check"] = json!("not-applicable");
         effect["stdout_bytes"] = json!(sink.stdout);
         effect["stderr_bytes"] = json!(sink.stderr);
-        effect["mediation_wall_seconds"] = json!(started.elapsed().as_secs_f64());
+        effect["mediation_wall_seconds"] = json!(workspace_mediation_wall(
+            started,
+            result.result.wall_seconds,
+        ));
         effect["compute_wall_seconds"] = json!(result.result.wall_seconds);
         effect["workspace"]["result"] = json!(result.result);
         effect["workspace"]["steps"] = json!(result.steps);
@@ -3211,7 +3218,7 @@ fn run_claimed_workspace(
         effect["ref_check"] = json!("not-applicable");
         effect["stdout_bytes"] = json!(sink.stdout);
         effect["stderr_bytes"] = json!(sink.stderr);
-        effect["mediation_wall_seconds"] = json!(started.elapsed().as_secs_f64());
+        effect["mediation_wall_seconds"] = json!(workspace_mediation_wall(started, None));
         effect["workspace_node"] = json!({
             "node_reason":"unobserved","entry_version":"unobserved",
             "entry_version_differs":false,"output_incomplete":true,
@@ -6598,6 +6605,15 @@ mod tests {
                 < late_retake,
             "a spent window must stop before the executor call"
         );
+    }
+
+    /// ´test:unit:door-workspace-judgement-wall-excludes-node-execution´
+    #[test]
+    fn door_workspace_judgement_wall_excludes_node_execution() {
+        let receipt = Instant::now() - Duration::from_secs(305);
+        let mediation = super::workspace_mediation_wall(receipt, Some(300.0));
+        assert!((5.0..6.0).contains(&mediation), "{mediation}");
+        assert!(super::workspace_mediation_wall(receipt, None) >= 305.0);
     }
 
     /// ´test:unit:door-workspace-quick-rule-runs-from-stub-to-recorded-effect´
