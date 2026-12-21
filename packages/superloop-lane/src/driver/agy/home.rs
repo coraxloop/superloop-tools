@@ -162,25 +162,25 @@ fn publish_link(gemini: &OwnedFd, charter: &Path, staged: &str) -> Result<(), St
             Ok(_) => {
                 let current = std::fs::read_link(format!(
                     "/proc/self/fd/{}/AGENTS.md",
-                    std::os::fd::AsRawFd::as_raw_fd(&gemini)
+                    std::os::fd::AsRawFd::as_raw_fd(gemini)
                 ));
                 if current.as_ref().is_ok_and(|target| target == charter) {
                     return Ok(());
                 }
                 renameat2(
                     &gemini,
-                    staged.as_str(),
+                    staged,
                     &gemini,
                     "AGENTS.md",
                     RenameFlags::RENAME_EXCHANGE,
                 )
                 .map_err(|error| format!("agy-charter-link: {error}"))?;
-                let displaced = fstatat(&gemini, staged.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
+                let displaced = fstatat(&gemini, staged, AtFlags::AT_SYMLINK_NOFOLLOW)
                     .map_err(|error| format!("agy-charter-link: displaced object: {error}"))?;
                 if SFlag::from_bits_truncate(displaced.st_mode) != SFlag::S_IFLNK {
                     renameat2(
                         &gemini,
-                        staged.as_str(),
+                        staged,
                         &gemini,
                         "AGENTS.md",
                         RenameFlags::RENAME_EXCHANGE,
@@ -198,7 +198,7 @@ fn publish_link(gemini: &OwnedFd, charter: &Path, staged: &str) -> Result<(), St
             }
             Err(nix::errno::Errno::ENOENT) => match renameat2(
                 &gemini,
-                staged.as_str(),
+                staged,
                 &gemini,
                 "AGENTS.md",
                 RenameFlags::RENAME_NOREPLACE,
@@ -211,7 +211,7 @@ fn publish_link(gemini: &OwnedFd, charter: &Path, staged: &str) -> Result<(), St
                         if SFlag::from_bits_truncate(present.st_mode) == SFlag::S_IFLNK
                             && std::fs::read_link(format!(
                                 "/proc/self/fd/{}/AGENTS.md",
-                                std::os::fd::AsRawFd::as_raw_fd(&gemini)
+                                std::os::fd::AsRawFd::as_raw_fd(gemini)
                             ))
                             .is_ok_and(|target| target == charter)
                         {
