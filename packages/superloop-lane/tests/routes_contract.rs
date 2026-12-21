@@ -1149,6 +1149,7 @@ fn claude_home_preparation_retains_owner_settings_and_credential() {
     let home = root.path().join(".config/loops/alpha/claude");
     let plan = claude_apply(root.path(), &[]);
     assert_eq!(plan["report"]["sign_in"], "absent");
+    assert!(plan["report"]["findings"].as_array().expect("findings").contains(&serde_json::json!({"name":"sandbox-disabled","field":"/sandbox/enabled","expected":true})));
     assert_eq!(
         fs::metadata(&home).expect("metadata").mode() & 0o7777,
         0o700

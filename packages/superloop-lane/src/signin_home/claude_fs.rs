@@ -237,11 +237,9 @@ impl Directory {
             }
             Ok(())
         })();
-        if fstatat(&*self.file, staged.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW).is_ok_and(|stat| {
-            stat.st_mode & libc::S_IFMT == libc::S_IFLNK
-                && readlinkat(&*self.file, staged.as_str())
-                    .is_ok_and(|target| target == charter.as_os_str())
-        }) {
+        if fstatat(&*self.file, staged.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
+            .is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFLNK)
+        {
             let _removed = unlinkat(&*self.file, staged.as_str(), UnlinkatFlags::NoRemoveDir);
         }
         result

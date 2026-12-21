@@ -166,7 +166,6 @@ fn claude_launch_records_charter_observation_forms() {
 fn claude_launch_refuses_regular_charter_and_missing_publication() {
     let regular = Harness::new("charter-regular");
     let charter = regular.config().join("CLAUDE.md");
-    fs::remove_file(&charter).expect("managed link");
     fs::write(&charter, "charter bytes\n").expect("matching regular copy");
     let result = regular.run(&[
         OsStr::new("-t60"),
@@ -2760,6 +2759,7 @@ fn claude_resume_refuses_conflicting_and_unregistered_run_roots() {
 fn pure_mode_constructs_and_refuses_contaminated_homes() {
     let harness = Harness::new("pure");
     let lane_charter = harness.config().join("CLAUDE.md");
+    fs::write(&lane_charter, "lane charter sentinel").expect("lane charter");
     let charter_before = fs::symlink_metadata(&lane_charter).expect("lane charter metadata");
     let result = harness.run(&[
         OsStr::new("-Pt60"),

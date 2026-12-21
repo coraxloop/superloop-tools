@@ -436,6 +436,19 @@ fn codex_home_refuses_charter_override() {
     );
     assert_eq!(result.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&result.stderr).contains("codex-charter-override"));
+    let checked = fixture.invoke(
+        "check-signin-home",
+        None,
+        nix::unistd::Uid::effective().as_raw(),
+    );
+    assert_eq!(checked.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&checked.stdout).expect("check report");
+    assert!(
+        report["missing"]
+            .as_array()
+            .expect("missing")
+            .contains(&serde_json::json!("codex-charter-override"))
+    );
 }
 
 /// # Panics
