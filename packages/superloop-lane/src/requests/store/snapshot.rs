@@ -178,14 +178,14 @@ impl Store {
                     ));
                 }
                 let mut text = String::new();
-                File::from(fd)
-                    .take(65_537)
-                    .read_to_string(&mut text)
-                    .map_err(|error| problem("door-rubric-unavailable", error.to_string()))?;
+                let read = File::from(fd).take(65_537).read_to_string(&mut text);
+                super::hold::read_bytes(text.len());
+                read.map_err(|error| problem("door-rubric-unavailable", error.to_string()))?;
                 if text.len() > 65_536 || text.trim().is_empty() {
                     return Err(problem("door-rubric-unavailable", "rubric exceeds bound"));
                 }
                 let readable = loop_readable(&path, loop_uid, group);
+                super::hold::hashed_bytes(text.len());
                 Ok(
                     json!({"path":path,"sha256":execute_command::rubric::sha256_digest(text.as_bytes()),"text":if readable {None} else {Some(text)},"agent":table}),
                 )
@@ -222,6 +222,9 @@ impl Store {
             json!({"schema":1,"groups":{},"absent_door":true})
         };
         let stamp = now_nanos().to_string();
+        let learned_bytes = serde_json::to_vec(&learned)
+            .map_err(|error| problem("requests-learned-index", error.to_string()))?;
+        super::hold::hashed_bytes(learned_bytes.len());
         let snapshot = PolicySnapshot {
             schema: 1,
             loop_name: self.loop_name.clone(),
@@ -237,10 +240,7 @@ impl Store {
                 json!({"ledger":modes,"effective":effective}),
             )?,
             learned: source(
-                execute_command::rubric::sha256_digest(
-                    &serde_json::to_vec(&learned)
-                        .map_err(|error| problem("requests-learned-index", error.to_string()))?,
-                ),
+                execute_command::rubric::sha256_digest(&learned_bytes),
                 learned,
             )?,
             rubric: source(
@@ -274,6 +274,7 @@ impl Store {
         File::from(directory)
             .sync_all()
             .map_err(|error| problem("execute-command-snapshot-custody", error.to_string()))?;
+        super::hold::hashed_bytes(bytes.len());
         Ok(
             json!({"published":true,"path":self.loop_root.join("policy/snapshot.json"),"sha256":execute_command::rubric::sha256_digest(&bytes),"written_at":stamp}),
         )

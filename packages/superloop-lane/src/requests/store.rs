@@ -345,10 +345,11 @@ pub(super) fn read_leaf(
         ));
     }
     let mut bytes = Vec::new();
-    File::from(fd)
+    let read = File::from(fd)
         .take((limit + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| problem("requests-record-refusal", error.to_string()))?;
+        .read_to_end(&mut bytes);
+    hold::read_bytes(bytes.len());
+    read.map_err(|error| problem("requests-record-refusal", error.to_string()))?;
     if bytes.len() > limit {
         return Err(problem(
             "requests-record-refusal",
