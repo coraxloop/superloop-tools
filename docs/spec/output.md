@@ -164,6 +164,10 @@ Optional fields after `dir` follow emission order: `suspend_resumes=N`; `capacit
 
 For host Agy pure steps, `agy-pure-undenied-action` also covers an `init` frame whose `agent` is missing or differs from `superloop-pure`, completed tools outside the measured read-only allowlist without a matching denial, and a pure working directory that is nonempty or inaccessible after the step; this stream and directory check is defense in depth alongside the measured headless permission mode.
 
+**Requirement (Charter observation never refuses launch)** · `req:output:charter-observation-never-refuses-launch`
+
+A step's charter observation records what it observed, or the kind of failure that prevented observation, and never refuses, delays without bound, or otherwise blocks the launch it describes. Refusing a launch for an absent or unusable charter belongs to home preparation. The observation is evidence about a launch; letting evidence stop that launch would turn every evidence failure into an outage, while the preparation that delivers the charter already owns those refusals.
+
 **Specification (Lane-verify report)** · `spec:output:lane-verify-report`
 
 The `superloop-gate-submit` terminal report is written to standard output after the relayed server evidence, in exactly this field order and with exactly one terminating LF:
