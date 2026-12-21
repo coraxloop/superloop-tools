@@ -10,6 +10,23 @@ pub mod transaction;
 pub use model::{Collection, Decision, Kind, Request, State};
 pub use review::{Review, now_ns, parse_utc_time, utc_time};
 
+thread_local! {
+    static DIGEST_OBSERVER: std::cell::Cell<Option<fn(usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Observe request-core digest submissions on the caller's thread.
+pub fn set_thread_digest_observer(observer: Option<fn(usize)>) {
+    DIGEST_OBSERVER.with(|slot| slot.set(observer));
+}
+
+pub(crate) fn observe_digest(bytes: usize) {
+    DIGEST_OBSERVER.with(|slot| {
+        if let Some(record) = slot.get() {
+            record(bytes);
+        }
+    });
+}
+
 /// Inclusive byte limit for a stored request collection snapshot.
 pub const COLLECTION_STORAGE_CAP: u64 = 64 * 1024 * 1024;
 
@@ -63,6 +80,7 @@ pub fn request_id(source: &[u8]) -> String {
     use sha2::{Digest as _, Sha256};
     use std::fmt::Write as _;
     let mut result = String::with_capacity(64);
+    observe_digest(source.len());
     for byte in Sha256::digest(source) {
         let _written = write!(result, "{byte:02x}");
     }

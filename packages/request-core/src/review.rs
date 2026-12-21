@@ -108,6 +108,7 @@ fn civil_date(days_since_epoch: u64) -> (u64, u64, u64) {
 }
 
 fn identifier(id: &str, at: &str) -> String {
+    super::observe_digest(b"superloop-review-v1\0".len() + id.len() + 1 + at.len());
     let mut hash = Sha256::new();
     hash.update(b"superloop-review-v1\0");
     hash.update(id.as_bytes());

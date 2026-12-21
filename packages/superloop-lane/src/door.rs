@@ -199,8 +199,10 @@ pub(crate) struct RequestWait {
     cap_ms: u64,
     announced: std::sync::Mutex<u64>,
     final_sent: AtomicBool,
+    workspace_receipt: Option<Instant>,
     ending: std::sync::Mutex<Value>,
     observed_effect: std::sync::Mutex<Option<Value>>,
+    judgement_wall: std::sync::Mutex<Option<Duration>>,
     lifetime: Option<lifetime::Lifetime>,
     cause: Arc<lifetime::FirstCause>,
 }
@@ -229,8 +231,10 @@ impl RequestWait {
             cap_ms,
             announced: std::sync::Mutex::new(0),
             final_sent: AtomicBool::new(false),
+            workspace_receipt: None,
             ending: std::sync::Mutex::new(ending),
             observed_effect: std::sync::Mutex::new(None),
+            judgement_wall: std::sync::Mutex::new(None),
             lifetime: None,
             cause: Arc::new(lifetime::FirstCause::default()),
         })
@@ -238,6 +242,30 @@ impl RequestWait {
 
     pub(crate) const fn maximum_credit(&self) -> Duration {
         Duration::from_millis(self.cap_ms)
+    }
+
+    fn with_workspace_receipt(mut self, receipt: Instant) -> Self {
+        self.workspace_receipt = Some(receipt);
+        self.ending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)["workspace_route"] = json!({"receipt_ms":0,"node_start_ms":null,"terminal_ms":null,
+                "final_frame_ms":null,"final_frame_attempts":null,"final_frame_successes":null});
+        self
+    }
+
+    fn record_workspace_route(&self, result: &workspace_adapter::WorkspaceResult) {
+        if let Some(receipt) = self.workspace_receipt {
+            let mut ending = self
+                .ending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ending["workspace_route"]["node_start_ms"] = json!(result.start_ack_at.map(|at| {
+                u64::try_from(at.saturating_duration_since(receipt).as_millis()).unwrap_or(u64::MAX)
+            }));
+            ending["workspace_route"]["terminal_ms"] = json!(result.terminal_at.map(|at| {
+                u64::try_from(at.saturating_duration_since(receipt).as_millis()).unwrap_or(u64::MAX)
+            }));
+        }
     }
 
     pub(crate) fn elapsed(&self) -> Duration {
@@ -384,11 +412,28 @@ impl RequestWait {
         // An observed full close has no final reader. Record the deliberate
         // absence of a write separately from a lost write observation.
         if self.cause.get() == Some(lifetime::Cause::Disconnect) {
-            self.ending
+            let mut ending = self
+                .ending
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)["final_write"] =
-                json!("not-attempted");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ending["final_write"] = json!("not-attempted");
+            if self.workspace_receipt.is_some() {
+                ending["workspace_route"]["final_frame_attempts"] = json!(0);
+                ending["workspace_route"]["final_frame_successes"] = json!(0);
+            }
+            drop(ending);
             return Ok(());
+        }
+        if self.workspace_receipt.is_some() {
+            let mut ending = self
+                .ending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let attempts = ending["workspace_route"]["final_frame_attempts"]
+                .as_u64()
+                .unwrap_or(0);
+            ending["workspace_route"]["final_frame_attempts"] = json!(attempts.saturating_add(1));
+            ending["workspace_route"]["final_frame_successes"] = json!(0);
         }
         #[cfg(test)]
         BEFORE_TERMINAL_WRITE.with(|slot| {
@@ -403,6 +448,27 @@ impl RequestWait {
             self.final_sent.store(true, Ordering::Relaxed);
             Ok(())
         });
+        if let Some(receipt) = self.workspace_receipt {
+            let mut ending = self
+                .ending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if result.is_ok() {
+                let successes = ending["workspace_route"]["final_frame_successes"]
+                    .as_u64()
+                    .unwrap_or(0);
+                ending["workspace_route"]["final_frame_successes"] =
+                    json!(successes.saturating_add(1));
+                ending["workspace_route"]["final_frame_ms"] = json!(
+                    u64::try_from(
+                        Instant::now()
+                            .saturating_duration_since(receipt)
+                            .as_millis()
+                    )
+                    .unwrap_or(u64::MAX)
+                );
+            }
+        }
         if result.is_err()
             && let Some(life) = &self.lifetime
         {
@@ -548,10 +614,20 @@ struct RequestEnding<'a> {
     store: &'a Store,
     wait: &'a RequestWait,
     id: &'a str,
+    armed: bool,
+}
+
+impl RequestEnding<'_> {
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for RequestEnding<'_> {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         if let Some(life) = &self.wait.lifetime {
             life.finish();
         }
@@ -2176,6 +2252,9 @@ pub(crate) fn workspace_record(
     value["operation"] = json!("compute-workspace");
     value["shape_key"] = key[2].clone();
     value["matched_rule"] = matched_rule;
+    value["effect"]["mediation_wall_seconds"] = Value::Null;
+    value["effect"]["compute_wall_seconds"] = Value::Null;
+    value["effect"]["judgement_wall_seconds"] = Value::Null;
     value["effect"]["workspace"] = json!({
         "envelope":envelope,
         "grant":grant,
@@ -3007,10 +3086,11 @@ fn run_claimed_workspace(
     mode: execute_command::policy::DoorMode,
     announcement_sent: bool,
 ) -> Result<Value, LaneError> {
-    let ending_guard = RequestEnding {
+    let mut ending_guard = RequestEnding {
         store,
         wait: wait.as_ref(),
         id,
+        armed: true,
     };
     let command_started = if announcement_sent {
         Instant::now()
@@ -3044,9 +3124,19 @@ fn run_claimed_workspace(
         stopped_ending["local_child"] = json!("not-started");
         stopped_ending["remote"]["state"] = json!("not-started");
         effect["ending"] = stopped_ending.clone();
+        effect["judgement_wall_seconds"] = json!(
+            wait.judgement_wall
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .map(|wall| wall.as_secs_f64())
+        );
         wait.remember_effect(effect.clone());
         let finished = store.finish_request(id, Some(effect), &stopped_ending);
         finished?;
+        if let Some(life) = &wait.lifetime {
+            life.finish();
+        }
+        ending_guard.disarm();
         return Err(LaneError::input(
             stop.reason(),
             "request ended before the executor call; nothing was run",
@@ -3084,6 +3174,9 @@ fn run_claimed_workspace(
         },
         route_lifetime,
     );
+    if let Ok(result) = &result {
+        wait.record_workspace_route(result);
+    }
     done.store(true, Ordering::Release);
     let _joined = watcher.join();
     let mut reply = transport::refusal(registration, peer, "door-workspace-unknown", started);
@@ -3139,7 +3232,7 @@ fn run_claimed_workspace(
         effect["ref_check"] = json!("not-applicable");
         effect["stdout_bytes"] = json!(sink.stdout);
         effect["stderr_bytes"] = json!(sink.stderr);
-        effect["mediation_wall_seconds"] = json!(started.elapsed().as_secs_f64());
+        effect["mediation_wall_seconds"] = Value::Null;
         effect["compute_wall_seconds"] = json!(result.result.wall_seconds);
         effect["workspace"]["result"] = json!(result.result);
         effect["workspace"]["steps"] = json!(result.steps);
@@ -3151,7 +3244,7 @@ fn run_claimed_workspace(
         effect["ref_check"] = json!("not-applicable");
         effect["stdout_bytes"] = json!(sink.stdout);
         effect["stderr_bytes"] = json!(sink.stderr);
-        effect["mediation_wall_seconds"] = json!(started.elapsed().as_secs_f64());
+        effect["mediation_wall_seconds"] = Value::Null;
         effect["workspace_node"] = json!({
             "node_reason":"unobserved","entry_version":"unobserved",
             "entry_version_differs":false,"output_incomplete":true,
@@ -3177,6 +3270,14 @@ fn run_claimed_workspace(
             }
         }
     }
+    effect["judgement_wall_seconds"] = json!(
+        wait.judgement_wall
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map(|wall| wall.as_secs_f64())
+    );
+    reply["mediation_wall_seconds"] = effect["mediation_wall_seconds"].clone();
+    reply["compute_wall_seconds"] = effect["compute_wall_seconds"].clone();
     wait.cause.select(lifetime::Cause::for_reply(
         reply["reason"].as_str().unwrap_or_default(),
     ));
@@ -3221,11 +3322,19 @@ fn finish_waiting_without_run(
     effect["state"] = json!("refused");
     effect["reason"] = json!(reason);
     effect["ref_check"] = json!("not-applicable");
+    effect["judgement_wall_seconds"] = json!(
+        wait.judgement_wall
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map(|wall| wall.as_secs_f64())
+    );
     effect["ending"] = ending.clone();
     wait.remember_effect(effect.clone());
     store.record_effect(id, effect)?;
     let mut reply = transport::refusal(registration, peer, reason, started);
     reply["schema"] = json!(3);
+    reply["mediation_wall_seconds"] = Value::Null;
+    reply["compute_wall_seconds"] = Value::Null;
     reply["request_id"] = json!(id);
     reply["request_record_error"] = json!(detail);
     if reason == "door-request-concurrent" {
@@ -3297,9 +3406,13 @@ fn serve_request_with_agent_at_context(
                 | transport::Operation::GitUploadV2
         )
     );
-    let wait = std::sync::Arc::new(
-        RequestWait::new(stream)?.with_lifetime(acceptance, full_close, stream)?,
-    );
+    let wait = RequestWait::new(stream)?.with_lifetime(acceptance, full_close, stream)?;
+    let wait = if is_workspace_request {
+        wait.with_workspace_receipt(started)
+    } else {
+        wait
+    };
+    let wait = std::sync::Arc::new(wait);
     if is_workspace_request
         && peer == registration.worker_uid
         && let Some(context) = workspace.as_ref()
@@ -3494,10 +3607,11 @@ fn serve_request_with_agent_at_context(
                 let effect = record.value()["effect"].clone();
                 let ending = crate::requests::unobserved_ending();
                 let lease = store.file_active(record)?;
-                let _ending_guard = RequestEnding {
+                let mut ending_guard = RequestEnding {
                     store,
                     wait: wait.as_ref(),
                     id: &id,
+                    armed: true,
                 };
                 let (command_deadline, _) = workspace_deadline_announcement(
                     started,
@@ -3566,6 +3680,7 @@ fn serve_request_with_agent_at_context(
                 let judgement_deadline =
                     Instant::now() + Duration::from_millis(context.judgement_wait_ms);
                 let budget = judgement_deadline.saturating_duration_since(Instant::now());
+                let judgement_started = Instant::now();
                 let returned = runner.judge_request_controlled(
                     &bytes,
                     budget,
@@ -3588,6 +3703,11 @@ fn serve_request_with_agent_at_context(
                 };
                 let binding = store.request(&id)?.into_value();
                 let _verdict = result.apply_judgement(&binding);
+                *wait
+                    .judgement_wall
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(judgement_started.elapsed());
                 store.record_agent(
                     &id,
                     &result,
@@ -3768,6 +3888,8 @@ fn serve_request_with_agent_at_context(
                 run_effect["reason"] = json!("door-workspace-protocol-refusal");
                 run_effect["ref_check"] = json!("not-applicable");
                 run_effect["ending"] = ending.clone();
+                // The claimed route owns its own ending guard from this point.
+                ending_guard.disarm();
                 completed_reply = Some(run_claimed_workspace(
                     stream,
                     registration,
@@ -4083,6 +4205,15 @@ fn serve_request_with_agent_at_context(
         let mut reply = transport::refusal(registration, peer, reason, started);
         reply["schema"] = json!(3);
         reply["request_record_error"] = json!(detail);
+        if let Some(effect) = wait
+            .observed_effect
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            reply["mediation_wall_seconds"] = effect["mediation_wall_seconds"].clone();
+            reply["compute_wall_seconds"] = effect["compute_wall_seconds"].clone();
+        }
         wait.report(&mut reply);
         wait.write_final(&reply, admission_deadline)?;
         return Ok((reply, Vec::new()));
@@ -4465,6 +4596,7 @@ fn serve_request_with_agent_at_context(
         store: &store,
         wait: &wait,
         id: &id,
+        armed: true,
     };
     #[cfg(test)]
     REQUEST_FILED.with(|slot| {
@@ -7160,6 +7292,27 @@ mod tests {
         );
         let rows = fixture.store().list().expect("request rows").0;
         assert_eq!(rows.len(), 6);
+        let completed = rows
+            .iter()
+            .find(|row| {
+                row.value()["effect"]["state"] == "completed"
+                    && row.value()["effect"]["workspace_node"]["ending"] == "completed"
+            })
+            .expect("completed route");
+        let completed_route = &completed.value()["effect"]["ending"]["workspace_route"];
+        assert!(completed.value()["effect"]["mediation_wall_seconds"].is_null());
+        assert!(completed.value()["effect"]["judgement_wall_seconds"].is_null());
+        assert_eq!(
+            reply["compute_wall_seconds"],
+            completed.value()["effect"]["compute_wall_seconds"]
+        );
+        assert!(reply["mediation_wall_seconds"].is_null());
+        assert_eq!(completed_route["receipt_ms"], 0);
+        assert!(completed_route["node_start_ms"].as_u64().is_some());
+        assert!(completed_route["terminal_ms"].as_u64().is_some());
+        assert!(completed_route["final_frame_ms"].as_u64().is_some());
+        assert_eq!(completed_route["final_frame_attempts"], 1);
+        assert_eq!(completed_route["final_frame_successes"], 1);
         let referred = rows
             .iter()
             .find(|row| Some(row.id()) == missed["request_id"].as_str())
@@ -7359,6 +7512,12 @@ mod tests {
                 }
             }
 
+            let slow_node = mode == Mode::Enforce
+                && agent_enabled
+                && !stop_after_claim
+                && !retake_blocked
+                && !slot_after_claim
+                && settings == 2;
             let fixture = Fixture::new();
             fixture.set_floor("allow");
             let store = fixture.store();
@@ -7495,7 +7654,8 @@ mod tests {
                     });
                 }
                 let started = Instant::now();
-                super::serve_request_with_agent_at_context(
+                let before_end_count = super::REQUEST_END_COUNT.with(std::cell::Cell::get);
+                let reply = super::serve_request_with_agent_at_context(
                     &mut peer,
                     &registration,
                     3000,
@@ -7519,7 +7679,13 @@ mod tests {
                     }),
                 )
                 .expect("workspace service")
-                .0
+                .0;
+                assert_eq!(
+                    super::REQUEST_END_COUNT.with(std::cell::Cell::get),
+                    before_end_count + 1,
+                    "one ending per judged workspace request: {mode:?} {agent_enabled} {stop_after_claim} {retake_blocked} {slot_after_claim}"
+                );
+                reply
             });
             super::transport::STUB_CONTEXT_PATH.with(|slot| *slot.borrow_mut() = Some(context));
             let mut stdout = Vec::new();
@@ -7527,12 +7693,27 @@ mod tests {
             if mode == Mode::Enforce && agent_enabled {
                 agent_release.send(()).expect("agent may decide the wait");
             }
-            let reply = super::transport::stub_call_stream(
-                &socket,
-                &[
+            let command = if slow_node {
+                vec![
+                    OsString::from("--workspace-json"),
+                    OsString::from(
+                        json!({"cwd":[],"env_additions":[],
+                        "execution":execute_command::workspace::Execution::Argv {
+                            words:vec![b"/bin/sh".to_vec(),b"-c".to_vec(),
+                                b"/usr/bin/sleep 2; printf other".to_vec()]},
+                        "deadline_ms":10_000})
+                        .to_string(),
+                    ),
+                ]
+            } else {
+                vec![
                     OsString::from("fixture-node"),
                     OsString::from("/usr/bin/printf other"),
-                ],
+                ]
+            };
+            let reply = super::transport::stub_call_stream(
+                &socket,
+                &command,
                 io::empty(),
                 &mut stdout,
                 &mut stderr,
@@ -7578,6 +7759,44 @@ mod tests {
                 .iter()
                 .find(|row| row.value()["operation"] == "compute-workspace")
                 .expect("workspace record");
+            if mode == Mode::Enforce && agent_enabled {
+                assert!(
+                    workspace.value()["effect"]["judgement_wall_seconds"]
+                        .as_f64()
+                        .is_some(),
+                    "{mode:?} {stop_after_claim} {retake_blocked} {slot_after_claim}"
+                );
+            } else {
+                assert!(workspace.value()["effect"]["judgement_wall_seconds"].is_null());
+            }
+            if slow_node {
+                let effect = &workspace.value()["effect"];
+                assert!(
+                    effect["compute_wall_seconds"]
+                        .as_f64()
+                        .is_some_and(|wall| wall >= 2.0)
+                );
+                assert!(
+                    effect["judgement_wall_seconds"]
+                        .as_f64()
+                        .zip(effect["ending"]["workspace_route"]["node_start_ms"].as_u64())
+                        .is_some_and(|(wall, start)| {
+                            Duration::try_from_secs_f64(wall)
+                                .ok()
+                                .and_then(|span| u64::try_from(span.as_millis()).ok())
+                                .is_some_and(|milliseconds| milliseconds <= start)
+                        }),
+                    "judgement={} node_start={}",
+                    effect["judgement_wall_seconds"],
+                    effect["ending"]["workspace_route"]["node_start_ms"]
+                );
+                assert!(effect["mediation_wall_seconds"].is_null());
+                assert_eq!(
+                    reply["compute_wall_seconds"],
+                    effect["compute_wall_seconds"]
+                );
+                assert!(reply["mediation_wall_seconds"].is_null());
+            }
             assert_eq!(
                 workspace.value()["effect"]["state"],
                 if agent_enabled && !stop_after_claim && !retake_blocked {
@@ -7618,6 +7837,14 @@ mod tests {
                     "door-request-deadline"
                 );
                 assert_eq!(workspace.value()["effect"]["ending"]["cause"], "deadline");
+                assert_eq!(
+                    reply["mediation_wall_seconds"],
+                    workspace.value()["effect"]["mediation_wall_seconds"]
+                );
+                assert_eq!(
+                    reply["compute_wall_seconds"],
+                    workspace.value()["effect"]["compute_wall_seconds"]
+                );
             }
             if retake_blocked {
                 assert_eq!(reply["retry_after_seconds"], 30);
@@ -9122,6 +9349,7 @@ mod tests {
             store,
             wait: &wait,
             id,
+            armed: true,
         };
         let mut reply =
             super::transport::refusal(registration, 3000, "door-complete", Instant::now());

@@ -89,7 +89,13 @@ fn codex_launch_records_charter_observation_forms() {
         charter.to_string_lossy().as_ref()
     );
     assert_eq!(saved["charter_observation"]["byte_length"], 14);
+    assert_eq!(saved["charter_observation"]["override_present"], false);
     fs::remove_file(&charter).expect("remove charter before resume");
+    fs::write(
+        charter.with_file_name("AGENTS.override.md"),
+        b"replacement\n",
+    )
+    .expect("override source");
 
     let second = harness.run(&[
         OsStr::new("-t60"),
@@ -107,6 +113,7 @@ fn codex_launch_records_charter_observation_forms() {
     .expect("resume JSON");
     assert_eq!(saved["charter_observation"]["form"], "resume");
     assert_eq!(saved["charter_observation"]["state"], "absent_source");
+    assert_eq!(saved["charter_observation"]["override_present"], true);
 }
 
 /// # Panics

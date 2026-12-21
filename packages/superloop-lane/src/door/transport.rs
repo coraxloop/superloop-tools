@@ -2968,8 +2968,10 @@ fn validate_final(final_reply: &Value, received_out: usize, received_err: usize)
         || final_reply["reason"].as_str().is_none()
         || final_reply["stdout_bytes"] != received_out
         || final_reply["stderr_bytes"] != received_err
-        || !final_reply["mediation_wall_seconds"].is_number()
-        || !final_reply["compute_wall_seconds"].is_number()
+        || !(final_reply["mediation_wall_seconds"].is_number()
+            || (final_reply["schema"] == 3 && final_reply["mediation_wall_seconds"].is_null()))
+        || !(final_reply["compute_wall_seconds"].is_number()
+            || (final_reply["schema"] == 3 && final_reply["compute_wall_seconds"].is_null()))
         || !matches!(
             final_reply["queue_state"].as_str(),
             Some("no-queue" | "answered" | "refused" | "deadline")

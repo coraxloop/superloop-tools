@@ -66,6 +66,19 @@ impl Backend for ClaudeBackend {
         "claude-lane"
     }
 
+    fn refusal_token(&self, reason: &str) -> Option<String> {
+        let (code, _) = reason.split_once(':')?;
+        matches!(
+            code,
+            "claude-charter-source"
+                | "claude-charter-link"
+                | "claude-home-path"
+                | "claude-home-owner-mode"
+                | "claude-home-locked"
+        )
+        .then(|| code.to_owned())
+    }
+
     fn program(&self) -> Option<OsString> {
         lane_lifecycle::execution_settings::command("claude")
             .ok()
@@ -77,6 +90,10 @@ impl Backend for ClaudeBackend {
     }
 
     fn command(&self, config: &Config, run_dir: &Path) -> Result<Command, String> {
+        if !config.pure() && std::env::var_os("LANE_RUN_DIR").is_none() {
+            let home = self.home.as_deref().ok_or("claude-home-absent")?;
+            crate::signin_home::prepare_claude_charter(home)?;
+        }
         let session_settings = run_dir.join("claude-session-settings.json");
         lane_lifecycle::atomic_write(&session_settings, SESSION_SETTINGS.as_bytes())
             .map_err(|error| format!("session settings: {error}"))?;

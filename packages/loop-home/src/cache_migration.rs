@@ -991,6 +991,7 @@ pub(crate) mod tests {
             junction.join("cache").exists(),
             junction.join("tmp/files").exists(),
             junction.join("tmp/lanes").exists(),
+            junction.join("tmp/session").exists(),
         ];
         let mut report = Vec::new();
         let refusal = crate::ensure::ensure_roots(rows, (0, 0), (LOOP_UID, LOOP_UID), &mut report)
@@ -1031,6 +1032,7 @@ pub(crate) mod tests {
                 junction.join("cache").exists(),
                 junction.join("tmp/files").exists(),
                 junction.join("tmp/lanes").exists(),
+                junction.join("tmp/session").exists(),
             ],
             "stage refusal created no root"
         );
@@ -1327,15 +1329,73 @@ pub(crate) mod tests {
 
         let after_move = crate::ensure::inspect_roots(&rows, (0, 0), (LOOP_UID, LOOP_UID));
         assert_eq!(after_move.status(), 3);
-        assert_eq!(after_move.would_counts().created, 1);
+        assert_eq!(after_move.would_counts().created, 2);
         let counts =
             crate::ensure::ensure_roots(&rows, (0, 0), (LOOP_UID, LOOP_UID), &mut Vec::new())
-                .expect("create only lane leaf");
-        assert_eq!((counts.created, counts.corrected), (1, 0));
+                .expect("create lane and session leaves");
+        assert_eq!((counts.created, counts.corrected), (2, 0));
         assert_eq!(
             crate::ensure::inspect_roots(&rows, (0, 0), (LOOP_UID, LOOP_UID)).status(),
             0
         );
+        let session = old.join("tmp/session");
+        fs::remove_dir(&session).expect("replace empty session tier");
+        fs::create_dir(&session).expect("hand-made session tier");
+        mode(&session, 0o755);
+        let session_file = session.join("owner-written");
+        fs::write(&session_file, b"host session").expect("host writes session file");
+        assert_eq!(
+            crate::ensure::inspect_roots(&rows, (0, 0), (LOOP_UID, LOOP_UID)).status(),
+            3,
+            "inspection predicts correction without changing the hand-made tier"
+        );
+        assert_eq!(
+            fs::metadata(&session).expect("session mode").mode() & 0o7777,
+            0o755
+        );
+        let corrected =
+            crate::ensure::ensure_roots(&rows, (0, 0), (LOOP_UID, LOOP_UID), &mut Vec::new())
+                .expect("correct hand-made session tier");
+        assert_eq!((corrected.created, corrected.corrected), (0, 1));
+        let metadata = fs::metadata(&session).expect("corrected session tier");
+        assert_eq!(
+            (metadata.uid(), metadata.gid(), metadata.mode() & 0o7777),
+            (0, 0, 0o700)
+        );
+        assert_eq!(
+            fs::read(&session_file).expect("preserved session content"),
+            b"host session"
+        );
+        for uid in [41001, 41002] {
+            let attempt = Command::new("/usr/bin/setpriv")
+                .args([
+                    format!("--reuid={uid}"),
+                    format!("--regid={uid}"),
+                    String::from("--clear-groups"),
+                    String::from("/bin/sh"),
+                    String::from("-c"),
+                    String::from("printf bytes > \"$1\""),
+                    String::from("fixture"),
+                    session
+                        .join(format!("uid-{uid}"))
+                        .to_string_lossy()
+                        .into_owned(),
+                ])
+                .output()
+                .expect("non-owner write attempt");
+            assert!(
+                !attempt.status.success(),
+                "uid {uid} wrote host session tier"
+            );
+        }
+        let near_miss = old.join("tmp/sessions");
+        fs::create_dir(&near_miss).expect("near-miss junction child");
+        assert_eq!(
+            crate::ensure::inspect_roots(&rows, (0, 0), (LOOP_UID, LOOP_UID)).status(),
+            4,
+            "unknown child still refuses inspection"
+        );
+        fs::remove_dir(&near_miss).expect("remove near-miss fixture");
         let junction = old.join("tmp");
         crate::mail::acl::install(
             &fs::File::open(&junction).expect("junction"),

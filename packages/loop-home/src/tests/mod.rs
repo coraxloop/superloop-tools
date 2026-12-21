@@ -2686,6 +2686,7 @@ fn standard_roots_pin_all_table_rows() {
         (".cache/loops/alpha/tmp", Owner, 0o711, Created),
         (".cache/loops/alpha/tmp/files", Loop, 0o700, Created),
         (".cache/loops/alpha/tmp/lanes", Owner, 0o700, Created),
+        (".cache/loops/alpha/tmp/session", Owner, 0o700, Created),
     ];
     assert_eq!(rows.len(), expected.len());
     assert_eq!(
@@ -2709,7 +2710,7 @@ fn standard_roots_pin_all_table_rows() {
         rows.iter()
             .filter(|row| matches!(row.ensure, Checked | Created))
             .count(),
-        28
+        29
     );
     assert!(!rows.iter().any(|row| row.path == home.join(".config")));
     crate::cache_migration::tests::exercise_migration_fixture();
@@ -2723,7 +2724,7 @@ fn standard_roots_pin_all_table_rows() {
 fn ensure_creates_all_required_rows_and_reports_in_order() {
     let (_directory, _home, rows, uid) = ensure_fixture("create");
     let (counts, report) = run_fixture(&rows, uid);
-    assert_eq!(counts.created, 26);
+    assert_eq!(counts.created, 27);
     assert_eq!(counts.corrected, 0);
     let mut expected = String::new();
     for row in rows.iter().filter(|row| row.ensure == EnsureClass::Created) {
@@ -2768,6 +2769,31 @@ fn ensure_leaves_a_complete_tree_unchanged() {
     assert_eq!(report, "");
 }
 
+/// A populated host session tier remains intact through entry and inspection.
+///
+/// ´claim:loophome:ensure-preserves-session-working-files´
+/// ´test:crate:ensure-preserves-session-working-files´
+#[test]
+fn ensure_preserves_session_working_files() {
+    let (_directory, home, rows, uid) = ensure_fixture("session-content");
+    run_fixture(&rows, uid);
+    let file = home.join(".cache/loops/alpha/tmp/session/working-file");
+    fs::write(&file, b"session contents").expect("write session file");
+    let (counts, report) = run_fixture(&rows, uid);
+    assert_eq!(counts, crate::ensure::EnsureCounts::default());
+    assert_eq!(report, "");
+    assert_eq!(
+        fs::read(&file).expect("read session file"),
+        b"session contents"
+    );
+    let inspection = crate::ensure::inspect_roots(&rows, (uid, uid), (uid, uid));
+    assert_eq!(inspection.status(), 0);
+    assert_eq!(
+        fs::read(&file).expect("read after inspection"),
+        b"session contents"
+    );
+}
+
 /// Each complete row contributes one descriptor open and one stat, plus the caller's config root.
 ///
 /// ´claim:loophome:complete-ensure-costs-one-open-and-stat-per-row´
@@ -2783,7 +2809,7 @@ fn complete_ensure_counts_one_open_and_stat_per_row() {
         .filter(|row| matches!(row.ensure, EnsureClass::Checked | EnsureClass::Created))
         .count()
         + 1;
-    assert_eq!(required, 29);
+    assert_eq!(required, 30);
     assert_eq!(syscall_counts(), (required, required));
     for row in &rows[22..26] {
         fs::create_dir(&row.path).expect("custody row");
@@ -2791,8 +2817,8 @@ fn complete_ensure_counts_one_open_and_stat_per_row() {
     }
     reset_syscall_counts();
     run_fixture(&rows, uid);
-    assert_eq!(rows.len() + 1, 33);
-    assert_eq!(syscall_counts(), (33, 33));
+    assert_eq!(rows.len() + 1, 34);
+    assert_eq!(syscall_counts(), (34, 34));
 }
 
 #[derive(Debug, PartialEq, Eq)]

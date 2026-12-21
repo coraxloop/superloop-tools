@@ -250,6 +250,8 @@ impl Client {
             .join()
             .map_err(|_| failure("helper error thread failed"))?
             .map_err(|error| failure(error.to_string()))?;
+        super::store::hold::read_bytes(output.len());
+        super::store::hold::read_bytes(diagnostic.len());
         read.map_err(|error| failure(error.to_string()))?;
         if !status?.success() {
             return Err(helper_failure(&diagnostic));
@@ -360,6 +362,8 @@ fn bounded_owner_read(mut command: Command, bytes: Vec<u8>) -> Result<Value, Lan
     let written = input.map(std::thread::JoinHandle::join);
     let output = finish_reader(output)?;
     let diagnostic = finish_reader(diagnostic)?;
+    super::store::hold::read_bytes(output.len());
+    super::store::hold::read_bytes(diagnostic.len());
     if timed_out {
         return Err(failure(format!(
             "owner read did not complete within {} seconds; helper stopped; inspect the helper and request store size",

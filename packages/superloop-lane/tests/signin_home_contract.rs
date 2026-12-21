@@ -422,6 +422,45 @@ fn codex_home_links_the_selected_charter_publication() {
 }
 
 /// # Panics
+/// Panics only if the fixture or override refusal contract fails.
+/// ´test:integration:codex-home-refuses-charter-override´
+#[test]
+fn codex_home_refuses_charter_override() {
+    let fixture = CodexHomeFixture::new();
+    fixture.prepare();
+    std::fs::write(fixture.home().join("AGENTS.override.md"), "replacement\n").expect("override");
+    let result = fixture.invoke(
+        "prepare-signin-home",
+        None,
+        nix::unistd::Uid::effective().as_raw(),
+    );
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("codex-charter-override"));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains(
+            &fixture
+                .home()
+                .join("AGENTS.override.md")
+                .display()
+                .to_string()
+        )
+    );
+    let checked = fixture.invoke(
+        "check-signin-home",
+        None,
+        nix::unistd::Uid::effective().as_raw(),
+    );
+    assert_eq!(checked.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&checked.stdout).expect("check report");
+    assert!(
+        report["missing"]
+            .as_array()
+            .expect("missing")
+            .contains(&serde_json::json!("codex-charter-override"))
+    );
+}
+
+/// # Panics
 /// Panics only if fixture setup or the command violates the no-write charter contract.
 /// ´test:integration:codex-home-refuses-missing-or-nonfile-charter-before-creation´
 #[test]

@@ -61,6 +61,20 @@ struct Hold {
     calls: [u64; NAMES.len()],
     publications: [u64; 8],
     publication_count: usize,
+    read_bytes: u64,
+    hashed_bytes: u64,
+    byte_overflow: bool,
+    active: bool,
+    cpu_start: Option<Duration>,
+    cpu_thread: Option<std::thread::ThreadId>,
+    cpu_ms: Option<u64>,
+}
+
+fn thread_cpu() -> Option<Duration> {
+    let time = nix::time::clock_gettime(nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID).ok()?;
+    let seconds = u64::try_from(time.tv_sec()).ok()?;
+    let nanoseconds = u32::try_from(time.tv_nsec()).ok()?;
+    (nanoseconds < 1_000_000_000).then(|| Duration::new(seconds, nanoseconds))
 }
 
 fn millis(value: Duration) -> u64 {
@@ -81,6 +95,13 @@ impl Hold {
             calls: [0; NAMES.len()],
             publications: [0; 8],
             publication_count: 0,
+            read_bytes: 0,
+            hashed_bytes: 0,
+            byte_overflow: false,
+            active: false,
+            cpu_start: None,
+            cpu_thread: None,
+            cpu_ms: None,
         };
         if let Some(id) = request.filter(|id| {
             id.len() <= 160
@@ -112,12 +133,19 @@ impl Hold {
             concat!(
                 "door-request-lock {{\"operation\":\"write\",\"outcome\":\"released\",",
                 "\"path\":\"{}\",\"request_id\":\"{}\",",
-                "\"wait_ms\":{},\"hold_ms\":{},\"phases\":{{"
+                "\"wait_ms\":{},\"hold_ms\":{},",
+                "\"read_bytes\":{},\"hashed_bytes\":{},\"byte_overflow\":{},",
+                "\"owner_thread_cpu_ms\":{},\"helper_cpu_ms\":null,\"phases\":{{"
             ),
             self.path,
             request,
             millis(wait),
-            millis(now.saturating_duration_since(self.started))
+            millis(now.saturating_duration_since(self.started)),
+            self.read_bytes,
+            self.hashed_bytes,
+            self.byte_overflow,
+            self.cpu_ms
+                .map_or_else(|| "null".to_owned(), |ms| ms.to_string())
         );
         for (i, name) in NAMES.iter().enumerate() {
             let _written = write!(
@@ -165,6 +193,13 @@ impl std::fmt::Write for Line {
 }
 
 thread_local! { static ACTIVE: RefCell<Weak<Mutex<Hold>>> = const { RefCell::new(Weak::new()) }; }
+#[cfg(test)]
+thread_local! { static LAST_RELEASE: RefCell<Option<String>> = const { RefCell::new(None) }; }
+
+#[cfg(test)]
+pub(super) fn take_last_release() -> Option<String> {
+    LAST_RELEASE.with(|slot| slot.borrow_mut().take())
+}
 
 /// Storage is allocated before flock; ownership permits a guard to be released
 /// by another thread. Phase updates use only its fixed counters and a mutex.
@@ -189,8 +224,15 @@ impl Guard {
         if let Ok(mut hold) = self.hold.lock() {
             hold.started = acquired;
             hold.checkpoint = hold.started;
+            hold.cpu_start = thread_cpu();
+            hold.cpu_thread = Some(std::thread::current().id());
         }
         ACTIVE.with(|slot| *slot.borrow_mut() = Arc::downgrade(&self.hold));
+        if let Ok(mut hold) = self.hold.lock() {
+            hold.active = true;
+        }
+        execute_command::rubric::set_thread_digest_observer(Some(hashed_bytes));
+        request_core::set_thread_digest_observer(Some(hashed_bytes));
     }
     pub fn waited(&mut self, started: Instant) {
         if let Ok(hold) = self.hold.lock() {
@@ -204,7 +246,15 @@ impl Guard {
         if let Ok(mut hold) = self.hold.lock() {
             let now = Instant::now();
             hold.switch(0, now);
+            hold.cpu_ms = if hold.cpu_thread == Some(std::thread::current().id()) {
+                hold.cpu_start
+                    .zip(thread_cpu())
+                    .map(|(start, end)| millis(end.saturating_sub(start)))
+            } else {
+                None
+            };
             self.line = Some(hold.line(self.wait, now));
+            hold.active = false;
         }
     }
 }
@@ -213,6 +263,17 @@ impl Drop for Guard {
         // StoreLock's file field has already closed. Journal backpressure must
         // not extend the request flock; the bounded line was prepared under it.
         if let Some(line) = &self.line {
+            #[cfg(test)]
+            if self
+                .hold
+                .lock()
+                .is_ok_and(|hold| hold.path == "collection_triage")
+            {
+                LAST_RELEASE.with(|slot| {
+                    *slot.borrow_mut() =
+                        Some(String::from_utf8_lossy(&line.bytes[..line.len]).into_owned());
+                });
+            }
             #[cfg(not(test))]
             let _logged = std::io::stderr().lock().write_all(&line.bytes[..line.len]);
             #[cfg(test)]
@@ -250,6 +311,35 @@ pub fn request(id: &str) {
             hold.request_len = id.len();
         }
     });
+}
+
+fn count_bytes(bytes: usize, hashed: bool) {
+    ACTIVE.with(|slot| {
+        if let Some(hold) = slot.borrow().upgrade()
+            && let Ok(mut hold) = hold.lock()
+            && hold.active
+        {
+            let amount = u64::try_from(bytes).unwrap_or(u64::MAX);
+            let counter = if hashed {
+                &mut hold.hashed_bytes
+            } else {
+                &mut hold.read_bytes
+            };
+            let Some(sum) = counter.checked_add(amount) else {
+                *counter = u64::MAX;
+                hold.byte_overflow = true;
+                return;
+            };
+            *counter = sum;
+        }
+    });
+}
+
+pub fn read_bytes(bytes: usize) {
+    count_bytes(bytes, false);
+}
+pub fn hashed_bytes(bytes: usize) {
+    count_bytes(bytes, true);
 }
 
 pub struct Timer {
@@ -391,5 +481,88 @@ mod tests {
         let text = std::str::from_utf8(&line.bytes[..line.len]).unwrap();
         assert!(text.contains("\"request_id\":\"R:1a\""));
         assert!(text.contains("\"wait_ms\":2"));
+    }
+
+    /// ´test:unit:exclusive-hold-counts-repeated-bytes-and-reports-unavailable-cpu´
+    #[test]
+    fn exclusive_hold_counts_repeated_bytes_and_reports_unavailable_cpu() {
+        let mut guard = Guard::prepare(Some("R:1a"));
+        guard.acquired(Instant::now());
+        read_bytes(7);
+        read_bytes(7);
+        hashed_bytes(3);
+        hashed_bytes(3);
+        guard.releasing();
+        let line = guard.line.as_ref().unwrap();
+        let text = std::str::from_utf8(&line.bytes[..line.len]).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(text.strip_prefix("door-request-lock ").unwrap()).unwrap();
+        assert_eq!(value["read_bytes"], 14);
+        assert_eq!(value["hashed_bytes"], 6);
+        assert_eq!(value["byte_overflow"], false);
+        assert!(value["owner_thread_cpu_ms"].is_u64() || value["owner_thread_cpu_ms"].is_null());
+        assert!(value["helper_cpu_ms"].is_null());
+    }
+
+    /// ´test:unit:exclusive-hold-counts-digest-owner-submissions´
+    #[test]
+    fn exclusive_hold_counts_digest_owner_submissions() {
+        let mut guard = Guard::prepare(Some("R:1a"));
+        guard.acquired(Instant::now());
+        let sources = [
+            serde_json::json!({"registry":1}),
+            serde_json::json!({"modes":[1,2,3]}),
+            serde_json::json!({"learned":"history"}),
+            serde_json::json!({"rubric":"text"}),
+        ];
+        let bytes = sources
+            .iter()
+            .map(|value| serde_json::to_vec(value).unwrap().len())
+            .sum::<usize>();
+        for value in sources {
+            let _source =
+                execute_command::snapshot::Source::new("revision".to_owned(), value).unwrap();
+        }
+        let _registry = execute_command::rubric::sha256_digest(b"registry row");
+        guard.releasing();
+        let line = guard.line.as_ref().unwrap();
+        let text = std::str::from_utf8(&line.bytes[..line.len]).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(text.strip_prefix("door-request-lock ").unwrap()).unwrap();
+        assert_eq!(value["hashed_bytes"], bytes + b"registry row".len());
+    }
+
+    /// ´test:unit:exclusive-hold-counts-each-production-leaf-read´
+    #[test]
+    fn exclusive_hold_counts_each_production_leaf_read() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("record");
+        std::fs::write(&path, b"seven!").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let parent: OwnedFd = std::fs::File::open(directory.path()).unwrap().into();
+        let owner = nix::unistd::geteuid().as_raw();
+        let mut guard = Guard::prepare(Some("R:1a"));
+        guard.acquired(Instant::now());
+        assert_eq!(
+            super::super::read_leaf(&parent, "record", owner, 64)
+                .unwrap()
+                .unwrap(),
+            b"seven!"
+        );
+        assert_eq!(
+            super::super::read_leaf(&parent, "record", owner, 64)
+                .unwrap()
+                .unwrap(),
+            b"seven!"
+        );
+        guard.releasing();
+        let line = guard.line.as_ref().unwrap();
+        let text = std::str::from_utf8(&line.bytes[..line.len]).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(text.strip_prefix("door-request-lock ").unwrap()).unwrap();
+        assert_eq!(value["read_bytes"], 12);
     }
 }

@@ -252,7 +252,11 @@ pub(super) fn retained_outcome(
                 .unwrap_or("no completion observation; permission is not execution evidence"),
         )?,
         milliseconds("queue_wall_seconds"),
-        milliseconds("mediation_wall_seconds"),
+        if value["operation"] == "compute-workspace" {
+            milliseconds("judgement_wall_seconds")
+        } else {
+            milliseconds("mediation_wall_seconds")
+        },
         if matches!(
             outcome,
             Outcome::OutcomeUnknown | Outcome::RefusedBeforeEffect
@@ -269,6 +273,28 @@ pub(super) fn retained_outcome(
 mod tests {
     use super::{binding, feedback};
     use serde_json::json;
+
+    /// ´test:unit:workspace-retained-outcome-uses-observed-judgement-span´
+    #[test]
+    fn workspace_retained_outcome_uses_observed_judgement_span() {
+        let mut source = json!({"id":"R:1a","loop":"alpha","operation":"compute-workspace",
+            "effect":{"state":"unknown","reason":"route-incomplete","ref_check":"not-applicable",
+                "mediation_wall_seconds":300.0,"compute_wall_seconds":null,
+                "judgement_wall_seconds":0.125}});
+        assert_eq!(
+            super::retained_outcome(&source)
+                .expect("outcome")
+                .judgement_wall_ms(),
+            Some(125)
+        );
+        source["effect"]["judgement_wall_seconds"] = serde_json::Value::Null;
+        assert_eq!(
+            super::retained_outcome(&source)
+                .expect("unknown span")
+                .judgement_wall_ms(),
+            None
+        );
+    }
 
     /// ´test:unit:utc-and-decimal-labels-straddle-one-nanosecond-setting´
     #[test]

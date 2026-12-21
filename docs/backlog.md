@@ -296,7 +296,7 @@ The required speed order is P0–P6; preparatory components alone do not satisfy
 
 |Cut|Scope and dependencies|Size|
 |---|----------------------|----|
-|P0. Trace, correct walls and establish comparison baseline|(`prob:door:learned-hit-judgement-wall-after-bite-6`); (`prob:door:a-request-commands-work-follows-its-change-and-not-the-collections-size`); (`prob:door:a-judged-workspace-request-records-one-ending-and-its-judgements-own-wall`). Two owed traces, judged-wall/reader repair and separate ending guard; (`req:requeststore:serial-speed-evidence`) owns method.|1–2 plus estate traces|
+|P0. Trace, correct walls and establish comparison baseline|(`prob:door:learned-hit-judgement-wall-after-bite-6`); (`prob:door:a-request-commands-work-follows-its-change-and-not-the-collections-size`); (`prob:door:a-judged-workspace-request-records-one-ending-and-its-judgements-own-wall`). The lane tree now has the request-command B fixture, held read/hash bytes and owner-thread CPU, door-clock workspace route instants and final-frame counts, judged-wall correction and a separate one-ending guard test. The installed traces, paired comparison and acceptance remain owed; (`req:requeststore:serial-speed-evidence`) owns method.|Estate traces and acceptance|
 |P1. Complete A and B|A shared addressed owner interface and domain validation; B permission owner, hook, status and retirement integration through that interface. Reuse built serial rows/indexes, accounting and recovery; remove whole-history reconstruction from ordinary calls, including approvals.|2–3|
 |P2. Complete C1, C2 and D|C1 typed door boundary and owner-backed request transitions/summaries; C2 guarded retirement and node handoff; D gateway common-entry acceptance and dispatch. Depend on A/B; retain claim/effect/reply recovery. All callers participating in conversion must use the selected form.|3–5|
 |P3. Complete E and addressed readers|Readable policy publication, notification and waits; exact-group policy and learned lookups, maintained status summaries and bounded addressed lists. Depend on owner transitions and C1/C2/D integration. Close census findings that leave an ordinary caller scanning history.|2–3|
@@ -660,6 +660,10 @@ Open in S1 before F retry acceptance: ``publish_new_attempt_excluded`` compares 
 **Problem (A judged workspace request records one ending and its judgement's own wall)** · `prob:door:a-judged-workspace-request-records-one-ending-and-its-judgements-own-wall`
 
 **OPEN.** (2026-11-25, the live check's records and the door author's reading of the code; nothing begun) A judged run's `judgement_wall_ms` reads the whole request's wall, 305,903 beside 300,034 of execution, because the workspace effect sets `mediation_wall_seconds` from the request's start after execution (``packages/superloop-lane/src/door.rs`` near line 3020); a cut pins the intended judgement measurement and its reader. The journal has two `door-request-end` lines 40 ms apart for a judged run, because the judged path's ending guard calls `finish_request` after `finish_waiting_without_run` has already written the effect and the final reply, so that `final_write` is written and the line emitted a second time; one ending line per request is the wanted state, and disarming the guard after an explicit finish needs its lifecycle tested. Each is a cut of its own. Two more lines of the same records: a judgement stopped by its peer's leaving is recorded as verdict `refer` with reason `door-agent-no-budget`; and the concurrent refusal's sentence, that the door waited for admission held through the durable effect and final reply and that allow-mode agent publication may finish after admission is released, tells a worker nothing it can use and stands beside `waited=0.0s`. The route is (`prob:door:w3-workspace-route-opens-under-enforce`).
+
+(2026-12-21, lane preparation on v0.28.0, corrected after review) The candidate door measures the judged call directly as `judgement_wall_seconds`; the commands-work reader maps only that field to `judgement_wall_ms`, leaving it unavailable for an unobserved judgement. Workspace `mediation_wall_seconds` is null because connection, transport and record-write time are not separately observed; the reply carries the same nullable mediation and compute values as its effect. The early-stop route disarms its ending guard after its explicit durable finish, and a judged fixture asserts one ending across allow, enforce, stop and retake cases. Protocol 2 requires the node's `started` acknowledgement after it consumes `start`; the door waits for it in the bounded frame loop, preserving stop, terminal-before-start and slow-peer behavior. The door records receipt, node start, terminal reception and final-frame completion on its clock. Final-frame counts remain null until observed and are checked against `final_write`; an unknown write is not a measured zero. The request lock owner reports logical read and hashed bytes, counting request-core and execute-command digest submissions on the lock owner thread at their hashing sites, plus its own thread CPU; helper-process CPU is unavailable. The ignored measurement B fixture runs four order-alternated samples for each independently filed 8- and 80-unrelated-record store and reports its build profile (``packages/superloop-lane/README.md``). These are checked candidate-tree facilities, not installed traces or paired production acceptance; peer departure and controlled stop in the operating trial remain owed.
+
+(2026-12-21, release review) A direct-home snapshot-publication hash witness remains deferred until a provisioned direct home supplies independent tiers; interim source census finds every digest in `publish_snapshot_locked` and its `Store::open` path uses `rubric::sha256_digest`, with the held-work test pinning publication, including `Source::new`, under a real guard, while the triage fixture cannot cover publication because it does not provision that home.
 
 (2026-11-26, the live check's sixth round on 0.13.2) The concurrent refusal's sentence still describes the door's inside and not what a worker needs.
 
@@ -3396,6 +3400,26 @@ Earlier status: OPEN — (2026-11-29, first cut) A development-only publisher no
 
 ### Loop entry and sign-in homes · `sec:toolsbacklog:open-homes`
 
+**Open Question (Claude allowRead can reopen a denied region)** · `open:homes:claude-allow-read-overlap`
+
+**OPEN.** (2026-12-21, Claude settings review Q4) The merge keeps owner `allowRead` entries. An owner entry inside `~/.config/loops` or `~/.claude-pure` may reopen part of a denied region; decide whether preparation should refuse an overlap. The measured narrowing and path forms are in `~/.cache/loops/orchestration/tmp/lanes/session/read-probe-1221/results.md`.
+
+**Problem (The Claude settings byte editor has no exact insertion test)** · `prob:homes:claude-settings-preserves-surrounding-json`
+
+**OPEN.** (2026-12-21, Claude settings review Q6) Add a unit case table for the JSON span editor and a byte-exact insertion assertion. The lane guide's line 697 claims that it preserves the surrounding JSON text; that claim is currently untested for insertion. Final parsing checks validity but not preservation.
+
+**Problem (The Claude sign-in paragraph sits under the Codex route)** · `prob:homes:claude-signin-paragraph-placement`
+
+**OPEN.** (2026-12-21, Claude settings review N1) Move the Claude preparation account in the lane README out of the paragraph headed by the Codex sign-in route, while retaining the labelled procedure's meaning.
+
+**Open Question (A spelling alias for the Claude publication link)** · `open:homes:claude-charter-link-alias`
+
+**OPEN.** (2026-12-21, Claude settings review N5) A link using `$HOME` spelling rather than the prepared absolute publication target refuses, even when it resolves to the same file. This fails closed; decide whether to recognize the alias without admitting an unmanaged publication route.
+
+**Problem (Charter observation error branch lacks a unit case)** · `prob:homes:charter-observation-inspection-error-test`
+
+**OPEN.** (2026-12-21, Claude settings review N6) Add a unit case that forces a Codex `AGENTS.override.md` metadata inspection error and verifies `override_present: null` with `override_error_kind`, rather than treating the error as absence.
+
 **Open Question (The entry’s interactive prompt route is measured)** · `open:homes:entry-interactive-prompt-route`
 
 **OPEN.** (2026-11-27) The loop entry's interactive path, a command that reads a hidden prompt, has never been measured. The entry starts the command as a background job of a non-interactive shell with its standard input re-attached, so whether the command keeps a controlling terminal and the terminal's foreground group, which a hidden prompt needs to read without being stopped, is to be measured with a throwaway value. It stands whatever becomes of publishing.
@@ -4461,6 +4485,8 @@ The `superloop-node-status` documentation names `known_hosts.clients` as its kno
 **Problem (The digest specification's source coverage index has a checker or narrows to the definition rows)** · `prob:docs:digest-coverage-index-has-a-checker`
 
 **OPEN.** TOOLS digests (r002g59 review N1): the source coverage index in ``docs/spec/digests.md`` (lines 298-591, 4,279 file:line locators, exact at the tip) has no checker while ``rule:digests:inventory-maintenance`` asks every change to update it; it will drift on the next edit. Row: a linter check of the locators, or narrow the index to the definition rows.
+
+(2026-12-21, 0.29.0 release audit) A full locator reading reported 43 mismatches on paths this release did not move. The class-B definition rows flagged by the lexical check are D016, D093, D100, D118, D119, D159–D166, D169, D228, D241, D258, D259 and D267; their source anchors need individual review before correction. This is existing index debt, outside the 0.29.0 touched-file release check.
 
 (2026-12-08, at 5c76ffb4; earlier reading at add0a6d5 on 2026-12-07) The locator reading found 42 locators across 29 files citing lines with none of the register's five search words at add0a6d5, and 40 across 28 files at 5c76ffb4. At the latter tree, one matching source line is not listed, and three register rows name files absent from the tree: ``packages/lane-lifecycle/src/mailbox.rs``, ``packages/superloop-lane/src/launch/replies.rs`` and ``packages/superloop-lane/src/launch/replies/tests.rs``. The source coverage index has no tree check of those locators.
 

@@ -115,7 +115,6 @@ use support::{Harness, argument};
 fn claude_launch_records_charter_observation_forms() {
     let fresh = Harness::new("charter-observation-fresh");
     let charter = fresh.config().join("CLAUDE.md");
-    fs::write(&charter, b"charter bytes\n").expect("charter source");
     let result = fresh.run(&[
         OsStr::new("-t60"),
         OsStr::new("-nfresh"),
@@ -158,6 +157,91 @@ fn claude_launch_records_charter_observation_forms() {
     )
     .expect("resume JSON");
     assert_eq!(saved["charter_observation"]["form"], "resume");
+}
+
+/// # Panics
+/// Panics only if the ordinary charter preflight or pure isolation regresses.
+/// ´test:integration:claude-launch-refuses-regular-charter-and-missing-publication´
+#[test]
+fn claude_launch_refuses_regular_charter_and_missing_publication() {
+    let absent = Harness::new("charter-absent");
+    fs::remove_file(absent.config().join("CLAUDE.md")).expect("managed link");
+    let result = absent.run(&[
+        OsStr::new("-t60"),
+        OsStr::new("-nabsent"),
+        OsStr::new("prompt"),
+    ]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("refusal=claude-charter-link"));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("prepare-signin-home"));
+    assert!(!absent.config().join("CLAUDE.md").exists());
+
+    let regular = Harness::new("charter-regular");
+    let charter = regular.config().join("CLAUDE.md");
+    fs::remove_file(&charter).expect("managed link");
+    fs::write(&charter, "charter bytes\n").expect("matching regular copy");
+    let result = regular.run(&[
+        OsStr::new("-t60"),
+        OsStr::new("-nregular"),
+        OsStr::new("prompt"),
+    ]);
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("refusal=claude-charter-link"),
+        "{result:?}"
+    );
+    assert!(fs::metadata(&charter).expect("regular retained").is_file());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("prepare-signin-home"));
+
+    let foreign = Harness::new("charter-foreign-link");
+    let charter = foreign.config().join("CLAUDE.md");
+    fs::remove_file(&charter).expect("managed link");
+    std::os::unix::fs::symlink("foreign-charter", &charter).expect("foreign link");
+    let result = foreign.run(&[
+        OsStr::new("-t60"),
+        OsStr::new("-nforeign"),
+        OsStr::new("prompt"),
+    ]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("refusal=claude-charter-link"));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("prepare-signin-home"));
+    assert_eq!(
+        fs::read_link(&charter).expect("foreign link retained"),
+        std::path::Path::new("foreign-charter")
+    );
+
+    let missing = Harness::new("charter-source-missing");
+    fs::remove_file(
+        missing
+            .home()
+            .join(".local/share/orchestration-instance/docs/tools/worker-charter.md"),
+    )
+    .expect("publication");
+    let result = missing.run(&[
+        OsStr::new("-t60"),
+        OsStr::new("-nmissing"),
+        OsStr::new("prompt"),
+    ]);
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("refusal=claude-charter-source"),
+        "{result:?}"
+    );
+    let empty = Harness::new("charter-source-empty");
+    fs::write(
+        empty
+            .home()
+            .join(".local/share/orchestration-instance/docs/tools/worker-charter.md"),
+        b"",
+    )
+    .expect("empty publication");
+    let result = empty.run(&[
+        OsStr::new("-t60"),
+        OsStr::new("-nempty"),
+        OsStr::new("prompt"),
+    ]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("refusal=claude-charter-source"));
 }
 
 const USAGE_DIAGNOSTIC: &[u8] = b"claude-lane: usage_error: invalid command-line arguments\n";
@@ -2720,12 +2804,22 @@ fn claude_resume_refuses_conflicting_and_unregistered_run_roots() {
 #[test]
 fn pure_mode_constructs_and_refuses_contaminated_homes() {
     let harness = Harness::new("pure");
+    let lane_charter = harness.config().join("CLAUDE.md");
+    fs::remove_file(&lane_charter).expect("managed link");
+    fs::write(&lane_charter, "lane charter sentinel").expect("lane charter");
+    let charter_before = fs::symlink_metadata(&lane_charter).expect("lane charter metadata");
     let result = harness.run(&[
         OsStr::new("-Pt60"),
         OsStr::new("-npure"),
         OsStr::new("prompt"),
     ]);
     assert_eq!(result.status.code(), Some(0));
+    assert_eq!(
+        fs::symlink_metadata(&lane_charter)
+            .expect("lane charter metadata")
+            .ino(),
+        charter_before.ino()
+    );
     let pure_home = harness.home().join(".claude-pure");
     let credentials = pure_home.join(".credentials.json");
     assert!(

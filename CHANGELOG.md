@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-21
+
+### Added
+
+- Add host-owned mode-0700 `tmp/session/` beneath each loop's temporary cache root for host session files. Ordinary entry and provisioning create or check it; inspection remains read-only. Compatibility: `superloop verify` reports status 3 for an existing loop missing the tier until its next ordinary entry or provisioning. Entry does not move files from `tmp/lanes/session/`; a correctly owned tier with another mode is corrected to 0700 without replacing its contents.
+- Add a documented, ignored measurement B fixture with independently filed small and tenfold unrelated-history request stores, alternating four samples per store and reporting its build profiles. Request-lock release lines now carry `read_bytes`, `hashed_bytes`, `byte_overflow`, `owner_thread_cpu_ms` and `helper_cpu_ms:null`; helper-process CPU remains unavailable. Two thread observer functions in `request-core` and `execute-command` count digest submissions under a held request lock. This is fixture evidence, not an installed measurement command or live-node acceptance.
+- Record workspace route receipt, node-start acknowledgement, terminal reception and final-frame write on the door's clock, with observed final-write attempts and successes. The node sends `started` after receiving `start` under workspace protocol 2. Workspace effects record the directly observed judgement wall; workspace `mediation_wall_seconds` is always null, while unobserved compute spans and final-write counts remain null. The reply uses the effect's observed walls.
+
+### Changed
+
+- Select `superloop-lint` v0.28.1 for tools builds and checks. Compatibility: operations installs that linter before building; Meson admits only a checker whose embedded commit matches the selected revision, supplied through `SUPERLOOP_LINTER_BINARY`.
+- Require a prepared Claude home for ordinary launch. Preparation creates the managed `CLAUDE.md` link to a nonempty, readable instance publication; launch refuses a missing, regular or foreign link with the remedy `prepare-signin-home --backend claude LOOP --dry-run`. Compatibility: retire every estate Claude `CLAUDE.md` copy map before preparing homes, including periodic and instance-install reapplication; then dry-run, review and apply preparation before launch. A map that writes through a managed link changes the publication. Preparation replaces an exact regular copy; remove a differing copy before retrying. `--charter` is refused for Claude. Claude launch now emits `refusal=claude-charter-source`, `refusal=claude-charter-link`, `refusal=claude-home-path`, `refusal=claude-home-owner-mode` and `refusal=claude-home-locked`. Derived read narrowing takes effect only when `sandbox.enabled` is true; preparation and drift output report a disabled sandbox but do not enable it. Absent `settings.json` is recreated with required read entries while preserving owner settings. Codex preparation refuses `AGENTS.override.md` as `codex-charter-override`; inspection errors use `codex-charter-override-inspection:<kind>`. Charter observation gains `override_path`, nullable `override_present` and `override_error_kind` in `backend-settings.json`.
+- Require a paired install of the door service, boxed stub, box template and node runner for workspace protocol 2. A mixed pair refuses workspace requests; an older boxed stub can refuse a reply after output was delivered because it requires numeric final walls. Older record readers refuse the new optional `workspace_route`, `judgement_wall_seconds` and nullable completed-workspace walls. Retained runs receive the stub through the explicit repin step before their next round.
+
+### Fixed
+
+- Correct workspace `judgement_wall_ms`, which in 0.28.0 included execution: the commands-work reader now takes it only from `judgement_wall_seconds`. It is unavailable for older records and for learned, quick-rule, allow-alongside or otherwise unobserved judgements; workspace `mediation_wall_seconds` is always null for a recorded workspace effect and its reply. These values do not compare across 0.28.0 and 0.29.0.
+- Write one final frame and one `door-request-end` line for each judged workspace request; 0.28.0 wrote both twice.
+
 ## [0.28.0] - 2026-12-21
 
 ### Added
@@ -1612,7 +1631,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.28.0...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.29.0...HEAD
+[0.29.0]: https://github.com/coraxloop/superloop-tools/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/coraxloop/superloop-tools/compare/v0.27.1...v0.28.0
 [0.27.1]: https://github.com/coraxloop/superloop-tools/compare/v0.27.0...v0.27.1
 [0.27.0]: https://github.com/coraxloop/superloop-tools/compare/v0.26.0...v0.27.0

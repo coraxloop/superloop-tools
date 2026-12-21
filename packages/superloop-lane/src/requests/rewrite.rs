@@ -19,6 +19,7 @@ fn check_plan_size(bytes: usize) -> Result<(), LaneError> {
 
 fn digest(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
+    super::hold::hashed_bytes(bytes.len());
     let mut result = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {
         let _written = write!(result, "{byte:02x}");
