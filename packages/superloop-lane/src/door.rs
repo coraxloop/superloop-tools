@@ -605,10 +605,20 @@ struct RequestEnding<'a> {
     store: &'a Store,
     wait: &'a RequestWait,
     id: &'a str,
+    armed: bool,
+}
+
+impl RequestEnding<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for RequestEnding<'_> {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         if let Some(life) = &self.wait.lifetime {
             life.finish();
         }
@@ -3068,10 +3078,11 @@ fn run_claimed_workspace(
     mode: execute_command::policy::DoorMode,
     announcement_sent: bool,
 ) -> Result<Value, LaneError> {
-    let ending_guard = RequestEnding {
+    let mut ending_guard = RequestEnding {
         store,
         wait: wait.as_ref(),
         id,
+        armed: true,
     };
     let command_started = if announcement_sent {
         Instant::now()
@@ -3108,6 +3119,10 @@ fn run_claimed_workspace(
         wait.remember_effect(effect.clone());
         let finished = store.finish_request(id, Some(effect), &stopped_ending);
         finished?;
+        if let Some(life) = &wait.lifetime {
+            life.finish();
+        }
+        ending_guard.disarm();
         return Err(LaneError::input(
             stop.reason(),
             "request ended before the executor call; nothing was run",
@@ -3565,10 +3580,11 @@ fn serve_request_with_agent_at_context(
                 let effect = record.value()["effect"].clone();
                 let ending = crate::requests::unobserved_ending();
                 let lease = store.file_active(record)?;
-                let _ending_guard = RequestEnding {
+                let mut ending_guard = RequestEnding {
                     store,
                     wait: wait.as_ref(),
                     id: &id,
+                    armed: true,
                 };
                 let (command_deadline, _) = workspace_deadline_announcement(
                     started,
@@ -3839,6 +3855,8 @@ fn serve_request_with_agent_at_context(
                 run_effect["reason"] = json!("door-workspace-protocol-refusal");
                 run_effect["ref_check"] = json!("not-applicable");
                 run_effect["ending"] = ending.clone();
+                // The claimed route owns its own ending guard from this point.
+                ending_guard.disarm();
                 completed_reply = Some(run_claimed_workspace(
                     stream,
                     registration,
@@ -4536,6 +4554,7 @@ fn serve_request_with_agent_at_context(
         store: &store,
         wait: &wait,
         id: &id,
+        armed: true,
     };
     #[cfg(test)]
     REQUEST_FILED.with(|slot| {
@@ -7589,7 +7608,8 @@ mod tests {
                     });
                 }
                 let started = Instant::now();
-                super::serve_request_with_agent_at_context(
+                let before_end_count = super::REQUEST_END_COUNT.with(std::cell::Cell::get);
+                let reply = super::serve_request_with_agent_at_context(
                     &mut peer,
                     &registration,
                     3000,
@@ -7613,7 +7633,13 @@ mod tests {
                     }),
                 )
                 .expect("workspace service")
-                .0
+                .0;
+                assert_eq!(
+                    super::REQUEST_END_COUNT.with(std::cell::Cell::get),
+                    before_end_count + 1,
+                    "one ending per judged workspace request: {mode:?} {agent_enabled} {stop_after_claim} {retake_blocked} {slot_after_claim}"
+                );
+                reply
             });
             super::transport::STUB_CONTEXT_PATH.with(|slot| *slot.borrow_mut() = Some(context));
             let mut stdout = Vec::new();
@@ -9216,6 +9242,7 @@ mod tests {
             store,
             wait: &wait,
             id,
+            armed: true,
         };
         let mut reply =
             super::transport::refusal(registration, 3000, "door-complete", Instant::now());
