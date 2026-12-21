@@ -22,7 +22,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- Correct workspace `judgement_wall_ms`, which in 0.28.0 included execution: the commands-work reader now takes it only from `judgement_wall_seconds`. It is unavailable for older records and for learned, quick-rule, allow-alongside or otherwise unobserved judgements; workspace `mediation_wall_seconds` is always null in record and reply. These values do not compare across 0.28.0 and 0.29.0.
+- Correct workspace `judgement_wall_ms`, which in 0.28.0 included execution: the commands-work reader now takes it only from `judgement_wall_seconds`. It is unavailable for older records and for learned, quick-rule, allow-alongside or otherwise unobserved judgements; workspace `mediation_wall_seconds` is always null for a recorded workspace effect and its reply. These values do not compare across 0.28.0 and 0.29.0.
+- Write one final frame and one `door-request-end` line for each judged workspace request; 0.28.0 wrote both twice.
 
 ## [0.28.0] - 2026-12-21
 
