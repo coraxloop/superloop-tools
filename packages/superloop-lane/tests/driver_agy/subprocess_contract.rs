@@ -85,6 +85,7 @@ case "$MOCK_RESULT" in
   empty-allowed) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"","denied_actions":[]}}' ;;
   answered-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer","denied_actions":[{"action":"read_file"}]}}' ;;
   error-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"ERROR","response":"failure","denied_actions":[{"action":"read_file"}]}}' ;;
+  nonzero-success-denied) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer","denied_actions":[{"action":"read_file"}]}}' ;;
   undenied) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"write_file"}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer"}}' ;;
   manage-task) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","tool_name":"manage_task","state":"DONE","output":"No background tasks are currently running."}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer"}}' ;;
   denied) printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"write_file"}}' '{"event":"result","result":{"conversation_id":"session-1","status":"SUCCESS","response":"final answer","denied_actions":[{"action":"write_file"}]}}' ;;
@@ -94,6 +95,7 @@ case "$MOCK_RESULT" in
   error) printf '%s\n' '{"event":"result","result":{"conversation_id":"session-1","status":"ERROR","response":"failure","duration_seconds":0.5}}' ;;
   truncated) printf '%s' '{"event":"result"' ;;
 esac
+if [ "$MOCK_RESULT" = nonzero-success-denied ]; then exit 1; fi
 "#;
 
 fn driver() -> &'static Path {
@@ -1163,6 +1165,34 @@ fn agy_empty_denied_result_refuses() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr =
         fs::read_to_string(failed.fresh_run_dir("step").join("stderr.txt")).unwrap_or_default();
+    assert!(!stderr.contains("denied_actions="), "{stderr}");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout)
+            .contains("child stderr: agy-lane: denied_actions=")
+    );
+
+    let nonzero = Fixture::new();
+    fs::write(
+        nonzero.root.path().join("result-case"),
+        b"nonzero-success-denied",
+    )
+    .expect("nonzero marker");
+    let output = nonzero.run(
+        "start",
+        &[
+            "-t60",
+            "-nstep",
+            "-C",
+            nonzero.work.to_str().expect("work"),
+            "-s",
+            "workspace-write",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr =
+        fs::read_to_string(nonzero.fresh_run_dir("step").join("stderr.txt")).unwrap_or_default();
     assert!(!stderr.contains("denied_actions="), "{stderr}");
     assert!(
         !String::from_utf8_lossy(&output.stdout)
