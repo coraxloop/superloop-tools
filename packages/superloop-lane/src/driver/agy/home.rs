@@ -239,6 +239,11 @@ mod tests {
         std::os::unix::fs::symlink(&outside, home.join(".gemini")).expect("alias");
         let refusal = prepare_with_source(&home, &charter).expect_err("alias refusal");
         assert!(refusal.starts_with("agy-gemini-unsafe:"), "{refusal}");
-        assert!(fs::read_dir(&outside).expect("alias target").next().is_none());
+        assert!(
+            fs::read_dir(&outside)
+                .expect("alias target")
+                .next()
+                .is_none()
+        );
     }
 }
