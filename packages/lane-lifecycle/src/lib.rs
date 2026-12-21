@@ -1769,10 +1769,7 @@ fn recover_dead_lock(
             && let Err(error) = recorded_step_policy(run_dir, &prior_name)
         {
             let cause = error.to_string();
-            let cause_token: String = cause
-                .chars()
-                .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
-                .collect();
+            let cause_token = cause.replace(|ch: char| !ch.is_ascii_alphanumeric(), "-");
             let mut report = report_bytes(&prior_name, 1, 0, 0, Verdict::Failed, 0, run_text);
             annotate_refusal(
                 &mut report,
@@ -2081,8 +2078,6 @@ fn charter_observation_at(
     form: &str,
     at_utc: Option<&str>,
 ) -> serde_json::Value {
-    use sha2::{Digest as _, Sha256};
-
     let mut record = serde_json::json!({
         "meaning": "observed_for_launch",
         "loaded": "unknown",
@@ -2179,15 +2174,21 @@ fn charter_observation_at(
         "mtime_nsec": metadata.mtime_nsec(), "ctime": metadata.ctime(),
         "ctime_nsec": metadata.ctime_nsec(),
     });
-    let mut sha256 = String::with_capacity(16);
-    // This 16-hex SHA-256 prefix is a visual handle for the bytes observed
-    // from this descriptor. It binds nothing and does not prove loading.
-    for byte in Sha256::digest(&bytes).iter().take(8) {
-        let _ = write!(sha256, "{byte:02x}");
-    }
-    record["sha256"] = sha256.into();
+    record["sha256"] = charter_handle(&bytes).into();
     record["byte_length"] = bytes.len().into();
     record
+}
+
+fn charter_handle(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut handle = String::with_capacity(16);
+    // This 16-hex SHA-256 prefix is a visual handle for the bytes observed
+    // from this descriptor. It binds nothing and does not prove loading.
+    for byte in Sha256::digest(bytes).iter().take(8) {
+        let _ = write!(handle, "{byte:02x}");
+    }
+    handle
 }
 
 fn record_charter_observation(
