@@ -1196,7 +1196,11 @@ fn agy_ordinary_charter_link_is_managed() {
     fs::remove_file(&charter).expect("remove source");
     let absent = fixture.run("start", &["-t60", "-nthird", "hello"], b"");
     assert_ne!(absent.status.code(), Some(0));
-    assert!(fs::read_to_string(fixture.fresh_run_dir("third").join("run-report.txt")).expect("report").contains("refusal=agy-charter-source"));
+    assert!(
+        fs::read_to_string(fixture.fresh_run_dir("third").join("run-report.txt"))
+            .expect("report")
+            .contains("refusal=agy-charter-source")
+    );
     assert_eq!(fs::read_link(&link).expect("retained link"), charter);
 
     fs::write(&charter, b"restored\n").expect("restore source");
@@ -1204,21 +1208,41 @@ fn agy_ordinary_charter_link_is_managed() {
     fs::write(&link, b"unexpected\n").expect("wrong object");
     let wrong = fixture.run("start", &["-t60", "-nfourth", "hello"], b"");
     assert_ne!(wrong.status.code(), Some(0));
-    assert!(fs::read_to_string(fixture.fresh_run_dir("fourth").join("run-report.txt")).expect("report").contains("refusal=agy-charter-link"));
+    assert!(
+        fs::read_to_string(fixture.fresh_run_dir("fourth").join("run-report.txt"))
+            .expect("report")
+            .contains("refusal=agy-charter-link")
+    );
     assert_eq!(fs::read(&link).expect("retained object"), b"unexpected\n");
 
     fs::remove_file(&link).expect("remove wrong object");
     fs::set_permissions(&charter, fs::Permissions::from_mode(0o000)).expect("unreadable charter");
     let unreadable = fixture.run("start", &["-t60", "-nfifth", "hello"], b"");
     assert_ne!(unreadable.status.code(), Some(0));
-    assert!(fs::read_to_string(fixture.fresh_run_dir("fifth").join("run-report.txt")).expect("report").contains("refusal=agy-charter-source"));
+    assert!(
+        fs::read_to_string(fixture.fresh_run_dir("fifth").join("run-report.txt"))
+            .expect("report")
+            .contains("refusal=agy-charter-source")
+    );
 
     fs::set_permissions(&charter, fs::Permissions::from_mode(0o644)).expect("restore mode");
-    fs::set_permissions(fixture.agy_home.join(".gemini"), fs::Permissions::from_mode(0o770)).expect("unsafe mode");
+    fs::set_permissions(
+        fixture.agy_home.join(".gemini"),
+        fs::Permissions::from_mode(0o770),
+    )
+    .expect("unsafe mode");
     let unsafe_mode = fixture.run("start", &["-t60", "-nsixth", "hello"], b"");
     assert_ne!(unsafe_mode.status.code(), Some(0));
-    assert!(fs::read_to_string(fixture.fresh_run_dir("sixth").join("run-report.txt")).expect("report").contains("refusal=agy-gemini-unsafe"));
-    fs::set_permissions(fixture.agy_home.join(".gemini"), fs::Permissions::from_mode(0o700)).expect("restore gemini mode");
+    assert!(
+        fs::read_to_string(fixture.fresh_run_dir("sixth").join("run-report.txt"))
+            .expect("report")
+            .contains("refusal=agy-gemini-unsafe")
+    );
+    fs::set_permissions(
+        fixture.agy_home.join(".gemini"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("restore gemini mode");
 
     let configured = fixture.home.join("custom-worker-charter.md");
     fs::write(&configured, b"configured\n").expect("configured charter");
@@ -1228,10 +1252,15 @@ fn agy_ordinary_charter_link_is_managed() {
     let configured_run = fixture.run("start", &["-t60", "-nseventh", "hello"], b"");
     assert_eq!(configured_run.status.code(), Some(0), "{configured_run:?}");
     assert_eq!(fs::read_link(&link).expect("configured link"), configured);
-    fs::set_permissions(&fixture.agy_home, fs::Permissions::from_mode(0o770)).expect("unsafe home mode");
+    fs::set_permissions(&fixture.agy_home, fs::Permissions::from_mode(0o770))
+        .expect("unsafe home mode");
     let unsafe_home = fixture.run("start", &["-t60", "-neighth", "hello"], b"");
     assert_ne!(unsafe_home.status.code(), Some(0));
-    assert!(fs::read_to_string(fixture.fresh_run_dir("eighth").join("run-report.txt")).expect("report").contains("refusal=agy-home-unsafe"));
+    assert!(
+        fs::read_to_string(fixture.fresh_run_dir("eighth").join("run-report.txt"))
+            .expect("report")
+            .contains("refusal=agy-home-unsafe")
+    );
 }
 
 /// # Panics
