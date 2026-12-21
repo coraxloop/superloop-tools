@@ -7389,6 +7389,12 @@ mod tests {
             (Mode::Enforce, true, false, true, false, 2),
             (Mode::Enforce, true, false, false, true, 2),
         ] {
+            let slow_node = mode == Mode::Enforce
+                && agent_enabled
+                && !stop_after_claim
+                && !retake_blocked
+                && !slot_after_claim
+                && settings == 2;
             struct Allows {
                 release: Mutex<std::sync::mpsc::Receiver<()>>,
                 waiting_home: Option<std::path::PathBuf>,
@@ -7677,12 +7683,27 @@ mod tests {
             if mode == Mode::Enforce && agent_enabled {
                 agent_release.send(()).expect("agent may decide the wait");
             }
-            let reply = super::transport::stub_call_stream(
-                &socket,
-                &[
+            let command = if slow_node {
+                vec![
+                    OsString::from("--workspace-json"),
+                    OsString::from(
+                        json!({"cwd":[],"env_additions":[],
+                        "execution":execute_command::workspace::Execution::Argv {
+                            words:vec![b"/bin/sh".to_vec(),b"-c".to_vec(),
+                                b"/usr/bin/sleep 2; printf other".to_vec()]},
+                        "deadline_ms":10_000})
+                        .to_string(),
+                    ),
+                ]
+            } else {
+                vec![
                     OsString::from("fixture-node"),
                     OsString::from("/usr/bin/printf other"),
-                ],
+                ]
+            };
+            let reply = super::transport::stub_call_stream(
+                &socket,
+                &command,
                 io::empty(),
                 &mut stdout,
                 &mut stderr,
@@ -7737,6 +7758,28 @@ mod tests {
                 );
             } else {
                 assert!(workspace.value()["effect"]["judgement_wall_seconds"].is_null());
+            }
+            if slow_node {
+                let effect = &workspace.value()["effect"];
+                assert!(
+                    effect["compute_wall_seconds"]
+                        .as_f64()
+                        .is_some_and(|wall| wall >= 2.0)
+                );
+                assert!(
+                    effect["judgement_wall_seconds"]
+                        .as_f64()
+                        .is_some_and(|wall| wall < 1.5),
+                    "judgement={} compute={}",
+                    effect["judgement_wall_seconds"],
+                    effect["compute_wall_seconds"]
+                );
+                assert!(effect["mediation_wall_seconds"].is_null());
+                assert_eq!(
+                    reply["compute_wall_seconds"],
+                    effect["compute_wall_seconds"]
+                );
+                assert!(reply["mediation_wall_seconds"].is_null());
             }
             assert_eq!(
                 workspace.value()["effect"]["state"],
