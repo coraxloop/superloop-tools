@@ -21,6 +21,10 @@ owner = "PERMISSIONTRIAGE"
 target = "TOOLS"
 
 [[may_cite]]
+owner = "LANELIFECYCLE"
+target = "TOOLS"
+
+[[may_cite]]
 owner = "SUPERLOOPCHATEXPORT"
 target = "TOOLS"
 
