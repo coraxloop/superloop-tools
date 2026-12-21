@@ -8091,15 +8091,19 @@ mod tests {
         assert!(
             fs::read_to_string(legacy.0.join("run-report.txt"))
                 .expect("legacy report")
-                .contains("verdict=OK")
+                .contains("verdict=ok")
         );
 
+        assert_charter_observations(&fixture.0);
+    }
+
+    fn assert_charter_observations(root: &Path) {
         // The same evidence route observes each backend's ordinary charter
         // immediately before either kind of launch, without claiming loading.
         for leaf in ["AGENTS.md", "CLAUDE.md", ".gemini/AGENTS.md"] {
-            let source = fixture.0.join(leaf);
+            let source = root.join(leaf);
             fs::create_dir_all(source.parent().expect("charter parent")).expect("parent");
-            let target = fixture.0.join("published-charter");
+            let target = root.join("published-charter");
             fs::write(&target, b"charter bytes\n").expect("target");
             std::os::unix::fs::symlink(&target, &source).expect("link");
             for form in ["fresh", "resume"] {
