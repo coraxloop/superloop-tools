@@ -1,4 +1,4 @@
-project('superloop-tools', version: '0.28.0', meson_version: '>=1.12.0')
+project('superloop-tools', version: '0.29.0', meson_version: '>=1.12.0')
 
 git = find_program('git')
 release_tag = get_option('release_tag')

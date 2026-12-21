@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Add host-owned mode-0700 `tmp/session/` beneath each loop's temporary cache root for host session files. Ordinary entry and provisioning create or check it; inspection remains read-only. Compatibility: `superloop verify` reports status 3 for an existing loop missing the tier until its next ordinary entry or provisioning. Entry does not move files from `tmp/lanes/session/`; a correctly owned tier with another mode is corrected to 0700 without replacing its contents.
+- Add a documented, ignored measurement B fixture with independently filed small and tenfold unrelated-history request stores, alternating four samples per store and reporting its build profiles. Request-lock release lines now report logical `read_bytes`, digest-submission `hashed_bytes`, overflow and lock-owner thread CPU; helper-process CPU remains unavailable. Two thread observer functions in `request-core` and `execute-command` count their digest submissions under a held request lock. This is fixture evidence, not an installed measurement command or live-node acceptance.
+- Record workspace route receipt, node-start acknowledgement, terminal reception and final-frame write on the door's clock, with observed final-write attempts and successes. The node sends `started` after receiving `start` under workspace protocol 2. Workspace effects record the directly observed judgement wall; unavailable mediation, compute spans and final-write counts remain null. The reply uses the effect's observed walls.
+
+### Changed
+
+- Select `superloop-lint` v0.28.1 for tools builds and checks. Compatibility: operations installs that linter before building; Meson admits only a checker whose embedded commit matches the selected revision, supplied through `SUPERLOOP_LINTER_BINARY`.
+- Require a prepared Claude home for ordinary launch. Preparation creates the managed `CLAUDE.md` link to the instance publication; launch refuses a missing, regular or foreign link and names the preparation remedy. Compatibility: retire every estate Claude `CLAUDE.md` copy map before preparing homes, including periodic and instance-install reapplication; then dry-run, review and apply preparation before launch. A map that writes through a managed link changes the publication. Preparation replaces an exact regular copy; remove a differing copy before retrying. `--charter` is refused for Claude. Claude launch now emits classed `refusal=` values for charter source, link, home path, home owner or mode, and lock failures. Derived read narrowing takes effect only when `sandbox.enabled` is true; preparation reports a disabled sandbox but does not enable it. Absent `settings.json` is recreated with required read entries while preserving owner settings. Codex preparation refuses `AGENTS.override.md` and reports its presence or inspection error.
+- Require a paired install of the door service, boxed stub, box template and node runner for workspace protocol 2. A mixed pair refuses workspace requests; an older boxed stub can refuse a reply after output was delivered because it requires numeric final walls. Older record readers refuse the new optional `workspace_route`, `judgement_wall_seconds` and nullable completed-workspace walls. Retained runs receive the stub through the explicit repin step before their next round.
+
+### Fixed
+
+- Wait for workspace `started` in the bounded frame loop, preserving stop, terminal-before-start and slow-peer behavior. Name explicit version mismatch `door-workspace-version-refusal`; prevent a late acknowledgement from closing a route while its effect runs. Keep one durable ending on judged early-stop paths, and check final-write counts against the ending's `final_write` state.
+- Wait for complete compute PID markers in the node fixture, avoiding an intermittent assertion on a partially written marker.
+
 ## [0.28.0] - 2026-12-21
 
 ### Added
