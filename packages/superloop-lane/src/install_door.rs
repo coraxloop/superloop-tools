@@ -4186,7 +4186,15 @@ mod tests {
             0o600,
         );
         assert_door_directory_refusals(home, &template, &sockets, owner, group, observed);
-        assert_malformed_group_refusal(home, &path, &template, &sockets, owner, group, &mut generation);
+        assert_malformed_group_refusal(
+            home,
+            &path,
+            &template,
+            &sockets,
+            owner,
+            group,
+            &mut generation,
+        );
     }
 
     fn assert_malformed_group_refusal(
