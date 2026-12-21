@@ -618,6 +618,19 @@ fn apply_plan(
     Ok(())
 }
 
+fn refuse_mismatched_copy(home: Option<&Directory>, charter: &Path) -> Result<()> {
+    if home
+        .map(|home| home.charter_copy_matches(charter))
+        .transpose()?
+        .flatten()
+        == Some(false)
+    {
+        Err("claude-charter-link: regular file differs from publication".into())
+    } else {
+        Ok(())
+    }
+}
+
 pub(super) fn run(args: &[String], check: bool) -> Result<String> {
     let options = options(args, check)?;
     if let Some(source) = &options.move_from {
@@ -701,15 +714,7 @@ pub(super) fn run(args: &[String], check: bool) -> Result<String> {
         &options.home,
     )?;
     if !options.dry_run {
-        if home
-            .as_ref()
-            .map(|home| home.charter_copy_matches(&options.charter))
-            .transpose()?
-            .flatten()
-            == Some(false)
-        {
-            return Err("claude-charter-link: regular file differs from publication".into());
-        }
+        refuse_mismatched_copy(home.as_ref(), &options.charter)?;
         apply_plan(
             &options,
             home.as_ref(),

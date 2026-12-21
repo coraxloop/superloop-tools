@@ -1243,17 +1243,27 @@ fn claude_home_preparation_retains_owner_settings_and_credential() {
         fs::metadata(&credential).expect("metadata").ino(),
         original.ino()
     );
+    assert_claude_settings_drift(root.path(), &settings_path, settings);
+}
+
+/// # Panics
+/// Panics only if the owner settings drift contract fails.
+fn assert_claude_settings_drift(
+    owner: &std::path::Path,
+    settings_path: &std::path::Path,
+    mut settings: serde_json::Value,
+) {
     let expected_allow = settings["permissions"]["allow"][0].clone();
     let expected_exclusion = settings["sandbox"]["excludedCommands"][0].clone();
     settings["permissions"]["allow"]
         .as_array_mut()
         .expect("rules")
         .remove(0);
-    fs::write(&settings_path, serde_json::to_vec(&settings).expect("json")).expect("settings");
-    let retained = fs::read(&settings_path).expect("settings");
-    let plan = claude_apply(root.path(), &["--reconcile"]);
+    fs::write(settings_path, serde_json::to_vec(&settings).expect("json")).expect("settings");
+    let retained = fs::read(settings_path).expect("settings");
+    let plan = claude_apply(owner, &["--reconcile"]);
     assert!(plan["report"]["findings"].as_array().expect("findings").contains(&serde_json::json!({"name":"owner-settings-drift","node":"jay","field":"/permissions/allow","expected":expected_allow})));
-    assert_eq!(fs::read(&settings_path).expect("settings"), retained);
+    assert_eq!(fs::read(settings_path).expect("settings"), retained);
     settings["permissions"]["allow"]
         .as_array_mut()
         .expect("rules")
@@ -1265,28 +1275,28 @@ fn claude_home_preparation_retains_owner_settings_and_credential() {
             .strip_suffix(" *")
             .expect("arguments wildcard")
     );
-    fs::write(&settings_path, serde_json::to_vec(&settings).expect("json")).expect("settings");
-    let retained = fs::read(&settings_path).expect("settings");
-    let plan = claude_apply(root.path(), &["--reconcile"]);
+    fs::write(settings_path, serde_json::to_vec(&settings).expect("json")).expect("settings");
+    let retained = fs::read(settings_path).expect("settings");
+    let plan = claude_apply(owner, &["--reconcile"]);
     assert_eq!(plan["changed"], 0);
     assert!(plan["report"]["findings"].as_array().expect("findings").contains(&serde_json::json!({"name":"owner-settings-drift","node":"jay","field":"/sandbox/excludedCommands","expected":expected_exclusion})));
-    assert_eq!(fs::read(&settings_path).expect("settings"), retained);
+    assert_eq!(fs::read(settings_path).expect("settings"), retained);
     settings["sandbox"]
         .as_object_mut()
         .expect("sandbox")
         .remove("filesystem");
-    fs::write(&settings_path, serde_json::to_vec(&settings).expect("json")).expect("settings");
-    let plan = claude_apply(root.path(), &["--reconcile"]);
+    fs::write(settings_path, serde_json::to_vec(&settings).expect("json")).expect("settings");
+    let plan = claude_apply(owner, &["--reconcile"]);
     assert_eq!(plan["changed"], 1);
     let restored: serde_json::Value =
-        serde_json::from_slice(&fs::read(&settings_path).expect("settings")).expect("json");
+        serde_json::from_slice(&fs::read(settings_path).expect("settings")).expect("json");
     assert_eq!(restored["owner-field"], serde_json::json!({"keep":true}));
     assert_eq!(
         restored["sandbox"]["filesystem"]["allowRead"],
         serde_json::json!(["~/.config/loops/alpha/claude"])
     );
-    fs::remove_file(&settings_path).expect("owner removes settings");
-    let plan = claude_apply(root.path(), &["--reconcile"]);
+    fs::remove_file(settings_path).expect("owner removes settings");
+    let plan = claude_apply(owner, &["--reconcile"]);
     assert_eq!(plan["changed"], 1);
     assert!(
         plan["report"]["findings"]
