@@ -62,6 +62,67 @@ fn driver_priority_unresolved_registry_continues() {
 }
 
 /// # Panics
+/// Panics if a launched Codex step omits its charter observation.
+/// ´test:integration:codex-launch-records-charter-observation-forms´
+#[test]
+fn codex_launch_records_charter_observation_forms() {
+    let harness = Harness::new("charter-observation-forms");
+    let first = harness.run(&[
+        OsStr::new("-t60"),
+        OsStr::new("-nfirst"),
+        OsStr::new("hello"),
+    ]);
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    let run_dir = harness.run_dir("first");
+    let saved: serde_json::Value = serde_json::from_slice(
+        &fs::read(run_dir.join("backend-settings.json")).expect("fresh evidence"),
+    )
+    .expect("fresh JSON");
+    assert_eq!(saved["charter_observation"]["form"], "fresh");
+    assert_eq!(saved["charter_observation"]["loaded"], "unknown");
+    assert_eq!(saved["charter_observation"]["state"], "absent_source");
+
+    let second = harness.run(&[
+        OsStr::new("-t60"),
+        OsStr::new("-r"),
+        OsStr::new("session-1"),
+        OsStr::new("-d"),
+        argument(&run_dir),
+        OsStr::new("-nsecond"),
+        OsStr::new("hello"),
+    ]);
+    assert_eq!(second.status.code(), Some(0), "{second:?}");
+    let saved: serde_json::Value = serde_json::from_slice(
+        &fs::read(run_dir.join("backend-settings.json")).expect("resume evidence"),
+    )
+    .expect("resume JSON");
+    assert_eq!(saved["charter_observation"]["form"], "resume");
+}
+
+/// # Panics
+/// Panics if a boxed Codex launch claims the host driver's charter bytes.
+/// ´test:integration:boxed-codex-charter-is-not-observable-from-driver´
+#[test]
+fn boxed_codex_charter_is_not_observable_from_driver() {
+    let harness = Harness::new("boxed-charter-observation");
+    let mut command = harness.command();
+    suspend_helper_runtime(&harness, &mut command);
+    command.env_remove("CODEX_HOME");
+    let result = output(&mut command, &[OsStr::new("-t60"), OsStr::new("prompt")]);
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    let boxed_run = harness.repo().join("runs/box/20260828T120000Z-lane");
+    let saved: serde_json::Value = serde_json::from_slice(
+        &fs::read(boxed_run.join("backend-settings.json")).expect("boxed evidence"),
+    )
+    .expect("boxed JSON");
+    assert_eq!(
+        saved["charter_observation"]["state"],
+        "not_observable_from_driver"
+    );
+    assert!(saved["charter_observation"].get("source_path").is_none());
+}
+
+/// # Panics
 /// Panics if a registered driver cannot pass its checked chain marker to the
 /// configured backend child.
 /// ´test:integration:driver-priority-backend-child-inherits-marker´

@@ -2033,9 +2033,18 @@ fn charter_observation(
     backend_version: &str,
     form: &str,
 ) -> serde_json::Value {
+    charter_observation_at(source, pure, backend_version, form, utc_stamp())
+}
+
+fn charter_observation_at(
+    source: Option<&Path>,
+    pure: bool,
+    backend_version: &str,
+    form: &str,
+    at_utc: Option<String>,
+) -> serde_json::Value {
     use sha2::{Digest as _, Sha256};
 
-    let at_utc = utc_stamp();
     let mut record = serde_json::json!({
         "meaning": "observed_for_launch",
         "loaded": "unknown",
@@ -2047,6 +2056,7 @@ fn charter_observation(
     if at_utc.is_none() {
         record["state"] = "observation_error".into();
         record["error_kind"] = "clock_unavailable".into();
+        record["error_stage"] = "clock".into();
         return record;
     }
     if pure {
@@ -2086,6 +2096,7 @@ fn charter_observation(
         Err(error) => {
             record["state"] = "observation_error".into();
             record["error_kind"] = format!("{:?}", error.kind()).into();
+            record["error_stage"] = "open".into();
             record["raw_os_error"] = serde_json::json!(error.raw_os_error());
             return record;
         }
@@ -2095,6 +2106,7 @@ fn charter_observation(
         Err(error) => {
             record["state"] = "observation_error".into();
             record["error_kind"] = format!("{:?}", error.kind()).into();
+            record["error_stage"] = "fstat".into();
             return record;
         }
     };
@@ -2112,6 +2124,7 @@ fn charter_observation(
     if let Err(error) = file.take(1_048_577).read_to_end(&mut bytes) {
         record["state"] = "observation_error".into();
         record["error_kind"] = format!("{:?}", error.kind()).into();
+        record["error_stage"] = "read".into();
         return record;
     }
     if bytes.len() > 1_048_576 {
@@ -8248,6 +8261,74 @@ mod tests {
         let observed = super::charter_observation(Some(&source), false, "0.28.0", "fresh");
         assert_eq!(observed["state"], "observation_error");
         assert!(observed["raw_os_error"].is_number());
+    }
+
+    /// ´claim:lanelifecycle:charter-observation-records-clock-failure´
+    /// ´test:unit:charter-observation-records-clock-failure´
+    #[test]
+    fn charter_observation_records_clock_failure() {
+        let observed = super::charter_observation_at(None, false, "0.28.0", "fresh", None);
+        assert_eq!(observed["state"], "observation_error");
+        assert_eq!(observed["error_stage"], "clock");
+    }
+
+    /// ´claim:lanelifecycle:charter-observation-records-permission-failure´
+    /// ´test:unit:charter-observation-records-permission-failure´
+    #[test]
+    fn charter_observation_records_permission_failure() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fixture = FreshRunFixture::new("charter-permission-error");
+        let source = fixture.0.join("restricted-charter");
+        fs::write(&source, b"charter").expect("source");
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o000)).expect("restrict source");
+        let observed = super::charter_observation(Some(&source), false, "0.28.0", "fresh");
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).expect("restore source");
+        assert_eq!(observed["state"], "observation_error");
+        assert_eq!(observed["error_stage"], "open");
+    }
+
+    /// ´claim:lanelifecycle:charter-observation-records-read-failure´
+    /// ´test:unit:charter-observation-records-read-failure´
+    #[test]
+    fn charter_observation_records_read_failure() {
+        let observed =
+            super::charter_observation(Some(Path::new("/proc/self/mem")), false, "0.28.0", "fresh");
+        assert_eq!(observed["state"], "observation_error");
+        assert_eq!(observed["error_stage"], "read");
+    }
+
+    /// ´claim:lanelifecycle:charter-observation-records-invalid-settings-evidence´
+    /// ´test:unit:charter-observation-records-invalid-settings-evidence´
+    #[test]
+    fn charter_observation_records_invalid_settings_evidence() {
+        let fixture = FreshRunFixture::new("charter-invalid-settings");
+        fs::write(fixture.0.join("backend-settings.json"), b"not JSON")
+            .expect("invalid prior evidence");
+        let config = Config {
+            budget: 60,
+            pool_threshold: DEFAULT_POOL_THRESHOLD,
+            ignore_pool: false,
+            gateway_lane: None,
+            workdir: fixture.0.join("cwd"),
+            sandbox: OsString::from("workspace-write"),
+            model: None,
+            effort: None,
+            name: String::from("step"),
+            session: None,
+            resume_dir: None,
+            crash_recovery: None,
+            pure: false,
+            prompt: Prompt::Stdin,
+            step_letter: None,
+        };
+        super::record_charter_observation(&TestBackend, &config, &fixture.0)
+            .expect("record observation error");
+        let saved: serde_json::Value = serde_json::from_slice(
+            &fs::read(fixture.0.join("backend-settings.json")).expect("saved evidence"),
+        )
+        .expect("saved JSON");
+        assert_eq!(saved["observation_record_error"], "InvalidData");
+        assert_eq!(saved["charter_observation"]["loaded"], "unknown");
     }
 
     /// ´claim:lanelifecycle:a-settled-report-outlives-the-lock-of-the-driver-that-published-it´

@@ -102,6 +102,128 @@ fn driver() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_superloop-lane"))
 }
 
+/// # Panics
+/// Panics if launched Agy steps omit fresh or resume charter evidence.
+/// ´test:integration:agy-launch-records-charter-observation-forms´
+#[test]
+fn agy_launch_records_charter_observation_forms() {
+    let fixture = Fixture::new();
+    let fresh = fixture.run("start", &["-t60", "-nfirst", "hello"], b"");
+    assert_eq!(fresh.status.code(), Some(0), "{fresh:?}");
+    let run_dir = fixture.fresh_run_dir("first");
+    let saved: serde_json::Value = serde_json::from_slice(
+        &fs::read(run_dir.join("backend-settings.json")).expect("fresh evidence"),
+    )
+    .expect("fresh JSON");
+    assert_eq!(saved["charter_observation"]["form"], "fresh");
+    assert_eq!(saved["charter_observation"]["loaded"], "unknown");
+    assert_eq!(saved["charter_observation"]["state"], "absent_source");
+
+    let resumed = fixture.run(
+        "resume",
+        &[
+            "-t60",
+            "-r",
+            "session-1",
+            "-d",
+            run_dir.to_str().expect("run path"),
+            "-nsecond",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(resumed.status.code(), Some(0), "{resumed:?}");
+    let saved: serde_json::Value = serde_json::from_slice(
+        &fs::read(run_dir.join("backend-settings.json")).expect("resume evidence"),
+    )
+    .expect("resume JSON");
+    assert_eq!(saved["charter_observation"]["form"], "resume");
+}
+
+/// # Panics
+/// Panics if a prior Agy step without its mode is reconstructed as success or keeps a stale lock.
+/// ´test:integration:agy-reconstruction-refuses-missing-mode-and-clears-dead-lock´
+#[test]
+fn agy_reconstruction_refuses_missing_mode_and_clears_dead_lock() {
+    let fixture = Fixture::new();
+    let first = fixture.run("start", &["-t60", "-nfirst", "hello"], b"");
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    let run_dir = fixture.fresh_run_dir("first");
+    let settings = run_dir.join("backend-settings.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings).expect("settings")).expect("JSON");
+    saved.as_object_mut().expect("object").remove("step_policy");
+    fs::write(&settings, saved.to_string()).expect("legacy settings");
+    fs::remove_file(run_dir.join("run-report.txt")).expect("simulate lost report");
+    let lock = run_dir.join(".agy-lane.lock");
+    fs::write(&lock, b"4294967295\n").expect("dead holder");
+    let resumed = fixture.run(
+        "resume",
+        &[
+            "-t60",
+            "-r",
+            "session-1",
+            "-d",
+            run_dir.to_str().expect("run path"),
+            "-nsecond",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(resumed.status.code(), Some(2), "{resumed:?}");
+    let diagnostic = format!(
+        "{}{}",
+        String::from_utf8_lossy(&resumed.stdout),
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert!(
+        diagnostic.contains("resume_step_policy_missing"),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains("retire this run"), "{diagnostic}");
+    assert!(!lock.exists(), "dead lock remained");
+}
+
+/// # Panics
+/// Panics if recovery publishes a denied terminal turn as a successful prior step.
+/// ´test:integration:agy-reconstruction-reapplies-denied-turn-refusal´
+#[test]
+fn agy_reconstruction_reapplies_denied_turn_refusal() {
+    let fixture = Fixture::new();
+    let first = fixture.run("start", &["-t60", "-nfirst", "hello"], b"");
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    let run_dir = fixture.fresh_run_dir("first");
+    fs::remove_file(run_dir.join("run-report.txt")).expect("simulate lost report");
+    fs::write(run_dir.join(".agy-lane.lock"), b"4294967295\n").expect("dead holder");
+    fs::write(
+        run_dir.join("events.jsonl"),
+        b"{\"event\":\"init\",\"conversation_id\":\"session-1\",\"init\":{\"permission_mode\":\"request-review\"}}\n{\"event\":\"result\",\"result\":{\"conversation_id\":\"session-1\",\"status\":\"SUCCESS\",\"response\":\"\",\"denied_actions\":[{\"action\":\"read_file\"}]}}\n",
+    )
+    .expect("finished denied stream");
+    let resumed = fixture.run(
+        "resume",
+        &[
+            "-t60",
+            "-r",
+            "session-1",
+            "-d",
+            run_dir.to_str().expect("run path"),
+            "-nsecond",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(resumed.status.code(), Some(0), "{resumed:?}");
+    let prior = fs::read_to_string(run_dir.join("steps/first/run-report.txt"))
+        .expect("reconstructed prior report");
+    assert!(prior.contains("verdict=FAILED"), "{prior}");
+    assert!(
+        prior.contains("refusal=agy-denied-action-empty-result"),
+        "{prior}"
+    );
+    assert!(!run_dir.join("steps/first/last-message.txt").exists());
+}
+
 #[allow(unsafe_code)]
 fn current_niceness() -> i32 {
     // SAFETY: this reads the current process's Linux niceness without changing state.

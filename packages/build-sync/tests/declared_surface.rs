@@ -127,7 +127,7 @@ fn the_repository_snapshot_loads_as_one_exact_surface() {
         35 + snapshot.normalized_imports().len()
     );
     assert_eq!(snapshot.partitions().len(), 41);
-    assert_eq!(snapshot.may_cite().len(), 86);
+    assert_eq!(snapshot.may_cite().len(), 87);
     assert_eq!(snapshot.environments().len(), 349);
     assert_eq!(snapshot.environment_extensions().len(), 9);
     let list_keys = snapshot.list_keys();

@@ -288,6 +288,7 @@ fn the_repository_owner_surface_reconciles_in_both_directions() {
         ("SUPERLOOPINSTALL".to_owned(), REPOSITORY_OWNER.to_owned()),
         ("SUPERLOOPPACK".to_owned(), REPOSITORY_OWNER.to_owned()),
         ("LOOPHOME".to_owned(), REPOSITORY_OWNER.to_owned()),
+        ("LANELIFECYCLE".to_owned(), REPOSITORY_OWNER.to_owned()),
         ("EXECUTECOMMAND".to_owned(), REPOSITORY_OWNER.to_owned()),
         ("BUILDSYNC".to_owned(), REPOSITORY_OWNER.to_owned()),
         ("SUPERLOOPLANE".to_owned(), REPOSITORY_OWNER.to_owned()),
