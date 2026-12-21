@@ -1230,6 +1230,7 @@ labels = [
   { label = "test:crate:edges-run-from-the-containing-environment", head = "fn edges_run_from_the_containing_environment() {", kind = "test", file = "packages/superloop-lint/src/tests/label_calculus.rs" },
   { label = "test:crate:empty-burn-document-refuses", head = "fn empty_burn_document_refuses() {", kind = "test", file = "packages/superloop-lint/src/tests/surface_loading_and_refusal.rs" },
   { label = "test:crate:empty-family-allowance-checks-and-writes-unchanged", head = "fn empty_family_allowance_checks_and_writes_unchanged() {", kind = "test", file = "packages/superloop-lint/src/tests/control_and_lists.rs" },
+  { label = "test:crate:empty-imported-owner-remains-external-in-root-prose", head = "fn empty_imported_owner_remains_external_in_root_prose() {", kind = "test", file = "packages/superloop-lint/src/tests/owner_reach.rs" },
   { label = "test:crate:errors-and-unwinds-preserve-values-and-restore-context", head = "fn errors_and_unwinds_preserve_values_and_restore_context() {", kind = "test", file = "packages/superloop-lint/src/tests/observation.rs" },
   { label = "test:crate:every-adopted-set-kind-activates-exactly-one-programme", head = "fn every_adopted_set_kind_activates_exactly_one_programme() {", kind = "test", file = "packages/superloop-lint/src/tests/program_catalogue.rs" },
   { label = "test:crate:every-family-walks-exactly-the-trees-its-compiled-table-named", head = "fn every_family_walks_exactly_the_trees_its_compiled_table_named() {", kind = "test", file = "packages/superloop-lint/src/tests/burn_and_ratchets.rs" },
@@ -1253,7 +1254,9 @@ labels = [
   { label = "test:crate:generated-path-count-moves-in-one-direction-at-a-time", head = "fn generated_path_count_moves_in_one_direction_at_a_time() {", kind = "test", file = "packages/superloop-lint/src/tests/control_and_lists.rs" },
   { label = "test:crate:generated-profile-allowance-uses-the-emitted-subject", head = "fn generated_profile_allowance_uses_the_emitted_subject() {", kind = "test", file = "packages/superloop-lint/src/tests/control_and_lists.rs" },
   { label = "test:crate:generated-selectors-and-audit-leave-unselected-bytes-alone", head = "fn generated_selectors_and_audit_leave_unselected_bytes_alone() {", kind = "test", file = "packages/superloop-lint/src/tests/control_and_lists.rs" },
+  { label = "test:crate:import-override-refuses-unknown-keys-and-unregistered-aliases", head = "fn import_override_refuses_unknown_keys_and_unregistered_aliases() {", kind = "test", file = "packages/superloop-lint/src/tests/owner_reach.rs" },
   { label = "test:crate:imported-citations-fail-under-an-empty-signature", head = "fn imported_citations_fail_under_an_empty_signature() {", kind = "test", file = "packages/superloop-lint/src/tests/label_calculus.rs" },
+  { label = "test:crate:imported-owner-override-and-rename-are-registered-effective-names", head = "fn imported_owner_override_and_rename_are_registered_effective_names() {", kind = "test", file = "packages/superloop-lint/src/tests/owner_reach.rs" },
   { label = "test:crate:incomplete-fingerprint-observation-preserves-its-rows", head = "fn incomplete_fingerprint_observation_preserves_its_rows() {", kind = "test", file = "packages/superloop-lint/src/tests/control_and_lists.rs" },
   { label = "test:crate:keeps-an-edgeless-corpus-in-the-relation", head = "fn keeps_an_edgeless_corpus_in_the_relation() {", kind = "test", file = "packages/superloop-lint/src/tests/owner_reach.rs" },
   { label = "test:crate:leaves-a-displayed-notice-label-inert", head = "fn leaves_a_displayed_notice_label_inert() {", kind = "test", file = "packages/superloop-lint/src/tests/label_calculus.rs" },
@@ -1278,6 +1281,7 @@ labels = [
   { label = "test:crate:nested-and-threaded-captures-are-isolated", head = "fn nested_and_threaded_captures_are_isolated() {", kind = "test", file = "packages/superloop-lint/src/tests/observation.rs" },
   { label = "test:crate:nested-prose-retains-other-policy-coverage", head = "fn nested_prose_retains_other_policy_coverage() {", kind = "test", file = "packages/superloop-lint/src/tests/owner_reach.rs" },
   { label = "test:crate:never-reads-an-excluded-tree", head = "fn never_reads_an_excluded_tree() {", kind = "test", file = "packages/superloop-lint/src/tests/burn_and_ratchets.rs" },
+  { label = "test:crate:new-form-version-one-import-keeps-its-complete-owner", head = "fn new_form_version_one_import_keeps_its_complete_owner() {", kind = "test", file = "packages/superloop-lint/src/tests/owner_reach.rs" },
   { label = "test:crate:non-participating-owner-declarations-refuse-contradictions", head = "fn non_participating_owner_declarations_refuse_contradictions() {", kind = "test", file = "packages/superloop-lint/src/tests/owner_reach.rs" },
   { label = "test:crate:non-participating-owners-retain-census-coverage", head = "fn non_participating_owners_retain_census_coverage() {", kind = "test", file = "packages/superloop-lint/src/tests/owner_reach.rs" },
   { label = "test:crate:oversized-rows-fold-to-fit", head = "fn oversized_rows_fold_to_fit() {", kind = "test", file = "packages/superloop-lint/src/tests/observation.rs" },
@@ -1437,6 +1441,7 @@ labels = [
   { label = "test:integration:export-library-result-and-refusal-are-observed", head = "fn export_library_result_and_refusal_are_observed() {", kind = "test", file = "packages/superloop-lint/tests/observation_export.rs" },
   { label = "test:integration:export-refuses-a-head-with-no-words", head = "fn export_refuses_a_head_with_no_words() {", kind = "test", file = "packages/superloop-lint/tests/corpus.rs" },
   { label = "test:integration:export-refuses-bad-configuration-and-output-path", head = "fn export_refuses_bad_configuration_and_output_path() {", kind = "test", file = "packages/superloop-lint/tests/corpus.rs" },
+  { label = "test:integration:export-selection-and-import-alias-refusals-leave-no-partial-result", head = "fn export_selection_and_import_alias_refusals_leave_no_partial_result() {", kind = "test", file = "packages/superloop-lint/tests/corpus.rs" },
   { label = "test:integration:export-terminal-refusal-exits-usage", head = "fn export_terminal_refusal_exits_usage() {", kind = "test", file = "packages/superloop-lint/tests/finalizer_terminal.rs" },
   { label = "test:integration:failed-maintenance-publication-discloses-possible-write", head = "fn failed_maintenance_publication_discloses_possible_write() {", kind = "test", file = "packages/superloop-lint/tests/observation_burn.rs" },
   { label = "test:integration:fix-dirty-admission-refuses-before-publication", head = "fn fix_dirty_admission_refuses_before_publication() {", kind = "test", file = "packages/superloop-lint/tests/observation_fix.rs" },
@@ -1451,6 +1456,7 @@ labels = [
   { label = "test:integration:frozen-oracles-exclude-runtime-evidence", head = "fn frozen_oracles_exclude_runtime_evidence() {", kind = "test", file = "packages/superloop-lint/tests/corpus.rs" },
   { label = "test:integration:generated-allowance-cli-converges-after-repair", head = "fn generated_allowance_cli_converges_after_repair() {", kind = "test", file = "packages/superloop-lint/tests/corpus.rs" },
   { label = "test:integration:head-checks-follow-owner-activation", head = "fn head_checks_follow_owner_activation() {", kind = "test", file = "packages/superloop-lint/tests/corpus.rs" },
+  { label = "test:integration:import-attribution-guards-refuse-conflicting-rows", head = "fn import_attribution_guards_refuse_conflicting_rows() {", kind = "test", file = "packages/superloop-lint/tests/corpus.rs" },
   { label = "test:integration:inactive-prose-fails-the-check-command", head = "fn inactive_prose_fails_the_check_command() {", kind = "test", file = "packages/superloop-lint/tests/corpus.rs" },
   { label = "test:integration:incomplete-and-writing-output-pairs-are-usage-errors", head = "fn incomplete_and_writing_output_pairs_are_usage_errors() {", kind = "test", file = "packages/superloop-lint/tests/corpus.rs" },
   { label = "test:integration:inspect-cli-variants-publish-one-record-and-their-stage", head = "fn inspect_cli_variants_publish_one_record_and_their_stage() {", kind = "test", file = "packages/superloop-lint/tests/observation_inspect.rs" },
@@ -1467,6 +1473,8 @@ labels = [
   { label = "test:integration:non-participating-owner-keeps-upstream-bytes", head = "fn non_participating_owner_keeps_upstream_bytes() {", kind = "test", file = "packages/superloop-lint/tests/corpus.rs" },
   { label = "test:integration:nondeferred-inline-owner-rewrite-is-valid", head = "fn nondeferred_inline_owner_rewrite_is_valid() {", kind = "test", file = "packages/superloop-lint/tests/corpus.rs" },
   { label = "test:integration:one-failed-write-keeps-the-other-publication", head = "fn one_failed_write_keeps_the_other_publication() {", kind = "test", file = "packages/superloop-lint/tests/observation_assemble.rs" },
+  { label = "test:integration:prefixed-export-publishes-all-and-selected-local-owners", head = "fn prefixed_export_publishes_all_and_selected_local_owners() {", kind = "test", file = "packages/superloop-lint/tests/corpus.rs" },
+  { label = "test:integration:prefixed-registry-import-resolves-renamed-and-overridden-citations", head = "fn prefixed_registry_import_resolves_renamed_and_overridden_citations() {", kind = "test", file = "packages/superloop-lint/tests/corpus.rs" },
   { label = "test:integration:programme-binary-must-be-nonempty", head = "fn programme_binary_must_be_nonempty() {", kind = "test", file = "packages/superloop-lint/tests/corpus.rs" },
   { label = "test:integration:programme-outside-checkout-names-tracked-directory-requirement", head = "fn programme_outside_checkout_names_tracked_directory_requirement() {", kind = "test", file = "packages/superloop-lint/tests/corpus.rs" },
   { label = "test:integration:programme-package-must-be-tracked-directory", head = "fn programme_package_must_be_tracked_directory() {", kind = "test", file = "packages/superloop-lint/tests/corpus.rs" },
@@ -1777,6 +1785,7 @@ labels = [
   { label = "test:unit:excludes-device-rows-and-keeps-hybrid-rows", head = "fn excludes_device_rows_and_keeps_hybrid_rows() {", kind = "test", file = "packages/superloop-lint/src/registry.rs" },
   { label = "test:unit:expands-workspace-member-globs-in-path-order", head = "fn expands_workspace_member_globs_in_path_order() {", kind = "test", file = "packages/superloop-lint/src/plan.rs" },
   { label = "test:unit:export-and-reverse-lookup-include-toml-without-changing-graph-counts", head = "fn export_and_reverse_lookup_include_toml_without_changing_graph_counts() {", kind = "test", file = "packages/superloop-lint/src/data_citation.rs" },
+  { label = "test:unit:export-reports-keep-their-versioned-fields", head = "fn export_reports_keep_their_versioned_fields() {", kind = "test", file = "packages/superloop-lint/src/export.rs" },
   { label = "test:unit:exposes-the-three-components", head = "fn exposes_the_three_components() {", kind = "test", file = "packages/superloop-lint/src/label.rs" },
   { label = "test:unit:failed-observation-delivery-keeps-the-selected-exit", head = "fn failed_observation_delivery_keeps_the_selected_exit() {", kind = "test", file = "packages/superloop-lint/src/bin/superloop-lint.rs" },
   { label = "test:unit:fails-a-citation-of-a-claim-nobody-minted", head = "fn fails_a_citation_of_a_claim_nobody_minted() {", kind = "test", file = "packages/superloop-lint/src/claim.rs" },
@@ -2078,6 +2087,11 @@ labels = [
   { label = "test:unit:refuses-the-row-spelling-the-ruling-replaced", head = "fn refuses_the_row_spelling_the_ruling_replaced() {", kind = "test", file = "packages/superloop-lint/src/declaration.rs" },
   { label = "test:unit:registers-one-prefix-per-package", head = "fn registers_one_prefix_per_package() {", kind = "test", file = "packages/superloop-lint/src/adoption.rs" },
   { label = "test:unit:registers-the-packages-the-record-registers-without-a-manifest", head = "fn registers_the_packages_the_record_registers_without_a_manifest() {", kind = "test", file = "packages/superloop-lint/src/adoption.rs" },
+  { label = "test:unit:registry-v1-render-bytes-stay-stable", head = "fn registry_v1_render_bytes_stay_stable() {", kind = "test", file = "packages/superloop-lint/src/export.rs" },
+  { label = "test:unit:registry-v2-render-is-deterministic-by-owner-then-label", head = "fn registry_v2_render_is_deterministic_by_owner_then_label() {", kind = "test", file = "packages/superloop-lint/src/export.rs" },
+  { label = "test:unit:registry-v2-uniqueness-is-scoped-to-owner", head = "fn registry_v2_uniqueness_is_scoped_to_owner() {", kind = "test", file = "packages/superloop-lint/src/export.rs" },
+  { label = "test:unit:registry-v2-validates-roster-and-rows", head = "fn registry_v2_validates_roster_and_rows() {", kind = "test", file = "packages/superloop-lint/src/export.rs" },
+  { label = "test:unit:registry-versions-refuse-incompatible-shapes-and-unknown-major", head = "fn registry_versions_refuse_incompatible_shapes_and_unknown_major() {", kind = "test", file = "packages/superloop-lint/src/export.rs" },
   { label = "test:unit:rejects-ill-formed-labels", head = "fn rejects_ill_formed_labels() {", kind = "test", file = "packages/superloop-lint/src/label.rs" },
   { label = "test:unit:rejects-ill-formed-prefixes", head = "fn rejects_ill_formed_prefixes() {", kind = "test", file = "packages/superloop-lint/src/label.rs" },
   { label = "test:unit:removes-a-self-path-a-self-suffix-and-a-self-basename", head = "fn removes_a_self_path_a_self_suffix_and_a_self_basename() {", kind = "test", file = "packages/superloop-lint/src/reference.rs" },
@@ -2325,7 +2339,7 @@ labels = [
 
 [source]
 owner = "SUPERLOOPLINT"
-commit = "c9a694c501757618eeab83b832b86a1da37eba1e"
+commit = "e498d9b1d4e3a977e0d382b601a2e12a4901cb0f"
 
 [kinds]
 environments = [

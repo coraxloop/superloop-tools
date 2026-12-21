@@ -102,7 +102,7 @@ fn reconcile_partition(plan: &ExecutionPlan) -> BTreeMap<PathBuf, String> {
 
     let derived_owners: BTreeSet<String> = owner_by_directory.values().cloned().collect();
     let declared_owners: BTreeSet<String> = snapshot.owners().iter().cloned().collect();
-    let imported_owners: BTreeSet<String> = snapshot.imports().keys().cloned().collect();
+    let imported_owners: BTreeSet<String> = snapshot.normalized_imports().keys().cloned().collect();
     let mut expected_owners = derived_owners;
     expected_owners.insert(REPOSITORY_OWNER.to_owned());
     assert_eq!(
@@ -223,7 +223,7 @@ fn the_repository_owner_surface_reconciles_in_both_directions() {
     let snapshot = plan.snapshot();
     let owner_by_directory = reconcile_partition(&plan);
     let derived_reach = manifest_reach(&root, &plan, &owner_by_directory);
-    let imported_owners: BTreeSet<String> = snapshot.imports().keys().cloned().collect();
+    let imported_owners: BTreeSet<String> = snapshot.normalized_imports().keys().cloned().collect();
 
     let declared_reach: BTreeSet<(String, String)> = snapshot
         .may_cite()

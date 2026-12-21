@@ -122,7 +122,10 @@ fn the_repository_snapshot_loads_as_one_exact_surface() {
         "public contracts must resolve without private labels"
     );
 
-    assert_eq!(snapshot.owners().len(), 35 + snapshot.imports().len());
+    assert_eq!(
+        snapshot.owners().len(),
+        35 + snapshot.normalized_imports().len()
+    );
     assert_eq!(snapshot.partitions().len(), 41);
     assert_eq!(snapshot.may_cite().len(), 86);
     assert_eq!(snapshot.environments().len(), 349);
@@ -141,17 +144,23 @@ fn the_repository_snapshot_loads_as_one_exact_surface() {
     }
     assert_eq!(snapshot.lists().values().map(Rows::len).sum::<usize>(), 3);
 
-    let imported = snapshot
-        .imports()
-        .get(IMPORTED_OWNER)
+    assert!(snapshot.normalized_imports().contains_key(IMPORTED_OWNER));
+    let imported_text = fs::read_to_string(root.join(".linter/imports/orchestration.toml"))
         .expect("imported generic registry");
-    let imported_rows = relation_pairs(&imported.kinds, false);
+    let imported_document: toml::Value = toml::from_str(&imported_text).expect("imported TOML");
+    let imported_kinds: KindRelation = imported_document
+        .get("kinds")
+        .cloned()
+        .expect("imported kind relation")
+        .try_into()
+        .expect("declared kind relation");
+    let imported_rows = relation_pairs(&imported_kinds, false);
     let declared_rows: BTreeSet<(String, String)> = snapshot
         .environments()
         .iter()
         .map(|row| (row.environment.clone(), row.kind.clone()))
         .collect();
-    let imported_reserved: BTreeSet<String> = imported.kinds.reserved.iter().cloned().collect();
+    let imported_reserved: BTreeSet<String> = imported_kinds.reserved.iter().cloned().collect();
 
     assert_eq!(declared_rows, imported_rows);
     assert_eq!(snapshot.reserved_kinds(), &imported_reserved);
@@ -176,7 +185,7 @@ fn the_repository_snapshot_loads_as_one_exact_surface() {
     .map(|(environment, kind)| (environment.to_owned(), kind.to_owned()))
     .collect();
 
-    let imported_extensions = relation_pairs(&imported.kinds, true);
+    let imported_extensions = relation_pairs(&imported_kinds, true);
 
     assert_eq!(extensions, expected_extensions);
     assert_eq!(extensions, imported_extensions);
