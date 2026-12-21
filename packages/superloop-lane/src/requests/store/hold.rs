@@ -71,8 +71,9 @@ struct Hold {
 
 fn thread_cpu() -> Option<Duration> {
     let time = nix::time::clock_gettime(nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID).ok()?;
-    (time.tv_sec() >= 0 && (0..1_000_000_000).contains(&time.tv_nsec()))
-        .then(|| Duration::new(time.tv_sec() as u64, time.tv_nsec() as u32))
+    let seconds = u64::try_from(time.tv_sec()).ok()?;
+    let nanoseconds = u32::try_from(time.tv_nsec()).ok()?;
+    (nanoseconds < 1_000_000_000).then(|| Duration::new(seconds, nanoseconds))
 }
 
 fn millis(value: Duration) -> u64 {

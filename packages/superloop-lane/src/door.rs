@@ -609,7 +609,7 @@ struct RequestEnding<'a> {
 }
 
 impl RequestEnding<'_> {
-    fn disarm(&mut self) {
+    const fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -6626,10 +6626,14 @@ mod tests {
         );
     }
 
+    /// # Panics
+    /// Panics if the monotonic clock has less than 305 seconds of history.
     /// ´test:unit:door-workspace-judgement-wall-excludes-node-execution´
     #[test]
     fn door_workspace_judgement_wall_excludes_node_execution() {
-        let receipt = Instant::now() - Duration::from_secs(305);
+        let receipt = Instant::now()
+            .checked_sub(Duration::from_secs(305))
+            .expect("monotonic clock spans fixture duration");
         let mediation = super::workspace_mediation_wall(receipt, Some(300.0));
         assert!((5.0..6.0).contains(&mediation), "{mediation}");
         assert!(super::workspace_mediation_wall(receipt, None) >= 305.0);

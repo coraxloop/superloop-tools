@@ -6659,7 +6659,7 @@ pub(crate) mod tests {
         RequestRecord::decode(value).expect("fixture request")
     }
 
-    /// Build requests-helper and bind SUPERLOOP_TEST_REQUESTS_HELPER before running this ignored test.
+    /// Build requests-helper and bind `SUPERLOOP_TEST_REQUESTS_HELPER` before running this ignored test.
     /// This fixture measures the production requests status and triage command paths.
     /// ´test:unit:door-p0-measurement-b-fixture´
     #[test]
