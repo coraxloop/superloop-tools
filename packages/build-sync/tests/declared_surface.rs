@@ -144,9 +144,13 @@ fn the_repository_snapshot_loads_as_one_exact_surface() {
     }
     assert_eq!(snapshot.lists().values().map(Rows::len).sum::<usize>(), 3);
 
-    assert!(snapshot.normalized_imports().contains_key(IMPORTED_OWNER));
-    let imported_text = fs::read_to_string(root.join(".linter/imports/orchestration.toml"))
-        .expect("imported generic registry");
+    let imported_registry = &snapshot
+        .normalized_imports()
+        .get(IMPORTED_OWNER)
+        .expect("declared generic import")
+        .registry;
+    let imported_text =
+        fs::read_to_string(root.join(imported_registry)).expect("imported generic registry");
     let imported_document: toml::Value = toml::from_str(&imported_text).expect("imported TOML");
     let imported_kinds: KindRelation = imported_document
         .get("kinds")

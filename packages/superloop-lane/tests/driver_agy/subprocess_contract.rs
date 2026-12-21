@@ -1193,6 +1193,12 @@ fn agy_empty_denied_result_refuses() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr =
         fs::read_to_string(nonzero.fresh_run_dir("step").join("stderr.txt")).unwrap_or_default();
+    let events = fs::read_to_string(nonzero.fresh_run_dir("step").join("events.jsonl"))
+        .expect("nonzero terminal events");
+    assert!(events.contains("\"status\":\"SUCCESS\""), "{events}");
+    let report = fs::read_to_string(nonzero.fresh_run_dir("step").join("run-report.txt"))
+        .expect("nonzero report");
+    assert!(!report.contains("refusal="), "{report}");
     assert!(!stderr.contains("denied_actions="), "{stderr}");
     assert!(
         !String::from_utf8_lossy(&output.stdout)
