@@ -421,6 +421,7 @@ impl RequestWait {
                 ending["workspace_route"]["final_frame_attempts"] = json!(0);
                 ending["workspace_route"]["final_frame_successes"] = json!(0);
             }
+            drop(ending);
             return Ok(());
         }
         if self.workspace_receipt.is_some() {
@@ -7389,12 +7390,6 @@ mod tests {
             (Mode::Enforce, true, false, true, false, 2),
             (Mode::Enforce, true, false, false, true, 2),
         ] {
-            let slow_node = mode == Mode::Enforce
-                && agent_enabled
-                && !stop_after_claim
-                && !retake_blocked
-                && !slot_after_claim
-                && settings == 2;
             struct Allows {
                 release: Mutex<std::sync::mpsc::Receiver<()>>,
                 waiting_home: Option<std::path::PathBuf>,
@@ -7508,6 +7503,12 @@ mod tests {
                 }
             }
 
+            let slow_node = mode == Mode::Enforce
+                && agent_enabled
+                && !stop_after_claim
+                && !retake_blocked
+                && !slot_after_claim
+                && settings == 2;
             let fixture = Fixture::new();
             fixture.set_floor("allow");
             let store = fixture.store();

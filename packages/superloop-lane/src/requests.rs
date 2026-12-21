@@ -549,6 +549,32 @@ pub(crate) fn unknown_effect_measurements(effect: &mut Value) {
     }
 }
 
+fn valid_workspace_route_write(value: &Value, route: &Value) -> bool {
+    match value["final_write"].as_str() {
+        Some("unknown") => {
+            route["final_frame_attempts"].is_null()
+                && route["final_frame_successes"].is_null()
+                && route["final_frame_ms"].is_null()
+        }
+        Some("not-attempted") => {
+            route["final_frame_attempts"] == 0
+                && route["final_frame_successes"] == 0
+                && route["final_frame_ms"].is_null()
+        }
+        Some("failed") => {
+            route["final_frame_attempts"] == 1
+                && route["final_frame_successes"] == 0
+                && route["final_frame_ms"].is_null()
+        }
+        Some("succeeded-locally") => {
+            route["final_frame_attempts"] == 1
+                && route["final_frame_successes"] == 1
+                && route["final_frame_ms"].as_u64().is_some()
+        }
+        _ => false,
+    }
+}
+
 fn valid_ending(value: &Value) -> bool {
     let remote = &value["remote"];
     let mut keys = vec![
@@ -574,29 +600,7 @@ fn valid_ending(value: &Value) -> bool {
             || !["node_start_ms", "terminal_ms", "final_frame_ms"]
                 .iter()
                 .all(|key| route[*key].is_null() || route[*key].as_u64().is_some())
-            || !match value["final_write"].as_str() {
-                Some("unknown") => {
-                    route["final_frame_attempts"].is_null()
-                        && route["final_frame_successes"].is_null()
-                        && route["final_frame_ms"].is_null()
-                }
-                Some("not-attempted") => {
-                    route["final_frame_attempts"] == 0
-                        && route["final_frame_successes"] == 0
-                        && route["final_frame_ms"].is_null()
-                }
-                Some("failed") => {
-                    route["final_frame_attempts"] == 1
-                        && route["final_frame_successes"] == 0
-                        && route["final_frame_ms"].is_null()
-                }
-                Some("succeeded-locally") => {
-                    route["final_frame_attempts"] == 1
-                        && route["final_frame_successes"] == 1
-                        && route["final_frame_ms"].as_u64().is_some()
-                }
-                _ => false,
-            }
+            || !valid_workspace_route_write(value, route)
             || (route["terminal_ms"].as_u64().is_some_and(|terminal| {
                 route["node_start_ms"]
                     .as_u64()
