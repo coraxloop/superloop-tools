@@ -804,6 +804,31 @@ impl Fixture {
 }
 
 /// # Panics
+/// Panics only if the host and entry preview boundaries differ from the asserted contract.
+/// ´test:unit:door-repin-preview-requires-owning-host-context´
+#[test]
+fn door_repin_preview_requires_owning_host_context() {
+    let fixture = Fixture::new(3000);
+    assert_eq!(fixture.install_report(true)["changed"], 0);
+    fixture.install_b();
+    let host_preview = run(fixture.home.path(), &Fixture::request(None)).expect("host preview");
+    assert_eq!(host_preview["dry_run"], true);
+
+    let private = tempfile::tempdir().expect("private home");
+    let directory = fs::File::open(private.path()).expect("private directory");
+    let _guard =
+        crate::home::activate_handed_home(private.path(), &directory, Uid::effective().as_raw())
+            .expect("private context");
+    let refusal = run(Path::new("/absent-owner-home"), &Fixture::request(None))
+        .expect_err("entry context refuses before lock or filesystem access");
+    assert_eq!(refusal.kind, "repin-door");
+    assert_eq!(
+        refusal.detail,
+        "run the preview from the owning host account outside superloop enter"
+    );
+}
+
+/// # Panics
 /// Panics only if fixture setup or the asserted attempt-wall contract fails.
 ///
 /// ´test:unit:door-repin-retains-the-configured-attempt-wall´
