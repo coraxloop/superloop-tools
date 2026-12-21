@@ -2,14 +2,15 @@
 
 use super::Result;
 use nix::fcntl::{
-    AtFlags, Flock, FlockArg, OFlag, OpenHow, RenameFlags, ResolveFlag, open, openat2, renameat,
-    renameat2,
+    AtFlags, Flock, FlockArg, OFlag, OpenHow, RenameFlags, ResolveFlag, open, openat2, readlinkat,
+    renameat, renameat2,
 };
 use nix::sys::stat::{Mode, fstat, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, symlinkat, unlinkat};
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -72,14 +73,63 @@ fn protected(fd: &impl std::os::fd::AsFd, exact: bool) -> Result<()> {
 }
 
 impl Directory {
+    pub fn charter_copy_matches(&self, charter: &Path) -> Result<Option<bool>> {
+        let stat = match fstatat(&*self.file, "CLAUDE.md", AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFREG => stat,
+            Ok(_) | Err(nix::errno::Errno::ENOENT) => return Ok(None),
+            Err(error) => return Err(format!("claude-charter-link: {error}")),
+        };
+        let fd = openat2(
+            &*self.file,
+            "CLAUDE.md",
+            OpenHow::new()
+                .flags(OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)
+                .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
+        )
+        .map_err(|error| format!("claude-charter-link: {error}"))?;
+        let opened = fstat(&fd).map_err(|error| error.to_string())?;
+        if opened.st_dev != stat.st_dev
+            || opened.st_ino != stat.st_ino
+            || opened.st_size > 4_194_304
+        {
+            return Ok(Some(false));
+        }
+        let mut bytes = Vec::new();
+        File::from(fd)
+            .take(4_194_305)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("claude-charter-link: {error}"))?;
+        Ok(Some(
+            bytes
+                == std::fs::read(charter)
+                    .map_err(|error| format!("claude-charter-source: {error}"))?,
+        ))
+    }
+
     pub fn charter_link_matches(&self, charter: &Path) -> Result<bool> {
         match fstatat(&*self.file, "CLAUDE.md", AtFlags::AT_SYMLINK_NOFOLLOW) {
             Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFLNK => {
-                let path = format!(
-                    "/proc/self/fd/{}/CLAUDE.md",
-                    std::os::fd::AsRawFd::as_raw_fd(&*self.file)
-                );
-                Ok(std::fs::read_link(path).map_err(|error| error.to_string())? == charter)
+                let target =
+                    readlinkat(&*self.file, "CLAUDE.md").map_err(|error| error.to_string())?;
+                if target != charter.as_os_str()
+                    && std::fs::canonicalize(self.path.join("CLAUDE.md")).ok()
+                        == std::fs::canonicalize(charter).ok()
+                {
+                    return Err(
+                        "claude-charter-link: publication reached through an unmanaged link".into(),
+                    );
+                }
+                Ok(target == charter.as_os_str())
+            }
+            Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFREG => {
+                let publication = std::fs::metadata(charter)
+                    .map_err(|error| format!("claude-charter-source: {error}"))?;
+                if stat.st_dev == publication.dev() && stat.st_ino == publication.ino() {
+                    return Err(
+                        "claude-charter-link: publication reached through a hard link".into(),
+                    );
+                }
+                Ok(false)
             }
             Ok(_) => Err("claude-charter-link: unexpected object".into()),
             Err(nix::errno::Errno::ENOENT) => Ok(false),
@@ -87,7 +137,7 @@ impl Directory {
         }
     }
 
-    pub fn ensure_charter_link(&self, charter: &Path) -> Result<()> {
+    pub fn ensure_charter_link(&self, charter: &Path, allow_copy: bool) -> Result<()> {
         static NEXT_LINK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if self.charter_link_matches(charter)? {
             return Ok(());
@@ -98,8 +148,49 @@ impl Directory {
             .map_err(|error| format!("claude-charter-link: {error}"))?;
         let result = (|| {
             let existing = fstatat(&*self.file, "CLAUDE.md", AtFlags::AT_SYMLINK_NOFOLLOW);
+            let original_regular = existing
+                .as_ref()
+                .ok()
+                .filter(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFREG)
+                .map(|stat| (stat.st_dev, stat.st_ino));
             let flags = match existing {
                 Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFLNK => {
+                    RenameFlags::RENAME_EXCHANGE
+                }
+                Ok(stat) if allow_copy && stat.st_mode & libc::S_IFMT == libc::S_IFREG => {
+                    let fd = openat2(
+                        &*self.file,
+                        "CLAUDE.md",
+                        OpenHow::new()
+                            .flags(OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)
+                            .resolve(
+                                ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS,
+                            ),
+                    )
+                    .map_err(|error| format!("claude-charter-link: {error}"))?;
+                    let opened = fstat(&fd).map_err(|error| error.to_string())?;
+                    if opened.st_dev != stat.st_dev
+                        || opened.st_ino != stat.st_ino
+                        || opened.st_nlink != 1
+                        || opened.st_uid != super::owner_uid()
+                        || opened.st_mode & 0o022 != 0
+                        || opened.st_size > 4_194_304
+                    {
+                        return Err("claude-charter-link: unsafe regular file".into());
+                    }
+                    let mut bytes = Vec::new();
+                    File::from(fd)
+                        .take(4_194_305)
+                        .read_to_end(&mut bytes)
+                        .map_err(|error| format!("claude-charter-link: {error}"))?;
+                    if bytes
+                        != std::fs::read(charter)
+                            .map_err(|error| format!("claude-charter-source: {error}"))?
+                    {
+                        return Err(
+                            "claude-charter-link: regular file differs from publication".into()
+                        );
+                    }
                     RenameFlags::RENAME_EXCHANGE
                 }
                 Ok(_) => return Err("claude-charter-link: unexpected object".into()),
@@ -117,7 +208,13 @@ impl Directory {
             if flags == RenameFlags::RENAME_EXCHANGE {
                 let displaced = fstatat(&*self.file, staged.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
                     .map_err(|error| format!("claude-charter-link: displaced object: {error}"))?;
-                if displaced.st_mode & libc::S_IFMT != libc::S_IFLNK {
+                if displaced.st_mode & libc::S_IFMT != libc::S_IFLNK
+                    && !(allow_copy
+                        && displaced.st_mode & libc::S_IFMT == libc::S_IFREG
+                        && original_regular == Some((displaced.st_dev, displaced.st_ino))
+                        && std::fs::read(self.path.join(staged.as_str())).ok()
+                            == std::fs::read(charter).ok())
+                {
                     renameat2(
                         &*self.file,
                         staged.as_str(),
@@ -132,10 +229,21 @@ impl Directory {
                         "claude-charter-link: unexpected object appeared during replacement".into(),
                     );
                 }
+                if displaced.st_mode & libc::S_IFMT == libc::S_IFREG {
+                    unlinkat(&*self.file, staged.as_str(), UnlinkatFlags::NoRemoveDir).map_err(
+                        |error| format!("claude-charter-link: remove matching copy: {error}"),
+                    )?;
+                }
             }
             Ok(())
         })();
-        let _removed = unlinkat(&*self.file, staged.as_str(), UnlinkatFlags::NoRemoveDir);
+        if fstatat(&*self.file, staged.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW).is_ok_and(|stat| {
+            stat.st_mode & libc::S_IFMT == libc::S_IFLNK
+                && readlinkat(&*self.file, staged.as_str())
+                    .is_ok_and(|target| target == charter.as_os_str())
+        }) {
+            let _removed = unlinkat(&*self.file, staged.as_str(), UnlinkatFlags::NoRemoveDir);
+        }
         result
     }
     pub fn open(owner: &Path, path: &Path, create: bool) -> Result<Self> {
@@ -289,9 +397,11 @@ mod tests {
         let directory = Directory::open(root.path(), &home, false).expect("directory");
         let first = root.path().join("first.md");
         let second = root.path().join("second.md");
-        directory.ensure_charter_link(&first).expect("first link");
         directory
-            .ensure_charter_link(&second)
+            .ensure_charter_link(&first, true)
+            .expect("first link");
+        directory
+            .ensure_charter_link(&second, true)
             .expect("replacement link");
         assert_eq!(
             std::fs::read_link(home.join("CLAUDE.md")).expect("target"),
@@ -299,10 +409,37 @@ mod tests {
         );
         std::fs::remove_file(home.join("CLAUDE.md")).expect("remove link");
         std::fs::write(home.join("CLAUDE.md"), "owner text").expect("regular file");
-        assert!(directory.ensure_charter_link(&first).is_err());
+        assert!(directory.ensure_charter_link(&first, true).is_err());
         assert_eq!(
             std::fs::read(home.join("CLAUDE.md")).expect("retained"),
             b"owner text"
+        );
+    }
+
+    /// # Panics
+    /// Panics only if the matching-copy migration or launch refusal fails.
+    /// ´test:unit:claude-charter-copy-migrates-only-at-preparation´
+    #[test]
+    fn claude_charter_copy_migrates_only_at_preparation() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().expect("fixture");
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("mode");
+        let home = root.path().join("claude");
+        std::fs::create_dir(&home).expect("home");
+        let charter = root.path().join("publication.md");
+        std::fs::write(&charter, "instance charter").expect("publication");
+        std::fs::write(home.join("CLAUDE.md"), "instance charter").expect("copy");
+        let directory = Directory::open(root.path(), &home, false).expect("directory");
+        assert_eq!(
+            directory.charter_copy_matches(&charter).expect("preview"),
+            Some(true)
+        );
+        assert!(directory.ensure_charter_link(&charter, false).is_err());
+        assert!(directory.ensure_charter_link(&charter, true).is_ok());
+        assert_eq!(
+            std::fs::read_link(home.join("CLAUDE.md")).expect("link"),
+            charter
         );
     }
 

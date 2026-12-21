@@ -2253,7 +2253,16 @@ fn record_charter_observation(
         );
         if let Some(override_path) = backend.charter_override_path() {
             observation["override_path"] = override_path.to_string_lossy().into_owned().into();
-            observation["override_present"] = fs::symlink_metadata(&override_path).is_ok().into();
+            match fs::symlink_metadata(&override_path) {
+                Ok(_) => observation["override_present"] = true.into(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    observation["override_present"] = false.into();
+                }
+                Err(error) => {
+                    observation["override_present"] = serde_json::Value::Null;
+                    observation["override_error_kind"] = format!("{:?}", error.kind()).into();
+                }
+            }
         }
         observation
     };

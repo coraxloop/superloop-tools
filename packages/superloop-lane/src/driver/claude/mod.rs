@@ -66,6 +66,18 @@ impl Backend for ClaudeBackend {
         "claude-lane"
     }
 
+    fn refusal_token(&self, reason: &str) -> Option<String> {
+        let (code, _) = reason.split_once(':')?;
+        matches!(
+            code,
+            "claude-charter-source"
+                | "claude-charter-link"
+                | "claude-home-path"
+                | "claude-home-owner-mode"
+        )
+        .then(|| code.to_owned())
+    }
+
     fn program(&self) -> Option<OsString> {
         lane_lifecycle::execution_settings::command("claude")
             .ok()

@@ -159,6 +159,46 @@ fn claude_launch_records_charter_observation_forms() {
     assert_eq!(saved["charter_observation"]["form"], "resume");
 }
 
+/// # Panics
+/// Panics only if the ordinary charter preflight or pure isolation regresses.
+/// ´test:integration:claude-launch-refuses-regular-charter-and-missing-publication´
+#[test]
+fn claude_launch_refuses_regular_charter_and_missing_publication() {
+    let regular = Harness::new("charter-regular");
+    let charter = regular.config().join("CLAUDE.md");
+    fs::remove_file(&charter).expect("managed link");
+    fs::write(&charter, "charter bytes\n").expect("matching regular copy");
+    let result = regular.run(&[
+        OsStr::new("-t60"),
+        OsStr::new("-nregular"),
+        OsStr::new("prompt"),
+    ]);
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("refusal=claude-charter-link"),
+        "{result:?}"
+    );
+    assert!(fs::metadata(&charter).expect("regular retained").is_file());
+
+    let missing = Harness::new("charter-source-missing");
+    fs::remove_file(
+        missing
+            .home()
+            .join(".local/share/orchestration-instance/docs/tools/worker-charter.md"),
+    )
+    .expect("publication");
+    let result = missing.run(&[
+        OsStr::new("-t60"),
+        OsStr::new("-nmissing"),
+        OsStr::new("prompt"),
+    ]);
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("refusal=claude-charter-source"),
+        "{result:?}"
+    );
+}
+
 const USAGE_DIAGNOSTIC: &[u8] = b"claude-lane: usage_error: invalid command-line arguments\n";
 
 /// Missing executable settings refuse before any run directory is allocated.
@@ -2719,12 +2759,20 @@ fn claude_resume_refuses_conflicting_and_unregistered_run_roots() {
 #[test]
 fn pure_mode_constructs_and_refuses_contaminated_homes() {
     let harness = Harness::new("pure");
+    let lane_charter = harness.config().join("CLAUDE.md");
+    let charter_before = fs::symlink_metadata(&lane_charter).expect("lane charter metadata");
     let result = harness.run(&[
         OsStr::new("-Pt60"),
         OsStr::new("-npure"),
         OsStr::new("prompt"),
     ]);
     assert_eq!(result.status.code(), Some(0));
+    assert_eq!(
+        fs::symlink_metadata(&lane_charter)
+            .expect("lane charter metadata")
+            .ino(),
+        charter_before.ino()
+    );
     let pure_home = harness.home().join(".claude-pure");
     let credentials = pure_home.join(".credentials.json");
     assert!(

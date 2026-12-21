@@ -52,6 +52,9 @@ fn options(args: &[String], check: bool) -> Result<Options> {
     if values.get("--backend").map(String::as_str) != Some("claude") {
         return Err("claude-home-arguments: backend".into());
     }
+    if values.contains_key("--charter") {
+        return Err("claude-home-arguments: --charter is only for the Codex backend".into());
+    }
     let name = name.ok_or("claude-home-arguments: loop required")?;
     loop_home::validate_name(&name).map_err(|error| error.message().to_owned())?;
     let dry_run = flags.contains("--dry-run");
@@ -83,8 +86,8 @@ fn options(args: &[String], check: bool) -> Result<Options> {
     if move_from.is_some() && (nodes.is_some() || flags.contains("--reconcile")) {
         return Err("claude-home-arguments: move excludes reconcile and nodes".into());
     }
-    let charter = super::charter(&owner, values.get("--charter"))?;
-    super::validate_charter(&charter)?;
+    let charter = super::charter(&owner, None)?;
+    super::validate_charter(&charter).map_err(|error| format!("claude-charter-source: {error}"))?;
     Ok(Options {
         charter,
         home: super::claude_home(&owner, &name),
@@ -216,6 +219,7 @@ fn findings(
     settings: Option<&[u8]>,
     expected: &str,
     rows: &[Row],
+    charter: &Path,
 ) -> Result<Value> {
     let mut findings = Vec::new();
     let current = settings
@@ -243,12 +247,31 @@ fn findings(
             }
         }
     }
+    if current
+        .as_ref()
+        .and_then(|value| value.pointer("/sandbox/enabled"))
+        != Some(&json!(true))
+    {
+        findings
+            .push(json!({"name":"sandbox-disabled","field":"/sandbox/enabled","expected":true}));
+    }
     for pointer in [
         "/sandbox/filesystem/denyRead",
         "/sandbox/filesystem/allowRead",
     ] {
-        if current.as_ref().and_then(|value| value.pointer(pointer)) != expected.pointer(pointer) {
-            findings.push(json!({"name":"owner-settings-drift","field":pointer,"expected":expected.pointer(pointer)}));
+        let required = expected
+            .pointer(pointer)
+            .and_then(Value::as_array)
+            .ok_or("claude-home-settings: rendered field")?;
+        let present = current
+            .as_ref()
+            .and_then(|value| value.pointer(pointer))
+            .and_then(Value::as_array);
+        for entry in required {
+            if !present.is_some_and(|values| values.contains(entry)) {
+                findings
+                    .push(json!({"name":"owner-settings-drift","field":pointer,"expected":entry}));
+            }
         }
     }
     let metadata = |name| {
@@ -258,6 +281,13 @@ fn findings(
     };
     let sign_in = metadata(".credentials.json")?;
     let keys = metadata("keys")?;
+    if let Some(matches) = home
+        .map(|home| home.charter_copy_matches(charter))
+        .transpose()?
+        .flatten()
+    {
+        findings.push(json!({"name":"charter-not-a-link","matches_publication":matches}));
+    }
     if keys
         .as_ref()
         .is_some_and(|value| value["kind"].as_u64() != Some(u64::from(libc::S_IFLNK)))
@@ -357,25 +387,195 @@ fn observed_plan_digest(plan: &mut serde_json::Value, rows: &[Row]) -> String {
     digest(plan.to_string().as_bytes())
 }
 
+// The JSON is validated by serde_json before these offsets are used. Locate only
+// the members we own, so all owner text outside inserted entries stays byte exact.
+fn json_value_end(bytes: &[u8], start: usize) -> Result<usize> {
+    let mut at = start;
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+                if depth == 0 {
+                    return Ok(at + 1);
+                }
+            }
+        } else {
+            match byte {
+                b'"' => quoted = true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(at + 1);
+                    }
+                }
+                b',' | b'}' | b']' if depth == 0 => return Ok(at),
+                _ => {}
+            }
+        }
+        at += 1;
+    }
+    if depth == 0 && !quoted {
+        Ok(at)
+    } else {
+        Err("claude-home-settings: invalid JSON span".into())
+    }
+}
+
+fn json_member(
+    bytes: &[u8],
+    object: std::ops::Range<usize>,
+    name: &str,
+) -> Result<Option<std::ops::Range<usize>>> {
+    if bytes[object.start] != b'{' {
+        return Err("claude-home-settings: object required".into());
+    }
+    let mut at = object.start + 1;
+    let mut found = None;
+    while at < object.end - 1 {
+        while bytes[at].is_ascii_whitespace() || bytes[at] == b',' {
+            at += 1;
+        }
+        if bytes[at] == b'}' {
+            break;
+        }
+        let end = json_value_end(bytes, at)?;
+        let key: String = serde_json::from_slice(&bytes[at..end])
+            .map_err(|_| "claude-home-settings: invalid member")?;
+        at = end;
+        while bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if bytes[at] != b':' {
+            return Err("claude-home-settings: invalid member".into());
+        }
+        at += 1;
+        while bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let end = json_value_end(bytes, at)?;
+        if key == name {
+            found = Some(at..end);
+        }
+        at = end;
+    }
+    Ok(found)
+}
+
+fn append_json_member(
+    bytes: &mut Vec<u8>,
+    object: std::ops::Range<usize>,
+    name: &str,
+    value: &Value,
+) -> Result<()> {
+    let mut at = object.end - 1;
+    while bytes[at - 1].is_ascii_whitespace() {
+        at -= 1;
+    }
+    let populated = bytes[object.start + 1..at]
+        .iter()
+        .any(|byte| !byte.is_ascii_whitespace());
+    let entry = format!("{}\"{name}\":{}", if populated { "," } else { "" }, value);
+    bytes.splice(at..at, entry.bytes());
+    Ok(())
+}
+
 fn narrowed_settings(before: Option<&[u8]>, rendered: &str) -> Result<Option<Vec<u8>>> {
     let expected: Value = serde_json::from_str(rendered).map_err(|error| error.to_string())?;
-    let mut desired = before
-        .map(serde_json::from_slice::<Value>)
-        .transpose()
-        .map_err(|_| "claude-home-settings: invalid JSON")?
-        .unwrap_or_else(|| expected.clone());
-    if !desired.is_object() {
+    let Some(before) = before else {
+        return Ok(Some(rendered.as_bytes().to_vec()));
+    };
+    let mut bytes = before.to_vec();
+    let mut current: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "claude-home-settings: invalid JSON")?;
+    if !current.is_object() {
         return Err("claude-home-settings: object required".into());
     }
     let narrowing = &expected["sandbox"]["filesystem"];
-    if before.is_some() && desired.pointer("/sandbox/filesystem") == Some(narrowing) {
-        return Ok(None);
+    if current.get("sandbox").is_none() {
+        let start = bytes
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace())
+            .ok_or("claude-home-settings: empty")?;
+        let end = json_value_end(&bytes, start)?;
+        append_json_member(
+            &mut bytes,
+            start..end,
+            "sandbox",
+            &json!({"filesystem":narrowing}),
+        )?;
+        return Ok(Some(bytes));
     }
-    if !desired["sandbox"].is_object() {
-        desired["sandbox"] = json!({});
+    if !current["sandbox"].is_object() {
+        return Err("claude-home-settings: sandbox object required".into());
     }
-    desired["sandbox"]["filesystem"] = narrowing.clone();
-    Ok(Some(format!("{desired}\n").into_bytes()))
+    for field in ["denyRead", "allowRead"] {
+        current =
+            serde_json::from_slice(&bytes).map_err(|_| "claude-home-settings: invalid JSON")?;
+        let root_start = bytes
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace())
+            .ok_or("claude-home-settings: empty")?;
+        let root = root_start..json_value_end(&bytes, root_start)?;
+        let sandbox =
+            json_member(&bytes, root, "sandbox")?.ok_or("claude-home-settings: sandbox absent")?;
+        let filesystem = json_member(&bytes, sandbox.clone(), "filesystem")?;
+        let Some(filesystem) = filesystem else {
+            append_json_member(&mut bytes, sandbox, "filesystem", narrowing)?;
+            return Ok(Some(bytes));
+        };
+        if !current["sandbox"]["filesystem"].is_object() {
+            return Err("claude-home-settings: filesystem object required".into());
+        }
+        let required = narrowing[field]
+            .as_array()
+            .ok_or("claude-home-settings: rendered entries")?;
+        let present = current["sandbox"]["filesystem"].get(field);
+        if let Some(present) = present {
+            let present = present
+                .as_array()
+                .ok_or("claude-home-settings: filesystem entries must be arrays")?;
+            let missing = required
+                .iter()
+                .filter(|entry| !present.contains(entry))
+                .collect::<Vec<_>>();
+            if missing.is_empty() {
+                continue;
+            }
+            let array = json_member(&bytes, filesystem, field)?
+                .ok_or("claude-home-settings: field absent")?;
+            let mut at = array.end - 1;
+            while bytes[at - 1].is_ascii_whitespace() {
+                at -= 1;
+            }
+            let populated = bytes[array.start + 1..at]
+                .iter()
+                .any(|byte| !byte.is_ascii_whitespace());
+            let additions = missing
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    format!("{}{}", if populated || index > 0 { "," } else { "" }, entry)
+                })
+                .collect::<String>();
+            bytes.splice(at..at, additions.bytes());
+        } else {
+            append_json_member(&mut bytes, filesystem, field, &narrowing[field])?;
+        }
+    }
+    if bytes == before {
+        Ok(None)
+    } else {
+        Ok(Some(bytes))
+    }
 }
 
 fn apply_plan(
@@ -406,11 +606,11 @@ fn apply_plan(
                 home.replace(name, bytes)?;
             }
         }
-        home.ensure_charter_link(&options.charter)?;
+        home.ensure_charter_link(&options.charter, true)?;
     } else {
         create(options, files, parent)?;
         let prepared = Directory::open(&options.owner, &options.home, false)?;
-        prepared.ensure_charter_link(&options.charter)?;
+        prepared.ensure_charter_link(&options.charter, true)?;
     }
     Ok(())
 }
@@ -494,8 +694,18 @@ pub(super) fn run(args: &[String], check: bool) -> Result<String> {
         settings.as_deref(),
         &rendered["claude.owner-settings.json"],
         &rows,
+        &options.charter,
     )?;
     if !options.dry_run {
+        if home
+            .as_ref()
+            .map(|home| home.charter_copy_matches(&options.charter))
+            .transpose()?
+            .flatten()
+            == Some(false)
+        {
+            return Err("claude-charter-link: regular file differs from publication".into());
+        }
         apply_plan(
             &options,
             home.as_ref(),

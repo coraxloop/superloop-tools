@@ -1,6 +1,8 @@
 //! Resolve an owner-side launch from the registered effective runs root.
 
-use nix::fcntl::{AtFlags, OFlag, OpenHow, RenameFlags, ResolveFlag, openat2, renameat2};
+use nix::fcntl::{
+    AtFlags, OFlag, OpenHow, RenameFlags, ResolveFlag, openat2, readlinkat, renameat2,
+};
 use nix::sys::stat::{Mode, SFlag, fstat, fstatat, mkdirat};
 use nix::unistd::symlinkat;
 use std::ffi::OsString;
@@ -160,11 +162,11 @@ fn publish_link(gemini: &OwnedFd, charter: &Path, staged: &str) -> Result<(), St
                 Err("agy-charter-link: unexpected object".to_owned())
             }
             Ok(_) => {
-                let current = std::fs::read_link(format!(
-                    "/proc/self/fd/{}/AGENTS.md",
-                    std::os::fd::AsRawFd::as_raw_fd(gemini)
-                ));
-                if current.as_ref().is_ok_and(|target| target == charter) {
+                let current = readlinkat(gemini, "AGENTS.md");
+                if current
+                    .as_ref()
+                    .is_ok_and(|target| target == charter.as_os_str())
+                {
                     return Ok(());
                 }
                 renameat2(
@@ -209,11 +211,8 @@ fn publish_link(gemini: &OwnedFd, charter: &Path, staged: &str) -> Result<(), St
                         let present = fstatat(gemini, "AGENTS.md", AtFlags::AT_SYMLINK_NOFOLLOW)
                             .map_err(|error| format!("agy-charter-link: {error}"))?;
                         if SFlag::from_bits_truncate(present.st_mode) == SFlag::S_IFLNK
-                            && std::fs::read_link(format!(
-                                "/proc/self/fd/{}/AGENTS.md",
-                                std::os::fd::AsRawFd::as_raw_fd(gemini)
-                            ))
-                            .is_ok_and(|target| target == charter)
+                            && readlinkat(gemini, "AGENTS.md")
+                                .is_ok_and(|target| target == charter.as_os_str())
                         {
                             return Ok(());
                         }

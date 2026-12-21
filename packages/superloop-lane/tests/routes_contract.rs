@@ -667,18 +667,76 @@ fn claude_home_requires_selected_charter_before_preparation() {
     let selected = owner.join("selected.md");
     fs::write(&selected, "selected charter").expect("input");
     let args = ["--charter", selected.to_str().expect("path")];
-    let report = claude_apply(owner, &args);
-    assert_eq!(report["charter"], serde_json::json!(selected));
+    let refused = claude_call(owner, &args);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("--charter is only for the Codex backend")
+    );
+    fs::write(&default, "instance charter").expect("restore publication");
+    let report = claude_apply(owner, &[]);
+    assert_eq!(report["charter"], serde_json::json!(default));
     let home = owner.join(".config/loops/alpha/claude");
     assert!(home.is_dir());
     assert_eq!(
         fs::read_link(home.join("CLAUDE.md")).expect("charter link"),
-        selected
+        default
     );
-    fs::remove_file(&selected).expect("remove selected input");
-    let missing = claude_call(owner, &["--charter", args[1], "--reconcile", "--dry-run"]);
+    fs::remove_file(&default).expect("remove publication");
+    let missing = claude_call(owner, &["--reconcile", "--dry-run"]);
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("worker charter not found at"));
+}
+
+/// # Panics
+/// Panics only if the charter-copy rollout fails its preview and apply boundary.
+/// ´test:integration:claude-home-charter-copy-rollout´
+#[test]
+fn claude_home_charter_copy_rollout() {
+    let root = claude_fixture();
+    claude_apply(root.path(), &[]);
+    let home = root.path().join(".config/loops/alpha/claude");
+    let charter = root
+        .path()
+        .join(".local/share/orchestration-instance/docs/tools/worker-charter.md");
+    fs::remove_file(home.join("CLAUDE.md")).expect("old link");
+    fs::copy(&charter, home.join("CLAUDE.md")).expect("estate copy");
+    let preview = claude_call(root.path(), &["--dry-run"]);
+    assert!(preview.status.success(), "{preview:?}");
+    let report: serde_json::Value = serde_json::from_slice(&preview.stdout).expect("preview");
+    assert!(
+        report["report"]["findings"]
+            .as_array()
+            .expect("findings")
+            .contains(&serde_json::json!({"name":"charter-not-a-link","matches_publication":true}))
+    );
+    claude_apply(root.path(), &[]);
+    assert_eq!(
+        fs::read_link(home.join("CLAUDE.md")).expect("managed link"),
+        charter
+    );
+    fs::remove_file(home.join("CLAUDE.md")).expect("link");
+    fs::write(home.join("CLAUDE.md"), "owner charter").expect("mismatch");
+    let preview = claude_call(root.path(), &["--dry-run"]);
+    assert!(preview.status.success(), "{preview:?}");
+    let report: serde_json::Value = serde_json::from_slice(&preview.stdout).expect("preview");
+    assert!(
+        report["report"]["findings"]
+            .as_array()
+            .expect("findings")
+            .contains(
+                &serde_json::json!({"name":"charter-not-a-link","matches_publication":false})
+            )
+    );
+    let refused = claude_call(
+        root.path(),
+        &[
+            "--expect-digest",
+            report["digest"].as_str().expect("digest"),
+        ],
+    );
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("regular file differs"));
 }
 
 fn claude_apply(home: &std::path::Path, args: &[&str]) -> serde_json::Value {
@@ -1095,7 +1153,11 @@ fn claude_home_preparation_retains_owner_settings_and_credential() {
         fs::metadata(&home).expect("metadata").mode() & 0o7777,
         0o700
     );
-    assert!(fs::read_link(home.join("CLAUDE.md")).is_ok());
+    assert_eq!(
+        fs::read_link(home.join("CLAUDE.md")).expect("charter link"),
+        root.path()
+            .join(".local/share/orchestration-instance/docs/tools/worker-charter.md")
+    );
     assert!(!home.join("keys").exists());
     let credential = home.join(".credentials.json");
     fs::write(&credential, "unreadable credential canary").expect("credential");
@@ -1106,6 +1168,13 @@ fn claude_home_preparation_retains_owner_settings_and_credential() {
     let mut settings: serde_json::Value =
         serde_json::from_slice(&fs::read(&settings_path).expect("settings")).expect("json");
     settings["owner-field"] = serde_json::json!({"keep":true});
+    settings["sandbox"]["enabled"] = serde_json::json!(true);
+    settings["sandbox"]["filesystem"]["allowWrite"] = serde_json::json!(["~/owner-write"]);
+    settings["sandbox"]["filesystem"]["denyWrite"] = serde_json::json!(["~/owner-denied-write"]);
+    settings["sandbox"]["filesystem"]["denyRead"]
+        .as_array_mut()
+        .expect("denyRead")
+        .push(serde_json::json!("~/owner-secret"));
     fs::write(
         &settings_path,
         serde_json::to_vec_pretty(&settings).expect("json"),
@@ -1114,6 +1183,10 @@ fn claude_home_preparation_retains_owner_settings_and_credential() {
     let retained = fs::read(&settings_path).expect("settings");
     let plan = claude_apply(root.path(), &["--reconcile"]);
     assert_eq!(plan["changed"], 0);
+    assert_eq!(
+        fs::read(&settings_path).expect("owner settings text"),
+        retained
+    );
     assert_eq!(plan["report"]["sign_in"], "present");
     assert_eq!(plan["report"]["credential_metadata"]["mode"], 0);
     assert_eq!(plan["report"]["charter_present"], true);
@@ -1122,6 +1195,37 @@ fn claude_home_preparation_retains_owner_settings_and_credential() {
         serde_json::json!([{"name":"keys-not-a-link"}])
     );
     assert_eq!(fs::read(&settings_path).expect("settings"), retained);
+    settings["sandbox"]["filesystem"]["allowRead"] = serde_json::json!(["~/owner-readable"]);
+    fs::write(
+        &settings_path,
+        serde_json::to_vec_pretty(&settings).expect("json"),
+    )
+    .expect("settings");
+    let plan = claude_apply(root.path(), &["--reconcile"]);
+    assert_eq!(plan["changed"], 1);
+    let merged: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings_path).expect("merged settings")).expect("json");
+    assert_eq!(
+        merged["sandbox"]["filesystem"]["allowWrite"],
+        serde_json::json!(["~/owner-write"])
+    );
+    assert_eq!(
+        merged["sandbox"]["filesystem"]["denyWrite"],
+        serde_json::json!(["~/owner-denied-write"])
+    );
+    assert!(
+        merged["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .expect("denyRead")
+            .contains(&serde_json::json!("~/owner-secret"))
+    );
+    assert!(
+        merged["sandbox"]["filesystem"]["allowRead"]
+            .as_array()
+            .expect("allowRead")
+            .contains(&serde_json::json!("~/owner-readable"))
+    );
+    settings = merged;
     assert_eq!(
         fs::metadata(&credential).expect("metadata").ino(),
         original.ino()
@@ -1166,7 +1270,7 @@ fn claude_home_preparation_retains_owner_settings_and_credential() {
     assert_eq!(restored["owner-field"], serde_json::json!({"keep":true}));
     assert_eq!(
         restored["sandbox"]["filesystem"]["allowRead"],
-        serde_json::json!([home])
+        serde_json::json!(["~/.config/loops/alpha/claude"])
     );
     fs::remove_file(&settings_path).expect("owner removes settings");
     let plan = claude_apply(root.path(), &["--reconcile"]);
@@ -1334,7 +1438,7 @@ fn registry_routes_render_two_nodes_idempotently() {
     .expect("json");
     assert_eq!(
         settings,
-        serde_json::json!({"permissions":{"allow":["Bash(ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker *)"]},"sandbox":{"excludedCommands":["ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker *"],"filesystem":{"denyRead":["/fixture/.config/loops","/fixture/.claude-pure"],"allowRead":["/fixture/.config/loops/alpha/claude"]}}})
+        serde_json::json!({"permissions":{"allow":["Bash(ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker *)"]},"sandbox":{"excludedCommands":["ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker *"],"filesystem":{"denyRead":["~/.config/loops","~/.claude-pure"],"allowRead":["~/.config/loops/alpha/claude"]}}})
     );
     for kind in ["codex", "claude", "session"] {
         assert_eq!(
@@ -1378,7 +1482,7 @@ fn assert_empty_route_rendering(root: &std::path::Path) {
     .expect("settings JSON");
     assert_eq!(
         settings,
-        serde_json::json!({"permissions":{"allow":[]},"sandbox":{"excludedCommands":[],"filesystem":{"denyRead":["/fixture/.config/loops","/fixture/.claude-pure"],"allowRead":["/fixture/.config/loops/alpha/claude"]}}})
+        serde_json::json!({"permissions":{"allow":[]},"sandbox":{"excludedCommands":[],"filesystem":{"denyRead":["~/.config/loops","~/.claude-pure"],"allowRead":["~/.config/loops/alpha/claude"]}}})
     );
     let again = invoke(root);
     assert!(again.status.success(), "{again:?}");
@@ -1598,7 +1702,7 @@ fn assert_rendered_files(root: &std::path::Path) {
     .expect("json");
     assert_eq!(
         settings,
-        serde_json::json!({"permissions":{"allow":["Bash(ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker *)", "Bash(ssh -F /fixture/.config/loops/alpha/claude/ssh_config owl-worker *)"]},"sandbox":{"excludedCommands":["ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker *","ssh -F /fixture/.config/loops/alpha/claude/ssh_config owl-worker *"],"filesystem":{"denyRead":["/fixture/.config/loops","/fixture/.claude-pure"],"allowRead":["/fixture/.config/loops/alpha/claude"]}}})
+        serde_json::json!({"permissions":{"allow":["Bash(ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker *)", "Bash(ssh -F /fixture/.config/loops/alpha/claude/ssh_config owl-worker *)"]},"sandbox":{"excludedCommands":["ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker *","ssh -F /fixture/.config/loops/alpha/claude/ssh_config owl-worker *"],"filesystem":{"denyRead":["~/.config/loops","~/.claude-pure"],"allowRead":["~/.config/loops/alpha/claude"]}}})
     );
 }
 

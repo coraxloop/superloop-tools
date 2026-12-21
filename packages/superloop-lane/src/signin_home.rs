@@ -581,10 +581,10 @@ pub(crate) fn prepare_claude_charter(home: &Path) -> Result<()> {
         .map(PathBuf::from)
         .ok_or("HOME is absent")?;
     let charter = charter(&owner, None)?;
-    validate_charter(&charter)?;
+    validate_charter(&charter).map_err(|error| format!("claude-charter-source: {error}"))?;
     let directory = claude_fs::Directory::open(&owner, home, false)?;
     directory.check_home()?;
-    directory.ensure_charter_link(&charter)
+    directory.ensure_charter_link(&charter, false)
 }
 
 fn owner_uid() -> u32 {
@@ -731,6 +731,9 @@ fn check_location(settings: &mut Settings) {
 }
 
 fn verify(mut settings: Settings) -> Result<(u8, String)> {
+    if fs::symlink_metadata(settings.home.join("AGENTS.override.md")).is_ok() {
+        settings.missing.push("codex-charter-override".into());
+    }
     if let Some(refusal) = &settings.route_refusal {
         settings.missing.push(refusal.clone());
         return Ok(verification_report(&settings));
