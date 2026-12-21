@@ -321,6 +321,16 @@ pub trait Backend {
     /// the home a step dispatched from is where its observation belongs.
     fn config_dir(&self) -> Option<PathBuf>;
 
+    /// Path of the ordinary charter which the vendor may read at launch.
+    fn charter_path(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Version of the backend implementation making the observation.
+    fn backend_version(&self) -> &'static str {
+        env!("CARGO_PKG_VERSION")
+    }
+
     /// Name of the per-backend exclusive step lock.
     fn lock_file(&self) -> &'static str;
 
@@ -1978,6 +1988,93 @@ fn record_step_policy(config: &Config, run_dir: &Path) -> io::Result<()> {
     )
 }
 
+fn charter_observation(
+    source: Option<&Path>,
+    pure: bool,
+    backend_version: &str,
+    form: &str,
+) -> io::Result<serde_json::Value> {
+    use sha2::{Digest as _, Sha256};
+
+    let at_utc = utc_stamp().ok_or_else(|| io::Error::other("charter observation clock"))?;
+    let mut record = serde_json::json!({
+        "meaning": "observed_for_launch",
+        "loaded": "unknown",
+        "at_utc": at_utc,
+        "backend_version": backend_version,
+        "form": form,
+    });
+    if pure {
+        record["state"] = "excluded_pure".into();
+        return Ok(record);
+    }
+    let Some(source) = source else {
+        record["state"] = "absent_source".into();
+        return Ok(record);
+    };
+    record["source_path"] = source.to_string_lossy().into_owned().into();
+    record["source_path_bytes"] = serde_json::json!(source.as_os_str().as_bytes());
+    if let Ok(target) = fs::read_link(source) {
+        record["link_target"] = target.to_string_lossy().into_owned().into();
+        record["link_target_bytes"] = serde_json::json!(target.as_os_str().as_bytes());
+    }
+    let mut file = match File::open(source) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            record["state"] = "absent_source".into();
+            return Ok(record);
+        }
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("charter source is not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    record["state"] = "observed".into();
+    record["opened_file"] = serde_json::json!({
+        "dev": metadata.dev(), "ino": metadata.ino(), "uid": metadata.uid(),
+        "gid": metadata.gid(), "mode": metadata.mode(), "mtime": metadata.mtime(),
+        "mtime_nsec": metadata.mtime_nsec(), "ctime": metadata.ctime(),
+        "ctime_nsec": metadata.ctime_nsec(),
+    });
+    let mut sha256 = String::with_capacity(64);
+    for byte in Sha256::digest(&bytes) {
+        let _ = write!(sha256, "{byte:02x}");
+    }
+    record["sha256"] = sha256.into();
+    record["byte_length"] = bytes.len().into();
+    Ok(record)
+}
+
+fn record_charter_observation(
+    backend: &dyn Backend,
+    config: &Config,
+    run_dir: &Path,
+) -> io::Result<()> {
+    let path = run_dir.join("backend-settings.json");
+    let mut evidence: serde_json::Value = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(error) => return Err(error),
+    };
+    if !evidence.is_object() {
+        return Err(io::Error::other("backend evidence is not an object"));
+    }
+    evidence["charter_observation"] = charter_observation(
+        backend.charter_path().as_deref(),
+        config.pure(),
+        backend.backend_version(),
+        if config.session.is_some() {
+            "resume"
+        } else {
+            "fresh"
+        },
+    )?;
+    atomic_write(&path, evidence.to_string().as_bytes())
+}
+
 fn recorded_step_policy(run_dir: &Path, name: &str) -> io::Result<Config> {
     let record: serde_json::Value =
         serde_json::from_slice(&fs::read(run_dir.join(STEP_POLICY_FILE))?)?;
@@ -2613,7 +2710,17 @@ fn execute_with_clock(
             _ => None,
         })
         .and_then(|reason| backend.refusal_token(reason));
-    let session_load = backend.session_start_evidence(step_region.as_deref().unwrap_or_default());
+    let session_load = backend
+        .session_start_evidence(step_region.as_deref().unwrap_or_default())
+        .map(|mut evidence| {
+            if let Ok(bytes) = fs::read(run_dir.join("backend-settings.json"))
+                && let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(observation) = settings.get("charter_observation")
+            {
+                evidence["charter_observation"] = observation.clone();
+            }
+            evidence
+        });
     let session_load_written = session_load.as_ref().is_none_or(|evidence| {
         atomic_write(
             &run_dir.join(SESSION_LOAD_FILE),
@@ -4249,6 +4356,8 @@ fn run_child(
         return Ok(ChildResult::NotStarted(signal));
     }
     record_step_policy(config, run_dir).map_err(|error| format!("step policy record: {error}"))?;
+    record_charter_observation(backend, config, run_dir)
+        .map_err(|error| format!("charter observation: {error}"))?;
     let mut child = command
         .stdin(Stdio::from(input))
         .stdout(Stdio::from(events))
@@ -7939,6 +8048,34 @@ mod tests {
                 .expect("stderr")
                 .contains("prior denied action recovered")
         );
+
+        // The same evidence route observes each backend's ordinary charter
+        // immediately before either kind of launch, without claiming loading.
+        for leaf in ["AGENTS.md", "CLAUDE.md", ".gemini/AGENTS.md"] {
+            let source = fixture.0.join(leaf);
+            fs::create_dir_all(source.parent().expect("charter parent")).expect("parent");
+            let target = fixture.0.join("published-charter");
+            fs::write(&target, b"charter bytes\n").expect("target");
+            std::os::unix::fs::symlink(&target, &source).expect("link");
+            for form in ["fresh", "resume"] {
+                let observed = super::charter_observation(Some(&source), false, "0.28.0", form)
+                    .expect("observation");
+                assert_eq!(observed["state"], "observed");
+                assert_eq!(observed["form"], form);
+                assert_eq!(observed["loaded"], "unknown");
+                assert_eq!(observed["byte_length"], 14);
+                assert!(observed["opened_file"]["ino"].is_number());
+                assert_eq!(observed["link_target"].as_str(), target.to_str());
+            }
+            fs::remove_file(&source).expect("remove link");
+            let absent = super::charter_observation(Some(&source), false, "0.28.0", "fresh")
+                .expect("absent");
+            assert_eq!(absent["state"], "absent_source");
+            let pure = super::charter_observation(Some(&target), true, "0.28.0", "resume")
+                .expect("pure exclusion");
+            assert_eq!(pure["state"], "excluded_pure");
+            assert!(pure.get("sha256").is_none());
+        }
     }
 
     /// ´claim:lanelifecycle:a-settled-report-outlives-the-lock-of-the-driver-that-published-it´

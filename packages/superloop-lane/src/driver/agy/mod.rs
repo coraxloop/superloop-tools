@@ -912,6 +912,14 @@ impl Backend for AgyBackend {
         self.home.clone()
     }
 
+    fn charter_path(&self) -> Option<PathBuf> {
+        self.config_dir().map(|home| home.join(".gemini/AGENTS.md"))
+    }
+
+    fn backend_version(&self) -> &'static str {
+        env!("CARGO_PKG_VERSION")
+    }
+
     fn lock_file(&self) -> &'static str {
         crate::driver::monitor_lock::AGY_LOCK_FILE
     }

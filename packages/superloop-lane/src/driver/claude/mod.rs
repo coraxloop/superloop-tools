@@ -251,6 +251,14 @@ impl Backend for ClaudeBackend {
         self.home.clone()
     }
 
+    fn charter_path(&self) -> Option<PathBuf> {
+        self.config_dir().map(|home| home.join("CLAUDE.md"))
+    }
+
+    fn backend_version(&self) -> &'static str {
+        env!("CARGO_PKG_VERSION")
+    }
+
     fn lock_file(&self) -> &'static str {
         crate::driver::monitor_lock::CLAUDE_LOCK_FILE
     }
