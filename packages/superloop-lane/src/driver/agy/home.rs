@@ -79,7 +79,7 @@ pub(super) fn prepare(home: &Path) -> Result<(), String> {
 fn prepare_with_source(home: &Path, charter: &Path) -> Result<(), String> {
     crate::signin_home::validate_charter(charter).map_err(|_| {
         format!(
-            "agy-charter-source: published worker charter at {} is missing or unreadable; restore the configured instance publication before retrying",
+            "agy-charter-source: published worker charter at {} is missing or unreadable; restore the instance publication before retrying",
             charter.display()
         )
     })?;
@@ -239,6 +239,6 @@ mod tests {
         std::os::unix::fs::symlink(&outside, home.join(".gemini")).expect("alias");
         let refusal = prepare_with_source(&home, &charter).expect_err("alias refusal");
         assert!(refusal.starts_with("agy-gemini-unsafe:"), "{refusal}");
-        assert!(!outside.join("AGENTS.md").exists());
+        assert!(fs::read_dir(&outside).expect("alias target").next().is_none());
     }
 }
