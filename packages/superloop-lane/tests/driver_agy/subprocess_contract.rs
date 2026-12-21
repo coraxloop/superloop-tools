@@ -210,6 +210,55 @@ fn agy_reconstruction_refuses_missing_mode_and_clears_dead_lock() {
     );
     assert!(diagnostic.contains("retire this run"), "{diagnostic}");
     assert!(!lock.exists(), "dead lock remained");
+    let report = fs::read_to_string(run_dir.join("run-report.txt")).expect("settled refusal");
+    assert!(report.contains("verdict=FAILED"), "{report}");
+    assert!(
+        report.contains("refusal=resume_step_policy_missing-pid-4294967295-"),
+        "{report}"
+    );
+}
+
+/// # Panics
+/// Panics if an ERROR finish needs a missing prior mode to reconstruct failure.
+/// ´test:integration:agy-error-reconstruction-needs-no-prior-mode´
+#[test]
+fn agy_error_reconstruction_needs_no_prior_mode() {
+    let fixture = Fixture::new();
+    let first = fixture.run("start", &["-t60", "-nfirst", "hello"], b"");
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    let run_dir = fixture.fresh_run_dir("first");
+    let settings = run_dir.join("backend-settings.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings).expect("settings")).expect("JSON");
+    saved.as_object_mut().expect("object").remove("step_policy");
+    fs::write(&settings, saved.to_string()).expect("legacy settings");
+    let events_path = run_dir.join("events.jsonl");
+    let events = fs::read_to_string(&events_path).expect("events");
+    assert!(events.contains("\"status\":\"SUCCESS\""));
+    fs::write(
+        &events_path,
+        events.replace("\"status\":\"SUCCESS\"", "\"status\":\"ERROR\""),
+    )
+    .expect("error result");
+    fs::remove_file(run_dir.join("run-report.txt")).expect("simulate lost report");
+    fs::write(run_dir.join(".agy-lane.lock"), b"4294967295\n").expect("dead holder");
+    let resumed = fixture.run(
+        "resume",
+        &[
+            "-t60",
+            "-r",
+            "session-1",
+            "-d",
+            run_dir.to_str().expect("run path"),
+            "-nsecond",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(resumed.status.code(), Some(0), "{resumed:?}");
+    let report = fs::read_to_string(run_dir.join("steps/first/run-report.txt"))
+        .expect("archived failed report");
+    assert!(report.contains("verdict=FAILED"), "{report}");
 }
 
 /// # Panics

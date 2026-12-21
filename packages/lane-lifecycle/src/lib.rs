@@ -1764,9 +1764,26 @@ fn recover_dead_lock(
             pid: Some(pid),
         })?;
     if let Some((events, result)) = transcript_terminal_result(backend, run_dir, false) {
-        if backend.reconstruction_requires_recorded_mode()
+        if !result.is_error()
+            && backend.reconstruction_requires_recorded_mode()
             && let Err(error) = recorded_step_policy(run_dir, &prior_name)
         {
+            let cause = error.to_string();
+            let cause_token: String = cause
+                .chars()
+                .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+                .collect();
+            let mut report = report_bytes(&prior_name, 1, 0, 0, Verdict::Failed, 0, run_text);
+            annotate_refusal(
+                &mut report,
+                &format!("resume_step_policy_missing-pid-{pid}-{cause_token}"),
+            );
+            atomic_write(&run_dir.join("run-report.txt"), &report).map_err(|_error| {
+                ResumeRefusal::CrashRecovery {
+                    path: path.clone(),
+                    pid: Some(pid),
+                }
+            })?;
             fs::remove_file(&path)
                 .and_then(|()| sync_directory(run_dir))
                 .map_err(|_error| ResumeRefusal::CrashRecovery {
@@ -1775,7 +1792,7 @@ fn recover_dead_lock(
                 })?;
             return Err(ResumeRefusal::StepPolicy {
                 path,
-                cause: error.to_string(),
+                cause: format!("dead holder pid {pid}: {cause}"),
             });
         }
         reconstruct_finish(
@@ -2074,14 +2091,14 @@ fn charter_observation_at(
         "backend_version_source": "driver_package",
         "form": form,
     });
+    if pure {
+        record["state"] = "excluded_pure".into();
+        return record;
+    }
     if at_utc.is_none() {
         record["state"] = "observation_error".into();
         record["error_kind"] = "clock_unavailable".into();
         record["error_stage"] = "clock".into();
-        return record;
-    }
-    if pure {
-        record["state"] = "excluded_pure".into();
         return record;
     }
     let Some(source) = source else {
@@ -2090,17 +2107,18 @@ fn charter_observation_at(
     };
     record["source_path"] = source.to_string_lossy().into_owned().into();
     record["source_path_bytes"] = serde_json::json!(source.as_os_str().as_bytes());
-    if let Ok(target) = fs::read_link(source) {
+    let link_target = fs::read_link(source).ok();
+    if let Some(target) = &link_target {
         record["link_target"] = target.to_string_lossy().into_owned().into();
         record["link_target_bytes"] = serde_json::json!(target.as_os_str().as_bytes());
     }
-    let opened_path = match fs::read_link(source) {
-        Ok(target) if target.is_absolute() => target,
-        Ok(target) => source
+    let opened_path = match link_target {
+        Some(target) if target.is_absolute() => target,
+        Some(target) => source
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join(target),
-        Err(_) => source.to_path_buf(),
+        None => source.to_path_buf(),
     };
     // req:output:charter-observation-never-refuses-launch: a FIFO must not
     // wait for a writer, and a second symlink is evidence rather than a read.
@@ -2151,6 +2169,7 @@ fn charter_observation_at(
     if bytes.len() > 1_048_576 {
         record["state"] = "capped".into();
         record["byte_length_seen"] = bytes.len().into();
+        record["file_size"] = metadata.len().into();
         return record;
     }
     record["state"] = "observed".into();
@@ -2160,11 +2179,10 @@ fn charter_observation_at(
         "mtime_nsec": metadata.mtime_nsec(), "ctime": metadata.ctime(),
         "ctime_nsec": metadata.ctime_nsec(),
     });
-    let mut sha256 = String::with_capacity(64);
-    // The full digest is a stored checksum of the opened bytes for later
-    // comparison, not proof that the vendor loaded them. The file identity
-    // and observation time delimit what this checksum describes.
-    for byte in Sha256::digest(&bytes) {
+    let mut sha256 = String::with_capacity(16);
+    // This 16-hex SHA-256 prefix is a visual handle for the bytes observed
+    // from this descriptor. It binds nothing and does not prove loading.
+    for byte in Sha256::digest(&bytes).iter().take(8) {
         let _ = write!(sha256, "{byte:02x}");
     }
     record["sha256"] = sha256.into();
@@ -2180,12 +2198,16 @@ fn record_charter_observation(
     let path = run_dir.join("backend-settings.json");
     let mut evidence = match backend_settings_record(&path) {
         Ok(evidence) => evidence,
-        Err(error) => serde_json::json!({
-            "observation_record_error": format!("{:?}", error.kind()),
-        }),
+        Err(error) => {
+            let _preserved = fs::rename(&path, run_dir.join("backend-settings.unusable.json"));
+            serde_json::json!({
+                "observation_record_error": format!("{:?}", error.kind()),
+            })
+        }
     };
     evidence["charter_observation"] = if backend.boxed_runtime() {
         serde_json::json!({
+            "meaning": "observed_for_launch",
             "state": "not_observable_from_driver",
             "reason": "boxed vendor reads from its own runtime home",
             "loaded": "unknown",
@@ -8236,6 +8258,7 @@ mod tests {
                 assert_eq!(observed["form"], form);
                 assert_eq!(observed["loaded"], "unknown");
                 assert_eq!(observed["byte_length"], 14);
+                assert_eq!(observed["sha256"].as_str().expect("handle").len(), 16);
                 assert!(observed["opened_file"]["ino"].is_number());
                 assert_eq!(observed["link_target"].as_str(), target.to_str());
             }
@@ -8270,6 +8293,7 @@ mod tests {
         let observed = super::charter_observation(Some(&large), false, "0.28.0", "resume");
         assert_eq!(observed["state"], "capped");
         assert_eq!(observed["byte_length_seen"], 1_048_577);
+        assert_eq!(observed["file_size"], 1_048_577);
     }
 
     /// ´claim:lanelifecycle:charter-observation-records-open-failure´
@@ -8291,6 +8315,8 @@ mod tests {
         let observed = super::charter_observation_at(None, false, "0.28.0", "fresh", None);
         assert_eq!(observed["state"], "observation_error");
         assert_eq!(observed["error_stage"], "clock");
+        let pure = super::charter_observation_at(None, true, "0.28.0", "fresh", None);
+        assert_eq!(pure["state"], "excluded_pure");
     }
 
     /// ´claim:lanelifecycle:charter-observation-records-permission-failure´
@@ -8350,6 +8376,11 @@ mod tests {
         .expect("saved JSON");
         assert_eq!(saved["observation_record_error"], "InvalidData");
         assert_eq!(saved["charter_observation"]["loaded"], "unknown");
+        assert_eq!(
+            fs::read(fixture.0.join("backend-settings.unusable.json"))
+                .expect("preserved unusable evidence"),
+            b"not JSON"
+        );
 
         let settings = fixture.0.join("backend-settings.json");
         fs::remove_file(&settings).expect("replace prior evidence");
