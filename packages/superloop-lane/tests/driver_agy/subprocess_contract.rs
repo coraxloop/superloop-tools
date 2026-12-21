@@ -108,6 +108,8 @@ fn driver() -> &'static Path {
 #[test]
 fn agy_launch_records_charter_observation_forms() {
     let fixture = Fixture::new();
+    let charter = fixture.agy_home.join(".gemini/AGENTS.md");
+    fs::write(&charter, b"charter bytes\n").expect("charter source");
     let fresh = fixture.run("start", &["-t60", "-nfirst", "hello"], b"");
     assert_eq!(fresh.status.code(), Some(0), "{fresh:?}");
     let run_dir = fixture.fresh_run_dir("first");
@@ -117,7 +119,13 @@ fn agy_launch_records_charter_observation_forms() {
     .expect("fresh JSON");
     assert_eq!(saved["charter_observation"]["form"], "fresh");
     assert_eq!(saved["charter_observation"]["loaded"], "unknown");
-    assert_eq!(saved["charter_observation"]["state"], "absent_source");
+    assert_eq!(saved["charter_observation"]["state"], "observed");
+    assert_eq!(
+        saved["charter_observation"]["source_path"],
+        charter.to_string_lossy().as_ref()
+    );
+    assert_eq!(saved["charter_observation"]["byte_length"], 14);
+    fs::remove_file(&charter).expect("remove charter before resume");
 
     let resumed = fixture.run(
         "resume",
@@ -138,6 +146,26 @@ fn agy_launch_records_charter_observation_forms() {
     )
     .expect("resume JSON");
     assert_eq!(saved["charter_observation"]["form"], "resume");
+    assert_eq!(saved["charter_observation"]["state"], "absent_source");
+}
+
+/// # Panics
+/// Panics if a pure Agy launch hashes or names the ordinary-home charter.
+/// ´test:integration:agy-pure-launch-excludes-ordinary-charter-observation´
+#[test]
+fn agy_pure_launch_excludes_ordinary_charter_observation() {
+    let fixture = Fixture::new();
+    fixture.seed_pure_authority();
+    let result = fixture.run("start", &["-t60", "-nstep", "-P", "hello"], b"");
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    let saved: serde_json::Value = serde_json::from_slice(
+        &fs::read(fixture.fresh_run_dir("step").join("backend-settings.json"))
+            .expect("pure evidence"),
+    )
+    .expect("pure JSON");
+    assert_eq!(saved["charter_observation"]["state"], "excluded_pure");
+    assert!(saved["charter_observation"].get("sha256").is_none());
+    assert!(saved["charter_observation"].get("source_path").is_none());
 }
 
 /// # Panics
@@ -222,6 +250,48 @@ fn agy_reconstruction_reapplies_denied_turn_refusal() {
         "{prior}"
     );
     assert!(!run_dir.join("steps/first/last-message.txt").exists());
+}
+
+/// # Panics
+/// Panics if a reconstructed pure step checks a recorded path outside its run directory.
+/// ´test:integration:agy-reconstruction-binds-pure-cwd-to-run-directory´
+#[test]
+fn agy_reconstruction_binds_pure_cwd_to_run_directory() {
+    let fixture = Fixture::new();
+    fixture.seed_pure_authority();
+    let first = fixture.run("start", &["-t60", "-nfirst", "-P", "hello"], b"");
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    let run_dir = fixture.fresh_run_dir("first");
+    let settings = run_dir.join("backend-settings.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings).expect("settings")).expect("JSON");
+    saved["step_policy"]["workdir"] =
+        serde_json::json!(run_dir.join("other-cwd").as_os_str().as_encoded_bytes());
+    fs::write(&settings, saved.to_string()).expect("changed prior mode");
+    fs::remove_file(run_dir.join("run-report.txt")).expect("simulate lost report");
+    fs::write(run_dir.join(".agy-lane.lock"), b"4294967295\n").expect("dead holder");
+    let resumed = fixture.run(
+        "resume",
+        &[
+            "-t60",
+            "-r",
+            "session-1",
+            "-d",
+            run_dir.to_str().expect("run path"),
+            "-nsecond",
+            "-P",
+            "hello",
+        ],
+        b"",
+    );
+    assert_eq!(resumed.status.code(), Some(0), "{resumed:?}");
+    let prior = fs::read_to_string(run_dir.join("steps/first/run-report.txt"))
+        .expect("reconstructed prior report");
+    assert!(prior.contains("verdict=FAILED"), "{prior}");
+    assert!(
+        prior.contains("refusal=agy-pure-custody-incomplete"),
+        "{prior}"
+    );
 }
 
 #[allow(unsafe_code)]

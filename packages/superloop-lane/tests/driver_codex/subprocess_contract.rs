@@ -67,6 +67,9 @@ fn driver_priority_unresolved_registry_continues() {
 #[test]
 fn codex_launch_records_charter_observation_forms() {
     let harness = Harness::new("charter-observation-forms");
+    let charter = harness.home().join(".codex/AGENTS.md");
+    fs::create_dir_all(charter.parent().expect("charter directory")).expect("charter parent");
+    fs::write(&charter, b"charter bytes\n").expect("charter source");
     let first = harness.run(&[
         OsStr::new("-t60"),
         OsStr::new("-nfirst"),
@@ -80,7 +83,13 @@ fn codex_launch_records_charter_observation_forms() {
     .expect("fresh JSON");
     assert_eq!(saved["charter_observation"]["form"], "fresh");
     assert_eq!(saved["charter_observation"]["loaded"], "unknown");
-    assert_eq!(saved["charter_observation"]["state"], "absent_source");
+    assert_eq!(saved["charter_observation"]["state"], "observed");
+    assert_eq!(
+        saved["charter_observation"]["source_path"],
+        charter.to_string_lossy().as_ref()
+    );
+    assert_eq!(saved["charter_observation"]["byte_length"], 14);
+    fs::remove_file(&charter).expect("remove charter before resume");
 
     let second = harness.run(&[
         OsStr::new("-t60"),
@@ -97,6 +106,7 @@ fn codex_launch_records_charter_observation_forms() {
     )
     .expect("resume JSON");
     assert_eq!(saved["charter_observation"]["form"], "resume");
+    assert_eq!(saved["charter_observation"]["state"], "absent_source");
 }
 
 /// # Panics

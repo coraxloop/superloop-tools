@@ -114,6 +114,8 @@ use support::{Harness, argument};
 #[test]
 fn claude_launch_records_charter_observation_forms() {
     let fresh = Harness::new("charter-observation-fresh");
+    let charter = fresh.config().join("CLAUDE.md");
+    fs::write(&charter, b"charter bytes\n").expect("charter source");
     let result = fresh.run(&[
         OsStr::new("-t60"),
         OsStr::new("-nfresh"),
@@ -126,7 +128,12 @@ fn claude_launch_records_charter_observation_forms() {
     .expect("fresh JSON");
     assert_eq!(saved["charter_observation"]["form"], "fresh");
     assert_eq!(saved["charter_observation"]["loaded"], "unknown");
-    assert_eq!(saved["charter_observation"]["state"], "absent_source");
+    assert_eq!(saved["charter_observation"]["state"], "observed");
+    assert_eq!(
+        saved["charter_observation"]["source_path"],
+        charter.to_string_lossy().as_ref()
+    );
+    assert_eq!(saved["charter_observation"]["byte_length"], 14);
     let start: serde_json::Value = serde_json::from_slice(
         &fs::read(fresh.run_dir("fresh").join("session-load.json"))
             .expect("session start evidence"),
