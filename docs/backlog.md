@@ -3396,6 +3396,26 @@ Earlier status: OPEN — (2026-11-29, first cut) A development-only publisher no
 
 ### Loop entry and sign-in homes · `sec:toolsbacklog:open-homes`
 
+**Open Question (Claude allowRead can reopen a denied region)** · `open:homes:claude-allow-read-overlap`
+
+**OPEN.** (2026-12-21, Claude settings review Q4) The merge keeps owner `allowRead` entries. An owner entry inside `~/.config/loops` or `~/.claude-pure` may reopen part of a denied region; decide whether preparation should refuse an overlap. The measured narrowing and path forms are in `~/.cache/loops/orchestration/tmp/lanes/session/read-probe-1221/results.md`.
+
+**Problem (The Claude settings byte editor has no exact insertion test)** · `prob:homes:claude-settings-preserves-surrounding-json`
+
+**OPEN.** (2026-12-21, Claude settings review Q6) Add a unit case table for the JSON span editor and a byte-exact insertion assertion. The claim that it preserves the surrounding JSON text in `README.md:697` is currently untested for insertion; final parsing checks validity but not that claim.
+
+**Problem (The Claude sign-in paragraph sits under the Codex route)** · `prob:homes:claude-signin-paragraph-placement`
+
+**OPEN.** (2026-12-21, Claude settings review N1) Move the Claude preparation account in the lane README out of the paragraph headed by the Codex sign-in route, while retaining the labelled procedure's meaning.
+
+**Open Question (A spelling alias for the Claude publication link)** · `open:homes:claude-charter-link-alias`
+
+**OPEN.** (2026-12-21, Claude settings review N5) A link using `$HOME` spelling rather than the prepared absolute publication target refuses, even when it resolves to the same file. This fails closed; decide whether to recognize the alias without admitting an unmanaged publication route.
+
+**Problem (Charter observation error branch lacks a unit case)** · `prob:homes:charter-observation-inspection-error-test`
+
+**OPEN.** (2026-12-21, Claude settings review N6) Add a unit case that forces a Codex `AGENTS.override.md` metadata inspection error and verifies `override_present: null` with `override_error_kind`, rather than treating the error as absence.
+
 **Open Question (The entry’s interactive prompt route is measured)** · `open:homes:entry-interactive-prompt-route`
 
 **OPEN.** (2026-11-27) The loop entry's interactive path, a command that reads a hidden prompt, has never been measured. The entry starts the command as a background job of a non-interactive shell with its standard input re-attached, so whether the command keeps a controlling terminal and the terminal's foreground group, which a hidden prompt needs to read without being stopped, is to be measured with a throwaway value. It stands whatever becomes of publishing.

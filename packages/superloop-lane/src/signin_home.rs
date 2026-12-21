@@ -604,6 +604,12 @@ pub(crate) fn prepare_claude_charter(home: &Path) -> Result<()> {
             home.join("CLAUDE.md").display()
         ));
     }
+    if !directory.charter_link_matches(&charter)? {
+        return Err(format!(
+            "claude-charter-link: {} is not the instance publication link; run prepare-signin-home --backend claude LOOP --dry-run, then apply its digest",
+            home.join("CLAUDE.md").display()
+        ));
+    }
     directory.ensure_charter_link(&charter, false)
 }
 

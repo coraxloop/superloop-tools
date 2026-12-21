@@ -193,6 +193,23 @@ fn claude_launch_refuses_regular_charter_and_missing_publication() {
     assert!(fs::metadata(&charter).expect("regular retained").is_file());
     assert!(String::from_utf8_lossy(&result.stdout).contains("prepare-signin-home"));
 
+    let foreign = Harness::new("charter-foreign-link");
+    let charter = foreign.config().join("CLAUDE.md");
+    fs::remove_file(&charter).expect("managed link");
+    std::os::unix::fs::symlink("foreign-charter", &charter).expect("foreign link");
+    let result = foreign.run(&[
+        OsStr::new("-t60"),
+        OsStr::new("-nforeign"),
+        OsStr::new("prompt"),
+    ]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("refusal=claude-charter-link"));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("prepare-signin-home"));
+    assert_eq!(
+        fs::read_link(&charter).expect("foreign link retained"),
+        std::path::Path::new("foreign-charter")
+    );
+
     let missing = Harness::new("charter-source-missing");
     fs::remove_file(
         missing
