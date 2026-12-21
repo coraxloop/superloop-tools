@@ -3402,7 +3402,7 @@ Earlier status: OPEN — (2026-11-29, first cut) A development-only publisher no
 
 **Problem (The Claude settings byte editor has no exact insertion test)** · `prob:homes:claude-settings-preserves-surrounding-json`
 
-**OPEN.** (2026-12-21, Claude settings review Q6) Add a unit case table for the JSON span editor and a byte-exact insertion assertion. The claim that it preserves the surrounding JSON text in `README.md:697` is currently untested for insertion; final parsing checks validity but not that claim.
+**OPEN.** (2026-12-21, Claude settings review Q6) Add a unit case table for the JSON span editor and a byte-exact insertion assertion. The lane guide's line 697 claims that it preserves the surrounding JSON text; that claim is currently untested for insertion. Final parsing checks validity but not preservation.
 
 **Problem (The Claude sign-in paragraph sits under the Codex route)** · `prob:homes:claude-signin-paragraph-placement`
 
