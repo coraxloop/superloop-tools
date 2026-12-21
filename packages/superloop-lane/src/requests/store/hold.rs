@@ -64,6 +64,7 @@ struct Hold {
     read_bytes: u64,
     hashed_bytes: u64,
     byte_overflow: bool,
+    active: bool,
     cpu_start: Option<Duration>,
     cpu_thread: Option<std::thread::ThreadId>,
     cpu_ms: Option<u64>,
@@ -97,6 +98,7 @@ impl Hold {
             read_bytes: 0,
             hashed_bytes: 0,
             byte_overflow: false,
+            active: false,
             cpu_start: None,
             cpu_thread: None,
             cpu_ms: None,
@@ -219,6 +221,10 @@ impl Guard {
             hold.cpu_thread = Some(std::thread::current().id());
         }
         ACTIVE.with(|slot| *slot.borrow_mut() = Arc::downgrade(&self.hold));
+        if let Ok(mut hold) = self.hold.lock() {
+            hold.active = true;
+        }
+        execute_command::rubric::set_thread_digest_observer(Some(hashed_bytes));
     }
     pub fn waited(&mut self, started: Instant) {
         if let Ok(hold) = self.hold.lock() {
@@ -240,6 +246,7 @@ impl Guard {
                 None
             };
             self.line = Some(hold.line(self.wait, now));
+            hold.active = false;
         }
     }
 }
@@ -291,6 +298,7 @@ fn count_bytes(bytes: usize, hashed: bool) {
     ACTIVE.with(|slot| {
         if let Some(hold) = slot.borrow().upgrade()
             && let Ok(mut hold) = hold.lock()
+            && hold.active
         {
             let amount = u64::try_from(bytes).unwrap_or(u64::MAX);
             let counter = if hashed {
@@ -475,6 +483,34 @@ mod tests {
         assert_eq!(value["byte_overflow"], false);
         assert!(value["owner_thread_cpu_ms"].is_u64() || value["owner_thread_cpu_ms"].is_null());
         assert!(value["helper_cpu_ms"].is_null());
+    }
+
+    /// ´test:unit:exclusive-hold-counts-digest-owner-submissions´
+    #[test]
+    fn exclusive_hold_counts_digest_owner_submissions() {
+        let mut guard = Guard::prepare(Some("R:1a"));
+        guard.acquired(Instant::now());
+        let sources = [
+            serde_json::json!({"registry":1}),
+            serde_json::json!({"modes":[1,2,3]}),
+            serde_json::json!({"learned":"history"}),
+            serde_json::json!({"rubric":"text"}),
+        ];
+        let bytes = sources
+            .iter()
+            .map(|value| serde_json::to_vec(value).unwrap().len())
+            .sum::<usize>();
+        for value in sources {
+            let _source =
+                execute_command::snapshot::Source::new("revision".to_owned(), value).unwrap();
+        }
+        let _registry = execute_command::rubric::sha256_digest(b"registry row");
+        guard.releasing();
+        let line = guard.line.as_ref().unwrap();
+        let text = std::str::from_utf8(&line.bytes[..line.len]).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(text.strip_prefix("door-request-lock ").unwrap()).unwrap();
+        assert_eq!(value["hashed_bytes"], bytes + b"registry row".len());
     }
 
     /// ´test:unit:exclusive-hold-counts-each-production-leaf-read´

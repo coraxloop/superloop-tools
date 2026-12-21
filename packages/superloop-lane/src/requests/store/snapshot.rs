@@ -185,7 +185,6 @@ impl Store {
                     return Err(problem("door-rubric-unavailable", "rubric exceeds bound"));
                 }
                 let readable = loop_readable(&path, loop_uid, group);
-                super::hold::hashed_bytes(text.len());
                 Ok(
                     json!({"path":path,"sha256":execute_command::rubric::sha256_digest(text.as_bytes()),"text":if readable {None} else {Some(text)},"agent":table}),
                 )
@@ -224,7 +223,6 @@ impl Store {
         let stamp = now_nanos().to_string();
         let learned_bytes = serde_json::to_vec(&learned)
             .map_err(|error| problem("requests-learned-index", error.to_string()))?;
-        super::hold::hashed_bytes(learned_bytes.len());
         let snapshot = PolicySnapshot {
             schema: 1,
             loop_name: self.loop_name.clone(),
@@ -274,7 +272,6 @@ impl Store {
         File::from(directory)
             .sync_all()
             .map_err(|error| problem("execute-command-snapshot-custody", error.to_string()))?;
-        super::hold::hashed_bytes(bytes.len());
         Ok(
             json!({"published":true,"path":self.loop_root.join("policy/snapshot.json"),"sha256":execute_command::rubric::sha256_digest(&bytes),"written_at":stamp}),
         )

@@ -94,6 +94,11 @@ const SHA256_ROUND_CONSTANTS: [u32; 64] = [
 #[must_use]
 pub fn sha256_digest(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
+    DIGEST_OBSERVER.with(|observer| {
+        if let Some(record) = observer.get() {
+            record(bytes.len());
+        }
+    });
     let digest = sha256(bytes);
     let mut encoded = String::with_capacity(64);
     for byte in digest {
@@ -101,6 +106,16 @@ pub fn sha256_digest(bytes: &[u8]) -> String {
         encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     encoded
+}
+
+thread_local! {
+    static DIGEST_OBSERVER: std::cell::Cell<Option<fn(usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Observe bytes submitted to local digests on this thread.
+/// The caller controls the observer's lifetime and attribution.
+pub fn set_thread_digest_observer(observer: Option<fn(usize)>) {
+    DIGEST_OBSERVER.with(|slot| slot.set(observer));
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
