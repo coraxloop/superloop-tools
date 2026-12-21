@@ -6667,57 +6667,77 @@ pub(crate) mod tests {
     fn door_p0_measurement_b_fixture() {
         use std::io::Write as _;
 
+        const SAMPLES_PER_POPULATION: usize = 4;
+        let build_profile = std::env::current_exe()
+            .expect("test executable")
+            .ancestors()
+            .filter_map(|path| path.file_name().and_then(|name| name.to_str()))
+            .find(|name| matches!(*name, "debug" | "release" | "gate"))
+            .unwrap_or("unknown")
+            .to_owned();
         let mut roots = Vec::new();
         let mut addressed = Vec::new();
-        for unrelated in [8_usize, 80] {
-            let fixture = Fixture::new();
-            roots.push(fixture.home.clone());
-            let store = fixture.store();
-            let target = fixture_request("R", "1a", 3000, Mode::Audit, "undecided");
-            addressed.push(serde_json::to_vec(target.value()).expect("target bytes"));
-            store.file(target).expect("addressed request");
-            let mut unrelated_payload_bytes = 0_usize;
-            for index in 0..unrelated {
-                let nonce = format!("{index:04x}");
-                let row = fixture_request("S", &nonce, 3001, Mode::Audit, "undecided");
-                unrelated_payload_bytes +=
-                    serde_json::to_vec(row.value()).expect("row bytes").len();
-                store.file(row).expect("unrelated request");
-            }
-            let started = std::time::Instant::now();
-            let read = fixture
-                .command(&["status", "alpha"], b"")
-                .expect("status command");
-            let read_us = started.elapsed().as_micros();
-            assert_eq!(
-                read["door_judgements"]
-                    .as_array()
-                    .expect("status rows")
-                    .len(),
-                unrelated + 1
-            );
-            let decision = json!([{"id":"R:1a","action":"mark","reason":"measurement fixture"}]);
-            let input = serde_json::to_vec(&decision).expect("decision bytes");
-            let started = std::time::Instant::now();
-            let changed = fixture
-                .command(&["triage", "alpha", "R"], &input)
-                .expect("triage command");
-            let change_us = started.elapsed().as_micros();
-            assert_eq!(changed["changed"], 1);
-            let target_rows = store.list_run("R").expect("target read");
-            assert_eq!(target_rows.len(), 1);
-            assert_eq!(target_rows[0].value()["state"], "marked");
-            writeln!(std::io::stderr().lock(), "B_FIXTURE {}", json!({
+        for sample_index in 0..SAMPLES_PER_POPULATION {
+            for unrelated in if sample_index % 2 == 0 {
+                [8_usize, 80]
+            } else {
+                [80, 8]
+            } {
+                let fixture = Fixture::new();
+                roots.push(fixture.home.clone());
+                let store = fixture.store();
+                let target = fixture_request("R", "1a", 3000, Mode::Audit, "undecided");
+                addressed.push(serde_json::to_vec(target.value()).expect("target bytes"));
+                store.file(target).expect("addressed request");
+                let mut unrelated_payload_bytes = 0_usize;
+                for index in 0..unrelated {
+                    let nonce = format!("{index:04x}");
+                    let row = fixture_request("S", &nonce, 3001, Mode::Audit, "undecided");
+                    unrelated_payload_bytes +=
+                        serde_json::to_vec(row.value()).expect("row bytes").len();
+                    store.file(row).expect("unrelated request");
+                }
+                let started = std::time::Instant::now();
+                let read = fixture
+                    .command(&["status", "alpha"], b"")
+                    .expect("status command");
+                let read_us = started.elapsed().as_micros();
+                assert_eq!(
+                    read["door_judgements"]
+                        .as_array()
+                        .expect("status rows")
+                        .len(),
+                    unrelated + 1
+                );
+                let decision =
+                    json!([{"id":"R:1a","action":"mark","reason":"measurement fixture"}]);
+                let input = serde_json::to_vec(&decision).expect("decision bytes");
+                let started = std::time::Instant::now();
+                let changed = fixture
+                    .command(&["triage", "alpha", "R"], &input)
+                    .expect("triage command");
+                let change_us = started.elapsed().as_micros();
+                assert_eq!(changed["changed"], 1);
+                let target_rows = store.list_run("R").expect("target read");
+                assert_eq!(target_rows.len(), 1);
+                assert_eq!(target_rows[0].value()["state"], "marked");
+                writeln!(std::io::stderr().lock(), "B_FIXTURE {}", json!({
                 "kind":"request-command-fixture","request_count":unrelated + 1,
+                "build_profile":build_profile,"debug_assertions":cfg!(debug_assertions),
+                "sample_index":sample_index,"samples_per_population":SAMPLES_PER_POPULATION,
                 "unrelated_records":unrelated,"unrelated_payload_bytes":unrelated_payload_bytes,
                 "addressed_payload_bytes":addressed.last().expect("target").len(),
                 "read_command":"requests status alpha","read_us":read_us,
                 "change_command":"requests triage alpha R < DECISION_JSON","change_us":change_us,
                 "decision_bytes":input.len(),"root":fixture.home
             })).expect("measurement output");
+            }
         }
-        assert_ne!(roots[0], roots[1]);
-        assert_eq!(addressed[0], addressed[1]);
+        assert_eq!(
+            roots.iter().collect::<std::collections::HashSet<_>>().len(),
+            roots.len()
+        );
+        assert!(addressed.iter().all(|bytes| bytes == &addressed[0]));
     }
 
     /// ´test:unit:snapshot-failure-preserves-durable-door-filings´
