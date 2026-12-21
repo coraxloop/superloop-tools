@@ -4,6 +4,7 @@ use nix::fcntl::{AtFlags, OFlag, OpenHow, RenameFlags, ResolveFlag, openat2, ren
 use nix::sys::stat::{Mode, SFlag, fstat, fstatat, mkdirat};
 use nix::unistd::symlinkat;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -70,23 +71,13 @@ pub(super) fn prepare(home: &Path) -> Result<(), String> {
     let owner = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("agy-home-unregistered-loop")?;
-    let default = crate::signin_home::charter(&owner, None)
+    let charter = crate::signin_home::charter(&owner, None)
         .map_err(|error| format!("agy-charter-source: {error}"))?;
-    let codex_link = home.with_file_name("codex").join("AGENTS.md");
-    let charter = match std::fs::read_link(&codex_link) {
-        Ok(path) if path.is_absolute() => path,
-        Ok(_) => {
-            return Err("agy-charter-source: configured Codex charter link is relative".into());
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => default,
-        Err(error) => {
-            return Err(format!(
-                "agy-charter-source: {}: {error}",
-                codex_link.display()
-            ));
-        }
-    };
-    crate::signin_home::validate_charter(&charter).map_err(|_| {
+    prepare_with_source(home, &charter)
+}
+
+fn prepare_with_source(home: &Path, charter: &Path) -> Result<(), String> {
+    crate::signin_home::validate_charter(charter).map_err(|_| {
         format!(
             "agy-charter-source: published worker charter at {} is missing or unreadable; restore the configured instance publication before retrying",
             charter.display()
@@ -134,9 +125,13 @@ pub(super) fn prepare(home: &Path) -> Result<(), String> {
     std::fs::File::open("/dev/urandom")
         .and_then(|mut source| source.read_exact(&mut nonce))
         .map_err(|error| format!("agy-charter-link: temporary name: {error}"))?;
-    let nonce: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
-    let staged = format!(".AGENTS.md.{nonce}");
-    symlinkat(&charter, &gemini, staged.as_str())
+    let mut nonce_hex = String::with_capacity(32);
+    for byte in nonce {
+        write!(&mut nonce_hex, "{byte:02x}")
+            .map_err(|error| format!("agy-charter-link: temporary name: {error}"))?;
+    }
+    let staged = format!(".AGENTS.md.{nonce_hex}");
+    symlinkat(charter, &gemini, staged.as_str())
         .map_err(|error| format!("agy-charter-link: {error}"))?;
     let result = (|| {
         let current = fstatat(&gemini, "AGENTS.md", AtFlags::AT_SYMLINK_NOFOLLOW);
@@ -149,7 +144,7 @@ pub(super) fn prepare(home: &Path) -> Result<(), String> {
                     "/proc/self/fd/{}/AGENTS.md",
                     std::os::fd::AsRawFd::as_raw_fd(&gemini)
                 ));
-                if current.as_ref().is_ok_and(|target| target == &charter) {
+                if current.as_ref().is_ok_and(|target| target == charter) {
                     return Ok(());
                 }
                 renameat2(
@@ -171,7 +166,7 @@ pub(super) fn prepare(home: &Path) -> Result<(), String> {
                         RenameFlags::RENAME_EXCHANGE,
                     )
                     .map_err(|error| {
-                        format!("agy-charter-link: restore unexpected object: {error}")
+                        format!("agy-charter-link: restore unexpected object from {staged}: {error}")
                     })?;
                     return Err(
                         "agy-charter-link: unexpected object appeared during replacement".into(),
@@ -179,14 +174,31 @@ pub(super) fn prepare(home: &Path) -> Result<(), String> {
                 }
                 Ok(())
             }
-            Err(nix::errno::Errno::ENOENT) => renameat2(
+            Err(nix::errno::Errno::ENOENT) => match renameat2(
                 &gemini,
                 staged.as_str(),
                 &gemini,
                 "AGENTS.md",
                 RenameFlags::RENAME_NOREPLACE,
-            )
-            .map_err(|error| format!("agy-charter-link: {error}")),
+            ) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                if error == nix::errno::Errno::EEXIST {
+                    let present = fstatat(&gemini, "AGENTS.md", AtFlags::AT_SYMLINK_NOFOLLOW)
+                        .map_err(|error| format!("agy-charter-link: {error}"))?;
+                    if SFlag::from_bits_truncate(present.st_mode) == SFlag::S_IFLNK
+                        && std::fs::read_link(format!(
+                            "/proc/self/fd/{}/AGENTS.md",
+                            std::os::fd::AsRawFd::as_raw_fd(&gemini)
+                        ))
+                        .is_ok_and(|target| target == charter)
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(format!("agy-charter-link: {error}"))
+                }
+            },
             Err(error) => Err(format!("agy-charter-link: {error}")),
         }
     })();
@@ -200,4 +212,31 @@ pub(super) fn prepare(home: &Path) -> Result<(), String> {
         );
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prepare_with_source;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// # Panics
+    /// Panics only if the local fixture or alias refusal fails.
+    /// ´test:unit:agy-gemini-alias-refuses-before-writing´
+    #[test]
+    fn gemini_alias_refuses_before_writing_through_it() {
+        let root = tempfile::tempdir().expect("root");
+        let home = root.path().join("agy");
+        let outside = root.path().join("outside");
+        fs::create_dir(&home).expect("home");
+        fs::create_dir(&outside).expect("outside");
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("home mode");
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).expect("outside mode");
+        let charter = root.path().join("charter.md");
+        fs::write(&charter, b"charter\n").expect("charter");
+        std::os::unix::fs::symlink(&outside, home.join(".gemini")).expect("alias");
+        let refusal = prepare_with_source(&home, &charter).expect_err("alias refusal");
+        assert!(refusal.starts_with("agy-gemini-unsafe:"), "{refusal}");
+        assert!(!outside.join("AGENTS.md").exists());
+    }
 }

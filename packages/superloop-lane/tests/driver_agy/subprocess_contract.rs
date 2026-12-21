@@ -370,6 +370,9 @@ impl Fixture {
         fs::create_dir_all(charter.parent().expect("charter parent")).expect("charter directory");
         fs::write(&charter, b"synthetic charter\n").expect("charter");
         fs::create_dir_all(agy_home.join(".gemini/antigravity-cli")).expect("auth directory");
+        fs::set_permissions(&agy_home, fs::Permissions::from_mode(0o700)).expect("agy home mode");
+        fs::set_permissions(agy_home.join(".gemini"), fs::Permissions::from_mode(0o700))
+            .expect("gemini mode");
         fs::write(
             agy_home.join(".gemini/antigravity-cli/antigravity-oauth-token-unified"),
             b"synthetic-token",
@@ -1244,14 +1247,14 @@ fn agy_ordinary_charter_link_is_managed() {
     )
     .expect("restore gemini mode");
 
-    let configured = fixture.home.join("custom-worker-charter.md");
-    fs::write(&configured, b"configured\n").expect("configured charter");
+    let substituted = fixture.home.join("custom-worker-charter.md");
+    fs::write(&substituted, b"substituted\n").expect("alternate charter");
     let codex = fixture.agy_home.with_file_name("codex");
     fs::create_dir_all(&codex).expect("codex home");
-    std::os::unix::fs::symlink(&configured, codex.join("AGENTS.md")).expect("configured link");
-    let configured_run = fixture.run("start", &["-t60", "-nseventh", "hello"], b"");
-    assert_eq!(configured_run.status.code(), Some(0), "{configured_run:?}");
-    assert_eq!(fs::read_link(&link).expect("configured link"), configured);
+    std::os::unix::fs::symlink(&substituted, codex.join("AGENTS.md")).expect("alternate link");
+    let seventh = fixture.run("start", &["-t60", "-nseventh", "hello"], b"");
+    assert_eq!(seventh.status.code(), Some(0), "{seventh:?}");
+    assert_eq!(fs::read_link(&link).expect("instance link"), charter);
     fs::set_permissions(&fixture.agy_home, fs::Permissions::from_mode(0o770))
         .expect("unsafe home mode");
     let unsafe_home = fixture.run("start", &["-t60", "-neighth", "hello"], b"");
