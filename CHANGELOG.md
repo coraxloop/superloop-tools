@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-21
+
 ### Added
 
 - Deliver the instance publication to ordinary Agy homes through a managed `.gemini/AGENTS.md` link, and document the one-part installer render bound of 22,000 bytes. Compatibility: every ordinary Agy step now needs the instance publication installed and readable. Operations must check each Agy home and `.gemini` for caller ownership and no group or other write; a missing publication reports `agy-charter-source`, an unsafe home `agy-home-unsafe`, and an unsafe `.gemini` `agy-gemini-unsafe`. Before installing, operations must replace any regular file or directory at `<agy home>/.gemini/AGENTS.md`; the driver refuses that object with `agy-charter-link` and never removes it. No per-loop charter registration is owed.
@@ -1609,7 +1611,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.27.1...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.28.0...HEAD
+[0.28.0]: https://github.com/coraxloop/superloop-tools/compare/v0.27.1...v0.28.0
 [0.27.1]: https://github.com/coraxloop/superloop-tools/compare/v0.27.0...v0.27.1
 [0.27.0]: https://github.com/coraxloop/superloop-tools/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/coraxloop/superloop-tools/compare/v0.25.0...v0.26.0
