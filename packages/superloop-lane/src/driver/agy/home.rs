@@ -6,6 +6,7 @@ use nix::unistd::symlinkat;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Read;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 fn previous(selected: &Path) -> bool {
@@ -83,6 +84,33 @@ fn prepare_with_source(home: &Path, charter: &Path) -> Result<(), String> {
             charter.display()
         )
     })?;
+    let gemini = checked_gemini(home)?;
+    let mut nonce = [0_u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut nonce))
+        .map_err(|error| format!("agy-charter-link: temporary name: {error}"))?;
+    let mut nonce_hex = String::with_capacity(32);
+    for byte in nonce {
+        write!(&mut nonce_hex, "{byte:02x}")
+            .map_err(|error| format!("agy-charter-link: temporary name: {error}"))?;
+    }
+    let staged = format!(".AGENTS.md.{nonce_hex}");
+    symlinkat(charter, &gemini, staged.as_str())
+        .map_err(|error| format!("agy-charter-link: {error}"))?;
+    let result = publish_link(&gemini, charter, &staged);
+    if fstatat(&gemini, staged.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
+        .is_ok_and(|stat| SFlag::from_bits_truncate(stat.st_mode) == SFlag::S_IFLNK)
+    {
+        let _ = nix::unistd::unlinkat(
+            &gemini,
+            staged.as_str(),
+            nix::unistd::UnlinkatFlags::NoRemoveDir,
+        );
+    }
+    result
+}
+
+fn checked_gemini(home: &Path) -> Result<OwnedFd, String> {
     let directory = nix::fcntl::open(
         home,
         OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
@@ -121,19 +149,11 @@ fn prepare_with_source(home: &Path, charter: &Path) -> Result<(), String> {
             stat.st_mode & 0o7777
         ));
     }
-    let mut nonce = [0_u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut source| source.read_exact(&mut nonce))
-        .map_err(|error| format!("agy-charter-link: temporary name: {error}"))?;
-    let mut nonce_hex = String::with_capacity(32);
-    for byte in nonce {
-        write!(&mut nonce_hex, "{byte:02x}")
-            .map_err(|error| format!("agy-charter-link: temporary name: {error}"))?;
-    }
-    let staged = format!(".AGENTS.md.{nonce_hex}");
-    symlinkat(charter, &gemini, staged.as_str())
-        .map_err(|error| format!("agy-charter-link: {error}"))?;
-    let result = (|| {
+    Ok(gemini)
+}
+
+fn publish_link(gemini: &OwnedFd, charter: &Path, staged: &str) -> Result<(), String> {
+    (|| {
         let current = fstatat(&gemini, "AGENTS.md", AtFlags::AT_SYMLINK_NOFOLLOW);
         match current {
             Ok(stat) if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFLNK => {
@@ -203,17 +223,7 @@ fn prepare_with_source(home: &Path, charter: &Path) -> Result<(), String> {
             },
             Err(error) => Err(format!("agy-charter-link: {error}")),
         }
-    })();
-    if fstatat(&gemini, staged.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
-        .is_ok_and(|stat| SFlag::from_bits_truncate(stat.st_mode) == SFlag::S_IFLNK)
-    {
-        let _ = nix::unistd::unlinkat(
-            &gemini,
-            staged.as_str(),
-            nix::unistd::UnlinkatFlags::NoRemoveDir,
-        );
-    }
-    result
+    })()
 }
 
 #[cfg(test)]

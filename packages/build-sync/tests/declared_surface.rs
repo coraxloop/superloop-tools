@@ -75,42 +75,11 @@ fn relation_pairs(relation: &KindRelation, extensions: bool) -> BTreeSet<(String
 #[test]
 fn the_repository_snapshot_loads_as_one_exact_surface() {
     let root = repository_root();
-    let declaration_root = root.join(".linter");
     let expected: BTreeMap<String, String> = DOCUMENTS
         .into_iter()
         .map(|(file, namespace)| (file.to_owned(), namespace.to_owned()))
         .collect();
-    let mut found = BTreeMap::new();
-
-    for entry in fs::read_dir(&declaration_root).expect("read declaration directory") {
-        let entry = entry.expect("read declaration entry");
-        let file = entry
-            .file_name()
-            .into_string()
-            .expect("declaration filename is text");
-        if file == "imports" && entry.file_type().expect("declaration entry type").is_dir() {
-            continue;
-        }
-        let text = fs::read_to_string(entry.path()).expect("read declaration");
-        let envelope = toml::from_str::<toml::Table>(&text).expect("parse declaration");
-        let namespace = envelope
-            .get("namespace")
-            .and_then(toml::Value::as_str)
-            .expect("declaration namespace")
-            .to_owned();
-        let version: Vec<i64> = envelope
-            .get("version")
-            .and_then(toml::Value::as_array)
-            .expect("declaration version")
-            .iter()
-            .map(|part| part.as_integer().expect("numeric version part"))
-            .collect();
-
-        assert_eq!(version, [1, 0, 0]);
-        assert!(found.insert(file, namespace).is_none());
-    }
-
-    assert_eq!(found, expected);
+    assert_eq!(declared_documents(&root), expected);
 
     let loaded = configuration(&root);
     assert!(loaded.refusals().is_empty(), "{:?}", loaded.refusals());
@@ -197,4 +166,37 @@ fn the_repository_snapshot_loads_as_one_exact_surface() {
         snapshot.reserved_extensions(),
         &BTreeSet::from(["const".to_owned(), "todo".to_owned()])
     );
+}
+
+fn declared_documents(root: &std::path::Path) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(root.join(".linter")).expect("read declaration directory") {
+        let entry = entry.expect("read declaration entry");
+        let file = entry
+            .file_name()
+            .into_string()
+            .expect("declaration filename is text");
+        if file == "imports" && entry.file_type().expect("declaration entry type").is_dir() {
+            continue;
+        }
+        let text = fs::read_to_string(entry.path()).expect("read declaration");
+        let envelope = toml::from_str::<toml::Table>(&text).expect("parse declaration");
+        let namespace = envelope
+            .get("namespace")
+            .and_then(toml::Value::as_str)
+            .expect("declaration namespace")
+            .to_owned();
+        let version: Vec<i64> = envelope
+            .get("version")
+            .and_then(toml::Value::as_array)
+            .expect("declaration version")
+            .iter()
+            .map(|part| part.as_integer().expect("numeric version part"))
+            .collect();
+
+        assert_eq!(version, [1, 0, 0]);
+        assert!(found.insert(file, namespace).is_none());
+    }
+
+    found
 }

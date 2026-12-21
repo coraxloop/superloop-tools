@@ -295,7 +295,7 @@ The acceptance panel uses twenty host/box pairs per workload in ten ABBA blocks,
 The required speed order is P0–P6; preparatory components alone do not satisfy acceptance. Sizes are planning estimates in focused implementation slices plus the named estate acceptance.
 
 |Cut|Scope and dependencies|Size|
-|---|---|---|
+|---|----------------------|----|
 |P0. Trace, correct walls and establish comparison baseline|(`prob:door:learned-hit-judgement-wall-after-bite-6`); (`prob:door:a-request-commands-work-follows-its-change-and-not-the-collections-size`); (`prob:door:a-judged-workspace-request-records-one-ending-and-its-judgements-own-wall`). Two owed traces, judged-wall/reader repair and separate ending guard; (`req:requeststore:serial-speed-evidence`) owns method.|1–2 plus estate traces|
 |P1. Complete A and B|A shared addressed owner interface and domain validation; B permission owner, hook, status and retirement integration through that interface. Reuse built serial rows/indexes, accounting and recovery; remove whole-history reconstruction from ordinary calls, including approvals.|2–3|
 |P2. Complete C1, C2 and D|C1 typed door boundary and owner-backed request transitions/summaries; C2 guarded retirement and node handoff; D gateway common-entry acceptance and dispatch. Depend on A/B; retain claim/effect/reply recovery. All callers participating in conversion must use the selected form.|3–5|
@@ -305,7 +305,6 @@ The required speed order is P0–P6; preparatory components alone do not satisfy
 |P6. Whole-door growth and paired host acceptance|Measure the converted candidate through real callers under (`req:requeststore:serial-speed-evidence`) and (`dec:door:the-door-is-measured-against-the-unmediated-host-worker`). This joins the box correctness branch before production cutover.|1 acceptance slice plus estate runs|
 
 P1–P3 extend (`prob:door:a-request-commands-work-follows-its-change-and-not-the-collections-size`); P4 extends (`prob:door:program-selection-cuts-carry-admission-and-recovery-work`); P5 follows (`alg:requeststore:serial-conversion`). The child-handoff decision remains open: the loop-home owner supplies the end-to-end namespace-anchor proposal and witnesses, including unlocked-descriptor refusal, before participant implementations; the installer adapter waits for its concrete interface agreement. Receive expansion, richer referral ceremony and cheap refusals may proceed alongside storage; they become prerequisites only where needed to pass acceptance.
-
 
 (2026-12-20, standing installation obligation) Non-boxed workers remain the operating route until the new door is installed. The release that installs it states that fact explicitly in its release account and letter to operations, so operations can notify every loop. An installed copy or active service alone is not evidence that this transition has happened. Host workers remain an activated form after the transition; this obligation does not revive their removal plan.
 
@@ -2113,14 +2112,13 @@ Earlier status: OPEN — (2026-11-28, installed-program census) Host `claude-lan
 Claude correctness proceeds in this order; cuts 1–3 can proceed alongside P1–P4 after P0. Production route acceptance and real-box acceptance join P6; cut 6 waits for both chains. Cut 4 waits on the joint executor-confinement decision. Operations’ confined-view acceptance establishes functional and negative namespace/resource behavior, not the tools executor implementation or vendor custody.
 
 |Cut|Existing owners|Estimated slices|
-|---|---|---|
+|---|---------------|----------------|
 |1. Pin the Claude payload and finish owner-helper custody acceptance|(`prob:box:claude-template-pins-the-program`), (`prob:box:claude-program-binding-formats-pins-and-measures-its-hash`), (`prob:box:helper-service-joins-its-control-thread-and-removes-its-sockets-on-failure`)|2–3 plus estate trial|
 |2. Complete Claude authority and vendor transport|(`prob:box:claude-sign-in-and-endpoints-in-the-box`), (`prob:box:claude-print-probe-refresh-margin-measured-against-refresh-ahead`)|2–3 plus owner measurements|
 |3. Complete boxed lifecycle and delivery|(`prob:box:claude-rounds-resume-in-one-box-home`), (`prob:lanes:claude-lane-driver`), (`prob:box:pinned-worker-rules-follow-read-back-and-signing`), (`prob:lanes:launch-settle-binds-the-outbox-reply`)|2–4|
 |4. Admit the productive door route and settle the execution boundary|(`prob:door:claude-requests-take-the-floor-compliant-first-modes`), (`prob:door:w3-workspace-route-opens-under-enforce`), (`prob:door:w4-workspace-retirement-and-two-loop-activation`), (`open:door:whether-the-workspace-executor-runs-confined-to-its-workspace`)|1–2 integration, plus 2–4 if confined executor implementation is chosen; estate acceptance separate|
 |5. Prove outer-box confinement, resources and harvest; remove the inner sandbox only there|(`prob:box:claude-resources-and-harvest-measured`), (`prob:box:claude-confinement-cutover-disables-the-inner-sandbox`)|1–2 plus estate trial|
 |6. Switch the production lane route and install with recovery|(`prob:box:claude-lane-route-leaves-the-runtime-wrapper`), (`prob:box:claude-boxed-workers`), (`prob:box:a-changed-box-option-has-a-route-for-runs-pinned-before-it`)|1–2 plus estate deployment|
-
 
 **Problem (A healthy box round's stderr carries a socat connection-reset line every minute)** · `prob:box:box-control-heartbeat-reset-noise`
 

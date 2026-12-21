@@ -4185,6 +4185,32 @@ mod tests {
             &serde_json::to_vec(&generation).expect("restored group"),
             0o600,
         );
+        assert_door_directory_refusals(home, &template, &sockets, owner, group, observed);
+        generation["host_door_gid"] = json!("bad");
+        generation["template_dir"] = json!(home.join("other-template"));
+        file(
+            &path,
+            &serde_json::to_vec(&generation).expect("malformed other-root generation"),
+            0o600,
+        );
+        let malformed_other_root =
+            crate::plan::door_pin(home, "alpha", &template, &sockets, owner, group)
+                .expect_err("malformed group refuses before other roots");
+        assert_eq!(malformed_other_root.kind, "door-generation");
+        assert_eq!(
+            malformed_other_root.detail,
+            "recorded host door group is absent"
+        );
+    }
+
+    fn assert_door_directory_refusals(
+        home: &Path,
+        template: &Path,
+        sockets: &Path,
+        owner: u32,
+        group: u32,
+        observed: u32,
+    ) {
         let door_directory = sockets.join("door");
         let mut wrong_owner = nix::sys::stat::stat(&door_directory).expect("door metadata");
         wrong_owner.st_uid = owner.wrapping_add(1);
@@ -4214,21 +4240,6 @@ mod tests {
             type_refusal
                 .detail
                 .contains("type expected directory, observed")
-        );
-        generation["host_door_gid"] = json!("bad");
-        generation["template_dir"] = json!(home.join("other-template"));
-        file(
-            &path,
-            &serde_json::to_vec(&generation).expect("malformed other-root generation"),
-            0o600,
-        );
-        let malformed_other_root =
-            crate::plan::door_pin(home, "alpha", &template, &sockets, owner, group)
-                .expect_err("malformed group refuses before other roots");
-        assert_eq!(malformed_other_root.kind, "door-generation");
-        assert_eq!(
-            malformed_other_root.detail,
-            "recorded host door group is absent"
         );
     }
 

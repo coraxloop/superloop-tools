@@ -112,7 +112,10 @@ fn driver() -> &'static Path {
 fn agy_launch_records_charter_observation_forms() {
     let fixture = Fixture::new();
     let charter = fixture.agy_home.join(".gemini/AGENTS.md");
-    fs::write(&charter, b"charter bytes\n").expect("charter source");
+    let publication = fixture
+        .home
+        .join(".local/share/orchestration-instance/docs/tools/worker-charter.md");
+    fs::write(&publication, b"charter bytes\n").expect("charter publication");
     let fresh = fixture.run("start", &["-t60", "-nfirst", "hello"], b"");
     assert_eq!(fresh.status.code(), Some(0), "{fresh:?}");
     let run_dir = fixture.fresh_run_dir("first");
@@ -128,8 +131,6 @@ fn agy_launch_records_charter_observation_forms() {
         charter.to_string_lossy().as_ref()
     );
     assert_eq!(saved["charter_observation"]["byte_length"], 14);
-    fs::remove_file(&charter).expect("remove charter before resume");
-
     let resumed = fixture.run(
         "resume",
         &[
@@ -149,7 +150,7 @@ fn agy_launch_records_charter_observation_forms() {
     )
     .expect("resume JSON");
     assert_eq!(saved["charter_observation"]["form"], "resume");
-    assert_eq!(saved["charter_observation"]["state"], "absent_source");
+    assert_eq!(saved["charter_observation"]["state"], "observed");
 }
 
 /// # Panics
