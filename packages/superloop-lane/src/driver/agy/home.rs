@@ -166,7 +166,9 @@ fn prepare_with_source(home: &Path, charter: &Path) -> Result<(), String> {
                         RenameFlags::RENAME_EXCHANGE,
                     )
                     .map_err(|error| {
-                        format!("agy-charter-link: restore unexpected object from {staged}: {error}")
+                        format!(
+                            "agy-charter-link: restore unexpected object from {staged}: {error}"
+                        )
                     })?;
                     return Err(
                         "agy-charter-link: unexpected object appeared during replacement".into(),
@@ -183,20 +185,20 @@ fn prepare_with_source(home: &Path, charter: &Path) -> Result<(), String> {
             ) {
                 Ok(()) => Ok(()),
                 Err(error) => {
-                if error == nix::errno::Errno::EEXIST {
-                    let present = fstatat(&gemini, "AGENTS.md", AtFlags::AT_SYMLINK_NOFOLLOW)
-                        .map_err(|error| format!("agy-charter-link: {error}"))?;
-                    if SFlag::from_bits_truncate(present.st_mode) == SFlag::S_IFLNK
-                        && std::fs::read_link(format!(
-                            "/proc/self/fd/{}/AGENTS.md",
-                            std::os::fd::AsRawFd::as_raw_fd(&gemini)
-                        ))
-                        .is_ok_and(|target| target == charter)
-                    {
-                        return Ok(());
+                    if error == nix::errno::Errno::EEXIST {
+                        let present = fstatat(&gemini, "AGENTS.md", AtFlags::AT_SYMLINK_NOFOLLOW)
+                            .map_err(|error| format!("agy-charter-link: {error}"))?;
+                        if SFlag::from_bits_truncate(present.st_mode) == SFlag::S_IFLNK
+                            && std::fs::read_link(format!(
+                                "/proc/self/fd/{}/AGENTS.md",
+                                std::os::fd::AsRawFd::as_raw_fd(&gemini)
+                            ))
+                            .is_ok_and(|target| target == charter)
+                        {
+                            return Ok(());
+                        }
                     }
-                }
-                Err(format!("agy-charter-link: {error}"))
+                    Err(format!("agy-charter-link: {error}"))
                 }
             },
             Err(error) => Err(format!("agy-charter-link: {error}")),
@@ -222,7 +224,7 @@ mod tests {
 
     /// # Panics
     /// Panics only if the local fixture or alias refusal fails.
-    /// ´test:unit:agy-gemini-alias-refuses-before-writing´
+    /// ´test:unit:gemini-alias-refuses-before-writing-through-it´
     #[test]
     fn gemini_alias_refuses_before_writing_through_it() {
         let root = tempfile::tempdir().expect("root");
