@@ -903,7 +903,7 @@ impl ResumeRefusal {
             ),
             Self::StepPolicy { path, cause } => writeln!(
                 &mut diagnostic,
-                "{backend_name}: resume_step_policy_missing: cannot reconstruct the prior step's mode ({cause}): {}; retire this run before starting a replacement",
+                "{backend_name}: resume_step_policy_missing: cannot reconstruct the prior step's mode ({cause}): {}; retire a loop run before replacing it, or start a fresh standalone run",
                 path.display()
             ),
             Self::ContextRecord(detail) => writeln!(
@@ -1769,12 +1769,13 @@ fn recover_dead_lock(
             && let Err(error) = recorded_step_policy(run_dir, &prior_name)
         {
             let cause = error.to_string();
-            let cause_token = cause.replace(|ch: char| !ch.is_ascii_alphanumeric(), "-");
             let mut report = report_bytes(&prior_name, 1, 0, 0, Verdict::Failed, 0, run_text);
-            annotate_refusal(
-                &mut report,
-                &format!("resume_step_policy_missing-pid-{pid}-{cause_token}"),
-            );
+            annotate_refusal(&mut report, "agy-step-policy-missing");
+            let _ignored = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(run_dir.join("stderr.txt"))
+                .and_then(|mut file| writeln!(file, "{}: dead holder pid {pid}: {cause}", backend.name()));
             atomic_write(&run_dir.join("run-report.txt"), &report).map_err(|_error| {
                 ResumeRefusal::CrashRecovery {
                     path: path.clone(),
@@ -2174,7 +2175,7 @@ fn charter_observation_at(
         "mtime_nsec": metadata.mtime_nsec(), "ctime": metadata.ctime(),
         "ctime_nsec": metadata.ctime_nsec(),
     });
-    record["sha256"] = charter_handle(&bytes).into();
+    record["sha256_prefix"] = charter_handle(&bytes).into();
     record["byte_length"] = bytes.len().into();
     record
 }
@@ -3456,6 +3457,11 @@ fn prepare_resume_with_size<F: FnOnce(&Path) -> io::Result<u64>>(
     archive_optional(
         &run_dir.join("backend-settings.json"),
         &history.join("backend-settings.json"),
+    )
+    .map_err(|_error| PreparationFailure::Runtime { live: false })?;
+    archive_optional(
+        &run_dir.join("backend-settings.unusable.json"),
+        &history.join("backend-settings.unusable.json"),
     )
     .map_err(|_error| PreparationFailure::Runtime { live: false })?;
     archive_optional(
@@ -8259,7 +8265,7 @@ mod tests {
                 assert_eq!(observed["form"], form);
                 assert_eq!(observed["loaded"], "unknown");
                 assert_eq!(observed["byte_length"], 14);
-                assert_eq!(observed["sha256"].as_str().expect("handle").len(), 16);
+                assert_eq!(observed["sha256_prefix"].as_str().expect("handle").len(), 16);
                 assert!(observed["opened_file"]["ino"].is_number());
                 assert_eq!(observed["link_target"].as_str(), target.to_str());
             }
@@ -8268,7 +8274,7 @@ mod tests {
             assert_eq!(absent["state"], "absent_source");
             let pure = super::charter_observation(Some(&target), true, "0.28.0", "resume");
             assert_eq!(pure["state"], "excluded_pure");
-            assert!(pure.get("sha256").is_none());
+            assert!(pure.get("sha256_prefix").is_none());
         }
     }
 

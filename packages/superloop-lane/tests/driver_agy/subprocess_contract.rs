@@ -168,7 +168,7 @@ fn agy_pure_launch_excludes_ordinary_charter_observation() {
     )
     .expect("pure JSON");
     assert_eq!(saved["charter_observation"]["state"], "excluded_pure");
-    assert!(saved["charter_observation"].get("sha256").is_none());
+    assert!(saved["charter_observation"].get("sha256_prefix").is_none());
     assert!(saved["charter_observation"].get("source_path").is_none());
 }
 
@@ -212,14 +212,16 @@ fn agy_reconstruction_refuses_missing_mode_and_clears_dead_lock() {
         diagnostic.contains("resume_step_policy_missing"),
         "{diagnostic}"
     );
-    assert!(diagnostic.contains("retire this run"), "{diagnostic}");
+    assert!(diagnostic.contains("retire a loop run"), "{diagnostic}");
     assert!(!lock.exists(), "dead lock remained");
     let report = fs::read_to_string(run_dir.join("run-report.txt")).expect("settled refusal");
     assert!(report.contains("verdict=FAILED"), "{report}");
     assert!(
-        report.contains("refusal=resume_step_policy_missing-pid-4294967295-"),
+        report.contains("refusal=agy-step-policy-missing"),
         "{report}"
     );
+    let stderr = fs::read_to_string(run_dir.join("stderr.txt")).expect("recovery evidence");
+    assert!(stderr.contains("dead holder pid 4294967295"), "{stderr}");
 }
 
 /// # Panics
