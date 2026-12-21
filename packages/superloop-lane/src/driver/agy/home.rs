@@ -154,7 +154,7 @@ fn checked_gemini(home: &Path) -> Result<OwnedFd, String> {
 
 fn publish_link(gemini: &OwnedFd, charter: &Path, staged: &str) -> Result<(), String> {
     (|| {
-        let current = fstatat(&gemini, "AGENTS.md", AtFlags::AT_SYMLINK_NOFOLLOW);
+        let current = fstatat(gemini, "AGENTS.md", AtFlags::AT_SYMLINK_NOFOLLOW);
         match current {
             Ok(stat) if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFLNK => {
                 Err("agy-charter-link: unexpected object".to_owned())
@@ -168,20 +168,20 @@ fn publish_link(gemini: &OwnedFd, charter: &Path, staged: &str) -> Result<(), St
                     return Ok(());
                 }
                 renameat2(
-                    &gemini,
+                    gemini,
                     staged,
-                    &gemini,
+                    gemini,
                     "AGENTS.md",
                     RenameFlags::RENAME_EXCHANGE,
                 )
                 .map_err(|error| format!("agy-charter-link: {error}"))?;
-                let displaced = fstatat(&gemini, staged, AtFlags::AT_SYMLINK_NOFOLLOW)
+                let displaced = fstatat(gemini, staged, AtFlags::AT_SYMLINK_NOFOLLOW)
                     .map_err(|error| format!("agy-charter-link: displaced object: {error}"))?;
                 if SFlag::from_bits_truncate(displaced.st_mode) != SFlag::S_IFLNK {
                     renameat2(
-                        &gemini,
+                        gemini,
                         staged,
-                        &gemini,
+                        gemini,
                         "AGENTS.md",
                         RenameFlags::RENAME_EXCHANGE,
                     )
@@ -197,16 +197,16 @@ fn publish_link(gemini: &OwnedFd, charter: &Path, staged: &str) -> Result<(), St
                 Ok(())
             }
             Err(nix::errno::Errno::ENOENT) => match renameat2(
-                &gemini,
+                gemini,
                 staged,
-                &gemini,
+                gemini,
                 "AGENTS.md",
                 RenameFlags::RENAME_NOREPLACE,
             ) {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     if error == nix::errno::Errno::EEXIST {
-                        let present = fstatat(&gemini, "AGENTS.md", AtFlags::AT_SYMLINK_NOFOLLOW)
+                        let present = fstatat(gemini, "AGENTS.md", AtFlags::AT_SYMLINK_NOFOLLOW)
                             .map_err(|error| format!("agy-charter-link: {error}"))?;
                         if SFlag::from_bits_truncate(present.st_mode) == SFlag::S_IFLNK
                             && std::fs::read_link(format!(

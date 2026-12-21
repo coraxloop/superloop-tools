@@ -4186,6 +4186,18 @@ mod tests {
             0o600,
         );
         assert_door_directory_refusals(home, &template, &sockets, owner, group, observed);
+        assert_malformed_group_refusal(home, &path, &template, &sockets, owner, group, &mut generation);
+    }
+
+    fn assert_malformed_group_refusal(
+        home: &Path,
+        path: &Path,
+        template: &Path,
+        sockets: &Path,
+        owner: u32,
+        group: u32,
+        generation: &mut serde_json::Value,
+    ) {
         generation["host_door_gid"] = json!("bad");
         generation["template_dir"] = json!(home.join("other-template"));
         file(
@@ -4194,7 +4206,7 @@ mod tests {
             0o600,
         );
         let malformed_other_root =
-            crate::plan::door_pin(home, "alpha", &template, &sockets, owner, group)
+            crate::plan::door_pin(home, "alpha", template, sockets, owner, group)
                 .expect_err("malformed group refuses before other roots");
         assert_eq!(malformed_other_root.kind, "door-generation");
         assert_eq!(
@@ -4223,7 +4235,7 @@ mod tests {
             )));
         fs::set_permissions(&door_directory, fs::Permissions::from_mode(0o700))
             .expect("wrong mode");
-        let mode_refusal = crate::plan::door_pin(home, "alpha", &template, &sockets, owner, group)
+        let mode_refusal = crate::plan::door_pin(home, "alpha", template, sockets, owner, group)
             .expect_err("wrong mode refuses");
         assert!(
             mode_refusal
@@ -4234,7 +4246,7 @@ mod tests {
             .expect("restore mode");
         fs::remove_dir_all(&door_directory).expect("remove door directory");
         file(&door_directory, b"wrong type", 0o750);
-        let type_refusal = crate::plan::door_pin(home, "alpha", &template, &sockets, owner, group)
+        let type_refusal = crate::plan::door_pin(home, "alpha", template, sockets, owner, group)
             .expect_err("wrong type refuses");
         assert!(
             type_refusal
