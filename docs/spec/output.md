@@ -168,6 +168,8 @@ For host Agy pure steps, `agy-pure-undenied-action` also covers an `init` frame 
 
 A step's charter observation records what it observed, or the kind of failure that prevented observation, and never refuses, delays without bound, or otherwise blocks the launch it describes. Refusing a launch for an absent or unusable charter belongs to home preparation. The observation is evidence about a launch; letting evidence stop that launch would turn every evidence failure into an outage, while the preparation that delivers the charter already owns those refusals.
 
+Its full SHA-256 is a stored checksum of the opened bytes for comparison with a trusted charter installation record. It does not authenticate a worker-writable home or prove which bytes the vendor loaded.
+
 **Specification (Lane-verify report)** · `spec:output:lane-verify-report`
 
 The `superloop-gate-submit` terminal report is written to standard output after the relayed server evidence, in exactly this field order and with exactly one terminating LF:
