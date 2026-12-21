@@ -174,7 +174,7 @@ For host Agy pure steps, `agy-pure-undenied-action` also covers an `init` frame 
 
 A step's charter observation records what it observed, or the kind of failure that prevented observation, and never refuses the launch it describes. It does not wait for a writer on a non-regular object and reads a regular file to a fixed 1 MiB cap; a stalled mount beneath the path is outside that bound. Refusing a launch for an absent or unusable charter belongs to the home preparation that delivers it. The observation is evidence about a launch; letting evidence failure stop that launch would turn evidence failure into an outage.
 
-Its `sha256_prefix` member holds the first 16 hex digits of the charter’s SHA-256 ; together with the byte length, it is a visual handle for the bytes observed from the opened descriptor. The handle binds nothing and does not prove which bytes the vendor loaded. Sixteen hex digits make comparison with the first 16 hex digits of the installation record’s charter hash practical while keeping this observation compact; accidental prefix collisions remain possible.
+Its `sha256_prefix` member holds the first 16 hex digits of the charter’s SHA-256; together with the byte length, it is a visual handle for the bytes observed from the opened descriptor. The handle binds nothing and does not prove which bytes the vendor loaded. Sixteen hex digits make comparison with the first 16 hex digits of the installation record’s charter hash practical while keeping this observation compact; accidental prefix collisions remain possible.
 
 **Specification (Lane-verify report)** · `spec:output:lane-verify-report`
 
