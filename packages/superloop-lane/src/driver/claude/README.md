@@ -29,6 +29,8 @@ The mandatory `-t` budget sizes the planned work and marks a reporting threshold
 |`workspace-write`|`--permission-mode acceptEdits`|
 |`danger-full-access`|`--permission-mode bypassPermissions --dangerously-skip-permissions`|
 
+These host mappings are read against (`[ORCHESTRATION-def:lanes:sandbox-modes]`) and its dated evidence requirement (`[ORCHESTRATION-req:lanes:sandbox-mode-mapping-evidence]`). The registered `CLAUDE_CONFIG_DIR`, workspace `.claude/settings.json` and `.claude/settings.local.json`, and run-local session settings contribute to the effective grant; operations' home settings enable the sandbox and automatic Bash allowance for sandboxed commands. Reads are not narrowed by the lane home settings. The 2026-12-20 driver reading located no dated ordinary-mode attempted-action probe for `plan`, `acceptEdits`, or `bypassPermissions`: command execution, file-tool and command outside-root writes, network posture, and whether bypass leaves a provisioned sandbox enabled remain unmeasured. Pure Claude is a separate text-only form with an empty working directory and tool exclusions; its restrictions do not demonstrate ordinary `read-only` conformance.
+
 The first `system`/`init` event supplies `session_id`. The last nonempty terminal `result` string supplies `last-message.txt`; an empty terminal result falls back to the last nonempty text block in an `assistant` event. Events remain byte-for-byte Claude stream JSON for the schema-agnostic `lane-feed` consumer.
 
 A terminal `result` line on the transcript's last complete line also states the finish a killed driver never recorded: its `is_error` gives the exit and verdict, and its `duration_ms` gives the wall of the step the shared resume boundary reconstructs.
