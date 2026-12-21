@@ -5,7 +5,7 @@ use nix::fcntl::{
     AtFlags, Flock, FlockArg, OFlag, OpenHow, RenameFlags, ResolveFlag, open, openat2, readlinkat,
     renameat, renameat2,
 };
-use nix::sys::stat::{Mode, fstat, fstatat, mkdirat};
+use nix::sys::stat::{FileStat, Mode, fstat, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, symlinkat, unlinkat};
 use std::fs::File;
 use std::io::{Read as _, Write as _};
@@ -73,6 +73,38 @@ fn protected(fd: &impl std::os::fd::AsFd, exact: bool) -> Result<()> {
 }
 
 impl Directory {
+    fn check_matching_charter_copy(&self, charter: &Path, stat: &FileStat) -> Result<()> {
+        let fd = openat2(
+            &*self.file,
+            "CLAUDE.md",
+            OpenHow::new()
+                .flags(OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)
+                .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
+        )
+        .map_err(|error| format!("claude-charter-link: {error}"))?;
+        let opened = fstat(&fd).map_err(|error| error.to_string())?;
+        if opened.st_dev != stat.st_dev
+            || opened.st_ino != stat.st_ino
+            || opened.st_nlink != 1
+            || opened.st_uid != super::owner_uid()
+            || opened.st_mode & 0o022 != 0
+            || opened.st_size > 4_194_304
+        {
+            return Err("claude-charter-link: unsafe regular file".into());
+        }
+        let mut bytes = Vec::new();
+        File::from(fd)
+            .take(4_194_305)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("claude-charter-link: {error}"))?;
+        if bytes
+            != std::fs::read(charter).map_err(|error| format!("claude-charter-source: {error}"))?
+        {
+            return Err("claude-charter-link: regular file differs from publication".into());
+        }
+        Ok(())
+    }
+
     pub fn charter_copy_matches(&self, charter: &Path) -> Result<Option<bool>> {
         let stat = match fstatat(&*self.file, "CLAUDE.md", AtFlags::AT_SYMLINK_NOFOLLOW) {
             Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFREG => stat,
@@ -112,8 +144,12 @@ impl Directory {
                 let target =
                     readlinkat(&*self.file, "CLAUDE.md").map_err(|error| error.to_string())?;
                 if target != charter.as_os_str()
-                    && std::fs::canonicalize(self.path.join("CLAUDE.md")).ok()
-                        == std::fs::canonicalize(charter).ok()
+                    && std::fs::canonicalize(charter)
+                        .ok()
+                        .is_some_and(|publication| {
+                            std::fs::canonicalize(self.path.join("CLAUDE.md"))
+                                .is_ok_and(|candidate| candidate == publication)
+                        })
                 {
                     return Err(
                         "claude-charter-link: publication reached through an unmanaged link".into(),
@@ -158,39 +194,7 @@ impl Directory {
                     RenameFlags::RENAME_EXCHANGE
                 }
                 Ok(stat) if allow_copy && stat.st_mode & libc::S_IFMT == libc::S_IFREG => {
-                    let fd = openat2(
-                        &*self.file,
-                        "CLAUDE.md",
-                        OpenHow::new()
-                            .flags(OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)
-                            .resolve(
-                                ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS,
-                            ),
-                    )
-                    .map_err(|error| format!("claude-charter-link: {error}"))?;
-                    let opened = fstat(&fd).map_err(|error| error.to_string())?;
-                    if opened.st_dev != stat.st_dev
-                        || opened.st_ino != stat.st_ino
-                        || opened.st_nlink != 1
-                        || opened.st_uid != super::owner_uid()
-                        || opened.st_mode & 0o022 != 0
-                        || opened.st_size > 4_194_304
-                    {
-                        return Err("claude-charter-link: unsafe regular file".into());
-                    }
-                    let mut bytes = Vec::new();
-                    File::from(fd)
-                        .take(4_194_305)
-                        .read_to_end(&mut bytes)
-                        .map_err(|error| format!("claude-charter-link: {error}"))?;
-                    if bytes
-                        != std::fs::read(charter)
-                            .map_err(|error| format!("claude-charter-source: {error}"))?
-                    {
-                        return Err(
-                            "claude-charter-link: regular file differs from publication".into()
-                        );
-                    }
+                    self.check_matching_charter_copy(charter, &stat)?;
                     RenameFlags::RENAME_EXCHANGE
                 }
                 Ok(_) => return Err("claude-charter-link: unexpected object".into()),

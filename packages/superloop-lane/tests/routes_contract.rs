@@ -737,6 +737,16 @@ fn claude_home_charter_copy_rollout() {
     );
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("regular file differs"));
+    fs::remove_file(home.join("CLAUDE.md")).expect("mismatching copy");
+    let alias = root.path().join("publication-alias.md");
+    std::os::unix::fs::symlink(&charter, &alias).expect("publication alias");
+    std::os::unix::fs::symlink(&alias, home.join("CLAUDE.md")).expect("unmanaged link");
+    let refused = claude_call(root.path(), &["--dry-run"]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("publication reached through an unmanaged link")
+    );
 }
 
 fn claude_apply(home: &std::path::Path, args: &[&str]) -> serde_json::Value {

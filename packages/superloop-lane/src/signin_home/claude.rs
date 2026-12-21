@@ -475,7 +475,7 @@ fn append_json_member(
     object: std::ops::Range<usize>,
     name: &str,
     value: &Value,
-) -> Result<()> {
+) {
     let mut at = object.end - 1;
     while bytes[at - 1].is_ascii_whitespace() {
         at -= 1;
@@ -485,7 +485,6 @@ fn append_json_member(
         .any(|byte| !byte.is_ascii_whitespace());
     let entry = format!("{}\"{name}\":{}", if populated { "," } else { "" }, value);
     bytes.splice(at..at, entry.bytes());
-    Ok(())
 }
 
 fn narrowed_settings(before: Option<&[u8]>, rendered: &str) -> Result<Option<Vec<u8>>> {
@@ -511,7 +510,7 @@ fn narrowed_settings(before: Option<&[u8]>, rendered: &str) -> Result<Option<Vec
             start..end,
             "sandbox",
             &json!({"filesystem":narrowing}),
-        )?;
+        );
         return Ok(Some(bytes));
     }
     if !current["sandbox"].is_object() {
@@ -529,7 +528,7 @@ fn narrowed_settings(before: Option<&[u8]>, rendered: &str) -> Result<Option<Vec
             json_member(&bytes, root, "sandbox")?.ok_or("claude-home-settings: sandbox absent")?;
         let filesystem = json_member(&bytes, sandbox.clone(), "filesystem")?;
         let Some(filesystem) = filesystem else {
-            append_json_member(&mut bytes, sandbox, "filesystem", narrowing)?;
+            append_json_member(&mut bytes, sandbox, "filesystem", narrowing);
             return Ok(Some(bytes));
         };
         if !current["sandbox"]["filesystem"].is_object() {
@@ -559,16 +558,16 @@ fn narrowed_settings(before: Option<&[u8]>, rendered: &str) -> Result<Option<Vec
             let populated = bytes[array.start + 1..at]
                 .iter()
                 .any(|byte| !byte.is_ascii_whitespace());
-            let additions = missing
-                .iter()
-                .enumerate()
-                .map(|(index, entry)| {
-                    format!("{}{}", if populated || index > 0 { "," } else { "" }, entry)
-                })
-                .collect::<String>();
+            let mut additions = String::new();
+            for (index, entry) in missing.iter().enumerate() {
+                if populated || index > 0 {
+                    additions.push(',');
+                }
+                write!(additions, "{entry}").map_err(|error| error.to_string())?;
+            }
             bytes.splice(at..at, additions.bytes());
         } else {
-            append_json_member(&mut bytes, filesystem, field, &narrowing[field])?;
+            append_json_member(&mut bytes, filesystem, field, &narrowing[field]);
         }
     }
     if bytes == before {
