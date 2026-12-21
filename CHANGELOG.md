@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Deliver the instance publication to ordinary Agy homes through a managed `.gemini/AGENTS.md` link, and document the one-part installer render bound of 22,000 bytes. Compatibility: every ordinary Agy step now needs the instance publication installed and readable. Operations must check each Agy home and `.gemini` for caller ownership and no group or other write; a missing publication reports `agy-charter-source`, an unsafe home `agy-home-unsafe`, and an unsafe `.gemini` `agy-gemini-unsafe`. Before installing, operations must replace any regular file or directory at `<agy home>/.gemini/AGENTS.md`; the driver refuses that object with `agy-charter-link` and never removes it. No per-loop charter registration is owed.
+- Record a bounded per-step charter observation or failure kind in `backend-settings.json` and session-start evidence, with a 16-hex byte handle, file identity, UTC time, driver package version and fresh or resume form; pure steps record exclusion. Compatibility: these are new record members, not proof of vendor loading. An Agy run from before mode recording whose successful prior step lacks `step_policy` settles FAILED with `resume_step_policy_missing` when resumed; an ERROR result remains failed without that record.
+- Record the boxed-production acceptance and dependency order in the backlog; this changes no installed door behavior.
+
+### Changed
+
+- Select `superloop-lint` v0.28.0 for tools builds and checks. Its segmented owner tokens and export prefixes change the tools' imported declaration surface. Compatibility: build consumers supply the selected checker through `SUPERLOOP_LINTER_BINARY` and resolve the linter repository at its tagged commit.
+
+### Fixed
+
+- Name observed directory metadata when a door installation or repin preview refuses, and direct host-only door repinning to the owning host account. Compatibility: operators run a repin preview or apply from the owning host account outside `superloop enter`; no key enrollment or estate-map change is owed.
+- Start Agy vendor and preflight children with umask 0022 so their new files exclude group and world write while retaining reads another account may need. Compatibility: the earlier Agy 1.6.1 sandboxed shell probe created a mode 0666 file with umask 0000; operations must remeasure the sandbox shell after this driver change because Agy may reset the child's mask.
+
 ## [0.27.1] - 2026-12-20
 
 ### Fixed
