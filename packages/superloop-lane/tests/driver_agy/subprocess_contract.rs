@@ -397,8 +397,10 @@ impl Fixture {
 
     fn command(&self, action: &str) -> Command {
         let driver = driver();
-        let mut command = Command::new(driver);
+        let mut command = Command::new("/bin/sh");
         command
+            .args(["-c", "umask 077; exec \"$@\"", "sh"])
+            .arg(driver)
             .args(["driver", action, "--backend", "agy"])
             .env_clear()
             .env("HOME", &self.home)
