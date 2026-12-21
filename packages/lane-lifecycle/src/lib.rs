@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -111,6 +111,7 @@ const DEFAULT_NAME: &str = "lane";
 const MAX_FRESH_RUN_DIR_ATTEMPTS: u32 = 32;
 const DEFAULT_SANDBOX: &str = "workspace-write";
 const STEP_NAME_FILE: &str = ".step-name";
+const STEP_POLICY_FILE: &str = ".step-policy.json";
 const EVENT_START_FILE: &str = ".event-start";
 const STARTED_AT_FILE: &str = ".started-at";
 const THREAD_ID_FILE: &str = "thread-id.txt";
@@ -274,6 +275,15 @@ pub trait Backend {
     /// Refuse a completed step when its own event stream violates a backend policy.
     fn stream_policy_refusal(&self, _config: &Config, _events: &[u8]) -> Option<String> {
         None
+    }
+
+    /// Reapply the prior step's policy after a dead driver is recovered.
+    fn reconstructed_stream_policy_refusal(
+        &self,
+        config: &Config,
+        events: &[u8],
+    ) -> Option<String> {
+        self.stream_policy_refusal(config, events)
     }
 
     /// Return a non-refusing notice from this step's event stream for durable stderr evidence.
@@ -1955,6 +1965,61 @@ fn attempt_events(path: &Path, start: u64) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+fn record_step_policy(config: &Config, run_dir: &Path) -> io::Result<()> {
+    let record = serde_json::json!({
+        "name": config.name(),
+        "pure": config.pure(),
+        "sandbox": config.sandbox().as_bytes(),
+        "workdir": config.workdir().as_os_str().as_bytes(),
+    });
+    atomic_write(
+        &run_dir.join(STEP_POLICY_FILE),
+        record.to_string().as_bytes(),
+    )
+}
+
+fn recorded_step_policy(run_dir: &Path, name: &str) -> io::Result<Config> {
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(run_dir.join(STEP_POLICY_FILE))?)?;
+    let bytes = |key| -> io::Result<OsString> {
+        let values = record[key]
+            .as_array()
+            .ok_or_else(|| io::Error::other("step policy bytes absent"))?;
+        let bytes = values
+            .iter()
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|byte| u8::try_from(byte).ok())
+                    .ok_or_else(|| io::Error::other("step policy byte invalid"))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok(OsString::from_vec(bytes))
+    };
+    if record["name"].as_str() != Some(name) {
+        return Err(io::Error::other("step policy name differs"));
+    }
+    Ok(Config {
+        budget: 0,
+        pool_threshold: 0.0,
+        ignore_pool: false,
+        gateway_lane: None,
+        workdir: PathBuf::from(bytes("workdir")?),
+        sandbox: bytes("sandbox")?,
+        model: None,
+        effort: None,
+        name: name.to_owned(),
+        session: None,
+        resume_dir: None,
+        crash_recovery: None,
+        pure: record["pure"]
+            .as_bool()
+            .ok_or_else(|| io::Error::other("step policy mode absent"))?,
+        prompt: Prompt::Stdin,
+        step_letter: None,
+    })
+}
+
 /// Settle the finish the dead driver reached but never published.
 ///
 /// The child's own result event supplies the exit and verdict, so the step
@@ -1974,7 +2039,23 @@ fn reconstruct_finish(
     events: &[u8],
     result: TerminalResult,
 ) -> io::Result<()> {
-    let (status, verdict) = result.finish();
+    let (mut status, mut verdict) = result.finish();
+    let prior = recorded_step_policy(run_dir, prior_name)?;
+    let policy_refusal = (status == 0)
+        .then(|| backend.reconstructed_stream_policy_refusal(&prior, events))
+        .flatten();
+    if policy_refusal.is_some() {
+        status = 1;
+        verdict = Verdict::Failed;
+    } else if status == 0
+        && let Some(notice) = backend.stream_policy_notice(events)
+    {
+        let mut stderr = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(run_dir.join("stderr.txt"))?;
+        writeln!(stderr, "{}: {notice}", backend.name())?;
+    }
     let (wall, derivation) =
         result
             .duration_ms()
@@ -1985,15 +2066,23 @@ fn reconstruct_finish(
                 )
             });
     let stamp = utc_stamp().unwrap_or_else(|| String::from("unknown"));
-    publish_last_message(backend, run_dir, events)?;
+    if policy_refusal.is_some() {
+        remove_optional(run_dir.join("last-message.txt"))?;
+    } else {
+        publish_last_message(backend, run_dir, events)?;
+    }
     atomic_write(
         &run_dir.join(RECONSTRUCTED_FILE),
         &reconstructed_sidecar_bytes(result, derivation, wall, pid, &stamp),
     )?;
-    atomic_write(
-        &run_dir.join("run-report.txt"),
-        &report_bytes(prior_name, status, wall, 0, verdict, 0, run_text),
-    )?;
+    let mut report = report_bytes(prior_name, status, wall, 0, verdict, 0, run_text);
+    if let Some(token) = policy_refusal
+        .as_deref()
+        .and_then(|reason| backend.refusal_token(reason))
+    {
+        annotate_refusal(&mut report, &token);
+    }
+    atomic_write(&run_dir.join("run-report.txt"), &report)?;
     fs::remove_file(run_dir.join(backend.lock_file()))?;
     sync_directory(run_dir)
 }
@@ -4159,6 +4248,7 @@ fn run_child(
     if stop_before_spawn && let Some(signal) = forwarded_signal() {
         return Ok(ChildResult::NotStarted(signal));
     }
+    record_step_policy(config, run_dir).map_err(|error| format!("step policy record: {error}"))?;
     let mut child = command
         .stdin(Stdio::from(input))
         .stdout(Stdio::from(events))
@@ -6062,6 +6152,21 @@ mod tests {
             None
         }
 
+        fn stream_policy_refusal(&self, config: &Config, events: &[u8]) -> Option<String> {
+            (config.pure() && events == b"policy-refuse")
+                .then(|| "test-policy-refusal: prior pure mode".into())
+        }
+
+        fn stream_policy_notice(&self, events: &[u8]) -> Option<String> {
+            (events == b"policy-notice").then(|| "prior denied action recovered".into())
+        }
+
+        fn refusal_token(&self, reason: &str) -> Option<String> {
+            reason
+                .strip_prefix("test-policy-refusal:")
+                .map(|_| "test-policy-refusal".into())
+        }
+
         fn context_use(&self, event: &[u8]) -> Option<ContextUse> {
             (event == br#"{"type":"turn.completed"}"#)
                 .then_some(ContextUse::measured(50, 100, "test-field").expect("window"))
@@ -7780,6 +7885,59 @@ mod tests {
                 lock.display()
             )
             .into_bytes()
+        );
+
+        let fixture = FreshRunFixture::new("reconstructed-policy");
+        let config = Config {
+            budget: 60,
+            pool_threshold: DEFAULT_POOL_THRESHOLD,
+            ignore_pool: false,
+            gateway_lane: None,
+            workdir: fixture.0.join("cwd"),
+            sandbox: OsString::from("workspace-write"),
+            model: None,
+            effort: None,
+            name: String::from("step"),
+            session: None,
+            resume_dir: None,
+            crash_recovery: None,
+            pure: true,
+            prompt: Prompt::Stdin,
+            step_letter: None,
+        };
+        super::record_step_policy(&config, &fixture.0).expect("prior mode");
+        let lock = fixture.0.join(".test-lane.lock");
+        fs::write(&lock, b"9\n").expect("prior lock");
+        super::reconstruct_finish(
+            &TestBackend,
+            &fixture.0,
+            9,
+            "step",
+            fixture.0.to_str().expect("run path"),
+            b"policy-refuse",
+            TerminalResult::new(false, None),
+        )
+        .expect("prior pure refusal");
+        let report = fs::read_to_string(fixture.0.join("run-report.txt")).expect("report");
+        assert!(report.contains("verdict=FAILED"), "{report}");
+        assert!(report.contains("refusal=test-policy-refusal"), "{report}");
+        assert!(!fixture.0.join("last-message.txt").exists());
+
+        fs::write(&lock, b"9\n").expect("next lock");
+        super::reconstruct_finish(
+            &TestBackend,
+            &fixture.0,
+            9,
+            "step",
+            fixture.0.to_str().expect("run path"),
+            b"policy-notice",
+            TerminalResult::new(false, None),
+        )
+        .expect("prior notice");
+        assert!(
+            fs::read_to_string(fixture.0.join("stderr.txt"))
+                .expect("stderr")
+                .contains("prior denied action recovered")
         );
     }
 

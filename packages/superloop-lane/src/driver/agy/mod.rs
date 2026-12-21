@@ -873,6 +873,26 @@ impl Backend for AgyBackend {
         empty_denied_refusal(self, events)
     }
 
+    fn reconstructed_stream_policy_refusal(
+        &self,
+        config: &Config,
+        events: &[u8],
+    ) -> Option<String> {
+        if !config.pure() {
+            return self.stream_policy_refusal(config, events);
+        }
+        let Ok(mut paths) = self.pure_cwds.lock() else {
+            return Some("agy-pure-custody-incomplete: pure cwd record unavailable".into());
+        };
+        paths.push(config.workdir().to_path_buf());
+        drop(paths);
+        let refusal = self.stream_policy_refusal(config, events);
+        if let Ok(mut paths) = self.pure_cwds.lock() {
+            paths.retain(|path| path != config.workdir());
+        }
+        refusal
+    }
+
     fn stream_policy_notice(&self, events: &[u8]) -> Option<String> {
         let names = denied_action_names(events)?;
         self.last_message(events)
