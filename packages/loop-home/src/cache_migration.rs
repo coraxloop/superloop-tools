@@ -840,6 +840,7 @@ pub(crate) fn private_entry<W: io::Write, E: io::Write>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::io::Write as _;
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{PermissionsExt as _, chown};
     use std::process::Command;
@@ -1567,11 +1568,19 @@ pub(crate) mod tests {
             if std::thread::panicking() {
                 match result {
                     Ok(output) if output.status.success() => {}
-                    Ok(output) => eprintln!(
-                        "namespace fixture cleanup failed: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    ),
-                    Err(error) => eprintln!("namespace fixture cleanup failed: {error}"),
+                    Ok(output) => {
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "namespace fixture cleanup failed: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                    }
+                    Err(error) => {
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "namespace fixture cleanup failed: {error}"
+                        );
+                    }
                 }
             } else {
                 let result = result.expect("namespace fixture cleanup");
