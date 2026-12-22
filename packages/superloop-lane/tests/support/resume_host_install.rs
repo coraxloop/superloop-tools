@@ -113,7 +113,7 @@ fn runtime(home: &Path) -> PathBuf {
     write(
         home.join("entry-fixture"),
         format!(
-            "#!/bin/sh\nif [ \"$1 $2\" = 'driver-launch --interface-version' ]; then printf '%s\\n' 'superloop-driver-entry {} 3'; exit 0; fi\nexec '{}' --fixture-driver '{}' \"$@\"\n",
+            "#!/bin/sh\nif [ \"$1 $2\" = 'driver-launch --interface-version' ]; then printf '%s\\n' 'superloop-driver-entry {} 4'; exit 0; fi\nexec '{}' --fixture-driver '{}' \"$@\"\n",
             env!("CARGO_PKG_VERSION"),
             image
                 .to_str()

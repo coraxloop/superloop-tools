@@ -121,7 +121,7 @@ fn fixture() -> Fixture {
     executable(
         &entry,
         &format!(
-            "#!/bin/sh\nif [ \"$1 $2\" = 'driver-launch --interface-version' ]; then printf 'superloop-driver-entry {} 3\\n'; fi\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1 $2\" = 'driver-launch --interface-version' ]; then printf 'superloop-driver-entry {} 4\\n'; fi\nexit 0\n",
             env!("CARGO_PKG_VERSION")
         ),
     );

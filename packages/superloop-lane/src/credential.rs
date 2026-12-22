@@ -1689,6 +1689,7 @@ fn publish_private_claude_source_at(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ClaudeMode {
     Read,
+    Lease,
     Refresh,
 }
 
@@ -1940,7 +1941,7 @@ fn with_claude_authority_lease<T>(
     action: impl FnOnce(&ClaudeSource) -> Result<T, LaneError>,
 ) -> Result<T, LaneError> {
     with_claude_authority_mode_observed_inner(
-        ClaudeMode::Read,
+        ClaudeMode::Lease,
         home,
         now,
         || {
@@ -1951,7 +1952,6 @@ fn with_claude_authority_lease<T>(
         },
         now_milliseconds,
         |_| {},
-        true,
         action,
     )
 }
@@ -1985,7 +1985,7 @@ fn issue_claude_lease_at(
         let current = now_milliseconds()?;
         let required = call_deadline_ms
             .saturating_add(step_budget.saturating_mul(1000))
-            .saturating_add(REFRESH_AHEAD.as_millis() as u64);
+            .saturating_add(REFRESH_AHEAD.as_secs().saturating_mul(1000));
         if authority.expires_ms <= required {
             return Err(failure(
                 "credential-lifetime",
@@ -2115,7 +2115,6 @@ fn with_claude_authority_mode_observed<T>(
         refresh_program,
         publication_time_ms,
         observed,
-        false,
         action,
     )
 }
@@ -2127,17 +2126,16 @@ fn with_claude_authority_mode_observed_inner<T>(
     refresh_program: impl Fn() -> Result<(), LaneError>,
     publication_time_ms: impl FnOnce() -> Result<u64, LaneError>,
     observed: impl FnOnce(&ClaudeSource),
-    issuing_lease: bool,
     action: impl FnOnce(&ClaudeSource) -> Result<T, LaneError>,
 ) -> Result<T, LaneError> {
     let owner = owner_identity().0;
     let directory = open_dir(home, owner, owner, 0o700)?;
     let _guard = lock_with(&directory, FlockArg::LockExclusive)?;
-    if issuing_lease || mode == ClaudeMode::Refresh {
+    if mode != ClaudeMode::Read {
         exclude_claude_lease(home, now_milliseconds()?)?;
     }
     let source = match mode {
-        ClaudeMode::Read => {
+        ClaudeMode::Read | ClaudeMode::Lease => {
             let source = read_claude_source(home)?;
             observed(&source);
             if source.expires_ms <= now.saturating_mul(1000) {
@@ -2164,7 +2162,7 @@ fn with_claude_authority_mode_observed_inner<T>(
         )?,
     };
     let publication_time = publication_time_ms()?;
-    if mode == ClaudeMode::Read
+    if mode != ClaudeMode::Refresh
         && source.expires_ms
             <= publication_time.saturating_add(REFRESH_AHEAD.as_secs().saturating_mul(1000))
     {
@@ -2179,15 +2177,15 @@ fn with_claude_authority_mode_observed_inner<T>(
     }
     if source.expires_ms <= publication_time {
         return Err(failure(
-            if mode == ClaudeMode::Read {
-                "credential-read-expired"
-            } else {
+            if mode == ClaudeMode::Refresh {
                 "credential-refresh"
-            },
-            if mode == ClaudeMode::Read {
-                "Claude access authority expired before publication"
             } else {
+                "credential-read-expired"
+            },
+            if mode == ClaudeMode::Refresh {
                 "Claude owner program left expired access authority"
+            } else {
+                "Claude access authority expired before publication"
             },
         ));
     }
@@ -2544,7 +2542,7 @@ fn boxed_claude_publish_transaction(
     let issued = boxed_claude_entry_call(
         entry,
         loop_name,
-        &driver,
+        driver,
         "issue",
         &[
             "--run".into(),
@@ -2885,7 +2883,24 @@ pub(crate) fn publish_round_admitted(
     admission.check(backend)?;
     let binding = admission.round_binding(owner_home, loop_name, run_home, worker_uid)?;
     if backend == BoxBackend::Claude {
-        let _program_pin = claude_program_pin_bound(owner_home, loop_name, binding)?;
+        let expected_program = claude_program_pin_bound(owner_home, loop_name, binding)?;
+        #[cfg(test)]
+        if matches!(
+            admission,
+            crate::runtime_admission::RuntimeAdmission::Fixture(_)
+        ) {
+            let home = claude_sign_in_dir(owner_home, loop_name);
+            let mode = admitted_claude_mode(&home)?;
+            return with_claude_authority_mode(
+                mode,
+                &home,
+                now_seconds()?,
+                || claude_refresh_program(&home, &expected_program),
+                now_milliseconds,
+                |source| claude_round_receipt(run_home, worker_uid, source),
+            );
+        }
+        drop(expected_program);
         return boxed_claude_publish_via_entry(
             owner_home,
             loop_name,
@@ -3071,6 +3086,28 @@ pub(crate) fn refresh_live_admitted(
     admission.check(backend)?;
     let binding = admission.periodic_binding(owner_home, loop_name, runs_root)?;
     if backend == BoxBackend::Claude {
+        #[cfg(test)]
+        if matches!(
+            admission,
+            crate::runtime_admission::RuntimeAdmission::Fixture(_)
+        ) {
+            let home = claude_sign_in_dir(owner_home, loop_name);
+            let expected_program = claude_program_pin_bound(owner_home, loop_name, binding)?;
+            let mode = admitted_claude_mode(&home)?;
+            return refresh_claude_live_admitted_at(
+                &home,
+                loop_name,
+                runs_root,
+                now_seconds()?,
+                published,
+                (
+                    mode,
+                    || claude_refresh_program(&home, &expected_program),
+                    now_milliseconds,
+                    admission,
+                ),
+            );
+        }
         let _ = (binding, published);
         return Err(failure(
             "credential-cutover-gate",
@@ -3778,6 +3815,7 @@ mod tests {
     /// Panics if a live lease admits a second issue, acknowledgement accepts
     /// another digest, or expiry fails to release the record for a new issue.
     /// ´test:unit:claude-private-provider-lease-ack-and-expiry´
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn claude_private_provider_lease_ack_and_expiry() {
         let root = claude_fixture_root();
@@ -3931,6 +3969,7 @@ mod tests {
     /// Panics if the helper omits the bounded issue/ack exchange or acknowledges
     /// anything other than the file reopened under worker-home custody.
     /// ´test:unit:claude-boxed-helper-acknowledges-reopened-publication´
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn claude_boxed_helper_acknowledges_reopened_publication() {
         use std::os::unix::fs::MetadataExt as _;

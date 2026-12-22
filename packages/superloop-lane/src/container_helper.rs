@@ -2178,10 +2178,7 @@ pub(crate) fn publish_round_credential_admitted(
         .and_then(|rounds| rounds.last_mut())
         .filter(|round| round["step"] == step)
         .ok_or_else(|| LaneError::input("credential-publish", "active round differs"))?;
-    let step_budget = round["budget_seconds"]
-        .as_u64()
-        .filter(|budget| *budget > 0)
-        .ok_or_else(|| LaneError::input("credential-lifetime", "active round budget is absent"))?;
+    let step_budget = round["budget_seconds"].as_u64().unwrap_or(0);
     round["credential_publication"] = crate::credential::publish_round_admitted(
         owner_home,
         loop_name,
