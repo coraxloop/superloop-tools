@@ -4,7 +4,7 @@ mod home;
 pub(crate) mod workspace;
 
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -36,8 +36,7 @@ pub struct ClaudeBackend {
     charter_digest: Mutex<Option<String>>,
 }
 
-pub(crate) const SESSION_SETTINGS: &str =
-    "{\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true}\n";
+pub(crate) const SESSION_SETTINGS: &str = "{\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true,\"sandbox\":{\"enabled\":true,\"failIfUnavailable\":true}}\n";
 pub(crate) const PRIVATE_SETTINGS: &str = "{\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true,\"sandbox\":{\"enabled\":true,\"failIfUnavailable\":true,\"allowUnsandboxedCommands\":false,\"filesystem\":{\"denyRead\":[\"~/lanes/claude\"]}},\"permissions\":{\"deny\":[\"Read(~/lanes/claude)\",\"Read(~/lanes/claude/**)\",\"Edit(~/lanes/claude)\",\"Edit(~/lanes/claude/**)\",\"Write(~/lanes/claude)\",\"Write(~/lanes/claude/**)\"]}}\n";
 
 pub(crate) fn private_settings(destination: &Path) -> Result<String, String> {
@@ -530,7 +529,8 @@ impl Backend for ClaudeBackend {
         }
         let settings = pure_home.join("settings.json");
         if !settings.exists() {
-            File::create(&settings).map_err(|_error| None)?;
+            lane_lifecycle::atomic_write(&settings, SESSION_SETTINGS.as_bytes())
+                .map_err(|_error| None)?;
         }
         if !settings.is_file() {
             return Err(None);
@@ -654,6 +654,15 @@ pub fn execute(backend: &ClaudeBackend, config: &Config, prompt: &[u8]) -> LaneR
 
 #[cfg(test)]
 mod tests {
+    /// Panics if private settings permit an excluded command or SSH allow rule.
+    /// ´test:unit:private-settings-keep-command-exclusions-closed´
+    #[test]
+    fn private_settings_keep_command_exclusions_closed() {
+        let value: serde_json::Value =
+            serde_json::from_str(super::PRIVATE_SETTINGS).expect("private settings JSON");
+        assert!(value["sandbox"].get("excludedCommands").is_none());
+        assert!(value["permissions"]["allow"].is_null());
+    }
     use super::{Backend as _, ClaudeBackend};
 
     /// # Panics

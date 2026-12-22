@@ -641,6 +641,24 @@ mod tests {
         third.release().expect("second release");
     }
 
+    /// Panics if an outside workdir can create grant state or receive a grant.
+    /// ´test:unit:step-workspace-grant-refuses-outside-lane-root´
+    #[test]
+    #[ignore = "run under podman unshare with mapped UIDs 41001 and 41002 and CUSTODY_TEST_ROOT"]
+    fn step_workspace_grant_refuses_outside_lane_root() {
+        let (home, workspace) = entered_fixture();
+        let outside = home.join("outside-lane-root");
+        fs::create_dir_all(&outside).expect("outside workdir");
+        assert!(WorkspaceGrant::begin(&home, "alpha", &outside).is_err());
+        assert!(
+            !workspace
+                .parent()
+                .expect("scratch")
+                .join(".claude-workspace-grants")
+                .exists()
+        );
+    }
+
     /// Panics if the host view chooses the namespace UID instead of its
     /// mapped subordinate UID for a real entry-prepared scratch root.
     /// ´claim:claudelane:host-view-grants-the-mapped-loop-uid´
