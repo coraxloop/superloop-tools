@@ -16,7 +16,7 @@ NAME is one to 200 ASCII letters, digits, dots, underscores or hyphens, excludin
 
 A manifest consists of optional leading `key=value` header lines, then `sha256 size relative-path` lines. Keys use ASCII letters, digits, underscore, dot or hyphen; values are opaque bytes. Hashes are 64 lowercase hexadecimal characters, sizes are decimal byte counts, and the path is the remainder of the line. Paths have no NUL, absolute prefix, empty component, `.` or `..`; duplicates refuse. Blank lines, comments and malformed lines refuse. The manifest digest covers its exact bytes, including headers. A final line need not end in LF; the receipt terminates each copied header line before its own fields.
 
-Each source component is opened without following symlinks. Only regular files are copied, hashed as they are written and compared for size and digest. A final source walk refuses unlisted entries, including empty directories. Missing files, special files, symlinks, wrong sizes and wrong digests refuse; private work is removed. The admitted files have mode 0644 and directories 0755, and are fsynced before publication.
+The store account running admission must be able to read the manifest, the source directory and every listed source file, including search access through their parent directories. Each source component is opened without following symlinks. Only regular files are copied, hashed as they are written and compared for size and digest. A final source walk refuses unlisted entries, including empty directories. Missing files, special files, symlinks, wrong sizes and wrong digests refuse; private work is removed. The admitted files have mode 0644 and directories 0755, and are fsynced before publication.
 
 ## Store and leases · `sec:captureadmit:store`
 

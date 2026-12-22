@@ -9,6 +9,30 @@ use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
+#[derive(Debug)]
+pub struct InputPathRefusal {
+    pub path: PathBuf,
+    pub reason: Box<dyn std::error::Error>,
+}
+
+impl std::fmt::Display for InputPathRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.path.display(), self.reason)
+    }
+}
+
+impl std::error::Error for InputPathRefusal {}
+
+pub fn input_path<T>(path: &Path, result: Result<T>) -> Result<T> {
+    result.map_err(|reason| {
+        let refusal: Box<dyn std::error::Error> = Box::new(InputPathRefusal {
+            path: path.into(),
+            reason,
+        });
+        refusal
+    })
+}
+
 pub fn directory(path: &Path) -> Result<File> {
     Ok(OpenOptions::new()
         .read(true)
@@ -49,9 +73,9 @@ fn source_file(root: &File, path: &Path) -> Result<File> {
     Err("source-empty-path".into())
 }
 pub fn verified(source: &Path, destination: &Path, manifest: &Manifest) -> Result<()> {
-    let root = directory(source)?;
+    let root = input_path(source, directory(source))?;
     for entry in &manifest.entries {
-        let mut input = source_file(&root, &entry.path)?;
+        let mut input = input_path(&source.join(&entry.path), source_file(&root, &entry.path))?;
         let target = destination.join(&entry.path);
         fs::create_dir_all(target.parent().ok_or("missing-parent")?)?;
         let mut output = OpenOptions::new()

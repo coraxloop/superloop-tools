@@ -59,7 +59,7 @@ pub fn run(config: Config) -> Result<Vec<u8>> {
             keep,
             quota,
         } => {
-            let manifest = manifest::parse(&read_regular(&manifest)?)?;
+            let manifest = manifest::parse(&copy::input_path(&manifest, read_regular(&manifest))?)?;
             admit(&mut layout, &source, &manifest, &name, keep, quota)?
         }
     };
