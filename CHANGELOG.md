@@ -28,7 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Confine the ordinary Claude home's node route to one fixed wrapper, with one matching sandbox `excludedCommands` entry and one ssh allow rule instead of a wildcard exclusion. Compatibility: preparation updates existing ordinary-home settings, so inspection reports settings drift until they are rendered again; private execution-home settings carry neither rule.
 - Record the cause when a step ends early in its report. Compatibility: operations can now distinguish that cause in the step report.
 - Give capture refusals their own class and name the refused input path. Compatibility: refusal records and diagnostics now expose the path and the capture class.
-- Stop passing heartbeat wakeup stops before the arm check. Compatibility: an early wakeup stop no longer passes that check.
+- Let a `ScheduleWakeup` stop pass the heartbeat hook before its arm check. Compatibility: a stop no longer requires or consumes an arm marker.
 - Start Agy children with umask 0077 and a private runtime directory. Compatibility: new child files and runtime state are private to the launching account; operations should remeasure any workflow that expected group or other read access.
 
 ## [0.29.0] - 2026-12-21
