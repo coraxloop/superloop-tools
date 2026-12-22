@@ -396,44 +396,94 @@ fn parse_credential_publication(
     request: &str,
     tail: &[String],
 ) -> Result<CredentialPublicationForm, LoopError> {
-    let [run_flag, run, dir_flag, run_dir, purpose_flag, purpose, budget_flag, budget, rest @ ..] = tail
+    let [
+        run_flag,
+        run,
+        dir_flag,
+        run_dir,
+        purpose_flag,
+        purpose,
+        budget_flag,
+        budget,
+        rest @ ..,
+    ] = tail
     else {
-        return Err(LoopError::refusal("driver-credential publish form is incomplete"));
+        return Err(LoopError::refusal(
+            "driver-credential publish form is incomplete",
+        ));
     };
     if run_flag != "--run"
         || dir_flag != "--run-dir"
         || purpose_flag != "--purpose"
-        || budget_flag != if request == "issue" { "--step-budget" } else { "--budget" }
+        || budget_flag
+            != if request == "issue" {
+                "--step-budget"
+            } else {
+                "--budget"
+            }
         || !crate::driver_launch::valid_run_name(run)
-        || !if request == "issue" { purpose == "boxed" } else { matches!(purpose.as_str(), "ordinary" | "pure") }
+        || !if request == "issue" {
+            purpose == "boxed"
+        } else {
+            matches!(purpose.as_str(), "ordinary" | "pure")
+        }
     {
-        return Err(LoopError::refusal("driver-credential publish form is invalid"));
+        return Err(LoopError::refusal(
+            "driver-credential publish form is invalid",
+        ));
     }
-    let budget = budget.parse::<u64>()
+    let budget = budget
+        .parse::<u64>()
         .map_err(|_| LoopError::refusal("driver-credential budget is invalid"))?;
     if !(1..=86_400).contains(&budget) {
-        return Err(LoopError::refusal("driver-credential budget is outside 1..=86400"));
+        return Err(LoopError::refusal(
+            "driver-credential budget is outside 1..=86400",
+        ));
     }
     let deadline = if request == "issue" {
         let [flag, deadline] = rest else {
-            return Err(LoopError::refusal("driver-credential issue call bound is incomplete"));
+            return Err(LoopError::refusal(
+                "driver-credential issue call bound is incomplete",
+            ));
         };
         if flag != "--call-deadline-ms" {
-            return Err(LoopError::refusal("driver-credential issue call bound is invalid"));
+            return Err(LoopError::refusal(
+                "driver-credential issue call bound is invalid",
+            ));
         }
-        Some(deadline.parse::<u64>()
-            .map_err(|_| LoopError::refusal("driver-credential issue call bound is invalid"))?)
+        Some(
+            deadline
+                .parse::<u64>()
+                .map_err(|_| LoopError::refusal("driver-credential issue call bound is invalid"))?,
+        )
     } else if rest.is_empty() {
         None
     } else {
-        return Err(LoopError::refusal("driver-credential publish has extra words"));
+        return Err(LoopError::refusal(
+            "driver-credential publish has extra words",
+        ));
     };
-    Ok(((run.clone(), PathBuf::from(run_dir), purpose.clone(), budget), deadline))
+    Ok((
+        (run.clone(), PathBuf::from(run_dir), purpose.clone(), budget),
+        deadline,
+    ))
 }
 
 fn parse_credential_ack(tail: &[String]) -> Result<(String, PathBuf, String, String), LoopError> {
-    let [run_flag, run, dir_flag, run_dir, id_flag, id, digest_flag, digest] = tail else {
-        return Err(LoopError::refusal("driver-credential ack form is incomplete"));
+    let [
+        run_flag,
+        run,
+        dir_flag,
+        run_dir,
+        id_flag,
+        id,
+        digest_flag,
+        digest,
+    ] = tail
+    else {
+        return Err(LoopError::refusal(
+            "driver-credential ack form is incomplete",
+        ));
     };
     if run_flag != "--run"
         || dir_flag != "--run-dir"
@@ -447,7 +497,12 @@ fn parse_credential_ack(tail: &[String]) -> Result<(String, PathBuf, String, Str
     {
         return Err(LoopError::refusal("driver-credential ack form is invalid"));
     }
-    Ok((run.clone(), PathBuf::from(run_dir), id.clone(), digest.clone()))
+    Ok((
+        run.clone(),
+        PathBuf::from(run_dir),
+        id.clone(),
+        digest.clone(),
+    ))
 }
 
 fn parse_provision(arguments: &mut Vec<String>, json: &mut bool) -> Result<Action, LoopError> {
