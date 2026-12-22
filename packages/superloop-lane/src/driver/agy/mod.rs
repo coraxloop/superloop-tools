@@ -429,7 +429,7 @@ fn set_vendor_umask(command: &mut Command) {
     // SAFETY: the child hook captures nothing and calls only async-signal-safe umask.
     unsafe {
         command.pre_exec(|| {
-            nix::sys::stat::umask(Mode::from_bits_truncate(0o022));
+            nix::sys::stat::umask(Mode::from_bits_truncate(0o077));
             Ok(())
         });
     }
