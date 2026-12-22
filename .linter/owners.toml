@@ -5,12 +5,14 @@ root_owner = "TOOLS"
 unpublished = "docs/public/unpublished-labels.toml"
 
 [[imports]]
-owner = "ORCHESTRATION"
 registry = ".linter/imports/orchestration.toml"
+# Keep the identity rename: a registry alone accepts any registered owner.
+renames = { ORCHESTRATION = "ORCHESTRATION" }
 
 [[imports]]
-owner = "SUPERLOOPLINT"
 registry = ".linter/imports/superloop-lint.toml"
+# Keep the identity rename: a registry alone accepts any registered owner.
+renames = { SUPERLOOPLINT = "SUPERLOOPLINT" }
 
 [[may_cite]]
 owner = "TOOLS"
