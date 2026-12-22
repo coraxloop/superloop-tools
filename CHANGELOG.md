@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Fix the ordinary Claude node wrapper's owner home, SSH configuration and one-route alias in its rendered file; preserve command-only calls for one-route homes and select only listed aliases in multi-route homes. Compatibility: the eleven ordinary homes move to the fixed-path wrapper on preparation, their `node-ssh COMMAND [ARG...]` call form is unchanged, and the sandbox exclusion and allow rule use the measured absolute `WRAPPER *` spelling; private entered homes still have no excluded command.
+
 ## [0.30.0] - 2026-12-22
 
 ### Added
