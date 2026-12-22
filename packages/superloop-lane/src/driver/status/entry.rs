@@ -1,4 +1,5 @@
 use std::io::{self, Write as _};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime};
 
@@ -54,6 +55,11 @@ fn run_main(started: Instant, arguments: Vec<std::ffi::OsString>) -> ExitCode {
         }
         Err(error) => emit_stderr(format!("{error}\n").as_bytes()),
     }
+    match private_claude_lease(&config.run_dir) {
+        Ok(Some(lease)) => emit_stderr(format!("claude-provider-lease: {lease}\n").as_bytes()),
+        Ok(None) => {}
+        Err(error) => emit_stderr(format!("claude-provider-lease: {error}\n").as_bytes()),
+    }
     let status = observation.verdict().status();
     let stdout = io::stdout();
     let mut output = stdout.lock();
@@ -62,6 +68,44 @@ fn run_main(started: Instant, arguments: Vec<std::ffi::OsString>) -> ExitCode {
         return ExitCode::from(1);
     }
     ExitCode::from(status)
+}
+
+fn private_claude_lease(run_dir: &Path) -> Result<Option<serde_json::Value>, String> {
+    let owner_home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or("HOME is absent")?;
+    let cache = owner_home.join(".cache/loops");
+    let Ok(relative) = run_dir.strip_prefix(cache) else {
+        return Ok(None);
+    };
+    let words = relative.iter().collect::<Vec<_>>();
+    if words.len() != 4 || words[1] != "tmp" || words[2] != "lanes" {
+        return Ok(None);
+    }
+    let loop_name = words[0].to_str().ok_or("loop name is not UTF-8")?;
+    let settings = crate::settings::Settings::read(
+        &owner_home
+            .join(".config/loops")
+            .join(loop_name)
+            .join("workers.toml"),
+    )
+    .map_err(|error| error.to_string())?;
+    let entry = settings.entry_bin.as_deref().ok_or("entry_bin is absent")?;
+    let driver = settings
+        .driver_argv
+        .first()
+        .ok_or("driver_argv is absent")?;
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    crate::credential::boxed_claude_entry_call(
+        entry,
+        loop_name,
+        Path::new(driver),
+        "lease-state",
+        &[],
+        deadline,
+    )
+    .map(Some)
+    .map_err(|error| error.to_string())
 }
 
 fn install_panic_hook() {

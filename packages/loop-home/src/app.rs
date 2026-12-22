@@ -115,6 +115,8 @@ pub(crate) enum Action {
         driver_bin: PathBuf,
         request: String,
         publication: Option<(String, PathBuf, String, u64)>,
+        call_deadline_ms: Option<u64>,
+        lease: Option<(String, PathBuf, String, String)>,
     },
     Provision {
         name: String,
@@ -363,12 +365,12 @@ fn parse_driver_credential(arguments: &[String]) -> Result<Action, LoopError> {
         || request_flag != "--request"
         || !matches!(
             request.as_str(),
-            "prepare" | "inspect" | "state" | "publish"
+            "prepare" | "inspect" | "state" | "publish" | "issue" | "ack" | "lease-state"
         )
     {
         return Err(LoopError::refusal("driver-credential form is invalid"));
     }
-    let publication = if request == "publish" {
+    let publication = if request == "publish" || request == "issue" {
         let [
             run_flag,
             run,
@@ -378,6 +380,7 @@ fn parse_driver_credential(arguments: &[String]) -> Result<Action, LoopError> {
             purpose,
             budget_flag,
             budget,
+            rest @ ..,
         ] = tail
         else {
             return Err(LoopError::refusal(
@@ -387,9 +390,18 @@ fn parse_driver_credential(arguments: &[String]) -> Result<Action, LoopError> {
         if run_flag != "--run"
             || dir_flag != "--run-dir"
             || purpose_flag != "--purpose"
-            || budget_flag != "--budget"
+            || budget_flag
+                != if request == "issue" {
+                    "--step-budget"
+                } else {
+                    "--budget"
+                }
             || !crate::driver_launch::valid_run_name(run)
-            || !matches!(purpose.as_str(), "ordinary" | "pure")
+            || !if request == "issue" {
+                purpose == "boxed"
+            } else {
+                matches!(purpose.as_str(), "ordinary" | "pure")
+            }
         {
             return Err(LoopError::refusal(
                 "driver-credential publish form is invalid",
@@ -403,11 +415,74 @@ fn parse_driver_credential(arguments: &[String]) -> Result<Action, LoopError> {
                 "driver-credential budget is outside 1..=86400",
             ));
         }
+        if request == "publish" && !rest.is_empty() {
+            return Err(LoopError::refusal(
+                "driver-credential publish has extra words",
+            ));
+        }
         Some((run.clone(), PathBuf::from(run_dir), purpose.clone(), budget))
+    } else if request == "ack" {
+        None
     } else {
         if !tail.is_empty() {
             return Err(LoopError::refusal("driver-credential has extra words"));
         }
+        None
+    };
+    let lease = if request == "ack" {
+        let [
+            run_flag,
+            run,
+            dir_flag,
+            run_dir,
+            id_flag,
+            id,
+            digest_flag,
+            digest,
+        ] = tail
+        else {
+            return Err(LoopError::refusal(
+                "driver-credential ack form is incomplete",
+            ));
+        };
+        if run_flag != "--run"
+            || dir_flag != "--run-dir"
+            || id_flag != "--lease-id"
+            || digest_flag != "--sha256"
+            || !crate::driver_launch::valid_run_name(run)
+            || id.len() != 32
+            || !id.bytes().all(|b| b.is_ascii_hexdigit())
+            || digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(LoopError::refusal("driver-credential ack form is invalid"));
+        }
+        Some((
+            run.clone(),
+            PathBuf::from(run_dir),
+            id.clone(),
+            digest.clone(),
+        ))
+    } else {
+        None
+    };
+    let call_deadline_ms = if request == "issue" {
+        let [_, _, _, _, _, _, _, _, flag, deadline] = tail else {
+            return Err(LoopError::refusal(
+                "driver-credential issue call bound is incomplete",
+            ));
+        };
+        if flag != "--call-deadline-ms" {
+            return Err(LoopError::refusal(
+                "driver-credential issue call bound is invalid",
+            ));
+        }
+        Some(
+            deadline
+                .parse::<u64>()
+                .map_err(|_| LoopError::refusal("driver-credential issue call bound is invalid"))?,
+        )
+    } else {
         None
     };
     Ok(Action::DriverCredential {
@@ -415,6 +490,8 @@ fn parse_driver_credential(arguments: &[String]) -> Result<Action, LoopError> {
         driver_bin: PathBuf::from(driver_bin),
         request: request.clone(),
         publication,
+        call_deadline_ms,
+        lease,
     })
 }
 
@@ -863,6 +940,8 @@ fn execute<R: Runner, W: io::Write>(
             driver_bin,
             request,
             publication,
+            call_deadline_ms,
+            lease,
             ..
         } => {
             let settings = crate::workers_settings::read_execution_settings(
@@ -878,7 +957,9 @@ fn execute<R: Runner, W: io::Write>(
             }
             let _pinned_run = publication
                 .as_ref()
-                .map(|(run, run_dir, _, _)| {
+                .map(|(run, run_dir, _, _)| (run, run_dir))
+                .or_else(|| lease.as_ref().map(|(run, run_dir, _, _)| (run, run_dir)))
+                .map(|(run, run_dir)| {
                     validate_driver_launch(
                         caller_home,
                         record,
@@ -900,17 +981,37 @@ fn execute<R: Runner, W: io::Write>(
             if let Some((run, _, purpose, budget)) = publication {
                 command.extend([run.clone(), purpose.clone(), budget.to_string()]);
             }
-            let plan = ordinary_entry_plan(
-                record,
-                runs_root,
-                executable,
-                caller_home,
-                &report_file.path,
-                custody,
-                podman,
-                &command,
-                locale,
-            )?;
+            if let Some(deadline) = call_deadline_ms {
+                command.push(deadline.to_string());
+            }
+            if let Some((run, _, id, digest)) = lease {
+                command.extend([run.clone(), id.clone(), digest.clone()]);
+            }
+            let plan = if request == "lease-state" {
+                crate::planner::verify_entry_plan(
+                    record,
+                    executable,
+                    caller_home,
+                    &report_file.path,
+                    custody,
+                    podman,
+                    &command,
+                    locale.0,
+                    locale.1,
+                )
+            } else {
+                ordinary_entry_plan(
+                    record,
+                    runs_root,
+                    executable,
+                    caller_home,
+                    &report_file.path,
+                    custody,
+                    podman,
+                    &command,
+                    locale,
+                )?
+            };
             let (status, wall) = run_entry(runner, &plan)?;
             Ok((status, wall, report_file.read()?, None))
         }

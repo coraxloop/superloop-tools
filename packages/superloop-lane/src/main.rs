@@ -1015,6 +1015,39 @@ fn claude_provider_entry(raw: &[std::ffi::OsString]) -> std::process::ExitCode {
         [_, request, _loop_name] if request == "state" => {
             superloop_lane::credential::private_claude_source_state()
         }
+        [_, request, _loop_name] if request == "lease-state" => {
+            superloop_lane::credential::inspect_private_claude_lease()
+        }
+        [
+            _,
+            request,
+            _loop_name,
+            run,
+            purpose,
+            step_budget,
+            call_deadline,
+        ] if request == "issue" && purpose == "boxed" => {
+            match (
+                step_budget.to_string_lossy().parse::<u64>(),
+                call_deadline.to_string_lossy().parse::<u64>(),
+            ) {
+                (Ok(step_budget), Ok(call_deadline)) => {
+                    superloop_lane::credential::issue_private_claude_lease(
+                        &run.to_string_lossy(),
+                        step_budget,
+                        call_deadline,
+                    )
+                }
+                _ => return std::process::ExitCode::from(2),
+            }
+        }
+        [_, request, _loop_name, run, id, digest] if request == "ack" => {
+            superloop_lane::credential::acknowledge_private_claude_lease(
+                &run.to_string_lossy(),
+                &id.to_string_lossy(),
+                &digest.to_string_lossy(),
+            )
+        }
         [_, request, _loop_name, run, purpose, budget] if request == "publish" => {
             match budget.to_string_lossy().parse::<u64>() {
                 Ok(budget) => superloop_lane::credential::publish_private_claude_source(
