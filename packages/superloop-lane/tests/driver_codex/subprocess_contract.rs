@@ -2609,7 +2609,7 @@ fn codex_a_driver_asked_to_stop_takes_its_child_with_it() {
         .expect("codex-lane subprocess ends");
 
     assert_eq!(result.status.code(), Some(1));
-    let expected = b"RUN-REPORT lane=lane exit=1 wall=Ns budget=10s verdict=FAILED dir=$RUN_DIR\n";
+    let expected = b"RUN-REPORT lane=lane exit=1 wall=Ns budget=10s verdict=FAILED dir=$RUN_DIR cause=driver-signal-SIGTERM\n";
     assert_eq!(normalize(&harness, &run_dir, &result.stdout), expected);
     assert!(
         !Path::new("/proc").join(child.to_string()).exists(),
