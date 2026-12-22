@@ -342,6 +342,7 @@ impl Directory {
         if !matches!(
             name,
             "ssh_config"
+                | "node-ssh"
                 | "known_hosts.routes"
                 | "settings.json"
                 | ".claude.json"
@@ -391,7 +392,11 @@ impl Directory {
             staged.as_str(),
             OpenHow::new()
                 .flags(OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC)
-                .mode(Mode::S_IRUSR | Mode::S_IWUSR)
+                .mode(if name == "node-ssh" {
+                    Mode::S_IRWXU
+                } else {
+                    Mode::S_IRUSR | Mode::S_IWUSR
+                })
                 .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
         )
         .map_err(|error| error.to_string())?;

@@ -350,7 +350,13 @@ fn opaque_headers_empty_manifest_and_unreadable_file() {
         fs::Permissions::from_mode(0o000),
     )
     .unwrap();
-    f.refused(&["--name", "unreadable"], "Permission denied");
+    f.refused(
+        &["--name", "unreadable"],
+        &format!(
+            "input-path-refused: {}: EACCES: Permission denied",
+            f.source.join("nested/data").display()
+        ),
+    );
     fs::set_permissions(
         f.source.join("nested/data"),
         fs::Permissions::from_mode(0o600),

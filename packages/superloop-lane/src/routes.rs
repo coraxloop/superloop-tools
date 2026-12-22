@@ -385,14 +385,29 @@ pub(super) fn render(rows: &[Row], owner: &Path, name: &str) -> BTreeMap<String,
         files.insert(format!("{artifact}.ssh_config"), config);
         files.insert(format!("{artifact}.known_hosts"), known.clone());
     }
-    let config = crate::signin_home::claude_home(owner, name).join("ssh_config");
-    let commands: Vec<String> = rows
+    let wrapper = crate::signin_home::claude_home(owner, name).join("node-ssh");
+    let aliases = rows
         .iter()
-        .map(|row| format!("ssh -F {} {} *", config.display(), row["worker_alias"]))
-        .collect();
+        .map(|row| row["worker_alias"].as_str())
+        .collect::<Vec<_>>()
+        .join("|");
+    let aliases = if aliases.is_empty() {
+        "never-valid-node-ssh-alias"
+    } else {
+        &aliases
+    };
+    let script = format!(
+        "#!/bin/bash -p\ncase \"${{1-}}\" in {aliases}) target=$1;; *) echo 'node-ssh: unknown alias' >&2; exit 64;; esac\nshift\ncase \"${{1-}}\" in ''|-*) echo 'node-ssh: command required and may not start with a dash' >&2; exit 64;; esac\nexec /usr/bin/env -i HOME=\"$HOME\" PATH=/usr/bin:/bin /usr/bin/ssh -F \"$HOME/.config/loops/{name}/claude/ssh_config\" -o BatchMode=yes -o ConnectTimeout=15 \"$target\" -- \"$@\"\n"
+    );
+    files.insert(String::from("claude.node-ssh"), script);
+    let commands = if rows.is_empty() {
+        vec![]
+    } else {
+        vec![wrapper.display().to_string()]
+    };
     let allows: Vec<String> = commands
         .iter()
-        .map(|command| format!("Bash({command})"))
+        .map(|command| format!("Bash({command} *)"))
         .collect();
     let claude_home = format!("~/.config/loops/{name}/claude");
     files.insert(String::from("claude.owner-settings.json"), format!("{}\n", serde_json::json!({"permissions":{"allow":allows},"sandbox":{"enabled":true,"failIfUnavailable":true,"excludedCommands":commands,"filesystem":{"denyRead":["~/.config/loops","~/.claude-pure"],"allowRead":[claude_home]}}})));

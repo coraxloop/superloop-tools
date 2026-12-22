@@ -2490,6 +2490,7 @@ fn execute_with_clock(
     prompt: &[u8],
     clock: &mut Clock,
 ) -> LaneResult {
+    let initial_parent = nix::unistd::getppid();
     let execution_evidence = match backend.execution_evidence() {
         Ok(evidence) => evidence,
         Err(detail) => {
@@ -2982,6 +2983,19 @@ fn execute_with_clock(
     {
         let _ignored = record_pool_state(backend, &state, &run_text);
     }
+    let exit_cause = match &child_result {
+        Ok(ChildResult::Natural(exit)) if exit.signal().is_some() => Some(format!(
+            "child-signal-{}",
+            exit.signal().unwrap_or_default()
+        )),
+        Ok(ChildResult::Terminated) => Some(format!(
+            "driver-signal-{}",
+            forwarded_signal().unwrap_or("unknown")
+        )),
+        Ok(ChildResult::NotStarted(signal)) => Some(format!("driver-signal-{signal}")),
+        _ if initial_parent != nix::unistd::getppid() => Some("parent-loss".to_owned()),
+        _ => None,
+    };
     let (status, verdict, diagnostic, mut stderr_diagnostic) = match child_result {
         Ok(ChildResult::Natural(exit)) if exit.success() && wall > effective.budget => {
             (0, Verdict::OverBudget, None, None)
@@ -3041,6 +3055,9 @@ fn execute_with_clock(
         suspend_gap,
         &run_text,
     );
+    if let Some(cause) = &exit_cause {
+        annotate_cause(&mut report, cause);
+    }
     annotate_suspend_resumes(&mut report, suspend_resumes);
     annotate_capacity_attempts(&mut report, capacity_seen, attempts, &capacity_waits);
     if failed_result
@@ -5414,6 +5431,13 @@ fn annotate_refusal(report: &mut Vec<u8>, token: &str) {
         report.pop();
     }
     report.extend_from_slice(format!(" refusal={token}\n").as_bytes());
+}
+
+fn annotate_cause(report: &mut Vec<u8>, cause: &str) {
+    if report.last() == Some(&b'\n') {
+        report.pop();
+    }
+    report.extend_from_slice(format!(" cause={cause}\n").as_bytes());
 }
 
 /// Classed evidence that an earlier step's text was not published as this
