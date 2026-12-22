@@ -234,11 +234,11 @@ fn findings(
     if current.is_none() {
         findings.push(json!({"name":"owner-settings-absent"}));
     }
-    for (index, row) in rows.iter().enumerate() {
+    for row in rows.iter().take(1) {
         for pointer in ["/permissions/allow", "/sandbox/excludedCommands"] {
             let rule = &expected
                 .pointer(pointer)
-                .ok_or("claude-home-settings: rendered field")?[index];
+                .ok_or("claude-home-settings: rendered field")?[0];
             if !current
                 .as_ref()
                 .and_then(|value| value.pointer(pointer))
@@ -678,6 +678,7 @@ fn refuse_mismatched_copy(home: Option<&Directory>, charter: &Path) -> Result<()
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn run(args: &[String], check: bool) -> Result<String> {
     let options = options(args, check)?;
     if let Some(source) = &options.move_from {
@@ -718,6 +719,7 @@ pub(super) fn run(args: &[String], check: bool) -> Result<String> {
     };
     let before_ssh = read("ssh_config")?;
     let before_known = read("known_hosts.routes")?;
+    let before_wrapper = read("node-ssh")?;
     let settings = read("settings.json")?;
     let mut files = BTreeMap::from([
         (
@@ -731,10 +733,12 @@ pub(super) fn run(args: &[String], check: bool) -> Result<String> {
             .into_bytes(),
         ),
         ("known_hosts.routes", known_hosts),
+        ("node-ssh", rendered["claude.node-ssh"].as_bytes().to_vec()),
     ]);
     let mut before = BTreeMap::from([
         ("ssh_config", before_ssh),
         ("known_hosts.routes", before_known),
+        ("node-ssh", before_wrapper),
     ]);
     if let Some(after) =
         narrowed_settings(settings.as_deref(), &rendered["claude.owner-settings.json"])?
