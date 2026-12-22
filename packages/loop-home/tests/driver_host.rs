@@ -268,11 +268,24 @@ impl Drop for Fixture {
 /// ´test:integration:driver-host-public-matrix-retains-source-and-words´
 #[test]
 fn driver_host_public_matrix_retains_source_and_words() {
-    // Claude now requires a real entered loop for its custody-state query.
-    // The distinct-UID entry fixture covers that route.
-    for backend in ["codex", "agy"] {
+    // A legacy Claude vector must take the same host route without an entry round.
+    for backend in ["codex", "agy", "claude"] {
         for resume in [false, true] {
             let fixture = Fixture::new();
+            if backend == "claude" {
+                let entry = fixture.home.join("entry-probe");
+                let script = format!(
+                    "#!/bin/sh\nprintf called > '{}'\nexit 91\n",
+                    fixture.home.join("entry-probe-called").display()
+                );
+                superloop_test_support::publish_new(&entry, script.as_bytes(), 0o700)
+                    .expect("entry probe");
+                fixture.write_settings(&format!(
+                    "{}entry_bin = \"{}\"\n",
+                    fixture.standard_settings(),
+                    entry.display()
+                ));
+            }
             let mut arguments = vec![OsString::from("-n"), OsString::from("step")];
             if resume {
                 arguments.extend([
@@ -354,6 +367,9 @@ fn driver_host_public_matrix_retains_source_and_words() {
             }
             let marker = fs::read_to_string(fixture.home.join("chain")).expect("child marker");
             assert!(marker.starts_with("1:alpha:"), "{marker:?}");
+            if backend == "claude" {
+                assert!(!fixture.home.join("entry-probe-called").exists());
+            }
         }
     }
 }

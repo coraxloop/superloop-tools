@@ -442,13 +442,6 @@ fn bind_claude_charter(
         ),
         ("node-ssh", lane.join("node-ssh")),
         ("ssh_config", lane.join("ssh_config")),
-        (
-            "install-generation.json",
-            owner_home
-                .join(".config/loops")
-                .join(loop_name)
-                .join("install-generation.json"),
-        ),
     ] {
         if !source.exists() {
             continue;
@@ -573,19 +566,21 @@ mod mapped_lane_tests {
         assert!(owned.success());
         bind_claude_file(41001, &source, &target).expect("bind charter");
         let read = std::process::Command::new("/usr/bin/setpriv")
+            .current_dir(&directory)
             .args([
                 "--reuid=41001",
                 "--regid=41001",
                 "--clear-groups",
                 "/usr/bin/cat",
             ])
-            .arg(&target)
+            .arg("target")
             .output()
             .expect("mapped read");
         assert!(read.status.success());
         assert_eq!(read.stdout, b"instance charter\n");
         assert_ne!(
             std::process::Command::new("/usr/bin/setpriv")
+                .current_dir(&directory)
                 .args([
                     "--reuid=41001",
                     "--regid=41001",
@@ -595,7 +590,7 @@ mod mapped_lane_tests {
                 ])
                 .arg("printf x >> \"$1\"")
                 .arg("sh")
-                .arg(&target)
+                .arg("target")
                 .status()
                 .expect("mapped write probe")
                 .code(),

@@ -209,7 +209,9 @@ impl Signals {
                     // but the entered command has a separate group. Relay a
                     // catchable stop, then end that group before the entry
                     // itself can disappear under the driver's hard kill.
-                    std::thread::sleep(Duration::from_secs(1));
+                    // The inner relay must finish before the outer relay,
+                    // and both must finish before the driver's two-second stop.
+                    std::thread::sleep(Duration::from_millis(if self.relay { 500 } else { 1500 }));
                     match killpg(group, Signal::SIGKILL) {
                         Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
                         Err(error) => return Err(io_error(error)),

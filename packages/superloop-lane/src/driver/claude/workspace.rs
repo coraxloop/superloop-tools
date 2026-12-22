@@ -60,7 +60,11 @@ fn open_beneath(root: &File, relative: &Path) -> Result<File, Errno> {
     Ok(File::from(fd))
 }
 
-fn scan(root: &File, grant: bool) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+fn scan(
+    root: &File,
+    grant: bool,
+    max_entries: usize,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     let root_stat = root.metadata().map_err(refusal)?;
     if !root_stat.is_dir() {
         return Err(refusal("workspace root is not a directory"));
@@ -107,8 +111,14 @@ fn scan(root: &File, grant: bool) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String
         if stat.is_file() {
             entries.push(relative);
         }
-        if entries.len() + directories.len() > MAX_ENTRIES {
-            return Err(refusal("workspace exceeds 100000 entries"));
+        if entries.len() + directories.len() > max_entries {
+            if grant {
+                return Err(refusal("workspace exceeds 100000 entries"));
+            }
+            tracing::warn!(
+                "claude workspace revocation capped descendant cleanup after removing root access"
+            );
+            break;
         }
     }
     Ok((entries, directories))
@@ -125,19 +135,44 @@ fn change_with_hook(
     grant: bool,
     after_scan: impl FnOnce(),
 ) -> Result<(), String> {
+    change_with_hook_and_limit(
+        workspace,
+        loop_uid,
+        host_uid,
+        grant,
+        MAX_ENTRIES,
+        after_scan,
+    )
+}
+
+fn change_with_hook_and_limit(
+    workspace: &Path,
+    loop_uid: u32,
+    host_uid: u32,
+    grant: bool,
+    max_entries: usize,
+    after_scan: impl FnOnce(),
+) -> Result<(), String> {
     let root = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(workspace)
         .map_err(refusal)?;
-    let (entries, mut directories) = scan(&root, grant)?;
+    let loop_remove = format!("u:{loop_uid}");
+    if !grant {
+        command(
+            "/usr/bin/setfacl",
+            &["-x", &loop_remove],
+            &[root.try_clone().map_err(refusal)?],
+        )?;
+    }
+    let (entries, mut directories) = scan(&root, grant, max_entries)?;
     after_scan();
     let root_device = root.metadata().map_err(refusal)?.dev();
     if grant {
         directories.reverse();
     }
     let loop_spec = format!("u:{loop_uid}:rwX");
-    let loop_remove = format!("u:{loop_uid}");
     let host_default = format!("d:u:{host_uid}:rwx");
     let host_remove = format!("d:u:{host_uid}");
     let apply = |paths: &[PathBuf], arguments: &[&str]| -> Result<(), String> {
@@ -237,38 +272,7 @@ fn marker_record(file: &mut File, scratch: &Path) -> Result<(PathBuf, u32), Stri
 ///
 /// # Errors
 /// Refuses an unsafe or unreadable marker and an invalid recorded workspace.
-pub fn stale_grants_for_run(run_dir: &Path) -> Result<Vec<(PathBuf, u32)>, String> {
-    let Some(runs) = run_dir
-        .parent()
-        .filter(|path| path.file_name().is_some_and(|n| n == "runs"))
-    else {
-        return Ok(Vec::new());
-    };
-    let Some(loop_dir) = runs.parent() else {
-        return Ok(Vec::new());
-    };
-    let Some(loop_name) = loop_dir.file_name() else {
-        return Ok(Vec::new());
-    };
-    let Some(loops) = loop_dir
-        .parent()
-        .filter(|path| path.file_name().is_some_and(|n| n == "loops"))
-    else {
-        return Ok(Vec::new());
-    };
-    let Some(var) = loops
-        .parent()
-        .filter(|path| path.file_name().is_some_and(|n| n == ".var"))
-    else {
-        return Ok(Vec::new());
-    };
-    let Some(owner_home) = var.parent() else {
-        return Ok(Vec::new());
-    };
-    let scratch = owner_home
-        .join(".cache/loops")
-        .join(loop_name)
-        .join("tmp/lanes");
+pub fn stale_grants_for_run(scratch: &Path) -> Result<Vec<(PathBuf, u32)>, String> {
     let markers = scratch.join(".claude-workspace-grants");
     let entries = match fs::read_dir(&markers) {
         Ok(entries) => entries,
@@ -471,11 +475,9 @@ mod tests {
     #[test]
     fn step_workspace_grant_inspection_is_read_only() {
         let root = tempfile::tempdir().expect("root");
-        let run = root.path().join(".var/loops/alpha/runs/R");
         let scratch = root.path().join(".cache/loops/alpha/tmp/lanes");
         let workspace = scratch.join("one");
         let markers = scratch.join(".claude-workspace-grants");
-        fs::create_dir_all(&run).expect("run");
         fs::create_dir_all(&workspace).expect("workspace");
         fs::create_dir(&markers).expect("markers");
         fs::set_permissions(&markers, fs::Permissions::from_mode(0o700)).expect("mode");
@@ -485,15 +487,33 @@ mod tests {
         fs::write(&marker, &bytes).expect("marker");
         fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).expect("mode");
         assert_eq!(
-            stale_grants_for_run(&run).expect("inspect"),
+            stale_grants_for_run(&scratch).expect("inspect"),
             vec![(workspace, 41001)]
         );
         assert_eq!(fs::read(marker).expect("marker survives"), bytes);
     }
 
+    /// # Panics
+    /// Panics if a capped descendant scan retains root access after revoke.
+    /// ´test:unit:step-workspace-revoke-cap-drops-root-first´
+    #[test]
+    #[ignore = "run under podman unshare with mapped UID 41001 and CUSTODY_TEST_ROOT"]
+    fn step_workspace_revoke_cap_drops_root_first() {
+        let (_, workspace) = entered_fixture();
+        let host_uid = nix::unistd::Uid::effective().as_raw();
+        fs::write(workspace.join("second"), b"new").expect("second entry");
+        change(&workspace, 41001, host_uid, true).expect("initial grant");
+        assert!(named_acl(&workspace));
+        change_with_hook_and_limit(&workspace, 41001, host_uid, false, 1, || {})
+            .expect("capped revoke");
+        assert!(!named_acl(&workspace), "root loop entry survives cap");
+    }
+
     fn entered_fixture() -> (PathBuf, PathBuf) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let base = PathBuf::from(std::env::var_os("CUSTODY_TEST_ROOT").expect("fixture root"));
-        let home = base.join(format!("workspace-home-{}", std::process::id()));
+        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let home = base.join(format!("workspace-home-{}-{sequence}", std::process::id()));
         fs::create_dir(&home).expect("home");
         for (name, mode) in [(".var", 0o711), (".cache", 0o711), (".config", 0o700)] {
             let path = home.join(name);
@@ -524,11 +544,7 @@ mod tests {
     #[test]
     #[ignore = "run under podman unshare with mapped UIDs 41001 and 41002 and CUSTODY_TEST_ROOT"]
     fn step_workspace_acl_excludes_peers_and_is_revoked() {
-        let base = PathBuf::from(std::env::var_os("CUSTODY_TEST_ROOT").expect("fixture root"));
-        let workspace = base.join(format!("workspace-acl-{}", std::process::id()));
-        fs::create_dir(&workspace).expect("workspace root");
-        fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700)).expect("root mode");
-        fs::write(workspace.join("existing"), b"old\n").expect("existing file");
+        let (_, workspace) = entered_fixture();
         fs::set_permissions(
             workspace.join("existing"),
             fs::Permissions::from_mode(0o600),
@@ -542,6 +558,7 @@ mod tests {
         )
         .expect("grant workspace");
         let write = Command::new("/usr/bin/setpriv")
+            .current_dir(&workspace)
             .args([
                 "--reuid=41001",
                 "--regid=41001",
@@ -551,11 +568,12 @@ mod tests {
             ])
             .arg("printf 'edit\\n' >> \"$1/existing\"; printf 'new\\n' > \"$1/new\"")
             .arg("sh")
-            .arg(&workspace)
+            .arg(".")
             .status()
             .expect("mapped writer");
         assert!(write.success());
         let peer = Command::new("/usr/bin/setpriv")
+            .current_dir(&workspace)
             .args([
                 "--reuid=41002",
                 "--regid=41002",
@@ -563,7 +581,7 @@ mod tests {
                 "/usr/bin/test",
                 "-x",
             ])
-            .arg(&workspace)
+            .arg(".")
             .status()
             .expect("mapped peer");
         assert!(!peer.success());
@@ -575,6 +593,7 @@ mod tests {
         )
         .expect("revoke workspace");
         let former = Command::new("/usr/bin/setpriv")
+            .current_dir(&workspace)
             .args([
                 "--reuid=41001",
                 "--regid=41001",
@@ -582,7 +601,7 @@ mod tests {
                 "/usr/bin/test",
                 "-x",
             ])
-            .arg(&workspace)
+            .arg(".")
             .status()
             .expect("former writer");
         assert!(!former.success());

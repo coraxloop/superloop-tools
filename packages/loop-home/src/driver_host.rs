@@ -143,13 +143,7 @@ fn validate_driver_start(selected: &[String], settings_path: &Path) -> Result<()
     Ok(())
 }
 
-fn validate_private_claude_vector(
-    words: &[String],
-    home: &Path,
-    entered: &Path,
-    owner: u32,
-    settings_path: &Path,
-) -> Result<(), LoopError> {
+fn private_claude_vector_form(words: &[String], entered: &Path) -> bool {
     let expected_client = entered.join(".local/lib/claude-pinned/2.1.355/claude");
     let socat_dir = words
         .get(1)
@@ -157,18 +151,27 @@ fn validate_private_claude_vector(
         .and_then(|path| path.strip_suffix(":/usr/bin:/bin"))
         .map(Path::new);
     let expected_socat_parent = entered.join(".local/lib/sandbox-pinned");
-    if words.len() != 5
-        || words[0] != "/usr/bin/env"
-        || words[2]
-            != "CLAUDE_PIN_SHA256=74c5538dddbdbacc701f55ada9b49f5b28790929678fcefe7e2e0c0331e48eb2"
-        || words[3]
-            != "SOCAT_PIN_SHA256=e29926706abe1df3580a466eeb3712fdab2c5d77419051ca3166ec724d0c8764"
-        || words[4] != expected_client.to_string_lossy()
-        || socat_dir.is_none_or(|path| {
-            path.parent() != Some(expected_socat_parent.as_path())
-                || path.file_name().is_none_or(|name| name != "socat-1.8.1.1")
+    words.len() == 5
+        && words[0] == "/usr/bin/env"
+        && words[2]
+            == "CLAUDE_PIN_SHA256=74c5538dddbdbacc701f55ada9b49f5b28790929678fcefe7e2e0c0331e48eb2"
+        && words[3]
+            == "SOCAT_PIN_SHA256=e29926706abe1df3580a466eeb3712fdab2c5d77419051ca3166ec724d0c8764"
+        && words[4] == expected_client.to_string_lossy()
+        && socat_dir.is_some_and(|path| {
+            path.parent() == Some(expected_socat_parent.as_path())
+                && path.file_name().is_some_and(|name| name == "socat-1.8.1.1")
         })
-    {
+}
+
+fn validate_private_claude_vector(
+    words: &[String],
+    home: &Path,
+    entered: &Path,
+    owner: u32,
+    settings_path: &Path,
+) -> Result<(), LoopError> {
+    if !private_claude_vector_form(words, entered) {
         return Err(LoopError::refusal(format!(
             "claude-custody-vector: {} must name the pinned Claude client and socat PATH",
             settings_path.display()
@@ -232,8 +235,10 @@ fn private_claude_state(
     request: &Request<'_>,
     caller_home: &Path,
     driver: &str,
+    words: &[String],
+    entered: &Path,
 ) -> Result<bool, LoopError> {
-    if request.backend != DriverBackend::Claude {
+    if request.backend != DriverBackend::Claude || !private_claude_vector_form(words, entered) {
         return Ok(false);
     }
     let entry = std::env::current_exe()
@@ -325,7 +330,13 @@ fn prepare(request: &Request<'_>, caller_home: &Path) -> Result<Command, LoopErr
             .as_deref()
             .unwrap_or(&settings.path),
     )?;
-    let private_claude = private_claude_state(request, caller_home, &selected[0])?;
+    let private_claude = private_claude_state(
+        request,
+        caller_home,
+        &selected[0],
+        &settings.backend_argv[request.backend.name()],
+        &record.home.join("private"),
+    )?;
     if private_claude {
         validate_private_claude_vector(
             &settings.backend_argv["claude"],

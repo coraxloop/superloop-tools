@@ -41,7 +41,15 @@ fn run_main(started: Instant, arguments: Vec<std::ffi::OsString>) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    match crate::driver::claude::workspace::stale_grants_for_run(&config.run_dir) {
+    let loop_row = loop_for_run(&config.run_dir);
+    match loop_row
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|(home, name)| {
+            crate::driver::claude::workspace::stale_grants_for_run(
+                &home.join(".cache/loops").join(name).join("tmp/lanes"),
+            )
+        }) {
         Ok(grants) => {
             for (path, uid) in grants {
                 emit_stderr(
@@ -55,7 +63,7 @@ fn run_main(started: Instant, arguments: Vec<std::ffi::OsString>) -> ExitCode {
         }
         Err(error) => emit_stderr(format!("{error}\n").as_bytes()),
     }
-    match private_claude_lease(&config.run_dir) {
+    match loop_row.and_then(|(home, name)| private_claude_lease(&home, &name)) {
         Ok(Some(lease)) => emit_stderr(format!("claude-provider-lease: {lease}\n").as_bytes()),
         Ok(None) => {}
         Err(error) => emit_stderr(format!("claude-provider-lease: {error}\n").as_bytes()),
@@ -70,19 +78,33 @@ fn run_main(started: Instant, arguments: Vec<std::ffi::OsString>) -> ExitCode {
     ExitCode::from(status)
 }
 
-fn private_claude_lease(run_dir: &Path) -> Result<Option<serde_json::Value>, String> {
+fn loop_for_run(run_dir: &Path) -> Result<(std::path::PathBuf, String), String> {
     let owner_home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .ok_or("HOME is absent")?;
-    let cache = owner_home.join(".cache/loops");
-    let Ok(relative) = run_dir.strip_prefix(cache) else {
-        return Ok(None);
-    };
-    let words = relative.iter().collect::<Vec<_>>();
-    if words.len() != 4 || words[1] != "tmp" || words[2] != "lanes" {
-        return Ok(None);
-    }
-    let loop_name = words[0].to_str().ok_or("loop name is not UTF-8")?;
+    loop_for_run_at(&owner_home, run_dir)
+}
+
+fn loop_for_run_at(
+    owner_home: &Path,
+    run_dir: &Path,
+) -> Result<(std::path::PathBuf, String), String> {
+    let registry_file = loop_home::registry_path(
+        std::env::var_os("ENTER_LOOP_REGISTRY").as_deref(),
+        &owner_home,
+    );
+    let registry = loop_home::load_registry(&registry_file).map_err(|error| error.to_string())?;
+    let runs_root = run_dir.parent().ok_or("run directory has no parent")?;
+    let loop_name = registry
+        .matching_runs_root(&owner_home, runs_root)
+        .map_err(|error| format!("run directory has no unique loop: {error:?}"))?;
+    Ok((owner_home.to_path_buf(), loop_name))
+}
+
+fn private_claude_lease(
+    owner_home: &Path,
+    loop_name: &str,
+) -> Result<Option<serde_json::Value>, String> {
     let settings = crate::settings::Settings::read(
         &owner_home
             .join(".config/loops")
@@ -116,4 +138,67 @@ fn emit_stderr(diagnostic: &[u8]) {
     let stderr = io::stderr();
     let mut output = stderr.lock();
     let _ignored = output.write_all(diagnostic).and_then(|()| output.flush());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// # Panics
+    /// Panics if one registered run cannot show both its stale grant and lease.
+    /// ´test:unit:claude-status-finds-grant-and-lease-for-one-run´
+    #[test]
+    fn claude_status_finds_grant_and_lease_for_one_run() {
+        let root = tempfile::tempdir().expect("status root");
+        let home = root.path();
+        let runs = home.join("custom-runs");
+        let run = runs.join("R");
+        fs::create_dir_all(&run).expect("run");
+        let registry = home.join(".config/loops/registry.toml");
+        fs::create_dir_all(registry.parent().expect("registry parent")).expect("config");
+        fs::write(&registry, format!("namespace = \"org.superloop-tools.loophome.registry\"\nversion = [1, 0, 0]\nloops = [{{ name = \"alpha\", uid = 41001, launch = \"src/alpha\", session = \"fixture\", runs_root = \"{}\" }}]\n", runs.display())).expect("registry");
+        let (resolved_home, loop_name) = loop_for_run_at(home, &run).expect("registered run");
+        assert_eq!(loop_name, "alpha");
+        let scratch = home.join(".cache/loops/alpha/tmp/lanes");
+        let workspace = scratch.join("one");
+        let markers = scratch.join(".claude-workspace-grants");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir(&markers).expect("markers");
+        fs::set_permissions(&markers, fs::Permissions::from_mode(0o700)).expect("marker mode");
+        let marker = markers.join("marker");
+        fs::write(
+            &marker,
+            serde_json::json!({"workspace":workspace,"uid":41001}).to_string(),
+        )
+        .expect("marker");
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).expect("file mode");
+        let grants =
+            crate::driver::claude::workspace::stale_grants_for_run(&scratch).expect("grants");
+        assert_eq!(grants, vec![(workspace, 41001)]);
+        let settings = home.join(".config/loops/alpha/workers.toml");
+        fs::create_dir_all(settings.parent().expect("settings parent")).expect("loop config");
+        fs::set_permissions(
+            settings.parent().expect("settings parent"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .expect("loop config mode");
+        let entry = home.join("entry");
+        fs::write(&entry, b"#!/bin/sh\nprintf '{\"state\":\"live\"}\\n'\n").expect("entry stub");
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).expect("entry mode");
+        fs::write(
+            &settings,
+            format!(
+                "driver_argv = [\"/bin/true\"]\nentry_bin = \"{}\"\n",
+                entry.display()
+            ),
+        )
+        .expect("settings");
+        fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).expect("settings mode");
+        let lease = private_claude_lease(&resolved_home, &loop_name)
+            .expect("lease call")
+            .expect("lease");
+        assert_eq!(lease["state"], "live");
+    }
 }

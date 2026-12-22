@@ -340,6 +340,10 @@ pub trait Backend {
         self.charter_path()
     }
 
+    fn charter_digest_for_run(&self) -> Option<String> {
+        None
+    }
+
     /// Path whose presence replaces the ordinary charter for this backend.
     fn charter_override_path(&self) -> Option<PathBuf> {
         None
@@ -2250,16 +2254,33 @@ fn record_charter_observation(
             "at_utc": utc_stamp(),
         })
     } else {
-        let mut observation = charter_observation(
-            backend.charter_path_for_run(config, run_dir).as_deref(),
-            config.pure(),
-            backend.backend_version(),
-            if config.session.is_some() {
-                "resume"
-            } else {
-                "fresh"
-            },
-        );
+        let mut observation = if let Some(digest) = backend.charter_digest_for_run() {
+            let source = backend.charter_path_for_run(config, run_dir);
+            serde_json::json!({
+                "meaning": "observed_for_launch",
+                "loaded": "unknown",
+                "state": "observed",
+                "observation_source": "private_provider_publication",
+                "source_path": source.as_ref().map(|path| path.to_string_lossy().into_owned()),
+                "sha256_prefix": &digest[..16],
+                "sha256": digest,
+                "at_utc": utc_stamp(),
+                "backend_version": backend.backend_version(),
+                "backend_version_source": "driver_package",
+                "form": if config.session.is_some() { "resume" } else { "fresh" },
+            })
+        } else {
+            charter_observation(
+                backend.charter_path_for_run(config, run_dir).as_deref(),
+                config.pure(),
+                backend.backend_version(),
+                if config.session.is_some() {
+                    "resume"
+                } else {
+                    "fresh"
+                },
+            )
+        };
         if let Some(override_path) = backend.charter_override_path() {
             observation["override_path"] = override_path.to_string_lossy().into_owned().into();
             match fs::symlink_metadata(&override_path) {

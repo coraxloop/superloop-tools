@@ -33,11 +33,31 @@ pub struct ClaudeBackend {
     private_home: Option<PathBuf>,
     private_custody: bool,
     workspace: Mutex<Option<workspace::WorkspaceGrant>>,
+    charter_digest: Mutex<Option<String>>,
 }
 
 pub(crate) const SESSION_SETTINGS: &str =
     "{\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true}\n";
 pub(crate) const PRIVATE_SETTINGS: &str = "{\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true,\"sandbox\":{\"enabled\":true,\"failIfUnavailable\":true,\"allowUnsandboxedCommands\":false,\"filesystem\":{\"denyRead\":[\"~/lanes/claude\"]}},\"permissions\":{\"deny\":[\"Read(~/lanes/claude)\",\"Read(~/lanes/claude/**)\",\"Edit(~/lanes/claude)\",\"Edit(~/lanes/claude/**)\",\"Write(~/lanes/claude)\",\"Write(~/lanes/claude/**)\"]}}\n";
+
+pub(crate) fn private_settings(destination: &Path) -> Result<String, String> {
+    let mut settings: Value = serde_json::from_str(PRIVATE_SETTINGS)
+        .map_err(|error| format!("invalid private settings template: {error}"))?;
+    let denies = settings["permissions"]["deny"]
+        .as_array_mut()
+        .ok_or("private settings deny list absent")?;
+    for path in [
+        destination.join("session-settings.json"),
+        destination.join(".claude/settings.json"),
+    ] {
+        let path = path.to_str().ok_or("private settings path is not UTF-8")?;
+        for tool in ["Edit", "Write"] {
+            denies.push(Value::String(format!("{tool}({path})")));
+        }
+    }
+    serde_json::to_string(&settings)
+        .map_err(|error| format!("private settings serialization: {error}"))
+}
 
 impl ClaudeBackend {
     fn private_execution_home(&self, config: &Config, run_dir: &Path) -> Result<PathBuf, String> {
@@ -92,6 +112,15 @@ impl ClaudeBackend {
         if path != expected {
             return Err("claude-custody-publish: destination differs from run binding".into());
         }
+        let digest = report["charter_sha256"]
+            .as_str()
+            .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or("claude-custody-publish: charter digest is absent")?;
+        *self
+            .charter_digest
+            .lock()
+            .map_err(|_| "claude-custody-charter-observation: poisoned lock")? =
+            Some(digest.to_owned());
         Ok(path)
     }
 }
@@ -218,6 +247,24 @@ impl Backend for ClaudeBackend {
             let home = self.home.as_deref().ok_or("claude-home-absent")?;
             crate::signin_home::prepare_claude_charter(home)?;
         }
+        if self.private_custody && !config.pure() {
+            let owner_home = crate::caller_home().map_err(|error| error.to_string())?;
+            let loop_name = self
+                .loop_name
+                .as_deref()
+                .ok_or("claude-custody-loop-absent")?;
+            let mut held = self
+                .workspace
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if held.is_none() {
+                *held = Some(workspace::WorkspaceGrant::begin(
+                    &owner_home,
+                    loop_name,
+                    config.workdir(),
+                )?);
+            }
+        }
         let private_home = if self.private_custody {
             Some(self.private_execution_home(config, run_dir)?)
         } else {
@@ -310,20 +357,6 @@ impl Backend for ClaudeBackend {
                 .loop_name
                 .as_deref()
                 .ok_or("claude-custody-loop-absent")?;
-            if !config.pure() {
-                let owner_home = crate::caller_home().map_err(|error| error.to_string())?;
-                let mut held = self
-                    .workspace
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if held.is_none() {
-                    *held = Some(workspace::WorkspaceGrant::begin(
-                        &owner_home,
-                        loop_name,
-                        config.workdir(),
-                    )?);
-                }
-            }
             Ok(entered_vendor_command(
                 &command,
                 &entry,
@@ -459,6 +492,10 @@ impl Backend for ClaudeBackend {
                 .join(format!("{purpose}-{run}"))
                 .join(".claude/CLAUDE.md"),
         )
+    }
+
+    fn charter_digest_for_run(&self) -> Option<String> {
+        self.charter_digest.lock().ok()?.clone()
     }
 
     fn backend_version(&self) -> &'static str {
@@ -602,6 +639,7 @@ where
         private_custody: std::env::var_os("LANE_CLAUDE_CUSTODY").as_deref()
             == Some(std::ffi::OsStr::new("private")),
         workspace: Mutex::default(),
+        charter_digest: Mutex::default(),
     };
     let mut config = lane_lifecycle::parse_args(arguments).map_err(ClaudeUsageError::Shared)?;
     validate_resume(&backend, &mut config).map_err(ClaudeUsageError::Shared)?;
