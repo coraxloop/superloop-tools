@@ -1420,6 +1420,23 @@ pub fn inspect_private_claude_source() -> Result<Value, LaneError> {
     inspect_private_claude_source_at(&home)
 }
 
+/// Report whether a private source has been installed, without reading it.
+///
+/// # Errors
+/// Refuses an unsafe entered home or a metadata error other than absence.
+pub fn private_claude_source_state() -> Result<Value, LaneError> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| failure("credential-path", "entered HOME is absent"))?;
+    let (_guard, _home_dir) = entered_claude_home(&home)?;
+    let path = home.join("lanes/claude");
+    match fs::symlink_metadata(&path) {
+        Ok(_) => Ok(json!({"state":"private"})),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({"state":"legacy"})),
+        Err(error) => Err(failure("credential-path", error.to_string())),
+    }
+}
+
 fn inspect_private_claude_source_at(home: &Path) -> Result<Value, LaneError> {
     let (_guard, _home_dir) = entered_claude_home(home)?;
     let source = home.join("lanes/claude");
@@ -1438,10 +1455,38 @@ fn inspect_private_claude_source_at(home: &Path) -> Result<Value, LaneError> {
     )
 }
 
-/// Exercise the private-source publication transaction before a protected
-/// launch destination exists. The production entry never exposes this hook.
-#[cfg(test)]
-fn publish_private_claude_source_at(home: &Path, budget: u64) -> Result<Value, LaneError> {
+/// Publish access-only Claude authority to one provider-selected execution
+/// home after the entry has bound the loop, run, backend and purpose.
+///
+/// # Errors
+/// Refuses invalid selectors, unsafe custody or insufficient source lifetime.
+pub fn publish_private_claude_source(
+    run: &str,
+    purpose: &str,
+    budget: u64,
+) -> Result<Value, LaneError> {
+    if !crate::valid_run_name(run)
+        || !matches!(purpose, "ordinary" | "pure")
+        || !(1..=86_400).contains(&budget)
+    {
+        return Err(failure(
+            "credential-selector",
+            "invalid publication selector",
+        ));
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| failure("credential-path", "entered HOME is absent"))?;
+    publish_private_claude_source_at(&home, run, purpose, budget)
+}
+
+fn publish_private_claude_source_at(
+    home: &Path,
+    run: &str,
+    purpose: &str,
+    budget: u64,
+) -> Result<Value, LaneError> {
+    let (_guard, _home_dir) = entered_claude_home(home)?;
     let tier = home.join("lanes");
     let owner = owner_identity().0;
     let parent = open_dir(&tier, owner, owner, 0o700)?;
@@ -1450,15 +1495,36 @@ fn publish_private_claude_source_at(home: &Path, budget: u64) -> Result<Value, L
         Err(error) => return Err(failure("credential-path", error.to_string())),
     }
     let execution = tier.join("claude-execution");
-    let _execution_dir = open_dir(&execution, owner, owner, 0o700)?;
-    let destination = tempfile::Builder::new()
-        .prefix("session-")
-        .tempdir_in(&execution)
-        .map_err(|error| failure("credential-publish", error.to_string()))?;
-    let state = destination.path().join(".claude");
-    fs::create_dir(&state).map_err(|error| failure("credential-publish", error.to_string()))?;
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o700))
-        .map_err(|error| failure("credential-publish", error.to_string()))?;
+    let execution_dir = open_dir(&execution, owner, owner, 0o700)?;
+    let name = format!("{purpose}-{run}");
+    match mkdirat(&execution_dir, name.as_str(), Mode::S_IRWXU) {
+        Ok(()) | Err(Errno::EEXIST) => {}
+        Err(error) => return Err(failure("credential-path", error.to_string())),
+    }
+    let destination = execution.join(name);
+    let destination_dir = open_dir(&destination, owner, owner, 0o700)?;
+    if purpose == "pure" {
+        match mkdirat(&destination_dir, "cwd", Mode::S_IRWXU) {
+            Ok(()) | Err(Errno::EEXIST) => {}
+            Err(error) => return Err(failure("credential-path", error.to_string())),
+        }
+        let _cwd = open_dir(&destination.join("cwd"), owner, owner, 0o700)?;
+    }
+    match mkdirat(&destination_dir, ".claude", Mode::S_IRWXU) {
+        Ok(()) | Err(Errno::EEXIST) => {}
+        Err(error) => return Err(failure("credential-path", error.to_string())),
+    }
+    let _state = open_dir(&destination.join(".claude"), owner, owner, 0o700)?;
+    lane_lifecycle::atomic_write(
+        &destination.join("session-settings.json"),
+        crate::driver::claude::PRIVATE_SETTINGS.as_bytes(),
+    )
+    .map_err(|error| failure("credential-publish", error.to_string()))?;
+    lane_lifecycle::atomic_write(
+        &destination.join(".claude/settings.json"),
+        crate::driver::claude::PRIVATE_SETTINGS.as_bytes(),
+    )
+    .map_err(|error| failure("credential-publish", error.to_string()))?;
     let source = tier.join("claude");
     admitted_claude_mode(&source)?;
     let report = with_claude_authority_mode(
@@ -1484,12 +1550,11 @@ fn publish_private_claude_source_at(home: &Path, budget: u64) -> Result<Value, L
                     "Claude authority cannot cover the budget and refresh-ahead margin",
                 ));
             }
-            write_claude_run(destination.path(), owner, authority)?;
+            write_claude_run(&destination, owner, authority)?;
             Ok(json!({"expires_at_ms":authority.expires_ms}))
         },
     )?;
-    let path = destination.keep();
-    Ok(json!({"home":path,"authority":report}))
+    Ok(json!({"home":destination,"authority":report}))
 }
 
 /// Check the Claude source's custody for a launch preview without opening its
@@ -3100,8 +3165,8 @@ mod tests {
         let report = inspect_private_claude_source_at(root.path()).expect("value-free report");
         assert_eq!(report["expires_at_ms"], FAR_FUTURE_MS);
         assert_eq!(report.as_object().expect("report fields").len(), 2);
-        let publication =
-            publish_private_claude_source_at(root.path(), 60).expect("access-only publication");
+        let publication = publish_private_claude_source_at(root.path(), "run-1", "pure", 60)
+            .expect("access-only publication");
         let execution = PathBuf::from(publication["home"].as_str().expect("execution home"));
         let projected: Value = serde_json::from_slice(
             &fs::read(execution.join(".claude/.credentials.json")).expect("projection"),
@@ -3110,7 +3175,29 @@ mod tests {
         assert!(projected["claudeAiOauth"]["accessToken"].is_string());
         assert!(projected["claudeAiOauth"].get("refreshToken").is_none());
         assert!(projected.get("mcpOAuth").is_none());
-        assert!(publish_private_claude_source_at(root.path(), 86_400).is_ok());
+        let settings: Value = serde_json::from_slice(
+            &fs::read(execution.join(".claude/settings.json")).expect("private settings"),
+        )
+        .expect("private settings JSON");
+        assert_eq!(settings["sandbox"]["enabled"], true);
+        assert_eq!(settings["sandbox"]["failIfUnavailable"], true);
+        assert!(
+            settings["sandbox"]["filesystem"]["denyRead"]
+                .as_array()
+                .expect("read denials")
+                .contains(&json!("~/lanes/claude"))
+        );
+        for tool in ["Read", "Edit", "Write"] {
+            assert!(
+                settings["permissions"]["deny"]
+                    .as_array()
+                    .expect("tool denials")
+                    .contains(&json!(format!("{tool}(~/lanes/claude/**)")))
+            );
+        }
+        assert!(publish_private_claude_source_at(root.path(), "run-1", "pure", 86_400).is_ok());
+        let prior =
+            fs::read(execution.join(".claude/.credentials.json")).expect("prior projection");
         let short = now_milliseconds()
             .expect("clock")
             .saturating_add(20 * 60 * 1000);
@@ -3119,9 +3206,13 @@ mod tests {
             claude_document(short).to_string(),
         )
         .expect("short synthetic authority");
-        let error =
-            publish_private_claude_source_at(root.path(), 3600).expect_err("insufficient lifetime");
+        let error = publish_private_claude_source_at(root.path(), "run-1", "pure", 3600)
+            .expect_err("insufficient lifetime");
         assert_eq!(error.kind, "credential-lifetime");
+        assert_eq!(
+            fs::read(execution.join(".claude/.credentials.json")).expect("retained projection"),
+            prior
+        );
         let due = now_milliseconds()
             .expect("clock")
             .saturating_add(5 * 60 * 1000);
@@ -3140,6 +3231,10 @@ mod tests {
         )
         .expect_err("failed refresh");
         assert_eq!(rejected.kind, "credential-refresh");
+        assert_eq!(
+            fs::read(execution.join(".claude/.credentials.json")).expect("retained projection"),
+            prior
+        );
         with_claude_authority_mode(
             ClaudeMode::Refresh,
             &source,

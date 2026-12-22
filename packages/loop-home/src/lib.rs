@@ -22,19 +22,20 @@ pub mod verify;
 pub mod workers_settings;
 
 /// Version of the protected boxed driver-entry argument interface.
-pub const DRIVER_ENTRY_INTERFACE_VERSION: u32 = 2;
+pub const DRIVER_ENTRY_INTERFACE_VERSION: u32 = 3;
 
 /// Version two retains the original private form and adds bounded provider requests.
 /// ´claim:loophome:driver-entry-interface-version-pins-private-form´
 /// ´test:unit:driver-entry-interface-one-pins-private-form´
 #[cfg(test)]
 #[test]
+#[allow(clippy::too_many_lines)]
 fn driver_entry_interface_one_pins_private_form() {
     use std::ffi::OsStr;
     use std::path::PathBuf;
 
     assert_eq!(
-        DRIVER_ENTRY_INTERFACE_VERSION, 2,
+        DRIVER_ENTRY_INTERFACE_VERSION, 3,
         "update the versioned argument contract with the interface version"
     );
     let parse = |words: Vec<&str>| {
@@ -60,6 +61,38 @@ fn driver_entry_interface_one_pins_private_form() {
             name: "alpha".into(),
             driver_bin: PathBuf::from("/fixture/driver"),
             request: "prepare".into(),
+            publication: None,
+        }
+    );
+    let publication = parse(vec![
+        "driver-credential",
+        "alpha",
+        "--driver-bin",
+        "/fixture/driver",
+        "--request",
+        "publish",
+        "--run",
+        "R",
+        "--run-dir",
+        "/fixture/runs/R",
+        "--purpose",
+        "pure",
+        "--budget",
+        "3600",
+    ])
+    .expect("bounded publication form");
+    assert_eq!(
+        publication.action,
+        app::Action::DriverCredential {
+            name: "alpha".into(),
+            driver_bin: PathBuf::from("/fixture/driver"),
+            request: "publish".into(),
+            publication: Some((
+                "R".into(),
+                PathBuf::from("/fixture/runs/R"),
+                "pure".into(),
+                3600,
+            )),
         }
     );
     parse(vec![

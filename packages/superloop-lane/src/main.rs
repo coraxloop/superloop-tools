@@ -1003,6 +1003,45 @@ fn run(args: &[String]) -> Result<i32, LaneError> {
     Ok(0)
 }
 
+fn claude_provider_entry(raw: &[std::ffi::OsString]) -> std::process::ExitCode {
+    let result = match raw {
+        [_, request, _loop_name] if request == "prepare" => {
+            superloop_lane::credential::prepare_private_claude_source()
+                .map(|_| serde_json::json!({"prepared":true}))
+        }
+        [_, request, _loop_name] if request == "inspect" => {
+            superloop_lane::credential::inspect_private_claude_source()
+        }
+        [_, request, _loop_name] if request == "state" => {
+            superloop_lane::credential::private_claude_source_state()
+        }
+        [_, request, _loop_name, run, purpose, budget] if request == "publish" => {
+            match budget.to_string_lossy().parse::<u64>() {
+                Ok(budget) => superloop_lane::credential::publish_private_claude_source(
+                    &run.to_string_lossy(),
+                    &purpose.to_string_lossy(),
+                    budget,
+                ),
+                Err(_) => return std::process::ExitCode::from(2),
+            }
+        }
+        _ => return std::process::ExitCode::from(2),
+    };
+    match result {
+        Ok(report) => {
+            if writeln!(io::stdout().lock(), "{report}").is_ok() {
+                std::process::ExitCode::SUCCESS
+            } else {
+                std::process::ExitCode::from(1)
+            }
+        }
+        Err(error) => {
+            let _written = writeln!(io::stderr().lock(), "{error}");
+            std::process::ExitCode::from(2)
+        }
+    }
+}
+
 fn main() -> std::process::ExitCode {
     superloop_machine_output::version_or_exit(
         "superloop-lane",
@@ -1011,26 +1050,7 @@ fn main() -> std::process::ExitCode {
     );
     let raw = std::env::args_os().skip(1).collect::<Vec<_>>();
     if raw.first().is_some_and(|word| word == "_claude-provider") {
-        let result = match raw.as_slice() {
-            [_, request, _loop_name] if request == "prepare" => {
-                superloop_lane::credential::prepare_private_claude_source()
-                    .map(|_| serde_json::json!({"prepared":true}))
-            }
-            [_, request, _loop_name] if request == "inspect" => {
-                superloop_lane::credential::inspect_private_claude_source()
-            }
-            _ => return std::process::ExitCode::from(2),
-        };
-        return match result {
-            Ok(report) => {
-                println!("{report}");
-                std::process::ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::ExitCode::from(2)
-            }
-        };
+        return claude_provider_entry(&raw);
     }
     if raw.first().is_some_and(|argument| {
         argument == "_mail-worker-birth"

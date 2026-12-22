@@ -208,6 +208,10 @@ pub trait Backend {
     fn isolate_process_group(&self) -> bool {
         false
     }
+    /// End a private-authority step at its admitted lifetime budget.
+    fn hard_budget(&self) -> bool {
+        false
+    }
     /// Return a backend-owned classed refusal token, if the reason has one.
     fn refusal_token(&self, _reason: &str) -> Option<String> {
         None
@@ -4642,6 +4646,28 @@ fn run_child(
         );
         if atomic_write(&monitor_file, &sidecar).is_ok() {
             lock.monitor.replace(Some(monitor_file.clone()));
+        }
+        if backend.hard_budget() && readings.wall >= readings.budget {
+            if child_status.is_none() {
+                stop_child(&mut child, backend.isolate_process_group())
+                    .map_err(|()| format!("stop {program}: child wait failed"))?;
+            }
+            finish_context(
+                backend,
+                run_dir,
+                &mut context,
+                &monitor_file,
+                readings,
+                expiry,
+                decision,
+                now,
+                credited_seq.and_then(|seq| {
+                    gateway_watch
+                        .as_ref()
+                        .map(|watch| (watch.lane.as_str(), seq))
+                }),
+            )?;
+            return Err("claude-custody-budget: entered step reached its admitted budget".into());
         }
         if let Some(status) = child_status {
             if let Some(error) = context_error {

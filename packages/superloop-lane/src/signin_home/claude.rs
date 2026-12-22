@@ -520,6 +520,7 @@ fn validate_merged_settings(bytes: &[u8], narrowing: &Value) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn narrowed_settings(before: Option<&[u8]>, rendered: &str) -> Result<Option<Vec<u8>>> {
     let expected: Value = serde_json::from_str(rendered).map_err(|error| error.to_string())?;
     let Some(before) = before else {

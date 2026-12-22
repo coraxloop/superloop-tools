@@ -2422,6 +2422,9 @@ pattern = "packages/superloop-lane/src/driver/claude/home.rs"
 pattern = "packages/superloop-lane/src/driver/claude/mod.rs"
 
 [[include.rows]]
+pattern = "packages/superloop-lane/src/driver/claude/workspace.rs"
+
+[[include.rows]]
 pattern = "packages/superloop-lane/src/driver/codex/README.md"
 
 [[include.rows]]

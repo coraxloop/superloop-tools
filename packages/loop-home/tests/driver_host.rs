@@ -268,7 +268,9 @@ impl Drop for Fixture {
 /// ´test:integration:driver-host-public-matrix-retains-source-and-words´
 #[test]
 fn driver_host_public_matrix_retains_source_and_words() {
-    for backend in ["codex", "claude", "agy"] {
+    // Claude now requires a real entered loop for its custody-state query.
+    // The distinct-UID entry fixture covers that route.
+    for backend in ["codex", "agy"] {
         for resume in [false, true] {
             let fixture = Fixture::new();
             let mut arguments = vec![OsString::from("-n"), OsString::from("step")];

@@ -900,7 +900,7 @@ fn driver_launch_forwards_argv_and_child_status() {
 fn driver_credential_binds_loop_and_fixed_private_request() {
     let directory = TestDir::new_safe("driver-credential");
     let (root, stub) = directory.prepare();
-    let (_, driver, _, _) = driver_fixture(&directory);
+    let (_, driver, _, run_dir) = driver_fixture(&directory);
     let log = root.join("credential-podman.log");
     let program = driver.to_str().expect("driver path");
     let accepted = run(
@@ -941,6 +941,34 @@ fn driver_credential_binds_loop_and_fixed_private_request() {
             .expect("inspection command")
             .contains(&format!("{program} _claude-provider inspect alpha"))
     );
+    let publish_log = root.join("publish-credential-podman.log");
+    let published = run(
+        &root,
+        &stub,
+        &publish_log,
+        0,
+        &[
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            program,
+            "--request",
+            "publish",
+            "--run",
+            "R",
+            "--run-dir",
+            run_dir.to_str().expect("run directory"),
+            "--purpose",
+            "pure",
+            "--budget",
+            "3600",
+        ],
+    );
+    assert_eq!(published.status.code(), Some(0), "{published:?}");
+    let argv = fs::read_to_string(&publish_log).expect("publication command");
+    assert!(argv.contains(&format!(
+        "{program} _claude-provider publish alpha R pure 3600"
+    )));
     for words in [
         vec![
             "driver-credential",
@@ -949,6 +977,22 @@ fn driver_credential_binds_loop_and_fixed_private_request() {
             "/usr/bin/other",
             "--request",
             "prepare",
+        ],
+        vec![
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            program,
+            "--request",
+            "publish",
+            "--run",
+            "other",
+            "--run-dir",
+            run_dir.to_str().expect("run directory"),
+            "--purpose",
+            "ordinary",
+            "--budget",
+            "3600",
         ],
         vec![
             "driver-credential",

@@ -436,6 +436,27 @@ pub(crate) fn ancestor_search_pending(file: &File, account: u32) -> Result<bool>
     }
 }
 
+/// Read the sole search grantee as seen by this process's UID namespace.
+///
+/// # Errors
+/// Refuses a missing, widened, or otherwise different lane ancestor ACL.
+pub fn ancestor_search_grantee(file: &File) -> Result<u32> {
+    let bytes = read(file)?;
+    if bytes.len() != 44 {
+        return Err(MailError::Invalid(
+            "unsafe-storage: lane ancestor ACL differs",
+        ));
+    }
+    let uid = u32::from_le_bytes(bytes[16..20].try_into().unwrap_or_default());
+    if bytes != ancestor_entries(uid, 1, 0o700) {
+        return Err(MailError::Invalid(
+            "unsafe-storage: lane ancestor ACL differs",
+        ));
+    }
+    node_no_default(file)?;
+    Ok(uid)
+}
+
 pub(crate) fn grant_ancestor(file: &File, service: u32, access: u16, nominal: u32) -> Result<()> {
     let bytes = ancestor_entries(service, access, nominal);
     match read(file) {

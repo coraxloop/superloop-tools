@@ -9,15 +9,22 @@ fn previous(selected: &Path) -> bool {
         .is_some_and(|name| name.as_encoded_bytes().starts_with(b".claude-"))
 }
 
-pub(super) fn resolve(arguments: &[OsString]) -> Result<PathBuf, String> {
+pub(super) fn resolve(
+    arguments: &[OsString],
+) -> Result<(PathBuf, Option<String>, Option<PathBuf>), String> {
+    let private =
+        std::env::var_os("LANE_CLAUDE_CUSTODY").as_deref() == Some(std::ffi::OsStr::new("private"));
     let explicit = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
     if explicit.as_ref().is_some_and(|path| previous(path)) {
         return Err("claude-home-previous-layout".into());
     }
     if std::env::var_os("LANE_RUN_DIR").is_some() {
-        return explicit.filter(|path| path.is_absolute()).ok_or_else(|| {
-            "claude-home-mismatch: boxed form requires explicit configuration".into()
-        });
+        return explicit
+            .filter(|path| path.is_absolute())
+            .map(|path| (path, None, None))
+            .ok_or_else(|| {
+                "claude-home-mismatch: boxed form requires explicit configuration".into()
+            });
     }
     let runs = std::env::var_os("LANE_RUNS_ROOT").map(PathBuf::from);
     if superloop_cli_common::driver_arguments::option_value(arguments, b'r').is_none()
@@ -25,17 +32,23 @@ pub(super) fn resolve(arguments: &[OsString]) -> Result<PathBuf, String> {
     {
         return Err("runs_root_required: LANE_RUNS_ROOT must be an absolute path".into());
     }
-    let home = registered_home(runs.as_deref(), arguments)?;
+    let (home, name, private_home) = registered_home(runs.as_deref(), arguments)?;
+    if private && std::env::var("LANE_CLAUDE_LOOP").ok().as_deref() != Some(name.as_str()) {
+        return Err("claude-custody-loop-mismatch".into());
+    }
     if explicit.is_some_and(|path| path != home) {
         return Err("claude-home-mismatch".into());
     }
-    if !std::fs::symlink_metadata(&home).is_ok_and(|metadata| metadata.is_dir()) {
+    if !private && !std::fs::symlink_metadata(&home).is_ok_and(|metadata| metadata.is_dir()) {
         return Err("claude-home-absent".into());
     }
-    Ok(home)
+    Ok((home, Some(name), Some(private_home)))
 }
 
-fn registered_home(runs: Option<&Path>, arguments: &[OsString]) -> Result<PathBuf, String> {
+fn registered_home(
+    runs: Option<&Path>,
+    arguments: &[OsString],
+) -> Result<(PathBuf, String, PathBuf), String> {
     let owner = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("claude-home-unregistered-loop")?;
@@ -58,5 +71,14 @@ fn registered_home(runs: Option<&Path>, arguments: &[OsString]) -> Result<PathBu
             selected.display()
         ));
     }
-    Ok(crate::signin_home::claude_home(&owner, &name))
+    let private_home = registry
+        .row(&name, &owner)
+        .map_err(|_| "claude-home-unregistered-loop")?
+        .home
+        .join("private");
+    Ok((
+        crate::signin_home::claude_home(&owner, &name),
+        name,
+        private_home,
+    ))
 }

@@ -143,6 +143,53 @@ fn validate_driver_start(selected: &[String], settings_path: &Path) -> Result<()
     Ok(())
 }
 
+fn validate_private_claude_vector(
+    words: &[String],
+    home: &Path,
+    owner: u32,
+    settings_path: &Path,
+) -> Result<(), LoopError> {
+    let expected_client = home.join(".local/lib/claude-pinned/2.1.355/claude");
+    let socat_dir = words
+        .get(1)
+        .and_then(|word| word.strip_prefix("PATH="))
+        .and_then(|path| path.strip_suffix(":/usr/bin:/bin"))
+        .map(Path::new);
+    let expected_socat_parent = home.join(".local/lib/sandbox-pinned");
+    if words.len() != 3
+        || words[0] != "/usr/bin/env"
+        || words[2] != expected_client.to_string_lossy()
+        || socat_dir.is_none_or(|path| {
+            path.parent() != Some(expected_socat_parent.as_path())
+                || path
+                    .file_name()
+                    .is_none_or(|name| !name.to_string_lossy().starts_with("socat-"))
+        })
+    {
+        return Err(LoopError::refusal(format!(
+            "claude-custody-vector: {} must name the pinned Claude client and socat PATH",
+            settings_path.display()
+        )));
+    }
+    let Some(socat_dir) = socat_dir else {
+        return Err(LoopError::refusal(
+            "claude-custody-vector: pinned socat path absent",
+        ));
+    };
+    selected_executable(
+        &expected_client,
+        owner,
+        "pinned Claude client",
+        settings_path,
+    )?;
+    selected_executable(
+        &socat_dir.join("socat"),
+        owner,
+        "pinned socat",
+        settings_path,
+    )
+}
+
 fn verify_effective_root(
     request: &Request<'_>,
     caller_home: &Path,
@@ -183,6 +230,43 @@ fn verify_effective_root(
     }
 }
 
+fn private_claude_state(
+    request: &Request<'_>,
+    caller_home: &Path,
+    driver: &str,
+) -> Result<bool, LoopError> {
+    if request.backend != DriverBackend::Claude {
+        return Ok(false);
+    }
+    let entry = std::env::current_exe()
+        .map_err(|error| LoopError::runtime(format!("Claude entry path: {error}")))?;
+    let state = Command::new(&entry)
+        .args([
+            "driver-credential",
+            request.loop_name,
+            "--driver-bin",
+            driver,
+            "--request",
+            "state",
+        ])
+        .env("HOME", caller_home)
+        .output()
+        .map_err(|error| LoopError::runtime(format!("Claude custody state: {error}")))?;
+    if !state.status.success() {
+        return Err(LoopError::refusal(
+            "claude-custody-state: private source state could not be checked",
+        ));
+    }
+    let report: serde_json::Value = serde_json::from_slice(&state.stdout)
+        .map_err(|_| LoopError::refusal("claude-custody-state: invalid entry report"))?;
+    match report["state"].as_str() {
+        Some("private") => Ok(true),
+        Some("legacy") => Ok(false),
+        _ => Err(LoopError::refusal("claude-custody-state: unknown state")),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn prepare(request: &Request<'_>, caller_home: &Path) -> Result<Command, LoopError> {
     if std::env::var_os("LANE_RUN_DIR").is_some()
         || std::env::var_os("LANE_BOXED_RUNTIME").is_some()
@@ -243,11 +327,25 @@ fn prepare(request: &Request<'_>, caller_home: &Path) -> Result<Command, LoopErr
             .as_deref()
             .unwrap_or(&settings.path),
     )?;
+    let private_claude = private_claude_state(request, caller_home, &selected[0])?;
+    if private_claude {
+        validate_private_claude_vector(
+            &settings.backend_argv["claude"],
+            caller_home,
+            owner,
+            settings
+                .host_settings_path
+                .as_deref()
+                .unwrap_or(&settings.path),
+        )?;
+    }
     let vendor_home = caller_home
         .join(".config/loops")
         .join(request.loop_name)
         .join(request.backend.name());
-    available_directory(&vendor_home, "owner vendor home", Some(owner))?;
+    if !private_claude {
+        available_directory(&vendor_home, "owner vendor home", Some(owner))?;
+    }
     let temporary =
         std::env::var_os("TMPDIR").map_or_else(|| caller_home.join(".cache/tmp"), PathBuf::from);
     if !temporary.is_absolute() {
@@ -270,12 +368,26 @@ fn prepare(request: &Request<'_>, caller_home: &Path) -> Result<Command, LoopErr
     }
     command.env("LANE_RUNS_ROOT", root);
     command.env("TMPDIR", temporary);
+    if private_claude {
+        command.env("LANE_CLAUDE_CUSTODY", "private");
+        command.env("LANE_CLAUDE_LOOP", request.loop_name);
+        command.env(
+            "LANE_CLAUDE_ENTRY",
+            std::env::current_exe()
+                .map_err(|error| LoopError::runtime(format!("Claude entry path: {error}")))?,
+        );
+    } else {
+        command.env_remove("LANE_CLAUDE_CUSTODY");
+        command.env_remove("LANE_CLAUDE_LOOP");
+        command.env_remove("LANE_CLAUDE_ENTRY");
+    }
     command
         .env_remove("CODEX_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("AGY_HOME");
     match request.backend {
         DriverBackend::Codex => command.env("CODEX_HOME", vendor_home),
+        DriverBackend::Claude if private_claude => command.env_remove("CLAUDE_CONFIG_DIR"),
         DriverBackend::Claude => command.env("CLAUDE_CONFIG_DIR", vendor_home),
         DriverBackend::Agy => command.env("AGY_HOME", vendor_home),
     };

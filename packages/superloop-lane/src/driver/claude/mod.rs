@@ -1,12 +1,14 @@
 #![doc = include_str!("README.md")]
 
 mod home;
+mod workspace;
 
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
@@ -24,13 +26,102 @@ use lane_lifecycle::{
 };
 
 /// Claude CLI command and event-stream backend.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct ClaudeBackend {
     home: Option<PathBuf>,
+    loop_name: Option<String>,
+    private_home: Option<PathBuf>,
+    private_custody: bool,
+    workspace: Mutex<Option<workspace::WorkspaceGrant>>,
 }
 
-const SESSION_SETTINGS: &str =
+pub(crate) const SESSION_SETTINGS: &str =
     "{\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true}\n";
+pub(crate) const PRIVATE_SETTINGS: &str = "{\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true,\"sandbox\":{\"enabled\":true,\"failIfUnavailable\":true,\"filesystem\":{\"denyRead\":[\"~/lanes/claude\"]}},\"permissions\":{\"deny\":[\"Read(~/lanes/claude)\",\"Read(~/lanes/claude/**)\",\"Edit(~/lanes/claude)\",\"Edit(~/lanes/claude/**)\",\"Write(~/lanes/claude)\",\"Write(~/lanes/claude/**)\"]}}\n";
+
+impl ClaudeBackend {
+    fn private_execution_home(&self, config: &Config, run_dir: &Path) -> Result<PathBuf, String> {
+        let entry = std::env::var_os("LANE_CLAUDE_ENTRY")
+            .map(PathBuf::from)
+            .ok_or("claude-custody-entry-absent")?;
+        let loop_name = self
+            .loop_name
+            .as_deref()
+            .ok_or("claude-custody-loop-absent")?;
+        let run = run_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("claude-custody-run-invalid")?;
+        let purpose = if config.pure() { "pure" } else { "ordinary" };
+        let evidence = lane_lifecycle::execution_settings::evidence("claude")?;
+        let driver = evidence["settings"]["driver_argv"][0]
+            .as_str()
+            .ok_or("claude-custody-driver-absent")?;
+        let result = Command::new(&entry)
+            .arg("driver-credential")
+            .arg(loop_name)
+            .arg("--driver-bin")
+            .arg(driver)
+            .arg("--request")
+            .arg("publish")
+            .arg("--run")
+            .arg(run)
+            .arg("--run-dir")
+            .arg(run_dir)
+            .arg("--purpose")
+            .arg(purpose)
+            .arg("--budget")
+            .arg(config.budget().to_string())
+            .output()
+            .map_err(|error| format!("claude-custody-publish: {error}"))?;
+        if !result.status.success() {
+            return Err(format!("claude-custody-publish: refusal={}", result.status));
+        }
+        let report: Value = serde_json::from_slice(&result.stdout)
+            .map_err(|_| "claude-custody-publish: invalid entry report")?;
+        let path = report["home"]
+            .as_str()
+            .map(PathBuf::from)
+            .ok_or("claude-custody-publish: home is absent")?;
+        let expected = self
+            .private_home
+            .as_ref()
+            .ok_or("claude-custody-home-absent")?
+            .join("lanes/claude-execution")
+            .join(format!("{purpose}-{run}"));
+        if path != expected {
+            return Err("claude-custody-publish: destination differs from run binding".into());
+        }
+        Ok(path)
+    }
+}
+
+fn entered_vendor_command(vendor: &Command, entry: &Path, loop_name: &str, cwd: &Path) -> Command {
+    let mut wrapped = Command::new(entry);
+    wrapped
+        .args([
+            "enter",
+            loop_name,
+            "--",
+            "/usr/bin/sh",
+            "-c",
+            "cd \"$1\" && shift && exec \"$@\"",
+            "sh",
+        ])
+        .arg(cwd)
+        .arg("/usr/bin/env");
+    for (name, value) in vendor.get_envs() {
+        if let Some(value) = value {
+            let mut assignment = name.to_os_string();
+            assignment.push("=");
+            assignment.push(value);
+            wrapped.arg(assignment);
+        }
+    }
+    wrapped.arg(vendor.get_program()).args(vendor.get_args());
+    wrapped.current_dir("/");
+    wrapped
+}
 
 /// A shared argument refusal or a Claude home-selection refusal.
 #[derive(Debug)]
@@ -62,6 +153,29 @@ impl ClaudeUsageError {
 }
 
 impl Backend for ClaudeBackend {
+    fn isolate_process_group(&self) -> bool {
+        self.private_custody
+    }
+
+    fn hard_budget(&self) -> bool {
+        self.private_custody
+    }
+    fn step_released(&self, run_dir: &Path) {
+        let held = self
+            .workspace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(held) = held
+            && let Err(error) = held.release()
+        {
+            let _written = lane_lifecycle::atomic_write(
+                &run_dir.join("claude-workspace-cleanup-error.txt"),
+                error.as_bytes(),
+            );
+        }
+    }
+
     fn name(&self) -> &'static str {
         "claude-lane"
     }
@@ -75,6 +189,7 @@ impl Backend for ClaudeBackend {
                 | "claude-home-path"
                 | "claude-home-owner-mode"
                 | "claude-home-locked"
+                | "claude-workspace-grant"
         )
         .then(|| code.to_owned())
     }
@@ -89,14 +204,25 @@ impl Backend for ClaudeBackend {
         lane_lifecycle::execution_settings::evidence("claude").map(Some)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn command(&self, config: &Config, run_dir: &Path) -> Result<Command, String> {
-        if !config.pure() && std::env::var_os("LANE_RUN_DIR").is_none() {
+        if !self.private_custody && !config.pure() && std::env::var_os("LANE_RUN_DIR").is_none() {
             let home = self.home.as_deref().ok_or("claude-home-absent")?;
             crate::signin_home::prepare_claude_charter(home)?;
         }
-        let session_settings = run_dir.join("claude-session-settings.json");
-        lane_lifecycle::atomic_write(&session_settings, SESSION_SETTINGS.as_bytes())
-            .map_err(|error| format!("session settings: {error}"))?;
+        let private_home = if self.private_custody {
+            Some(self.private_execution_home(config, run_dir)?)
+        } else {
+            None
+        };
+        let session_settings = private_home.as_ref().map_or_else(
+            || run_dir.join("claude-session-settings.json"),
+            |home| home.join("session-settings.json"),
+        );
+        if private_home.is_none() {
+            lane_lifecycle::atomic_write(&session_settings, SESSION_SETTINGS.as_bytes())
+                .map_err(|error| format!("session settings: {error}"))?;
+        }
         let mut command = lane_lifecycle::execution_settings::command("claude")?;
         command
             .args([
@@ -112,7 +238,11 @@ impl Backend for ClaudeBackend {
             .env("ENABLE_CLAUDEAI_MCP_SERVERS", "false")
             .env(
                 "CLAUDE_CONFIG_DIR",
-                self.home.as_ref().ok_or("claude-home-unregistered-loop")?,
+                private_home
+                    .as_ref()
+                    .map(|home| home.join(".claude"))
+                    .or_else(|| self.home.clone())
+                    .ok_or("claude-home-unregistered-loop")?,
             );
         if config.pure() {
             command.args([
@@ -155,13 +285,38 @@ impl Backend for ClaudeBackend {
                 command.env_remove(name);
             }
         }
-        if config.pure() {
+        if config.pure() && !self.private_custody {
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .ok_or("HOME is absent")?;
             command.env("CLAUDE_CONFIG_DIR", home.join(".claude-pure"));
         }
-        Ok(command)
+        if self.private_custody {
+            let entry = std::env::var_os("LANE_CLAUDE_ENTRY")
+                .map(PathBuf::from)
+                .ok_or("claude-custody-entry-absent")?;
+            let loop_name = self
+                .loop_name
+                .as_deref()
+                .ok_or("claude-custody-loop-absent")?;
+            if !config.pure() {
+                let owner_home = crate::caller_home().map_err(|error| error.to_string())?;
+                let grant =
+                    workspace::WorkspaceGrant::begin(&owner_home, loop_name, config.workdir())?;
+                *self
+                    .workspace
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(grant);
+            }
+            Ok(entered_vendor_command(
+                &command,
+                &entry,
+                loop_name,
+                config.workdir(),
+            ))
+        } else {
+            Ok(command)
+        }
     }
 
     fn thread_id(&self, events: &[u8]) -> Option<String> {
@@ -281,6 +436,16 @@ impl Backend for ClaudeBackend {
     }
 
     fn configure_pure(&self, config: &mut Config, run_dir: &Path) -> Result<(), Option<String>> {
+        if self.private_custody {
+            let run = run_dir.file_name().ok_or(None)?;
+            let home = self.private_home.as_ref().ok_or(None)?;
+            config.force_pure_workdir(
+                home.join("lanes/claude-execution")
+                    .join(format!("pure-{}", run.to_string_lossy()))
+                    .join("cwd"),
+            );
+            return Ok(());
+        }
         let home = std::env::var_os("HOME").map(PathBuf::from).ok_or(None)?;
         let pure_home = home.join(".claude-pure");
         fs::create_dir_all(&pure_home).map_err(|_error| None)?;
@@ -394,8 +559,16 @@ where
     let budget = superloop_cli_common::driver_arguments::option_value(&arguments, b't')
         .and_then(|value| value.to_str()?.parse().ok())
         .unwrap_or(0);
-    let home = home::resolve(&arguments).map_err(|error| ClaudeUsageError::Home(error, budget))?;
-    let backend = ClaudeBackend { home: Some(home) };
+    let (home, loop_name, private_home) =
+        home::resolve(&arguments).map_err(|error| ClaudeUsageError::Home(error, budget))?;
+    let backend = ClaudeBackend {
+        home: Some(home),
+        loop_name,
+        private_home,
+        private_custody: std::env::var_os("LANE_CLAUDE_CUSTODY").as_deref()
+            == Some(std::ffi::OsStr::new("private")),
+        workspace: Mutex::default(),
+    };
     let mut config = lane_lifecycle::parse_args(arguments).map_err(ClaudeUsageError::Shared)?;
     validate_resume(&backend, &mut config).map_err(ClaudeUsageError::Shared)?;
     Ok((config, backend))

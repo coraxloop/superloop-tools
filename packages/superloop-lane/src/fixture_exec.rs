@@ -2,7 +2,7 @@
 // The package version follows the workspace; interface 1 remains the recorded form.
 #[cfg(test)]
 pub const ENTRY_INTERFACE_PROBE: &str =
-    concat!("superloop-driver-entry ", env!("CARGO_PKG_VERSION"), " 2");
+    concat!("superloop-driver-entry ", env!("CARGO_PKG_VERSION"), " 3");
 
 use std::io;
 use std::process::{Child, Command};

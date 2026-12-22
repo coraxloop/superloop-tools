@@ -114,6 +114,7 @@ pub(crate) enum Action {
         name: String,
         driver_bin: PathBuf,
         request: String,
+        publication: Option<(String, PathBuf, String, u64)>,
     },
     Provision {
         name: String,
@@ -353,21 +354,67 @@ fn parse_driver_launch(arguments: &[String]) -> Result<Action, LoopError> {
 }
 
 fn parse_driver_credential(arguments: &[String]) -> Result<Action, LoopError> {
-    let [name, flag, driver_bin, request_flag, request] = arguments else {
+    let [name, flag, driver_bin, request_flag, request, tail @ ..] = arguments else {
         return Err(LoopError::refusal(
             "driver-credential requires LOOP --driver-bin PATH --request prepare|inspect",
         ));
     };
     if flag != "--driver-bin"
         || request_flag != "--request"
-        || !matches!(request.as_str(), "prepare" | "inspect")
+        || !matches!(
+            request.as_str(),
+            "prepare" | "inspect" | "state" | "publish"
+        )
     {
         return Err(LoopError::refusal("driver-credential form is invalid"));
     }
+    let publication = if request == "publish" {
+        let [
+            run_flag,
+            run,
+            dir_flag,
+            run_dir,
+            purpose_flag,
+            purpose,
+            budget_flag,
+            budget,
+        ] = tail
+        else {
+            return Err(LoopError::refusal(
+                "driver-credential publish form is incomplete",
+            ));
+        };
+        if run_flag != "--run"
+            || dir_flag != "--run-dir"
+            || purpose_flag != "--purpose"
+            || budget_flag != "--budget"
+            || !crate::driver_launch::valid_run_name(run)
+            || !matches!(purpose.as_str(), "ordinary" | "pure")
+        {
+            return Err(LoopError::refusal(
+                "driver-credential publish form is invalid",
+            ));
+        }
+        let budget = budget
+            .parse::<u64>()
+            .map_err(|_| LoopError::refusal("driver-credential budget is invalid"))?;
+        if !(1..=86_400).contains(&budget) {
+            return Err(LoopError::refusal(
+                "driver-credential budget is outside 1..=86400",
+            ));
+        }
+        Some((run.clone(), PathBuf::from(run_dir), purpose.clone(), budget))
+    } else {
+        if !tail.is_empty() {
+            return Err(LoopError::refusal("driver-credential has extra words"));
+        }
+        None
+    };
     Ok(Action::DriverCredential {
         name: name.clone(),
         driver_bin: PathBuf::from(driver_bin),
         request: request.clone(),
+        publication,
     })
 }
 
@@ -815,6 +862,7 @@ fn execute<R: Runner, W: io::Write>(
         Action::DriverCredential {
             driver_bin,
             request,
+            publication,
             ..
         } => {
             let settings = crate::workers_settings::read_execution_settings(
@@ -828,12 +876,30 @@ fn execute<R: Runner, W: io::Write>(
                     "driver-credential program differs from the validated driver path",
                 ));
             }
+            let _pinned_run = publication
+                .as_ref()
+                .map(|(run, run_dir, _, _)| {
+                    validate_driver_launch(
+                        caller_home,
+                        record,
+                        runs_root,
+                        run,
+                        driver_bin,
+                        run_dir,
+                        crate::driver_launch::DriverBackend::Claude,
+                    )
+                })
+                .transpose()?;
             let command = vec![
                 driver_bin.to_string_lossy().into_owned(),
                 "_claude-provider".into(),
                 request.clone(),
                 record.name.clone(),
             ];
+            let mut command = command;
+            if let Some((run, _, purpose, budget)) = publication {
+                command.extend([run.clone(), purpose.clone(), budget.to_string()]);
+            }
             let plan = ordinary_entry_plan(
                 record,
                 runs_root,

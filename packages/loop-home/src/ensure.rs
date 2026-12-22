@@ -1030,18 +1030,19 @@ pub(crate) fn inspect_roots(
                     if !matches!(action, RootAction::Refuse(_)) {
                         match checked_stat(&fd, stat, row, loop_id.0, false) {
                             Ok(normalized) => {
-                                action = decision(Some(normalized), row, owner, loop_id)
+                                action = decision(Some(normalized), row, owner, loop_id);
                             }
                             Err(failure) => action = RootAction::Refuse(failure.reason),
                         }
-                        if !matches!(action, RootAction::Refuse(_)) && is_junction(row) {
-                            if let Err(failure) = junction_children(&fd, row) {
-                                action = RootAction::Refuse(format!(
-                                    "{}: {}",
-                                    failure.path.display(),
-                                    failure.reason
-                                ));
-                            }
+                        if !matches!(action, RootAction::Refuse(_))
+                            && is_junction(row)
+                            && let Err(failure) = junction_children(&fd, row)
+                        {
+                            action = RootAction::Refuse(format!(
+                                "{}: {}",
+                                failure.path.display(),
+                                failure.reason
+                            ));
                         }
                     }
                     let mut observation =

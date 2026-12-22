@@ -122,6 +122,31 @@ pub fn pin_lane_scratch(
     })
 }
 
+/// Pin a host view of the lane scratch leaf.
+///
+/// Translate its one named search grantee through the kernel's ACL view of
+/// the current UID namespace.
+/// The caller must first use entry admission, which proves this grant names
+/// the registry loop UID inside the entry namespace.
+///
+/// # Errors
+/// Refuses an absent or widened grant, or any unsafe declared root.
+pub fn pin_mapped_lane_scratch(
+    caller_home: &Path,
+    name: &str,
+) -> Result<(PinnedLaneScratch, u32), CustodyFailure> {
+    validate_name(name).map_err(|error| refused(caller_home, error.to_string()))?;
+    let leaf = caller_home
+        .join(".cache/loops")
+        .join(name)
+        .join("tmp/lanes");
+    let file = std::fs::File::open(&leaf).map_err(|error| refused(&leaf, error.to_string()))?;
+    let mapped_uid = crate::mail::acl::ancestor_search_grantee(&file)
+        .map_err(|error| refused(&leaf, error.to_string()))?;
+    let pinned = pin_lane_scratch(caller_home, name, mapped_uid)?;
+    Ok((pinned, mapped_uid))
+}
+
 /// Walk normal directory components beneath a held descriptor.
 ///
 /// The caller supplies its already checked anchor and its custody policy. No
@@ -319,5 +344,23 @@ where
             let _written = writeln!(error, "{failure}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod mapped_lane_tests {
+    use super::*;
+
+    /// Panics if a fixture prepared under a user namespace cannot be pinned
+    /// from its host view using the mapped ACL uid.
+    /// ´claim:loophome:host-view-pins-mapped-lane-search-grant´
+    /// ´test:unit:host-view-pins-mapped-lane-search-grant´
+    #[test]
+    #[ignore = "requires CUSTODY_HOST_FIXTURE prepared under podman unshare"]
+    fn host_view_pins_mapped_lane_search_grant() {
+        let home = PathBuf::from(std::env::var_os("CUSTODY_HOST_FIXTURE").expect("fixture home"));
+        let (pinned, mapped_uid) = pin_mapped_lane_scratch(&home, "alpha").expect("mapped scratch");
+        assert_eq!(pinned.path, home.join(".cache/loops/alpha/tmp/lanes"));
+        assert_ne!(mapped_uid, 41001, "host and namespace UID views differ");
     }
 }
