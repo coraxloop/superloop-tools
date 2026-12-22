@@ -678,7 +678,7 @@ fn fresh_workspace_write_has_exact_argv_and_result() {
                 .join("claude-session-settings.json")
         )
         .expect("run-local settings"),
-        b"{\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true}\n"
+        b"{\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true,\"sandbox\":{\"enabled\":true,\"failIfUnavailable\":true}}\n"
     );
     let environment = String::from_utf8(harness.read("environment")).expect("UTF-8 environment");
     assert!(
@@ -2838,7 +2838,7 @@ fn pure_mode_constructs_and_refuses_contaminated_homes() {
     );
     assert_eq!(
         fs::read(pure_home.join("settings.json")).expect("read settings"),
-        b""
+        b"{\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true,\"sandbox\":{\"enabled\":true,\"failIfUnavailable\":true}}\n"
     );
     assert_eq!(
         harness.read("cwd"),
