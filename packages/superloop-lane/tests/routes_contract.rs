@@ -936,7 +936,7 @@ fn previous_claude(root: &std::path::Path) -> std::path::PathBuf {
         "/home/{}/.claude-alpha",
         root.file_name().expect("name").to_string_lossy()
     );
-    let settings = serde_json::json!({"permissions":{"allow":[format!("Bash(ssh -F {alias}/ssh_config jay-worker *)")]},"sandbox":{"excludedCommands":["ssh -F $HOME/.claude-alpha/ssh_config jay-worker"]},"owner":"settings canary, never print"});
+    let settings = serde_json::json!({"permissions":{"allow":[format!("Bash(ssh -F {alias}/ssh_config jay-worker *)")]},"sandbox":{"enabled":true,"failIfUnavailable":true,"excludedCommands":["ssh -F $HOME/.claude-alpha/ssh_config jay-worker"]},"owner":"settings canary, never print"});
     fs::write(
         old.join("settings.json"),
         serde_json::to_vec(&settings).expect("settings json"),
@@ -1255,6 +1255,26 @@ fn claude_home_preparation_retains_owner_settings_and_credential() {
 }
 
 /// # Panics
+/// Panics if explicit sandbox fallback is accepted during Claude preparation.
+/// ´test:integration:claude-home-refuses-sandbox-fallback´
+#[test]
+fn claude_home_refuses_sandbox_fallback() {
+    let root = claude_fixture();
+    claude_apply(root.path(), &[]);
+    let settings = root.path().join(".config/loops/alpha/claude/settings.json");
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings).expect("settings")).expect("JSON");
+    document["sandbox"]["failIfUnavailable"] = serde_json::json!(false);
+    fs::write(&settings, serde_json::to_vec(&document).expect("JSON")).expect("settings");
+    let output = claude_call(root.path(), &["--dry-run"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("sandbox.failIfUnavailable must be true"),
+        "{output:?}"
+    );
+}
+
+/// # Panics
 /// Panics only if the owner settings drift contract fails.
 fn assert_claude_settings_drift(
     owner: &std::path::Path,
@@ -1276,13 +1296,10 @@ fn assert_claude_settings_drift(
         .as_array_mut()
         .expect("rules")
         .insert(0, expected_allow);
-    settings["sandbox"]["excludedCommands"][0] = serde_json::json!(
-        expected_exclusion
-            .as_str()
-            .expect("rendered exclusion")
-            .strip_suffix(" *")
-            .expect("arguments wildcard")
-    );
+    settings["sandbox"]["excludedCommands"][0] = serde_json::json!(format!(
+        "{} *",
+        expected_exclusion.as_str().expect("rendered exclusion")
+    ));
     fs::write(settings_path, serde_json::to_vec(&settings).expect("json")).expect("settings");
     let retained = fs::read(settings_path).expect("settings");
     let plan = claude_apply(owner, &["--reconcile"]);
@@ -1342,7 +1359,12 @@ fn claude_home_node_selection_and_previous_layout_refuse_before_write() {
             .iter()
             .map(|file| file["path"].as_str().expect("name"))
             .collect::<Vec<_>>(),
-        ["known_hosts.routes", "settings.json", "ssh_config"]
+        [
+            "known_hosts.routes",
+            "node-ssh",
+            "settings.json",
+            "ssh_config"
+        ]
     );
     let ssh = fs::read_to_string(home.join("ssh_config")).expect("ssh");
     assert!(ssh.contains("Host jay-worker"));
@@ -1423,7 +1445,7 @@ fn registry_routes_render_two_nodes_idempotently() {
     assert_eq!(first.stderr, [] as [u8; 0]);
     assert_eq!(first.stdout.last(), Some(&b'\n'));
     let report: serde_json::Value = serde_json::from_slice(&first.stdout).expect("report");
-    assert_eq!(report["fields"]["changed"], 7);
+    assert_eq!(report["fields"]["changed"], 8);
     assert_rendered_files(root.path());
     let before = fs::metadata(root.path().join("out/codex.ssh_config"))
         .expect("metadata")
@@ -1469,7 +1491,7 @@ fn registry_routes_render_two_nodes_idempotently() {
     .expect("json");
     assert_eq!(
         settings,
-        serde_json::json!({"permissions":{"allow":["Bash(ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker *)"]},"sandbox":{"excludedCommands":["ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker *"],"filesystem":{"denyRead":["~/.config/loops","~/.claude-pure"],"allowRead":["~/.config/loops/alpha/claude"]}}})
+        serde_json::json!({"permissions":{"allow":["Bash(/fixture/.config/loops/alpha/claude/node-ssh *)"]},"sandbox":{"enabled":true,"failIfUnavailable":true,"excludedCommands":["/fixture/.config/loops/alpha/claude/node-ssh"],"filesystem":{"denyRead":["~/.config/loops","~/.claude-pure"],"allowRead":["~/.config/loops/alpha/claude"]}}})
     );
     for kind in ["codex", "claude", "session"] {
         assert_eq!(
@@ -1513,7 +1535,7 @@ fn assert_empty_route_rendering(root: &std::path::Path) {
     .expect("settings JSON");
     assert_eq!(
         settings,
-        serde_json::json!({"permissions":{"allow":[]},"sandbox":{"excludedCommands":[],"filesystem":{"denyRead":["~/.config/loops","~/.claude-pure"],"allowRead":["~/.config/loops/alpha/claude"]}}})
+        serde_json::json!({"permissions":{"allow":[]},"sandbox":{"enabled":true,"failIfUnavailable":true,"excludedCommands":[],"filesystem":{"denyRead":["~/.config/loops","~/.claude-pure"],"allowRead":["~/.config/loops/alpha/claude"]}}})
     );
     let again = invoke(root);
     assert!(again.status.success(), "{again:?}");
@@ -1614,7 +1636,7 @@ fn registry_routes_heading_accepts_only_bare_or_labelled_title() {
     let root = tempfile::tempdir_in(temporary_root::temporary_root()).expect("fixture");
     fs::create_dir(root.path().join("out")).expect("output");
     for (heading, changed) in [
-        ("## Node routes", 7),
+        ("## Node routes", 8),
         ("## Node routes · `sec:fixture:node-routes`", 0),
     ] {
         fs::write(
@@ -1685,6 +1707,22 @@ fn route_report_refuses_raw_arguments_and_terminal_stdout() {
 }
 
 fn assert_rendered_files(root: &std::path::Path) {
+    let wrapper = root.join("out/claude.node-ssh");
+    let script = fs::read_to_string(&wrapper).expect("wrapper");
+    assert!(script.contains("/usr/bin/env -i"));
+    assert!(script.contains("jay-worker|owl-worker"));
+    assert!(script.contains("\"$target\" -- \"$@\""));
+    for args in [
+        vec!["jay-worker", "-o", "ProxyCommand=echo"],
+        vec!["other-worker", "true"],
+    ] {
+        let output = Command::new("bash")
+            .arg(&wrapper)
+            .args(args)
+            .output()
+            .expect("wrapper refusal");
+        assert_eq!(output.status.code(), Some(64));
+    }
     for kind in ["codex", "claude", "session"] {
         let config =
             fs::read_to_string(root.join(format!("out/{kind}.ssh_config"))).expect("config");
@@ -1733,7 +1771,7 @@ fn assert_rendered_files(root: &std::path::Path) {
     .expect("json");
     assert_eq!(
         settings,
-        serde_json::json!({"permissions":{"allow":["Bash(ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker *)", "Bash(ssh -F /fixture/.config/loops/alpha/claude/ssh_config owl-worker *)"]},"sandbox":{"excludedCommands":["ssh -F /fixture/.config/loops/alpha/claude/ssh_config jay-worker *","ssh -F /fixture/.config/loops/alpha/claude/ssh_config owl-worker *"],"filesystem":{"denyRead":["~/.config/loops","~/.claude-pure"],"allowRead":["~/.config/loops/alpha/claude"]}}})
+        serde_json::json!({"permissions":{"allow":["Bash(/fixture/.config/loops/alpha/claude/node-ssh *)"]},"sandbox":{"enabled":true,"failIfUnavailable":true,"excludedCommands":["/fixture/.config/loops/alpha/claude/node-ssh"],"filesystem":{"denyRead":["~/.config/loops","~/.claude-pure"],"allowRead":["~/.config/loops/alpha/claude"]}}})
     );
 }
 

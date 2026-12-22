@@ -853,12 +853,11 @@ fn preview_backend_gate(
     }
 }
 
-fn preview_claude_backend_gate(owner_home: &Path, loop_name: &str) -> Result<(), LaneError> {
-    let custody = crate::credential::claude_source_custody_preview(owner_home, loop_name)?;
+fn preview_claude_backend_gate(_owner_home: &Path, _loop_name: &str) -> Result<(), LaneError> {
     crate::settings::BoxBackend::Claude.require_runtime().map_err(|mut error| {
         std::fmt::Write::write_fmt(
             &mut error.detail,
-            format_args!("; all read-only launch preview checks passed; Claude driver contract checked; runtime admission remains closed; source custody {custody}"),
+            format_args!("; all read-only launch preview checks passed; Claude driver contract checked; runtime admission remains closed; the source is inspected only through the loop entry"),
         )
         .expect("writing to a String cannot fail");
         error
@@ -2034,6 +2033,8 @@ pub(crate) fn check_mount_roots(
             loop_config.join("claude"),
             loop_config.join("lanes/codex"),
             loop_config.join("agy"),
+            loop_root.join("private"),
+            loop_root.join("lanes/claude"),
         ];
         if source == owner_home
             || sign_ins
@@ -8024,6 +8025,9 @@ mod tests {
             owner.join(".config/loops/alpha/agy"),
             owner.join(".config/loops/alpha/agy/.gemini/antigravity-cli"),
             owner.join(".config/loops/alpha"),
+            loop_root.join("private"),
+            loop_root.join("private/lanes/claude"),
+            loop_root.join("lanes/claude"),
         ] {
             let plan = crate::plan::Plan {
                 home: loop_root.join("worker-homes/R"),

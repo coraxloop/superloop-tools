@@ -22,7 +22,16 @@ fn main() -> ExitCode {
         );
         cli::parse()
             .map_err(|error| (2, "usage-error", error))
-            .and_then(|config| store::run(config).map_err(|error| (1, "runtime-error", error)))
+            .and_then(|config| {
+                store::run(config).map_err(|error| {
+                    let class = if error.downcast_ref::<copy::InputPathRefusal>().is_some() {
+                        "input-path-refused"
+                    } else {
+                        "runtime-error"
+                    };
+                    (1, class, error)
+                })
+            })
     });
     let status = match result {
         Ok(report) => {

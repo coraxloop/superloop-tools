@@ -51,6 +51,13 @@ pub fn schedule_wakeup(input: &[u8], state_dir: &Path) -> ScheduleDecision {
     let Ok(Value::Object(payload)) = serde_json::from_slice::<Value>(input) else {
         return ScheduleDecision::Allow;
     };
+    if payload
+        .get("tool_input")
+        .and_then(|input| input.get("stop"))
+        == Some(&Value::Bool(true))
+    {
+        return ScheduleDecision::Allow;
+    }
     let session = match payload.get("session_id") {
         Some(Value::String(session)) if !session.is_empty() => session.as_str(),
         _ => {

@@ -267,6 +267,7 @@ fn fixture_admission_scope_refuses_foreign_consumers() {
             3001,
             BoxBackend::Claude,
             &admission,
+            3600,
         )
         .expect_err("before pin"),
         "worker uid",

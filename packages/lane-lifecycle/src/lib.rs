@@ -208,6 +208,10 @@ pub trait Backend {
     fn isolate_process_group(&self) -> bool {
         false
     }
+    /// End a private-authority step at its admitted lifetime budget.
+    fn hard_budget(&self) -> bool {
+        false
+    }
     /// Return a backend-owned classed refusal token, if the reason has one.
     fn refusal_token(&self, _reason: &str) -> Option<String> {
         None
@@ -328,6 +332,15 @@ pub trait Backend {
 
     /// Path of the ordinary charter which the vendor may read at launch.
     fn charter_path(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Path of the charter selected for this run after command preparation.
+    fn charter_path_for_run(&self, _config: &Config, _run_dir: &Path) -> Option<PathBuf> {
+        self.charter_path()
+    }
+
+    fn charter_digest_for_run(&self) -> Option<String> {
         None
     }
 
@@ -2241,14 +2254,34 @@ fn record_charter_observation(
             "at_utc": utc_stamp(),
         })
     } else {
-        let mut observation = charter_observation(
-            backend.charter_path().as_deref(),
-            config.pure(),
-            backend.backend_version(),
-            if config.session.is_some() {
-                "resume"
-            } else {
-                "fresh"
+        let mut observation = backend.charter_digest_for_run().map_or_else(
+            || {
+                charter_observation(
+                    backend.charter_path_for_run(config, run_dir).as_deref(),
+                    config.pure(),
+                    backend.backend_version(),
+                    if config.session.is_some() {
+                        "resume"
+                    } else {
+                        "fresh"
+                    },
+                )
+            },
+            |digest| {
+                let source = backend.charter_path_for_run(config, run_dir);
+                serde_json::json!({
+                "meaning": "observed_for_launch",
+                "loaded": "unknown",
+                "state": "observed",
+                "observation_source": "private_provider_publication",
+                "source_path": source.as_ref().map(|path| path.to_string_lossy().into_owned()),
+                "sha256_prefix": &digest[..16],
+                "sha256": digest,
+                "at_utc": utc_stamp(),
+                "backend_version": backend.backend_version(),
+                "backend_version_source": "driver_package",
+                "form": if config.session.is_some() { "resume" } else { "fresh" },
+                })
             },
         );
         if let Some(override_path) = backend.charter_override_path() {
@@ -2457,6 +2490,7 @@ fn execute_with_clock(
     prompt: &[u8],
     clock: &mut Clock,
 ) -> LaneResult {
+    let initial_parent = nix::unistd::getppid();
     let execution_evidence = match backend.execution_evidence() {
         Ok(evidence) => evidence,
         Err(detail) => {
@@ -2949,6 +2983,19 @@ fn execute_with_clock(
     {
         let _ignored = record_pool_state(backend, &state, &run_text);
     }
+    let exit_cause = match &child_result {
+        Ok(ChildResult::Natural(exit)) if exit.signal().is_some() => Some(format!(
+            "child-signal-{}",
+            exit.signal().unwrap_or_default()
+        )),
+        Ok(ChildResult::Terminated) => Some(format!(
+            "driver-signal-{}",
+            forwarded_signal().unwrap_or("unknown")
+        )),
+        Ok(ChildResult::NotStarted(signal)) => Some(format!("driver-signal-{signal}")),
+        _ if initial_parent != nix::unistd::getppid() => Some("parent-loss".to_owned()),
+        _ => None,
+    };
     let (status, verdict, diagnostic, mut stderr_diagnostic) = match child_result {
         Ok(ChildResult::Natural(exit)) if exit.success() && wall > effective.budget => {
             (0, Verdict::OverBudget, None, None)
@@ -3008,6 +3055,9 @@ fn execute_with_clock(
         suspend_gap,
         &run_text,
     );
+    if let Some(cause) = &exit_cause {
+        annotate_cause(&mut report, cause);
+    }
     annotate_suspend_resumes(&mut report, suspend_resumes);
     annotate_capacity_attempts(&mut report, capacity_seen, attempts, &capacity_waits);
     if failed_result
@@ -4606,7 +4656,11 @@ fn run_child(
         // and no bound is read from it. The monitor sees awake time only.
         let decision = monitor.probe(now.monotonic, size);
         let readings = MonitorReadings {
-            wall: now.awake_elapsed_since(start),
+            wall: if backend.hard_budget() {
+                now.boottime_elapsed_since(start)
+            } else {
+                now.awake_elapsed_since(start)
+            },
             budget: config.budget,
             event_size: monitor.last_size(),
             last_growth: monitor.last_growth().saturating_sub(start.monotonic),
@@ -4642,6 +4696,35 @@ fn run_child(
         );
         if atomic_write(&monitor_file, &sidecar).is_ok() {
             lock.monitor.replace(Some(monitor_file.clone()));
+        }
+        if backend.hard_budget() && readings.wall >= readings.budget {
+            if child_status.is_none() {
+                if backend.isolate_process_group() {
+                    let _ignored = nix::sys::signal::killpg(
+                        nix::unistd::Pid::from_raw(child.id().cast_signed()),
+                        nix::sys::signal::Signal::SIGTERM,
+                    );
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+                stop_child(&mut child, backend.isolate_process_group())
+                    .map_err(|()| format!("stop {program}: child wait failed"))?;
+            }
+            finish_context(
+                backend,
+                run_dir,
+                &mut context,
+                &monitor_file,
+                readings,
+                expiry,
+                decision,
+                now,
+                credited_seq.and_then(|seq| {
+                    gateway_watch
+                        .as_ref()
+                        .map(|watch| (watch.lane.as_str(), seq))
+                }),
+            )?;
+            return Err("claude-custody-budget: entered step reached its admitted budget".into());
         }
         if let Some(status) = child_status {
             if let Some(error) = context_error {
@@ -5348,6 +5431,13 @@ fn annotate_refusal(report: &mut Vec<u8>, token: &str) {
         report.pop();
     }
     report.extend_from_slice(format!(" refusal={token}\n").as_bytes());
+}
+
+fn annotate_cause(report: &mut Vec<u8>, cause: &str) {
+    if report.last() == Some(&b'\n') {
+        report.pop();
+    }
+    report.extend_from_slice(format!(" cause={cause}\n").as_bytes());
 }
 
 /// Classed evidence that an earlier step's text was not published as this
@@ -7946,6 +8036,7 @@ mod tests {
         struct GroupBackend {
             isolated: bool,
             wait: bool,
+            hard: bool,
         }
         impl Backend for GroupBackend {
             fn name(&self) -> &'static str {
@@ -7956,6 +8047,14 @@ mod tests {
             }
             fn command(&self, _config: &Config, run_dir: &Path) -> Result<Command, String> {
                 let mut command = Command::new("/bin/sh");
+                if self.hard {
+                    command
+                        .arg("-c")
+                        .arg("printf '%s\\n' \"$$\" > \"$1\"; exec sleep 30")
+                        .arg("sh")
+                        .arg(run_dir.join("client-pid"));
+                    return Ok(command);
+                }
                 command.arg("-c").arg("group=$1; marker=$2; child_group=$3; wait_for_child=$4; read -r stat < /proc/self/stat; set -- $stat; printf '%s\\n' \"$5\" > \"$group\"; (read -r stat < /proc/self/stat; set -- $stat; printf '%s\\n' \"$5\" > \"$child_group\"; sleep 3; printf marker > \"$marker\") & if [ \"$wait_for_child\" = yes ]; then wait; fi").arg("sh").arg(run_dir.join("group")).arg(run_dir.join("marker")).arg(run_dir.join("child-group")).arg(if self.wait { "yes" } else { "no" });
                 Ok(command)
             }
@@ -7990,6 +8089,9 @@ mod tests {
             fn isolate_process_group(&self) -> bool {
                 self.isolated
             }
+            fn hard_budget(&self) -> bool {
+                self.hard
+            }
         }
         let mut group_config = None;
         for (isolated, wait) in [(false, false), (true, false)] {
@@ -8012,7 +8114,15 @@ mod tests {
                 prompt: Prompt::Argument(OsString::from("prompt")),
                 step_letter: None,
             };
-            let result = super::execute(&GroupBackend { isolated, wait }, &config, b"prompt");
+            let result = super::execute(
+                &GroupBackend {
+                    isolated,
+                    wait,
+                    hard: false,
+                },
+                &config,
+                b"prompt",
+            );
             assert_eq!(result.status(), 0);
             let group: i32 = fs::read_to_string(requested.join("group"))
                 .expect("group record")
@@ -8049,6 +8159,7 @@ mod tests {
         let backend = GroupBackend {
             isolated: true,
             wait: true,
+            hard: false,
         };
         let mut command = backend
             .command(&group_config.expect("group config"), &fixture.0)
@@ -8065,6 +8176,50 @@ mod tests {
         super::stop_child(&mut child, true).expect("stop group");
         std::thread::sleep(std::time::Duration::from_millis(3200));
         assert!(!fixture.0.join("marker").exists());
+
+        let budget_fixture = FreshRunFixture::new("hard-budget-child-group");
+        let requested = budget_fixture.0.join("requested-dispatch");
+        let budget_config = Config {
+            budget: 1,
+            pool_threshold: DEFAULT_POOL_THRESHOLD,
+            ignore_pool: true,
+            gateway_lane: None,
+            workdir: budget_fixture.0.clone(),
+            sandbox: OsString::from("workspace-write"),
+            model: None,
+            effort: None,
+            name: String::from("dispatch"),
+            session: None,
+            resume_dir: Some(requested.clone()),
+            crash_recovery: None,
+            pure: false,
+            prompt: Prompt::Argument(OsString::from("prompt")),
+            step_letter: None,
+        };
+        let result = super::execute(
+            &GroupBackend {
+                isolated: true,
+                wait: true,
+                hard: true,
+            },
+            &budget_config,
+            b"prompt",
+        );
+        assert_ne!(result.status(), 0);
+        assert!(
+            String::from_utf8_lossy(result.diagnostic().unwrap_or_default())
+                .contains("claude-custody-budget"),
+            "hard deadline must be named"
+        );
+        let client_pid: i32 = fs::read_to_string(requested.join("client-pid"))
+            .expect("client pid record")
+            .trim()
+            .parse()
+            .expect("client pid");
+        assert!(
+            !Path::new(&format!("/proc/{client_pid}")).exists(),
+            "hard budget left the entered client running"
+        );
     }
 
     /// ´claim:lanelifecycle:resume-diagnostics-use-the-backend-binary-name´

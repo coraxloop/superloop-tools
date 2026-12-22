@@ -234,11 +234,11 @@ fn findings(
     if current.is_none() {
         findings.push(json!({"name":"owner-settings-absent"}));
     }
-    for (index, row) in rows.iter().enumerate() {
+    for row in rows.iter().take(1) {
         for pointer in ["/permissions/allow", "/sandbox/excludedCommands"] {
             let rule = &expected
                 .pointer(pointer)
-                .ok_or("claude-home-settings: rendered field")?[index];
+                .ok_or("claude-home-settings: rendered field")?[0];
             if !current
                 .as_ref()
                 .and_then(|value| value.pointer(pointer))
@@ -258,6 +258,13 @@ fn findings(
     {
         findings
             .push(json!({"name":"sandbox-disabled","field":"/sandbox/enabled","expected":true}));
+    }
+    if current
+        .as_ref()
+        .and_then(|value| value.pointer("/sandbox/failIfUnavailable"))
+        != Some(&json!(true))
+    {
+        findings.push(json!({"name":"sandbox-fallback-enabled","field":"/sandbox/failIfUnavailable","expected":true}));
     }
     for pointer in [
         "/sandbox/filesystem/denyRead",
@@ -494,6 +501,9 @@ fn append_json_member(
 fn validate_merged_settings(bytes: &[u8], narrowing: &Value) -> Result<()> {
     let merged: Value =
         serde_json::from_slice(bytes).map_err(|_| "claude-home-settings: merged JSON invalid")?;
+    if merged["sandbox"]["enabled"] != true || merged["sandbox"]["failIfUnavailable"] != true {
+        return Err("claude-home-settings: sandbox must be enabled and fail if unavailable".into());
+    }
     for field in ["denyRead", "allowRead"] {
         let present = merged["sandbox"]["filesystem"][field]
             .as_array()
@@ -510,6 +520,7 @@ fn validate_merged_settings(bytes: &[u8], narrowing: &Value) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn narrowed_settings(before: Option<&[u8]>, rendered: &str) -> Result<Option<Vec<u8>>> {
     let expected: Value = serde_json::from_str(rendered).map_err(|error| error.to_string())?;
     let Some(before) = before else {
@@ -528,16 +539,29 @@ fn narrowed_settings(before: Option<&[u8]>, rendered: &str) -> Result<Option<Vec
             .position(|byte| !byte.is_ascii_whitespace())
             .ok_or("claude-home-settings: empty")?;
         let end = json_value_end(&bytes, start)?;
-        append_json_member(
-            &mut bytes,
-            start..end,
-            "sandbox",
-            &json!({"filesystem":narrowing}),
-        );
+        append_json_member(&mut bytes, start..end, "sandbox", &expected["sandbox"]);
         return Ok(Some(bytes));
     }
     if !current["sandbox"].is_object() {
         return Err("claude-home-settings: sandbox object required".into());
+    }
+    for field in ["enabled", "failIfUnavailable"] {
+        if let Some(value) = current["sandbox"].get(field) {
+            if value != &Value::Bool(true) {
+                return Err(format!(
+                    "claude-home-settings: sandbox.{field} must be true"
+                ));
+            }
+        } else {
+            let root_start = bytes
+                .iter()
+                .position(|byte| !byte.is_ascii_whitespace())
+                .ok_or("claude-home-settings: empty")?;
+            let root = root_start..json_value_end(&bytes, root_start)?;
+            let sandbox = json_member(&bytes, root, "sandbox")?
+                .ok_or("claude-home-settings: sandbox absent")?;
+            append_json_member(&mut bytes, sandbox, field, &Value::Bool(true));
+        }
     }
     for field in ["denyRead", "allowRead"] {
         current =
@@ -654,6 +678,7 @@ fn refuse_mismatched_copy(home: Option<&Directory>, charter: &Path) -> Result<()
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn run(args: &[String], check: bool) -> Result<String> {
     let options = options(args, check)?;
     if let Some(source) = &options.move_from {
@@ -694,6 +719,7 @@ pub(super) fn run(args: &[String], check: bool) -> Result<String> {
     };
     let before_ssh = read("ssh_config")?;
     let before_known = read("known_hosts.routes")?;
+    let before_wrapper = read("node-ssh")?;
     let settings = read("settings.json")?;
     let mut files = BTreeMap::from([
         (
@@ -707,10 +733,12 @@ pub(super) fn run(args: &[String], check: bool) -> Result<String> {
             .into_bytes(),
         ),
         ("known_hosts.routes", known_hosts),
+        ("node-ssh", rendered["claude.node-ssh"].as_bytes().to_vec()),
     ]);
     let mut before = BTreeMap::from([
         ("ssh_config", before_ssh),
         ("known_hosts.routes", before_known),
+        ("node-ssh", before_wrapper),
     ]);
     if let Some(after) =
         narrowed_settings(settings.as_deref(), &rendered["claude.owner-settings.json"])?

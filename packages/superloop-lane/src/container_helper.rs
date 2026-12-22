@@ -2178,8 +2178,15 @@ pub(crate) fn publish_round_credential_admitted(
         .and_then(|rounds| rounds.last_mut())
         .filter(|round| round["step"] == step)
         .ok_or_else(|| LaneError::input("credential-publish", "active round differs"))?;
+    let step_budget = round["budget_seconds"].as_u64().unwrap_or(0);
     round["credential_publication"] = crate::credential::publish_round_admitted(
-        owner_home, loop_name, &home, uid, backend, admission,
+        owner_home,
+        loop_name,
+        &home,
+        uid,
+        backend,
+        admission,
+        step_budget,
     )?;
     Ok(())
 }
@@ -4226,7 +4233,7 @@ mod tests {
             (
                 "publish_round",
                 crate::credential::publish_round_admitted(
-                    &home, "alpha", &worker, 3000, backend, &Gate,
+                    &home, "alpha", &worker, 3000, backend, &Gate, 3600,
                 )
                 .map(|_| ()),
             ),

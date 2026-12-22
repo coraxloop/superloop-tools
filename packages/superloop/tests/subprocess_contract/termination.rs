@@ -241,6 +241,47 @@ fn external_term_reaps_private_group_and_closes_pipe() {
     }
 }
 
+/// # Panics
+/// Panics if the installed entry's nested relays leave a TERM-resistant client
+/// alive after the driver's hard budget reaches its own KILL deadline.
+/// ´claim:entry:driver-budget-kills-entered-client-through-both-relays´
+/// ´test:integration:driver-budget-kills-entered-client-through-both-relays´
+#[test]
+fn driver_budget_kills_entered_client_through_both_relays() {
+    let directory = TestDir::new_safe("entered-budget");
+    let ready = directory.path().join("client-ready");
+    let survived = directory.path().join("client-survived");
+    let script = format!(
+        "exec python3 -c 'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(\"{}\", \"w\").write(str(os.getpid())); time.sleep(4); open(\"{}\", \"w\").write(\"survived\")'",
+        ready.display(),
+        survived.display()
+    );
+    let mut command = fixture_command(&directory, false, &script);
+    command.process_group(0);
+    let mut entry = command.spawn().expect("installed entry");
+    let started = Instant::now();
+    while !ready.exists() && started.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready.exists(), "entered client did not start");
+    let client_pid: i32 = fs::read_to_string(&ready)
+        .expect("client pid")
+        .parse()
+        .expect("pid");
+    let group = Pid::from_raw(i32::try_from(entry.id()).expect("entry pid"));
+    killpg(group, Signal::SIGTERM).expect("driver TERM");
+    std::thread::sleep(Duration::from_secs(2));
+    let _kill = killpg(group, Signal::SIGKILL);
+    let _reaped = entry.wait().expect("entry reap");
+    std::thread::sleep(Duration::from_secs(3));
+    let escaped = survived.exists();
+    let _cleanup = kill(Pid::from_raw(client_pid), Signal::SIGKILL);
+    assert!(
+        !escaped,
+        "entered client survived the combined driver budget"
+    );
+}
+
 const LONG_CHILD: &str = r#"
 trap 'wait "$child"; exit 0' TERM INT QUIT HUP
 python3 -c '

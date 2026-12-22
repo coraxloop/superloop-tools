@@ -1594,7 +1594,9 @@ fn assert_claude_dry_run(
         b"claude\n"
     );
     assert!(
-        complete.detail.contains("checked at the act"),
+        complete
+            .detail
+            .contains("source is inspected only through the loop entry"),
         "{complete:?}"
     );
     assert!(
@@ -1611,13 +1613,13 @@ fn assert_claude_dry_run(
     fs::write(&marker, b"refresh\n").expect("cutover request");
     fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).expect("mode marker");
     let cutover = run(home, request).expect_err("closed cutover refuses in preview");
-    assert_eq!(cutover.kind, "credential-cutover-gate");
+    assert_eq!(cutover.kind, "backend-unavailable");
     fs::remove_file(&marker).expect("remove cutover request");
     let lock = source_dir.join(".refresh.lock");
     fs::write(&lock, b"").expect("unsafe existing lock");
     fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).expect("unsafe lock mode");
     let unsafe_lock = run(home, request).expect_err("unsafe existing lock refuses");
-    assert_eq!(unsafe_lock.kind, "credential-lock");
+    assert_eq!(unsafe_lock.kind, "backend-unavailable");
     fs::remove_file(&lock).expect("remove unsafe lock");
     let second_link = source_dir.join("linked-source");
     fs::hard_link(&source, &second_link).expect("second source link");
@@ -1840,8 +1842,12 @@ fn full_launch_preview_fixture(claude_preview: bool) {
             concat!(env!("CARGO_PKG_VERSION"), "-incompatible"),
         ),
         ENTRY_INTERFACE_PROBE.replace(
-            concat!(" ", env!("CARGO_PKG_VERSION"), " 1"),
-            concat!(" ", env!("CARGO_PKG_VERSION"), " 0"),
+            &format!(
+                " {} {}",
+                env!("CARGO_PKG_VERSION"),
+                loop_home::DRIVER_ENTRY_INTERFACE_VERSION
+            ),
+            &format!(" {} 0", env!("CARGO_PKG_VERSION")),
         ),
         String::new(),
         "malformed".into(),
@@ -1854,7 +1860,7 @@ fn full_launch_preview_fixture(claude_preview: bool) {
         for dry_run in [true, false] {
             request.dry_run = dry_run;
             let error = run(home, &request).expect_err("entry mismatch refuses first");
-            assert_eq!(error.kind, "entry-version");
+            assert_eq!(error.kind, "entry-version", "{error:?}");
             assert!(error.detail.contains(ENTRY_INTERFACE_PROBE), "{error:?}");
             assert!(error.detail.contains(&format!("{response:?}")), "{error:?}");
             assert_eq!(fs::read_dir(&runs).expect("runs root").count(), 0);

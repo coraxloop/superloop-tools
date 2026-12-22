@@ -468,7 +468,7 @@ fn a_custody_tier_produces_the_exact_custody_inner_script() {
     let expected_inner = r#"set -e
 t=$1
 h=$2
-/fixture/superloop bind-custody 41001 /srv/alpha "$h" /caller/.config/loops/alpha/private
+/fixture/superloop bind-custody 41001 /srv/alpha "$h" /caller/.config/loops/alpha/private /caller
 mount --bind "$t/passwd" /etc/passwd
 mount --bind "$t/group" /etc/group
 mount --bind "$t/ssh_config.d" /etc/ssh/ssh_config.d
@@ -2453,7 +2453,7 @@ fn pinning_refuses_a_directory_the_loop_uid_does_not_own() {
 
 /// The private step has one argument form and refuses all alternatives with status two.
 ///
-/// ´claim:loophome:bind-custody-accepts-only-its-four-validated-arguments´
+/// ´claim:loophome:bind-custody-accepts-only-its-five-validated-arguments´
 /// ´test:crate:bind-custody-refuses-every-other-argument-form´
 #[test]
 fn bind_custody_refuses_every_other_argument_form() {
@@ -2467,12 +2467,12 @@ fn bind_custody_refuses_every_other_argument_form() {
         assert_eq!(bind_custody_entry(args, &mut error), 2);
         assert_eq!(
             error,
-            b"usage: superloop bind-custody UID LOOP_HOME ENTERED TIER\n"
+            b"usage: superloop bind-custody UID LOOP_HOME ENTERED TIER OWNER_HOME\n"
         );
     }
     let mut error = Vec::new();
     assert_eq!(
-        bind_custody_entry(["41001", "/home", "/wrong", "/tier"], &mut error),
+        bind_custody_entry(["41001", "/home", "/wrong", "/tier", "/caller"], &mut error),
         1
     );
     assert_eq!(
@@ -2481,7 +2481,10 @@ fn bind_custody_refuses_every_other_argument_form() {
     );
     let mut error = Vec::new();
     assert_eq!(
-        bind_custody_entry(["41001", "/home", "/home/.", "/tier"], &mut error),
+        bind_custody_entry(
+            ["41001", "/home", "/home/.", "/tier", "/caller"],
+            &mut error
+        ),
         1
     );
     assert_eq!(
@@ -2697,7 +2700,9 @@ fn standard_roots_pin_all_table_rows() {
                 path: home.join(path),
                 owner,
                 mode,
-                acl: if path.starts_with(".cache/loops") {
+                acl: if path == ".cache/loops/alpha/tmp/lanes" {
+                    crate::ensure::RootAclPolicy::LoopSearch
+                } else if path.starts_with(".cache/loops") {
                     crate::ensure::RootAclPolicy::Absent
                 } else {
                     crate::ensure::RootAclPolicy::Existing
@@ -2744,7 +2749,22 @@ fn ensure_creates_all_required_rows_and_reports_in_order() {
         let metadata = fs::metadata(&row.path).expect("created row");
         assert!(metadata.is_dir(), "{}", row.path.display());
         assert_eq!(metadata.uid(), uid, "{}", row.path.display());
-        assert_eq!(metadata.mode() & 0o7777, row.mode, "{}", row.path.display());
+        let expected_mode = if row.acl == crate::ensure::RootAclPolicy::LoopSearch {
+            row.mode | 0o010
+        } else {
+            row.mode
+        };
+        assert_eq!(
+            metadata.mode() & 0o7777,
+            expected_mode,
+            "{}",
+            row.path.display()
+        );
+        if row.acl == crate::ensure::RootAclPolicy::LoopSearch {
+            let file = std::fs::File::open(&row.path).expect("lane ancestor");
+            crate::mail::acl::verify_ancestor(&file, uid, 1, 0o700)
+                .expect("only the loop uid can search the lane ancestor");
+        }
     }
     for row in rows.iter().filter(|row| {
         matches!(
@@ -3130,7 +3150,8 @@ fn expected_base_opening_trace(rows: &[StandardRoot], home: &Path) -> Vec<(Strin
     ));
     trace.push((String::from("fstat"), config));
     for row in rows.iter().filter(|row| row.ensure != EnsureClass::Checked) {
-        let operation = if crate::ensure::is_junction(row)
+        let operation = if row.acl == crate::ensure::RootAclPolicy::LoopSearch
+            || crate::ensure::is_junction(row)
             || row
                 .path
                 .parent()
@@ -3189,7 +3210,8 @@ fn prepare_walk_matches_base_opens_for_complete_home_and_each_table_refusal() {
             ));
             expected.push((String::from("fstat"), config));
             for row in rows.iter().filter(|row| row.ensure != EnsureClass::Checked) {
-                let operation = if crate::ensure::is_junction(row)
+                let operation = if row.acl == crate::ensure::RootAclPolicy::LoopSearch
+                    || crate::ensure::is_junction(row)
                     || row
                         .path
                         .parent()

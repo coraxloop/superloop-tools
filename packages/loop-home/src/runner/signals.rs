@@ -204,6 +204,19 @@ impl Signals {
                     Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
                     Err(error) => return Err(io_error(error)),
                 }
+                if signal == Signal::SIGTERM {
+                    // The driver can kill the entry's group at its deadline,
+                    // but the entered command has a separate group. Relay a
+                    // catchable stop, then end that group before the entry
+                    // itself can disappear under the driver's hard kill.
+                    // The inner relay must finish before the outer relay,
+                    // and both must finish before the driver's two-second stop.
+                    std::thread::sleep(Duration::from_millis(if self.relay { 500 } else { 1500 }));
+                    match killpg(group, Signal::SIGKILL) {
+                        Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+                        Err(error) => return Err(io_error(error)),
+                    }
+                }
             }
             if let WaitStatus::Stopped(_, signal) =
                 match waitid(Id::Pid(group), WaitPidFlag::WSTOPPED | WaitPidFlag::WNOHANG) {
@@ -347,5 +360,70 @@ impl Drop for Signals {
         if self.forwarded.is_none() {
             let _restore = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&self.previous), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Panics if the entry relay leaves a nested client group running.
+    /// ´claim:loophome:termination-reaches-entered-client-group´
+    /// ´test:unit:termination-reaches-entered-client-group´
+    #[test]
+    #[allow(unsafe_code)]
+    fn termination_reaches_entered_client_group() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fixture = std::env::var_os("CUSTODY_TEST_ROOT").map_or_else(
+            || crate::tests::TestDir::new("signal-relay"),
+            |root| {
+                let path = PathBuf::from(root).join(format!("signal-relay-{}", std::process::id()));
+                std::fs::create_dir(&path).expect("mapped signal fixture");
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777))
+                    .expect("mapped fixture traversal");
+                crate::tests::TestDir { path }
+            },
+        );
+        let ready = fixture.path.join("ready");
+        let survived = fixture.path.join("survived");
+        let mut signals = Signals::new(None).expect("entry signal relay");
+        let mut entered = if std::env::var_os("CUSTODY_TEST_ROOT").is_some() {
+            let mut command = Command::new("/usr/bin/setpriv");
+            command.args([
+                "--reuid=41001",
+                "--regid=41001",
+                "--clear-groups",
+                "/bin/sh",
+            ]);
+            command
+        } else {
+            Command::new("/bin/sh")
+        };
+        entered
+            .arg("-c")
+            .arg("printf ready > \"$1\"; sleep 4; printf survived > \"$2\"")
+            .arg("sh")
+            .arg(&ready)
+            .arg(&survived);
+        signals.prepare(&mut entered);
+        let mut child = entered.spawn().expect("entered client");
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready.exists(), "entered client did not start");
+        // SAFETY: pthread_self names this test thread; SIGTERM is blocked in
+        // that thread by Signals and is consumed through its signalfd.
+        let sent = unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGTERM) };
+        assert_eq!(sent, 0);
+        let status = signals.wait(&mut child).expect("entry relay wait");
+        assert_eq!(status, -(Signal::SIGTERM as i32));
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(
+            !survived.exists(),
+            "entered client survived the budget stop"
+        );
     }
 }

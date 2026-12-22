@@ -2,18 +2,22 @@
 
 use crate::settings::BoxBackend;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, Flock, FlockArg, OFlag, OpenHow, ResolveFlag, openat2, renameat};
-use nix::sys::stat::{Mode, SFlag, fchmod, fstat, fstatat};
+use nix::sys::stat::{Mode, SFlag, fchmod, fstat, fstatat, mkdirat};
 use nix::unistd::{Gid, Uid, UnlinkatFlags, fchown, unlinkat};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 use crate::error::LaneError;
 
@@ -74,6 +78,9 @@ const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 /// before authority access (´proto:superlooplane:claude-owner-program-binding´).
 pub(crate) const CLAUDE_SCHEMA_PROGRAM_SHA256: &str =
     "708c77b204db30086ff6f1ed34577bda03e1be74ced80557cbf7b54249ebf0bd";
+/// Reviewed host Claude 2.1.355 program for private entered publication.
+const CLAUDE_HOST_SCHEMA_PROGRAM_SHA256: &str =
+    "74c5538dddbdbacc701f55ada9b49f5b28790929678fcefe7e2e0c0331e48eb2";
 const REFRESH_AHEAD: Duration = Duration::from_secs(10 * 60);
 const MAX_AUTH_BYTES: u64 = 65_536;
 const MAX_EVIDENCE_BYTES: u64 = 65_536;
@@ -598,12 +605,13 @@ fn read_owner_file(dir: &OwnedFd, filename: &str) -> Result<(Value, FileStamp), 
     if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG
         || stat.st_uid != owner_identity().0
         || stat.st_mode & 0o7777 != 0o600
+        || stat.st_nlink != 1
         || stat.st_size < 0
         || stat.st_size.cast_unsigned() > MAX_AUTH_BYTES
     {
         return Err(failure(
             "credential-sign-in",
-            "sign-in owner, mode, type or size is unsafe",
+            "sign-in owner, mode, type, link count or size is unsafe",
         ));
     }
     let mut bytes = Vec::new();
@@ -1361,58 +1369,500 @@ pub(crate) fn claude_sign_in_dir(owner_home: &Path, loop_name: &str) -> PathBuf 
         .join("claude")
 }
 
-/// Check the Claude source's custody for a launch preview without opening its
-/// contents or creating the refresh lock. Expiry is checked at publication.
-pub(crate) fn claude_source_custody_preview(
-    owner_home: &Path,
-    loop_name: &str,
-) -> Result<Value, LaneError> {
-    let source_home = claude_sign_in_dir(owner_home, loop_name);
-    admitted_claude_mode(&source_home)?;
+const CLAUDE_LEASE_FILE: &str = ".refresh.lease.json";
+const CLAUDE_LEASE_CALL_BOUND_MS: u64 = 30_000;
+
+struct ClaudeLease {
+    id: String,
+    run: String,
+    deadline_ms: u64,
+    digest: String,
+    stamp: FileStamp,
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _written = write!(result, "{byte:02x}");
+    }
+    result
+}
+
+fn read_claude_lease(home: &Path) -> Result<Option<ClaudeLease>, LaneError> {
+    match fs::symlink_metadata(home.join(CLAUDE_LEASE_FILE)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failure("credential-lease", error.to_string())),
+        Ok(_) => {}
+    }
+    let (value, stamp) = read_owner_document(home, CLAUDE_LEASE_FILE)?;
+    let id = value["id"]
+        .as_str()
+        .filter(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| failure("credential-lease", "lease id is invalid"))?;
+    let run = value["run"]
+        .as_str()
+        .filter(|v| crate::valid_run_name(v))
+        .ok_or_else(|| failure("credential-lease", "lease run is invalid"))?;
+    let deadline_ms = value["deadline_ms"]
+        .as_u64()
+        .ok_or_else(|| failure("credential-lease", "lease deadline is invalid"))?;
+    let digest = value["digest"]
+        .as_str()
+        .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| failure("credential-lease", "lease digest is invalid"))?;
+    if value["schema"] != 1 {
+        return Err(failure("credential-lease", "lease schema is invalid"));
+    }
+    Ok(Some(ClaudeLease {
+        id: id.into(),
+        run: run.into(),
+        deadline_ms,
+        digest: digest.into(),
+        stamp,
+    }))
+}
+
+fn remove_claude_lease(home: &Path, lease: &ClaudeLease) -> Result<(), LaneError> {
     let owner = owner_identity().0;
-    let dir = open_dir(&source_home, owner, owner, 0o700)?;
-    match fstatat(&dir, ".refresh.lock", AtFlags::AT_SYMLINK_NOFOLLOW) {
-        Ok(lock)
-            if lock.st_uid == owner
-                && lock.st_mode & 0o7777 == 0o600
-                && lock.st_mode & libc::S_IFMT == libc::S_IFREG
-                && lock.st_nlink == 1 => {}
-        Err(Errno::ENOENT) => {}
-        _ => {
+    let fd = open_dir(home, owner, owner, 0o700)?;
+    let actual = fstatat(&fd, CLAUDE_LEASE_FILE, AtFlags::AT_SYMLINK_NOFOLLOW)
+        .map_err(|_| failure("credential-lease", "lease changed before release"))?;
+    if FileStamp::from_stat(&actual) != lease.stamp {
+        return Err(failure("credential-lease", "lease changed before release"));
+    }
+    unlinkat(&fd, CLAUDE_LEASE_FILE, UnlinkatFlags::NoRemoveDir)
+        .map_err(|_| failure("credential-lease", "lease cannot be released"))?;
+    File::from(fd)
+        .sync_all()
+        .map_err(|_| failure("credential-lease", "lease release cannot be synced"))
+}
+
+fn exclude_claude_lease(home: &Path, now_ms: u64) -> Result<(), LaneError> {
+    if let Some(lease) = read_claude_lease(home)? {
+        if lease.deadline_ms > now_ms {
             return Err(failure(
-                "credential-lock",
-                "loop refresh lock owner, mode or type is unsafe",
+                "credential-lease-live",
+                format!("run {} has an unexpired provider lease", lease.run),
             ));
         }
+        remove_claude_lease(home, &lease)?;
     }
-    let file = openat2(
-        &dir,
-        ".credentials.json",
-        OpenHow::new()
-            .flags(OFlag::O_PATH | OFlag::O_CLOEXEC)
-            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
-    )
-    .map_err(|_| failure("credential-sign-in", "Claude source is missing or unsafe"))?;
-    let stat = fstat(&file).map_err(|_| failure("credential-sign-in", "source stat failed"))?;
-    if stat.st_uid != owner
-        || stat.st_mode & 0o7777 != 0o600
-        || stat.st_mode & libc::S_IFMT != libc::S_IFREG
-        || stat.st_size < 0
-        || stat.st_size.cast_unsigned() > MAX_AUTH_BYTES
-    {
+    Ok(())
+}
+
+/// Observe the provider lease without releasing an expired record.
+///
+/// # Errors
+/// Refuses an unsafe or malformed private lease record.
+pub fn inspect_private_claude_lease() -> Result<Value, LaneError> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| failure("credential-path", "entered HOME is absent"))?;
+    inspect_claude_lease_at(&home)
+}
+
+fn inspect_claude_lease_at(home: &Path) -> Result<Value, LaneError> {
+    let (_guard, _) = entered_claude_home(home)?;
+    let source = home.join("lanes/claude");
+    let owner = owner_identity().0;
+    let directory = open_dir(&source, owner, owner, 0o700)?;
+    let _lock = lock_with(&directory, FlockArg::LockShared)?;
+    match read_claude_lease(&source)? {
+        Some(lease) => Ok(
+            json!({"state":if lease.deadline_ms > now_milliseconds()? {"live"} else {"expired"},
+            "run":lease.run,"deadline_ms":lease.deadline_ms}),
+        ),
+        None => Ok(json!({"state":"absent"})),
+    }
+}
+
+/// Prepare the loop-private canonical Claude source directory after entry has
+/// selected the loop uid and HOME. This step never copies renewable authority.
+///
+/// # Errors
+/// Refuses an unsafe parent or existing source directory.
+pub fn prepare_private_claude_source() -> Result<PathBuf, LaneError> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| failure("credential-path", "entered HOME is absent"))?;
+    prepare_private_claude_source_at(&home)
+}
+
+fn entered_claude_home(home: &Path) -> Result<(crate::home::PrivateHomeGuard, OwnedFd), LaneError> {
+    let owner = owner_identity().0;
+    let held = crate::home::pin_parent_beneath(home, home, owner)?;
+    let stat = fstat(&held).map_err(|error| failure("credential-path", error.to_string()))?;
+    if stat.st_mode & 0o7777 != loop_home::mail::acl::preserved_mode(&held, 0o700) {
         return Err(failure(
-            "credential-sign-in",
-            "Claude source owner, mode, type or size is unsafe",
+            "credential-path",
+            "entered Claude home mode or mail search ACL is unsafe",
         ));
     }
-    Ok(json!({"owner_uid":stat.st_uid,"mode":"0600","regular":true,
-        "hard_links":stat.st_nlink,"size_bytes":stat.st_size,
-        "expiry":"checked at the act"}))
+    let guard = crate::home::activate_private_home(home, &held, owner)?;
+    Ok((guard, held))
+}
+
+fn prepare_private_claude_source_at(home: &Path) -> Result<PathBuf, LaneError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let (_guard, home_dir) = entered_claude_home(home)?;
+    let tier = home.join("lanes");
+    let owner = owner_identity().0;
+    match mkdirat(&home_dir, "lanes", Mode::S_IRWXU) {
+        Ok(()) | Err(Errno::EEXIST) => {}
+        Err(error) => return Err(failure("credential-path", error.to_string())),
+    }
+    let parent = open_dir(&tier, owner, owner, 0o700)?;
+    match mkdirat(&parent, "claude", Mode::S_IRWXU) {
+        Ok(()) | Err(Errno::EEXIST) => {}
+        Err(error) => return Err(failure("credential-path", error.to_string())),
+    }
+    let source = tier.join("claude");
+    let _directory = open_dir(&source, owner, owner, 0o700)?;
+    let mut parent = home_dir;
+    let mut path = home.to_path_buf();
+    for component in [".local", "lib", "claude-pinned", "2.1.355"] {
+        match mkdirat(&parent, component, Mode::S_IRWXU) {
+            Ok(()) | Err(Errno::EEXIST) => {}
+            Err(error) => return Err(failure("credential-path", error.to_string())),
+        }
+        path.push(component);
+        parent = open_dir(&path, owner, owner, 0o700)?;
+    }
+    let mut parent = open_dir(&home.join(".local/lib"), owner, owner, 0o700)?;
+    let mut path = home.join(".local/lib");
+    for component in ["sandbox-pinned", "socat-1.8.1.1"] {
+        match mkdirat(&parent, component, Mode::S_IRWXU) {
+            Ok(()) | Err(Errno::EEXIST) => {}
+            Err(error) => return Err(failure("credential-path", error.to_string())),
+        }
+        path.push(component);
+        parent = open_dir(&path, owner, owner, 0o700)?;
+    }
+    let mut parent = open_dir(&home.join(".local"), owner, owner, 0o700)?;
+    let mut path = home.join(".local");
+    for component in ["share", "orchestration-instance", "docs", "tools"] {
+        match mkdirat(&parent, component, Mode::S_IRWXU) {
+            Ok(()) | Err(Errno::EEXIST) => {}
+            Err(error) => return Err(failure("credential-path", error.to_string())),
+        }
+        path.push(component);
+        parent = open_dir(&path, owner, owner, 0o700)?;
+    }
+    for name in ["worker-charter.md", "node-ssh", "ssh_config"] {
+        let target = path.join(name);
+        if !target.exists() {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&target)
+                .map_err(|error| failure("credential-path", error.to_string()))?;
+            file.sync_all()
+                .map_err(|error| failure("credential-path", error.to_string()))?;
+        }
+        #[cfg(test)]
+        if fs::metadata(&target).is_ok_and(|stat| stat.len() == 0) {
+            fs::write(&target, b"synthetic worker charter or route\n")
+                .map_err(|error| failure("credential-path", error.to_string()))?;
+        }
+    }
+    #[cfg(test)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let program = home.join(".local/lib/claude-pinned/2.1.355/claude");
+        if !program.exists() {
+            fs::write(&program, b"synthetic-private-program\n")
+                .map_err(|error| failure("credential-path", error.to_string()))?;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700))
+                .map_err(|error| failure("credential-path", error.to_string()))?;
+        }
+        let digest = Sha256::digest(
+            fs::read(&program).map_err(|error| failure("credential-path", error.to_string()))?,
+        );
+        fs::write(
+            home.join("lanes/.fixture-private-program"),
+            hex_bytes(&digest),
+        )
+        .map_err(|error| failure("credential-path", error.to_string()))?;
+    }
+    Ok(source)
+}
+
+/// Inspect loop-private Claude authority under the provider lock, returning
+/// only expiry metadata. The entry has already selected the loop identity.
+///
+/// # Errors
+/// Refuses unsafe custody, missing authority, or due or expired authority.
+pub fn inspect_private_claude_source() -> Result<Value, LaneError> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| failure("credential-path", "entered HOME is absent"))?;
+    inspect_private_claude_source_at(&home)
+}
+
+/// Report whether a private source has been installed, without reading it.
+///
+/// # Errors
+/// Refuses an unsafe entered home or a metadata error other than absence.
+pub fn private_claude_source_state() -> Result<Value, LaneError> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| failure("credential-path", "entered HOME is absent"))?;
+    private_claude_source_state_at(&home)
+}
+
+fn private_claude_source_state_at(home: &Path) -> Result<Value, LaneError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let (_guard, _home_dir) = entered_claude_home(home)?;
+    let marker = home.join("lanes/.claude-private-active");
+    match fs::symlink_metadata(&marker) {
+        Ok(stat) => {
+            if !stat.is_file()
+                || stat.uid() != owner_identity().0
+                || stat.mode() & 0o7777 != 0o600
+                || stat.nlink() != 1
+            {
+                return Err(failure(
+                    "credential-cutover-marker",
+                    "activation marker is unsafe",
+                ));
+            }
+            let source = home.join("lanes/claude");
+            if !fs::symlink_metadata(&source)
+                .map_err(|error| failure("credential-path", error.to_string()))?
+                .is_dir()
+            {
+                return Err(failure(
+                    "credential-cutover-marker",
+                    "private source is absent",
+                ));
+            }
+            Ok(json!({"state":"private"}))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({"state":"legacy"})),
+        Err(error) => Err(failure("credential-path", error.to_string())),
+    }
+}
+
+fn inspect_private_claude_source_at(home: &Path) -> Result<Value, LaneError> {
+    let (_guard, _home_dir) = entered_claude_home(home)?;
+    let source = home.join("lanes/claude");
+    let owner = owner_identity().0;
+    let directory = open_dir(&source, owner, owner, 0o700)?;
+    let _source_guard = lock_with(&directory, FlockArg::LockExclusive)?;
+    let authority = read_claude_source(&source)?;
+    let due = authority.needs_refresh(now_seconds()?);
+    Ok(json!({"expires_at_ms":authority.expires_ms,"source":"loop-private","due":due}))
+}
+
+/// Publish access-only Claude authority to one provider-selected execution
+/// home after the entry has bound the loop, run, backend and purpose.
+///
+/// # Errors
+/// Refuses invalid selectors, unsafe custody or insufficient source lifetime.
+pub fn publish_private_claude_source(
+    run: &str,
+    purpose: &str,
+    budget: u64,
+) -> Result<Value, LaneError> {
+    if !crate::valid_run_name(run)
+        || !matches!(purpose, "ordinary" | "pure")
+        || !(1..=86_400).contains(&budget)
+    {
+        return Err(failure(
+            "credential-selector",
+            "invalid publication selector",
+        ));
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| failure("credential-path", "entered HOME is absent"))?;
+    publish_private_claude_source_at(&home, run, purpose, budget)
+}
+
+fn publish_private_claude_source_at(
+    home: &Path,
+    run: &str,
+    purpose: &str,
+    budget: u64,
+) -> Result<Value, LaneError> {
+    let (_guard, _home_dir) = entered_claude_home(home)?;
+    verify_private_claude_program(home)?;
+    let tier = home.join("lanes");
+    let owner = owner_identity().0;
+    let parent = open_dir(&tier, owner, owner, 0o700)?;
+    match mkdirat(&parent, "claude-execution", Mode::S_IRWXU) {
+        Ok(()) | Err(Errno::EEXIST) => {}
+        Err(error) => return Err(failure("credential-path", error.to_string())),
+    }
+    let execution = tier.join("claude-execution");
+    let execution_dir = open_dir(&execution, owner, owner, 0o700)?;
+    let name = format!("{purpose}-{run}");
+    match mkdirat(&execution_dir, name.as_str(), Mode::S_IRWXU) {
+        Ok(()) | Err(Errno::EEXIST) => {}
+        Err(error) => return Err(failure("credential-path", error.to_string())),
+    }
+    let destination = execution.join(name);
+    let destination_dir = open_dir(&destination, owner, owner, 0o700)?;
+    if purpose == "pure" {
+        match mkdirat(&destination_dir, "cwd", Mode::S_IRWXU) {
+            Ok(()) | Err(Errno::EEXIST) => {}
+            Err(error) => return Err(failure("credential-path", error.to_string())),
+        }
+        let _cwd = open_dir(&destination.join("cwd"), owner, owner, 0o700)?;
+    }
+    match mkdirat(&destination_dir, ".claude", Mode::S_IRWXU) {
+        Ok(()) | Err(Errno::EEXIST) => {}
+        Err(error) => return Err(failure("credential-path", error.to_string())),
+    }
+    let _state = open_dir(&destination.join(".claude"), owner, owner, 0o700)?;
+    let charter_source =
+        home.join(".local/share/orchestration-instance/docs/tools/worker-charter.md");
+    let charter = fs::read(&charter_source)
+        .map_err(|error| failure("credential-charter", error.to_string()))?;
+    if charter.is_empty() || charter.len() > 1024 * 1024 {
+        return Err(failure(
+            "credential-charter",
+            "bound charter has invalid size",
+        ));
+    }
+    lane_lifecycle::atomic_write(&destination.join(".claude/CLAUDE.md"), &charter)
+        .map_err(|error| failure("credential-charter", error.to_string()))?;
+    publish_private_routes(home, &destination)?;
+    let settings = crate::driver::claude::private_settings(&destination)
+        .map_err(|error| failure("credential-publish", error))?;
+    lane_lifecycle::atomic_write(
+        &destination.join("session-settings.json"),
+        settings.as_bytes(),
+    )
+    .map_err(|error| failure("credential-publish", error.to_string()))?;
+    lane_lifecycle::atomic_write(
+        &destination.join(".claude/settings.json"),
+        settings.as_bytes(),
+    )
+    .map_err(|error| failure("credential-publish", error.to_string()))?;
+    let source = tier.join("claude");
+    admitted_claude_mode(&source)?;
+    let report = with_claude_authority_mode(
+        ClaudeMode::Read,
+        &source,
+        now_seconds()?,
+        || {
+            Err(failure(
+                "credential-cutover-gate",
+                "refresh is not admitted",
+            ))
+        },
+        now_milliseconds,
+        |authority| {
+            let required = now_milliseconds()?.saturating_add(
+                budget
+                    .saturating_add(REFRESH_AHEAD.as_secs())
+                    .saturating_mul(1000),
+            );
+            if authority.expires_ms <= required {
+                return Err(failure(
+                    "credential-lifetime",
+                    "Claude authority cannot cover the budget and refresh-ahead margin",
+                ));
+            }
+            write_claude_run(&destination, owner, authority)?;
+            Ok(json!({"expires_at_ms":authority.expires_ms}))
+        },
+    )?;
+    Ok(
+        json!({"home":destination,"authority":report,"charter_sha256":hex_bytes(&Sha256::digest(&charter))}),
+    )
+}
+
+fn publish_private_routes(home: &Path, destination: &Path) -> Result<(), LaneError> {
+    for name in ["node-ssh", "ssh_config"] {
+        let route = fs::read(
+            home.join(".local/share/orchestration-instance/docs/tools")
+                .join(name),
+        )
+        .map_err(|error| failure("credential-route", error.to_string()))?;
+        if route.is_empty() {
+            continue;
+        }
+        if route.len() > 1024 * 1024 {
+            return Err(failure("credential-route", "bound route has invalid size"));
+        }
+        let target = destination.join(".claude").join(name);
+        lane_lifecycle::atomic_write(&target, &route)
+            .map_err(|error| failure("credential-route", error.to_string()))?;
+        if name == "node-ssh" {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o700))
+                .map_err(|error| failure("credential-route", error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_private_claude_program(home: &Path) -> Result<(), LaneError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let expected = {
+        #[cfg(test)]
+        {
+            if home.join("lanes/.fixture-private-program").exists() {
+                fs::read_to_string(home.join("lanes/.fixture-private-program"))
+                    .map_err(|error| failure("credential-program-pin", error.to_string()))?
+            } else {
+                CLAUDE_HOST_SCHEMA_PROGRAM_SHA256.to_owned()
+            }
+        }
+        #[cfg(not(test))]
+        {
+            CLAUDE_HOST_SCHEMA_PROGRAM_SHA256.to_owned()
+        }
+    };
+    let program = home.join(".local/lib/claude-pinned/2.1.355/claude");
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&program)
+        .map_err(|error| failure("credential-program-pin", error.to_string()))?;
+    let before = nix::sys::stat::fstat(&file)
+        .map_err(|error| failure("credential-program-pin", error.to_string()))?;
+    if SFlag::from_bits_truncate(before.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG
+        || before.st_size <= 0
+        || before.st_size > 1024 * 1024 * 1024
+    {
+        return Err(failure(
+            "credential-program-pin",
+            "bound Claude program is invalid",
+        ));
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; 16384];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|error| failure("credential-program-pin", error.to_string()))?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    let after = nix::sys::stat::fstat(&file)
+        .map_err(|error| failure("credential-program-pin", error.to_string()))?;
+    if FileStamp::from_stat(&before) != FileStamp::from_stat(&after)
+        || hex_bytes(&hash.finalize()) != expected
+    {
+        return Err(failure(
+            "credential-program-pin",
+            "bound Claude program changed or differs from reviewed digest",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ClaudeMode {
     Read,
+    Lease,
     Refresh,
 }
 
@@ -1483,6 +1933,7 @@ impl<F: Fn() -> Result<(), LaneError>> OwnerProvider for ClaudeOwnerProvider<'_,
     }
 }
 
+#[cfg(test)]
 fn claude_refresh_program(home: &Path, expected_program: &str) -> Result<(), LaneError> {
     use std::os::unix::process::CommandExt as _;
     #[cfg(test)]
@@ -1585,6 +2036,7 @@ fn claude_program_pin_bound(
     Ok(expected)
 }
 
+#[cfg(test)]
 fn prepare_claude_run(
     owner_home: &Path,
     loop_name: &str,
@@ -1656,7 +2108,191 @@ fn with_claude_authority_mode<T>(
     )
 }
 
+fn with_claude_authority_lease<T>(
+    home: &Path,
+    now: u64,
+    action: impl FnOnce(&ClaudeSource) -> Result<T, LaneError>,
+) -> Result<T, LaneError> {
+    with_claude_authority_mode_observed_inner(
+        ClaudeMode::Lease,
+        home,
+        now,
+        || {
+            Err(failure(
+                "credential-cutover-gate",
+                "refresh is not admitted",
+            ))
+        },
+        now_milliseconds,
+        |_| {},
+        action,
+    )
+}
+
+fn issue_claude_lease_at(
+    home: &Path,
+    run: &str,
+    step_budget: u64,
+    call_deadline_ms: u64,
+) -> Result<Value, LaneError> {
+    if !crate::valid_run_name(run) {
+        return Err(failure("credential-selector", "lease run is invalid"));
+    }
+    let now = now_milliseconds()?;
+    if !(1..=86_400).contains(&step_budget) {
+        return Err(failure(
+            "credential-lifetime",
+            "step budget is outside the admitted range",
+        ));
+    }
+    if call_deadline_ms <= now || call_deadline_ms > now.saturating_add(CLAUDE_LEASE_CALL_BOUND_MS)
+    {
+        return Err(failure(
+            "credential-lease-deadline",
+            "enforced call deadline is outside the admitted range",
+        ));
+    }
+    let source = home.join("lanes/claude");
+    admitted_claude_mode(&source)?;
+    with_claude_authority_lease(&source, now / 1000, |authority| {
+        let current = now_milliseconds()?;
+        let required = call_deadline_ms
+            .saturating_add(step_budget.saturating_mul(1000))
+            .saturating_add(REFRESH_AHEAD.as_secs().saturating_mul(1000));
+        if authority.expires_ms <= required {
+            return Err(failure(
+                "credential-lifetime",
+                "Claude authority cannot cover the step budget and margin",
+            ));
+        }
+        if current >= call_deadline_ms {
+            return Err(failure(
+                "credential-lease-expired",
+                "call deadline passed before lease issue",
+            ));
+        }
+        let deadline_ms = call_deadline_ms;
+        let mut random = [0_u8; 16];
+        File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut random))
+            .map_err(|_| failure("credential-lease", "lease id cannot be drawn"))?;
+        let id = hex_bytes(&random);
+        let projection = authority.worker_file();
+        let digest = hex_bytes(&Sha256::digest(&projection));
+        let record =
+            json!({"schema":1,"id":id,"run":run,"deadline_ms":deadline_ms,"digest":digest});
+        let bytes = serde_json::to_vec(&record)
+            .map_err(|_| failure("credential-lease", "lease cannot be encoded"))?;
+        let uid = owner_identity().0;
+        atomic_file(&source, CLAUDE_LEASE_FILE, &bytes, uid, uid, 0o700, None)?;
+        let access_only: Value = serde_json::from_slice(&projection)
+            .map_err(|_| failure("credential-publish", "projection cannot be encoded"))?;
+        Ok(json!({"lease_id":id,"run":run,"deadline_ms":deadline_ms,"authority":access_only}))
+    })
+}
+
+/// Issue access-only authority and a private lease through the entered provider.
+///
+/// # Errors
+/// Refuses a live lease, unsafe source, insufficient lifetime or failed publication.
+pub fn issue_private_claude_lease(
+    run: &str,
+    step_budget: u64,
+    call_deadline_ms: u64,
+) -> Result<Value, LaneError> {
+    BoxBackend::Claude.require_runtime()?;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| failure("credential-path", "entered HOME is absent"))?;
+    let (_guard, _) = entered_claude_home(&home)?;
+    issue_claude_lease_at(&home, run, step_budget, call_deadline_ms)
+}
+
+fn acknowledge_claude_lease_at(
+    home: &Path,
+    run: &str,
+    id: &str,
+    digest: &str,
+) -> Result<Value, LaneError> {
+    if !crate::valid_run_name(run)
+        || id.len() != 32
+        || !id.bytes().all(|b| b.is_ascii_hexdigit())
+        || digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(failure(
+            "credential-lease",
+            "acknowledgement selector is invalid",
+        ));
+    }
+    let (_guard, _) = entered_claude_home(home)?;
+    let source = home.join("lanes/claude");
+    let uid = owner_identity().0;
+    let directory = open_dir(&source, uid, uid, 0o700)?;
+    let _lock = lock_with(&directory, FlockArg::LockExclusive)?;
+    let lease = read_claude_lease(&source)?
+        .ok_or_else(|| failure("credential-lease-missing", "provider lease is absent"))?;
+    if lease.id != id || lease.run != run {
+        return Err(failure(
+            "credential-lease-identity",
+            "provider lease belongs to another request",
+        ));
+    }
+    let expired = lease.deadline_ms <= now_milliseconds()?;
+    let matched = lease.digest == digest;
+    remove_claude_lease(&source, &lease)?;
+    if expired {
+        return Err(failure(
+            "credential-lease-expired",
+            "provider lease expired before destination acknowledgement",
+        ));
+    }
+    if !matched {
+        return Err(failure(
+            "credential-lease-mismatch",
+            "worker destination digest differs from provider publication",
+        ));
+    }
+    Ok(json!({"acknowledged":true,"run":run,"lease_id":id}))
+}
+
+/// Acknowledge the helper's checked worker-file digest through the entry.
+///
+/// # Errors
+/// Refuses a missing, foreign, expired or mismatched lease and unsafe custody.
+pub fn acknowledge_private_claude_lease(
+    run: &str,
+    id: &str,
+    digest: &str,
+) -> Result<Value, LaneError> {
+    BoxBackend::Claude.require_runtime()?;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| failure("credential-path", "entered HOME is absent"))?;
+    acknowledge_claude_lease_at(&home, run, id, digest)
+}
+
 fn with_claude_authority_mode_observed<T>(
+    mode: ClaudeMode,
+    home: &Path,
+    now: u64,
+    refresh_program: impl Fn() -> Result<(), LaneError>,
+    publication_time_ms: impl FnOnce() -> Result<u64, LaneError>,
+    observed: impl FnOnce(&ClaudeSource),
+    action: impl FnOnce(&ClaudeSource) -> Result<T, LaneError>,
+) -> Result<T, LaneError> {
+    with_claude_authority_mode_observed_inner(
+        mode,
+        home,
+        now,
+        refresh_program,
+        publication_time_ms,
+        observed,
+        action,
+    )
+}
+
+fn with_claude_authority_mode_observed_inner<T>(
     mode: ClaudeMode,
     home: &Path,
     now: u64,
@@ -1668,8 +2304,11 @@ fn with_claude_authority_mode_observed<T>(
     let owner = owner_identity().0;
     let directory = open_dir(home, owner, owner, 0o700)?;
     let _guard = lock_with(&directory, FlockArg::LockExclusive)?;
+    if mode != ClaudeMode::Read {
+        exclude_claude_lease(home, now_milliseconds()?)?;
+    }
     let source = match mode {
-        ClaudeMode::Read => {
+        ClaudeMode::Read | ClaudeMode::Lease => {
             let source = read_claude_source(home)?;
             observed(&source);
             if source.expires_ms <= now.saturating_mul(1000) {
@@ -1696,7 +2335,7 @@ fn with_claude_authority_mode_observed<T>(
         )?,
     };
     let publication_time = publication_time_ms()?;
-    if mode == ClaudeMode::Read
+    if mode != ClaudeMode::Refresh
         && source.expires_ms
             <= publication_time.saturating_add(REFRESH_AHEAD.as_secs().saturating_mul(1000))
     {
@@ -1711,15 +2350,15 @@ fn with_claude_authority_mode_observed<T>(
     }
     if source.expires_ms <= publication_time {
         return Err(failure(
-            if mode == ClaudeMode::Read {
-                "credential-read-expired"
-            } else {
+            if mode == ClaudeMode::Refresh {
                 "credential-refresh"
-            },
-            if mode == ClaudeMode::Read {
-                "Claude access authority expired before publication"
             } else {
+                "credential-read-expired"
+            },
+            if mode == ClaudeMode::Refresh {
                 "Claude owner program left expired access authority"
+            } else {
+                "Claude access authority expired before publication"
             },
         ));
     }
@@ -1740,6 +2379,7 @@ fn publish_claude_round_at(
     })
 }
 
+#[cfg(test)]
 fn claude_round_receipt(
     run_home: &Path,
     worker_uid: u32,
@@ -1753,16 +2393,386 @@ fn claude_round_receipt(
 }
 
 fn write_claude_run(home: &Path, worker_uid: u32, source: &ClaudeSource) -> Result<(), LaneError> {
+    write_claude_worker_file(home, worker_uid, &source.worker_file())
+}
+
+fn write_claude_worker_file(home: &Path, worker_uid: u32, bytes: &[u8]) -> Result<(), LaneError> {
     atomic_file(
         &home.join(".claude"),
         ".credentials.json",
-        &source.worker_file(),
+        bytes,
         worker_uid,
         worker_uid,
         0o700,
         None,
     )
     .map(|_published| ())
+}
+
+fn read_claude_worker_digest(home: &Path, worker_uid: u32) -> Result<String, LaneError> {
+    let directory = open_dir(&home.join(".claude"), owner_identity().0, worker_uid, 0o700)?;
+    let opened = openat2(
+        &directory,
+        ".credentials.json",
+        OpenHow::new()
+            .flags(OFlag::O_RDONLY | OFlag::O_CLOEXEC)
+            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
+    )
+    .map_err(|_| {
+        failure(
+            "credential-lease-destination",
+            "worker projection cannot be reopened",
+        )
+    })?;
+    let stat = fstat(&opened).map_err(|_| {
+        failure(
+            "credential-lease-destination",
+            "worker projection cannot be inspected",
+        )
+    })?;
+    if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG
+        || stat.st_uid != worker_uid
+        || stat.st_mode & 0o7777 != 0o600
+        || stat.st_nlink != 1
+        || stat.st_size < 0
+        || stat.st_size.cast_unsigned() > MAX_AUTH_BYTES
+    {
+        return Err(failure(
+            "credential-lease-destination",
+            "worker projection custody changed",
+        ));
+    }
+    let mut bytes = Vec::new();
+    File::from(opened)
+        .take(MAX_AUTH_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| {
+            failure(
+                "credential-lease-destination",
+                "worker projection cannot be read",
+            )
+        })?;
+    if bytes.len() as u64 > MAX_AUTH_BYTES {
+        return Err(failure(
+            "credential-lease-destination",
+            "worker projection is too large",
+        ));
+    }
+    Ok(hex_bytes(&Sha256::digest(&bytes)))
+}
+
+pub(crate) fn boxed_claude_entry_call(
+    entry: &Path,
+    loop_name: &str,
+    driver: &Path,
+    request: &str,
+    words: &[String],
+    deadline: Instant,
+) -> Result<Value, LaneError> {
+    let mut command = Command::new(entry);
+    command
+        .arg("driver-credential")
+        .arg(loop_name)
+        .arg("--driver-bin")
+        .arg(driver)
+        .arg("--request")
+        .arg(request)
+        .args(words);
+    let output = bounded_pipe(&mut command, b"", deadline, &|| false, 65_536)
+        .map_err(|kind| failure("credential-lease-entry", kind))?;
+    if !output.status.success() {
+        return Err(failure(
+            "credential-lease-entry",
+            format!("private provider refused {request}"),
+        ));
+    }
+    serde_json::from_slice(&output.stdout).map_err(|_| {
+        failure(
+            "credential-lease-entry",
+            "private provider returned invalid JSON",
+        )
+    })
+}
+
+fn boxed_claude_projection_bytes(value: &Value) -> Result<Vec<u8>, LaneError> {
+    let root = value
+        .as_object()
+        .filter(|map| map.len() == 1)
+        .ok_or_else(|| {
+            failure(
+                "credential-lease-projection",
+                "provider returned an invalid projection",
+            )
+        })?;
+    let oauth = root
+        .get("claudeAiOauth")
+        .and_then(Value::as_object)
+        .filter(|map| map.len() == 6)
+        .ok_or_else(|| {
+            failure(
+                "credential-lease-projection",
+                "provider returned an invalid projection",
+            )
+        })?;
+    for field in [
+        "accessToken",
+        "expiresAt",
+        "scopes",
+        "subscriptionType",
+        "subscriptionTypeSource",
+        "rateLimitTier",
+    ] {
+        if !oauth.contains_key(field) {
+            return Err(failure(
+                "credential-lease-projection",
+                "provider returned an invalid projection",
+            ));
+        }
+    }
+    let mut bytes = serde_json::to_vec(value)
+        .map_err(|_| failure("credential-lease-projection", "projection encoding failed"))?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+const CLAUDE_WORKER_BACKUP: &str = ".credentials.lease-backup";
+
+fn checked_worker_entry(
+    directory: &OwnedFd,
+    name: &str,
+    worker_uid: u32,
+) -> Result<bool, LaneError> {
+    match fstatat(directory, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat)
+            if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT == SFlag::S_IFREG
+                && stat.st_uid == worker_uid
+                && stat.st_mode & 0o7777 == 0o600
+                && stat.st_nlink == 1 =>
+        {
+            Ok(true)
+        }
+        Ok(_) => Err(failure(
+            "credential-lease-destination",
+            "worker projection custody changed",
+        )),
+        Err(Errno::ENOENT) => Ok(false),
+        Err(_) => Err(failure(
+            "credential-lease-destination",
+            "worker projection cannot be inspected",
+        )),
+    }
+}
+
+fn move_worker_entry(directory: &OwnedFd, from: &str, to: &str) -> Result<(), LaneError> {
+    renameat(directory, from, directory, to).map_err(|_| {
+        failure(
+            "credential-lease-destination",
+            "worker projection cannot be moved",
+        )
+    })?;
+    File::from(directory.try_clone().map_err(|_| {
+        failure(
+            "credential-lease-destination",
+            "worker directory cannot be held",
+        )
+    })?)
+    .sync_all()
+    .map_err(|_| {
+        failure(
+            "credential-lease-destination",
+            "worker directory cannot be synced",
+        )
+    })
+}
+
+fn stage_previous_claude_worker(home: &Path, worker_uid: u32) -> Result<bool, LaneError> {
+    let directory = open_dir(&home.join(".claude"), owner_identity().0, worker_uid, 0o700)?;
+    if checked_worker_entry(&directory, CLAUDE_WORKER_BACKUP, worker_uid)? {
+        let _current = checked_worker_entry(&directory, ".credentials.json", worker_uid)?;
+        move_worker_entry(&directory, CLAUDE_WORKER_BACKUP, ".credentials.json")?;
+    }
+    if checked_worker_entry(&directory, ".credentials.json", worker_uid)? {
+        move_worker_entry(&directory, ".credentials.json", CLAUDE_WORKER_BACKUP)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn finish_claude_worker(
+    home: &Path,
+    worker_uid: u32,
+    had_previous: bool,
+    accepted: bool,
+) -> Result<(), LaneError> {
+    let directory = open_dir(&home.join(".claude"), owner_identity().0, worker_uid, 0o700)?;
+    if had_previous {
+        if !checked_worker_entry(&directory, CLAUDE_WORKER_BACKUP, worker_uid)? {
+            return Err(failure(
+                "credential-lease-destination",
+                "prior worker projection is absent",
+            ));
+        }
+        if accepted {
+            unlinkat(&directory, CLAUDE_WORKER_BACKUP, UnlinkatFlags::NoRemoveDir).map_err(
+                |_| {
+                    failure(
+                        "credential-lease-destination",
+                        "prior worker projection cannot be retired",
+                    )
+                },
+            )?;
+            File::from(directory).sync_all().map_err(|_| {
+                failure(
+                    "credential-lease-destination",
+                    "worker directory cannot be synced",
+                )
+            })?;
+        } else {
+            move_worker_entry(&directory, CLAUDE_WORKER_BACKUP, ".credentials.json")?;
+        }
+    } else if !accepted && checked_worker_entry(&directory, ".credentials.json", worker_uid)? {
+        unlinkat(&directory, ".credentials.json", UnlinkatFlags::NoRemoveDir).map_err(|_| {
+            failure(
+                "credential-lease-destination",
+                "failed worker projection cannot be removed",
+            )
+        })?;
+        File::from(directory).sync_all().map_err(|_| {
+            failure(
+                "credential-lease-destination",
+                "worker directory cannot be synced",
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn boxed_claude_publish_via_entry(
+    owner_home: &Path,
+    loop_name: &str,
+    run_home: &Path,
+    worker_uid: u32,
+    step_budget: u64,
+) -> Result<Value, LaneError> {
+    if !(1..=86_400).contains(&step_budget) {
+        return Err(failure(
+            "credential-lifetime",
+            "step budget is outside the admitted range",
+        ));
+    }
+    let _program_pin = claude_program_pin(owner_home, loop_name)?;
+    let run = run_home
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| crate::valid_run_name(name))
+        .ok_or_else(|| failure("credential-selector", "worker home has no valid run name"))?;
+    let path = owner_home
+        .join(".config/loops")
+        .join(loop_name)
+        .join("workers.toml");
+    let settings = crate::settings::Settings::read(&path)?;
+    let entry = settings
+        .entry_bin
+        .as_deref()
+        .ok_or_else(|| failure("credential-lease-entry", "entry_bin is absent"))?;
+    let driver = settings
+        .driver_argv
+        .first()
+        .map(PathBuf::from)
+        .ok_or_else(|| failure("credential-lease-entry", "driver_argv is absent"))?;
+    let run_dir = settings
+        .runs_root
+        .as_deref()
+        .ok_or_else(|| failure("credential-lease-entry", "runs_root is absent"))?
+        .join(run);
+    boxed_claude_publish_transaction(
+        entry,
+        &driver,
+        loop_name,
+        run,
+        &run_dir,
+        run_home,
+        worker_uid,
+        step_budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn boxed_claude_publish_transaction(
+    entry: &Path,
+    driver: &Path,
+    loop_name: &str,
+    run: &str,
+    run_dir: &Path,
+    run_home: &Path,
+    worker_uid: u32,
+    step_budget: u64,
+) -> Result<Value, LaneError> {
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(CLAUDE_LEASE_CALL_BOUND_MS);
+    let call_deadline_ms = now_milliseconds()?.saturating_add(CLAUDE_LEASE_CALL_BOUND_MS);
+    let issued = boxed_claude_entry_call(
+        entry,
+        loop_name,
+        driver,
+        "issue",
+        &[
+            "--run".into(),
+            run.into(),
+            "--run-dir".into(),
+            run_dir.display().to_string(),
+            "--purpose".into(),
+            "boxed".into(),
+            "--step-budget".into(),
+            step_budget.to_string(),
+            "--call-deadline-ms".into(),
+            call_deadline_ms.to_string(),
+        ],
+        deadline,
+    )?;
+    if issued["run"] != run || issued["deadline_ms"] != call_deadline_ms {
+        return Err(failure(
+            "credential-lease-entry",
+            "provider lease binding differs",
+        ));
+    }
+    let id = issued["lease_id"]
+        .as_str()
+        .filter(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| failure("credential-lease-entry", "provider lease id is invalid"))?;
+    let bytes = boxed_claude_projection_bytes(&issued["authority"])?;
+    let had_previous = stage_previous_claude_worker(run_home, worker_uid)?;
+    let result = (|| {
+        write_claude_worker_file(run_home, worker_uid, &bytes)?;
+        let digest = read_claude_worker_digest(run_home, worker_uid)?;
+        let ack = boxed_claude_entry_call(
+            entry,
+            loop_name,
+            driver,
+            "ack",
+            &[
+                "--run".into(),
+                run.into(),
+                "--run-dir".into(),
+                run_dir.display().to_string(),
+                "--lease-id".into(),
+                id.into(),
+                "--sha256".into(),
+                digest,
+            ],
+            deadline,
+        )?;
+        if ack["acknowledged"] != true || ack["run"] != run || ack["lease_id"] != id {
+            return Err(failure(
+                "credential-lease-ack",
+                "provider acknowledgement differs",
+            ));
+        }
+        Ok(json!({"lease_acknowledged":true,"published_unix_ms":now_milliseconds()?}))
+    })();
+    finish_claude_worker(run_home, worker_uid, had_previous, result.is_ok())?;
+    result
 }
 
 /// Remove only the selected backend's worker projection after its service ends.
@@ -2021,7 +3031,8 @@ pub fn prepare_run(
 ) -> Result<(), LaneError> {
     backend.require_runtime()?;
     if backend == BoxBackend::Claude {
-        return prepare_claude_run(owner_home, loop_name, run_home, worker_uid, now_seconds()?);
+        return boxed_claude_publish_via_entry(owner_home, loop_name, run_home, worker_uid, 1)
+            .map(|_| ());
     }
     let _guard = lock(owner_home, loop_name)?;
     let source = refresh_if_due(owner_home, loop_name, AUTH_ENDPOINT, now_seconds()?)?;
@@ -2040,20 +3051,35 @@ pub(crate) fn publish_round_admitted(
     worker_uid: u32,
     backend: BoxBackend,
     admission: &crate::runtime_admission::RuntimeAdmission,
+    step_budget: u64,
 ) -> Result<Value, LaneError> {
     admission.check(backend)?;
     let binding = admission.round_binding(owner_home, loop_name, run_home, worker_uid)?;
     if backend == BoxBackend::Claude {
-        let home = claude_sign_in_dir(owner_home, loop_name);
         let expected_program = claude_program_pin_bound(owner_home, loop_name, binding)?;
-        let mode = admitted_claude_mode(&home)?;
-        return with_claude_authority_mode(
-            mode,
-            &home,
-            now_seconds()?,
-            || claude_refresh_program(&home, &expected_program),
-            now_milliseconds,
-            |source| claude_round_receipt(run_home, worker_uid, source),
+        #[cfg(test)]
+        if matches!(
+            admission,
+            crate::runtime_admission::RuntimeAdmission::Fixture(_)
+        ) {
+            let home = claude_sign_in_dir(owner_home, loop_name);
+            let mode = admitted_claude_mode(&home)?;
+            return with_claude_authority_mode(
+                mode,
+                &home,
+                now_seconds()?,
+                || claude_refresh_program(&home, &expected_program),
+                now_milliseconds,
+                |source| claude_round_receipt(run_home, worker_uid, source),
+            );
+        }
+        drop(expected_program);
+        return boxed_claude_publish_via_entry(
+            owner_home,
+            loop_name,
+            run_home,
+            worker_uid,
+            step_budget,
         );
     }
     let _guard = lock(owner_home, loop_name)?;
@@ -2084,17 +3110,30 @@ fn publication_receipt(stamp: FileStamp) -> Result<Value, LaneError> {
 pub fn preflight(owner_home: &Path, loop_name: &str, backend: BoxBackend) -> Result<(), LaneError> {
     backend.require_runtime()?;
     if backend == BoxBackend::Claude {
-        let home = claude_sign_in_dir(owner_home, loop_name);
-        let expected_program = claude_program_pin(owner_home, loop_name)?;
-        let mode = admitted_claude_mode(&home)?;
-        return with_claude_authority_mode(
-            mode,
-            &home,
-            now_seconds()?,
-            || claude_refresh_program(&home, &expected_program),
-            now_milliseconds,
-            |_| Ok(()),
-        );
+        let _program_pin = claude_program_pin(owner_home, loop_name)?;
+        let path = owner_home
+            .join(".config/loops")
+            .join(loop_name)
+            .join("workers.toml");
+        let settings = crate::settings::Settings::read(&path)?;
+        let entry = settings
+            .entry_bin
+            .as_deref()
+            .ok_or_else(|| failure("credential-lease-entry", "entry_bin is absent"))?;
+        let driver = settings
+            .driver_argv
+            .first()
+            .map(PathBuf::from)
+            .ok_or_else(|| failure("credential-lease-entry", "driver_argv is absent"))?;
+        let deadline = Instant::now() + Duration::from_millis(CLAUDE_LEASE_CALL_BOUND_MS);
+        let report = boxed_claude_entry_call(entry, loop_name, &driver, "inspect", &[], deadline)?;
+        if report["source"] != "loop-private" {
+            return Err(failure(
+                "credential-lease-entry",
+                "private provider identity differs",
+            ));
+        }
+        return Ok(());
     }
     preflight_at(owner_home, loop_name, AUTH_ENDPOINT, now_seconds()?)
 }
@@ -2220,22 +3259,33 @@ pub(crate) fn refresh_live_admitted(
     admission.check(backend)?;
     let binding = admission.periodic_binding(owner_home, loop_name, runs_root)?;
     if backend == BoxBackend::Claude {
-        let home = claude_sign_in_dir(owner_home, loop_name);
-        let expected_program = claude_program_pin_bound(owner_home, loop_name, binding)?;
-        let mode = admitted_claude_mode(&home)?;
-        return refresh_claude_live_admitted_at(
-            &home,
-            loop_name,
-            runs_root,
-            now_seconds()?,
-            published,
-            (
-                mode,
-                || claude_refresh_program(&home, &expected_program),
-                now_milliseconds,
-                admission,
-            ),
-        );
+        #[cfg(test)]
+        if matches!(
+            admission,
+            crate::runtime_admission::RuntimeAdmission::Fixture(_)
+        ) {
+            let home = claude_sign_in_dir(owner_home, loop_name);
+            let expected_program = claude_program_pin_bound(owner_home, loop_name, binding)?;
+            let mode = admitted_claude_mode(&home)?;
+            return refresh_claude_live_admitted_at(
+                &home,
+                loop_name,
+                runs_root,
+                now_seconds()?,
+                published,
+                (
+                    mode,
+                    || claude_refresh_program(&home, &expected_program),
+                    now_milliseconds,
+                    admission,
+                ),
+            );
+        }
+        let _ = (binding, published);
+        return Err(failure(
+            "credential-cutover-gate",
+            "boxed periodic publication awaits the vendor reload measurement",
+        ));
     }
     refresh_live_at(
         owner_home,
@@ -2312,6 +3362,7 @@ fn refresh_claude_live_at(
     )
 }
 
+#[cfg(test)]
 fn refresh_claude_live_admitted_at(
     home: &Path,
     loop_name: &str,
@@ -2505,7 +3556,7 @@ mod tests {
     }
     use super::*;
     use std::net::TcpListener;
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+    use std::os::unix::fs::{MetadataExt as _, symlink};
     use std::sync::{Arc, Mutex};
 
     fn fixture_root() -> tempfile::TempDir {
@@ -2776,6 +3827,7 @@ mod tests {
                 owner_identity().0,
                 backend,
                 &Gate,
+                3600,
             )
             .map(|_| ()),
         ] {
@@ -2924,12 +3976,487 @@ mod tests {
         json!({
             "claudeAiOauth": {
                 "accessToken": "A".repeat(108), "refreshToken": "R".repeat(108),
-                "expiresAt": expires_ms, "refreshTokenExpiresAt": 1_900_000_000_000_u64,
+                "expiresAt": expires_ms, "refreshTokenExpiresAt": 9_999_999_999_999_u64,
                 "scopes": ["a".repeat(16), "b".repeat(14), "c".repeat(16), "d".repeat(12), "e".repeat(12), "f".repeat(25)],
                 "subscriptionType": "abc", "subscriptionTypeSource": "fixture", "rateLimitTier": "t".repeat(22)
             },
             "mcpOAuth": {"fixture-plugin": {"accessToken": "", "discoveryState": {"oauthMetadataFound": true}}}
         })
+    }
+
+    /// # Panics
+    /// Panics if a live lease admits a second issue, acknowledgement accepts
+    /// another digest, or expiry fails to release the record for a new issue.
+    /// ´test:unit:claude-private-provider-lease-ack-and-expiry´
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn claude_private_provider_lease_ack_and_expiry() {
+        let root = claude_fixture_root();
+        let source = prepare_private_claude_source_at(root.path()).expect("source directory");
+        let path = source.join(".credentials.json");
+        fs::write(&path, claude_document(9_999_999_999_999).to_string()).expect("source");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("mode");
+        let deadline = now_milliseconds().expect("clock") + 25_000;
+        let first = issue_claude_lease_at(root.path(), "R", 1, deadline).expect("first issue");
+        assert_eq!(
+            inspect_claude_lease_at(root.path()).expect("live status")["state"],
+            "live"
+        );
+        assert!(
+            first["authority"]["claudeAiOauth"]
+                .get("refreshToken")
+                .is_none()
+        );
+        assert_eq!(
+            issue_claude_lease_at(root.path(), "R2", 1, deadline)
+                .expect_err("live lease excludes issue")
+                .kind,
+            "credential-lease-live"
+        );
+        assert_eq!(
+            with_claude_authority_mode(
+                ClaudeMode::Refresh,
+                &source,
+                now_seconds().expect("clock"),
+                || Ok(()),
+                now_milliseconds,
+                |_| Ok(()),
+            )
+            .expect_err("live lease excludes refresh")
+            .kind,
+            "credential-lease-live"
+        );
+        let id = first["lease_id"].as_str().expect("id");
+        assert_eq!(
+            acknowledge_claude_lease_at(root.path(), "R", &"f".repeat(32), &"0".repeat(64))
+                .expect_err("foreign id")
+                .kind,
+            "credential-lease-identity"
+        );
+        assert_eq!(
+            inspect_claude_lease_at(root.path()).expect("foreign id retains lease")["state"],
+            "live"
+        );
+        let mismatch = acknowledge_claude_lease_at(root.path(), "R", id, &"0".repeat(64))
+            .expect_err("wrong worker digest");
+        assert_eq!(mismatch.kind, "credential-lease-mismatch");
+        assert!(read_claude_lease(&source).expect("lease read").is_none());
+
+        let second = issue_claude_lease_at(root.path(), "R", 1, deadline).expect("second issue");
+        let mut bytes = serde_json::to_vec(&second["authority"]).expect("projection");
+        bytes.push(b'\n');
+        let digest = hex_bytes(&Sha256::digest(&bytes));
+        let id = second["lease_id"].as_str().expect("id");
+        acknowledge_claude_lease_at(root.path(), "R", id, &digest).expect("acknowledged");
+        assert!(read_claude_lease(&source).expect("lease read").is_none());
+
+        let third = issue_claude_lease_at(root.path(), "R", 1, deadline).expect("third issue");
+        let mut record = read_claude_lease(&source)
+            .expect("lease read")
+            .expect("lease");
+        record.deadline_ms = now_milliseconds().expect("clock") - 1;
+        let expired = json!({"schema":1,"id":record.id,"run":record.run,
+            "deadline_ms":record.deadline_ms,"digest":record.digest});
+        let uid = owner_identity().0;
+        atomic_file(
+            &source,
+            CLAUDE_LEASE_FILE,
+            expired.to_string().as_bytes(),
+            uid,
+            uid,
+            0o700,
+            None,
+        )
+        .expect("expired record");
+        assert_eq!(
+            inspect_claude_lease_at(root.path()).expect("expired status")["state"],
+            "expired"
+        );
+        assert!(
+            read_claude_lease(&source)
+                .expect("status leaves expired record")
+                .is_some()
+        );
+        assert_eq!(
+            acknowledge_claude_lease_at(
+                root.path(),
+                "R",
+                third["lease_id"].as_str().expect("id"),
+                &digest
+            )
+            .expect_err("expired acknowledgement")
+            .kind,
+            "credential-lease-expired"
+        );
+        issue_claude_lease_at(root.path(), "R", 1, deadline).expect("next issue after expiry");
+        let current = now_milliseconds().expect("clock");
+        fs::write(&path, claude_document(current + 650_000).to_string()).expect("short source");
+        let existing = read_claude_lease(&source)
+            .expect("lease read")
+            .expect("lease");
+        remove_claude_lease(&source, &existing).expect("release for lifetime probe");
+        assert_eq!(
+            issue_claude_lease_at(root.path(), "R", 120, current + 25_000)
+                .expect_err("insufficient lifetime")
+                .kind,
+            "credential-lifetime"
+        );
+        assert!(
+            read_claude_lease(&source)
+                .expect("no lease on lifetime refusal")
+                .is_none()
+        );
+    }
+
+    /// # Panics
+    /// Panics if the helper's destination digest is computed from intended bytes
+    /// instead of the reopened worker file under checked custody.
+    /// ´test:unit:claude-boxed-helper-digests-destination-file´
+    #[test]
+    fn claude_boxed_helper_digests_destination_file() {
+        let root = claude_fixture_root();
+        let state = root.path().join(".claude");
+        fs::create_dir(&state).expect("state directory");
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).expect("state mode");
+        let source =
+            ClaudeSource::parse(&claude_document(9_999_999_999_999)).expect("synthetic source");
+        let projection: Value =
+            serde_json::from_slice(&source.worker_file()).expect("source projection");
+        let bytes = boxed_claude_projection_bytes(&projection).expect("helper encoding");
+        assert_eq!(bytes, source.worker_file());
+        let uid = owner_identity().0;
+        write_claude_worker_file(root.path(), uid, &bytes).expect("worker publication");
+        assert_eq!(
+            read_claude_worker_digest(root.path(), uid).expect("destination digest"),
+            hex_bytes(&Sha256::digest(&bytes)),
+        );
+        fs::write(state.join(".credentials.json"), b"changed destination\n")
+            .expect("destination interference");
+        assert_ne!(
+            read_claude_worker_digest(root.path(), uid).expect("changed destination digest"),
+            hex_bytes(&Sha256::digest(&bytes)),
+        );
+    }
+
+    /// # Panics
+    /// Panics if the helper omits the bounded issue/ack exchange or acknowledges
+    /// anything other than the file reopened under worker-home custody.
+    /// ´test:unit:claude-boxed-helper-acknowledges-reopened-publication´
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn claude_boxed_helper_acknowledges_reopened_publication() {
+        use std::os::unix::fs::MetadataExt as _;
+        let root = claude_fixture_root();
+        let run_home = root.path().join("R");
+        fs::create_dir(&run_home).expect("run home");
+        fs::set_permissions(&run_home, fs::Permissions::from_mode(0o700)).expect("run mode");
+        fs::create_dir(run_home.join(".claude")).expect("worker state");
+        fs::set_permissions(run_home.join(".claude"), fs::Permissions::from_mode(0o700))
+            .expect("state mode");
+        let source =
+            ClaudeSource::parse(&claude_document(9_999_999_999_999)).expect("synthetic source");
+        let projection: Value = serde_json::from_slice(&source.worker_file()).expect("projection");
+        let ack_file = root.path().join("ack.txt");
+        let script = root.path().join("entry.sh");
+        let program = r#"#!/bin/sh
+set -eu
+case "$6" in
+  issue) printf '{"lease_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","run":"R","deadline_ms":%s,"authority":PROJECTION}\n' "${16}" ;;
+  ack) printf '%s\n' "${14}" > ACKFILE
+       printf '{"acknowledged":true,"run":"R","lease_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}\n' ;;
+  *) exit 2 ;;
+esac
+"#
+        .replace("PROJECTION", &projection.to_string())
+        .replace("ACKFILE", &ack_file.display().to_string());
+        fs::write(&script, &program).expect("synthetic entry");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).expect("entry mode");
+        let result = boxed_claude_publish_transaction(
+            &script,
+            Path::new("/fixture/driver"),
+            "alpha",
+            "R",
+            &root.path().join("runs/R"),
+            &run_home,
+            owner_identity().0,
+            3600,
+        )
+        .expect("bounded publication");
+        assert_eq!(result["lease_acknowledged"], true);
+        let digest = fs::read_to_string(&ack_file).expect("recorded ack");
+        assert_eq!(
+            digest.trim_end(),
+            read_claude_worker_digest(&run_home, owner_identity().0).expect("worker file digest"),
+        );
+        assert_eq!(
+            fs::read(run_home.join(".claude/.credentials.json")).expect("worker file"),
+            source.worker_file()
+        );
+        let worker_file = run_home.join(".claude/.credentials.json");
+        let prior_inode = fs::metadata(&worker_file).expect("prior metadata").ino();
+        let failed_program = r#"#!/bin/sh
+set -eu
+case "$6" in
+  issue) printf '{"lease_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","run":"R","deadline_ms":%s,"authority":PROJECTION}\n' "${16}" ;;
+  ack) exit 1 ;;
+  *) exit 2 ;;
+esac
+"#
+        .replace("PROJECTION", &projection.to_string());
+        fs::write(&script, failed_program).expect("refusing entry");
+        let error = boxed_claude_publish_transaction(
+            &script,
+            Path::new("/fixture/driver"),
+            "alpha",
+            "R",
+            &root.path().join("runs/R"),
+            &run_home,
+            owner_identity().0,
+            3600,
+        )
+        .expect_err("failed acknowledgement");
+        assert_eq!(error.kind, "credential-lease-entry");
+        assert_eq!(
+            fs::metadata(&worker_file).expect("restored metadata").ino(),
+            prior_inode
+        );
+        assert_eq!(
+            fs::read(&worker_file).expect("restored bytes"),
+            source.worker_file()
+        );
+        let backup = run_home.join(".claude/.credentials.lease-backup");
+        fs::rename(&worker_file, &backup).expect("simulate crash-left backup");
+        fs::write(&worker_file, b"unacknowledged\n").expect("simulate unfinished file");
+        fs::set_permissions(&worker_file, fs::Permissions::from_mode(0o600))
+            .expect("unfinished file mode");
+        fs::write(&script, &program).expect("restored entry");
+        boxed_claude_publish_transaction(
+            &script,
+            Path::new("/fixture/driver"),
+            "alpha",
+            "R",
+            &root.path().join("runs/R"),
+            &run_home,
+            owner_identity().0,
+            3600,
+        )
+        .expect("publication after crash-left backup");
+        assert!(!backup.exists());
+        assert_eq!(
+            fs::read(&worker_file).expect("reconciled file"),
+            source.worker_file()
+        );
+    }
+
+    /// # Panics
+    /// Panics if private source preparation or inspection loses custody checks.
+    /// ´test:unit:claude-private-source-preparation-and-inspection´
+    #[test]
+    fn claude_private_source_preparation_and_inspection() {
+        const FAR_FUTURE_MS: u64 = 9_999_999_999_999;
+        let root = tempfile::tempdir().expect("private home");
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))
+            .expect("private home mode");
+        let tier = root.path().join("lanes");
+        let source = prepare_private_claude_source_at(root.path()).expect("source directory");
+        assert_eq!(
+            private_claude_source_state_at(root.path()).expect("preparation is dormant")["state"],
+            "legacy"
+        );
+        let marker = tier.join(".claude-private-active");
+        fs::write(&marker, b"active\n").expect("cutover marker");
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).expect("marker mode");
+        assert_eq!(
+            private_claude_source_state_at(root.path()).expect("activated source")["state"],
+            "private"
+        );
+        assert_eq!(
+            fs::metadata(&tier)
+                .expect("created private tier")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(source, tier.join("claude"));
+        assert_eq!(
+            prepare_private_claude_source_at(root.path()).expect("repeat preparation"),
+            source
+        );
+        fs::write(
+            source.join(".credentials.json"),
+            claude_document(FAR_FUTURE_MS).to_string(),
+        )
+        .expect("synthetic authority");
+        fs::set_permissions(
+            source.join(".credentials.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .expect("authority mode");
+        let report = inspect_private_claude_source_at(root.path()).expect("value-free report");
+        assert_eq!(report["expires_at_ms"], FAR_FUTURE_MS);
+        assert_eq!(report.as_object().expect("report fields").len(), 3);
+        assert_eq!(report["due"], false);
+        let program = root.path().join(".local/lib/claude-pinned/2.1.355/claude");
+        let reviewed_program = fs::read(&program).expect("reviewed program");
+        fs::write(&program, b"changed-program\n").expect("change bound program");
+        assert_eq!(
+            publish_private_claude_source_at(root.path(), "run-1", "pure", 60)
+                .expect_err("changed program refuses publication")
+                .kind,
+            "credential-program-pin"
+        );
+        fs::write(&program, reviewed_program).expect("restore reviewed program");
+        let publication = publish_private_claude_source_at(root.path(), "run-1", "pure", 60)
+            .expect("access-only publication");
+        let execution = PathBuf::from(publication["home"].as_str().expect("execution home"));
+        assert_eq!(
+            publication["charter_sha256"],
+            hex_bytes(&Sha256::digest(b"synthetic worker charter or route\n"))
+        );
+        for name in ["CLAUDE.md", "node-ssh", "ssh_config"] {
+            assert!(
+                fs::read(execution.join(".claude").join(name))
+                    .expect("bound charter or route")
+                    .starts_with(b"synthetic"),
+                "{name} must be published to the loaded execution home"
+            );
+        }
+        let projected: Value = serde_json::from_slice(
+            &fs::read(execution.join(".claude/.credentials.json")).expect("projection"),
+        )
+        .expect("projection JSON");
+        assert!(projected["claudeAiOauth"]["accessToken"].is_string());
+        assert!(projected["claudeAiOauth"].get("refreshToken").is_none());
+        assert!(projected.get("mcpOAuth").is_none());
+        let settings: Value = serde_json::from_slice(
+            &fs::read(execution.join(".claude/settings.json")).expect("private settings"),
+        )
+        .expect("private settings JSON");
+        assert_eq!(settings["sandbox"]["enabled"], true);
+        assert_eq!(settings["sandbox"]["failIfUnavailable"], true);
+        assert!(
+            settings["sandbox"]["filesystem"]["denyRead"]
+                .as_array()
+                .expect("read denials")
+                .contains(&json!("~/lanes/claude"))
+        );
+        for tool in ["Read", "Edit", "Write"] {
+            assert!(
+                settings["permissions"]["deny"]
+                    .as_array()
+                    .expect("tool denials")
+                    .contains(&json!(format!("{tool}(~/lanes/claude/**)")))
+            );
+        }
+        for path in [
+            execution.join("session-settings.json"),
+            execution.join(".claude/settings.json"),
+        ] {
+            let absolute_rule_path = format!("/{}", path.display());
+            for tool in ["Edit", "Write"] {
+                assert!(
+                    settings["permissions"]["deny"]
+                        .as_array()
+                        .expect("tool denials")
+                        .contains(&json!(format!("{tool}({absolute_rule_path})")))
+                );
+            }
+        }
+        for name in ["node-ssh", "ssh_config"] {
+            fs::write(
+                root.path()
+                    .join(".local/share/orchestration-instance/docs/tools")
+                    .join(name),
+                b"",
+            )
+            .expect("empty route fixture");
+        }
+        assert!(
+            publish_private_claude_source_at(root.path(), "run-no-routes", "ordinary", 60).is_ok()
+        );
+        assert!(publish_private_claude_source_at(root.path(), "run-1", "pure", 86_400).is_ok());
+        let prior =
+            fs::read(execution.join(".claude/.credentials.json")).expect("prior projection");
+        let short = now_milliseconds()
+            .expect("clock")
+            .saturating_add(20 * 60 * 1000);
+        fs::write(
+            source.join(".credentials.json"),
+            claude_document(short).to_string(),
+        )
+        .expect("short synthetic authority");
+        let error = publish_private_claude_source_at(root.path(), "run-1", "pure", 3600)
+            .expect_err("insufficient lifetime");
+        assert_eq!(error.kind, "credential-lifetime");
+        assert_eq!(
+            fs::read(execution.join(".claude/.credentials.json")).expect("retained projection"),
+            prior
+        );
+        let due = now_milliseconds()
+            .expect("clock")
+            .saturating_add(5 * 60 * 1000);
+        fs::write(
+            source.join(".credentials.json"),
+            claude_document(due).to_string(),
+        )
+        .expect("due authority");
+        let rejected = with_claude_authority_mode(
+            ClaudeMode::Refresh,
+            &source,
+            now_seconds().expect("clock"),
+            || Err(failure("credential-refresh", "synthetic refresh refusal")),
+            now_milliseconds,
+            |_| -> Result<(), LaneError> { panic!("failed refresh must not publish") },
+        )
+        .expect_err("failed refresh");
+        assert_eq!(rejected.kind, "credential-refresh");
+        assert_eq!(
+            fs::read(execution.join(".claude/.credentials.json")).expect("retained projection"),
+            prior
+        );
+        with_claude_authority_mode(
+            ClaudeMode::Refresh,
+            &source,
+            now_seconds().expect("clock"),
+            || {
+                fs::write(
+                    source.join(".credentials.json"),
+                    claude_document(FAR_FUTURE_MS).to_string(),
+                )
+                .map_err(|error| failure("credential-refresh", error.to_string()))
+            },
+            now_milliseconds,
+            |authority| {
+                assert_eq!(authority.expires_ms, FAR_FUTURE_MS);
+                let directory = open_dir(&source, owner_identity().0, owner_identity().0, 0o700)?;
+                let blocked = lock_with(&directory, FlockArg::LockExclusiveNonblock)
+                    .expect_err("provider lock held through destination action");
+                assert_eq!(blocked.kind, "credential-lock-busy");
+                Ok(())
+            },
+        )
+        .expect("reread renewed source under the lock");
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o755))
+            .expect("unsafe source mode");
+        assert!(inspect_private_claude_source_at(root.path()).is_err());
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o700))
+            .expect("restore source mode");
+        let alias = source.join("linked-credentials.json");
+        fs::hard_link(source.join(".credentials.json"), &alias).expect("hardlink alias");
+        assert!(inspect_private_claude_source_at(root.path()).is_err());
+        fs::remove_file(alias).expect("remove hardlink alias");
+        let actual = tier.join("claude-real");
+        fs::rename(&source, &actual).expect("rename source");
+        std::os::unix::fs::symlink(&actual, &source).expect("source symlink");
+        assert!(prepare_private_claude_source_at(root.path()).is_err());
+        assert!(inspect_private_claude_source_at(root.path()).is_err());
+        let other_home = root.path().join("other-home");
+        fs::create_dir(&other_home).expect("other home");
+        fs::set_permissions(&other_home, fs::Permissions::from_mode(0o700))
+            .expect("other home mode");
+        std::os::unix::fs::symlink(&tier, other_home.join("lanes")).expect("tier symlink");
+        assert!(prepare_private_claude_source_at(&other_home).is_err());
     }
 
     /// ´test:unit:claude-exercise-snapshot-holds-publication-lock´

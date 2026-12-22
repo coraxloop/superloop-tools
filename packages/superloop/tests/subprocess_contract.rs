@@ -891,6 +891,202 @@ fn driver_launch_forwards_argv_and_child_status() {
     );
 }
 
+/// # Panics
+/// Panics if the versioned provider entry takes a caller-selected path or
+/// dispatches a malformed request.
+/// ´claim:entry:driver-credential-binds-loop-and-fixed-private-request´
+/// ´test:integration:driver-credential-binds-loop-and-fixed-private-request´
+#[test]
+#[allow(clippy::too_many_lines)]
+fn driver_credential_binds_loop_and_fixed_private_request() {
+    let directory = TestDir::new_safe("driver-credential");
+    let (root, stub) = directory.prepare();
+    let (_, driver, _, run_dir) = driver_fixture(&directory);
+    let workers = root.join(".config/loops/alpha/workers.toml");
+    let settings = fs::read_to_string(&workers).expect("worker settings");
+    let host_only_log = root.join("host-only-credential-podman.log");
+    let host_only = run(
+        &root,
+        &stub,
+        &host_only_log,
+        0,
+        &[
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            driver.to_str().expect("driver path"),
+            "--request",
+            "publish",
+            "--run",
+            "R",
+            "--run-dir",
+            run_dir.to_str().expect("run directory"),
+            "--purpose",
+            "ordinary",
+            "--budget",
+            "60",
+        ],
+    );
+    assert_eq!(
+        host_only.status.code(),
+        Some(0),
+        "host publication requires no box vector: {host_only:?}"
+    );
+    fs::write(
+        &workers,
+        settings.replace(
+            "backend_argv = { codex = [\"/usr/bin/codex\"] }",
+            "backend_argv = { codex = [\"/usr/bin/codex\"], claude = [\"/usr/bin/claude\"] }",
+        ),
+    )
+    .expect("Claude provider backend vector");
+    let log = root.join("credential-podman.log");
+    let program = driver.to_str().expect("driver path");
+    let accepted = run(
+        &root,
+        &stub,
+        &log,
+        0,
+        &[
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            program,
+            "--request",
+            "prepare",
+        ],
+    );
+    assert_eq!(accepted.status.code(), Some(0), "{accepted:?}");
+    let argv = fs::read_to_string(&log).expect("entered command");
+    assert!(argv.contains(&format!("{program} _claude-provider prepare alpha")));
+    let state_log = root.join("state-credential-podman.log");
+    let stated = run(
+        &root,
+        &stub,
+        &state_log,
+        0,
+        &[
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            program,
+            "--request",
+            "state",
+        ],
+    );
+    assert_eq!(stated.status.code(), Some(0), "{stated:?}");
+    assert!(
+        fs::read_to_string(&state_log)
+            .expect("state entered command")
+            .contains(&format!("{program} _claude-provider state alpha"))
+    );
+    let inspect_log = root.join("inspect-credential-podman.log");
+    let inspected = run(
+        &root,
+        &stub,
+        &inspect_log,
+        0,
+        &[
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            program,
+            "--request",
+            "inspect",
+        ],
+    );
+    assert_eq!(inspected.status.code(), Some(0), "{inspected:?}");
+    assert!(
+        fs::read_to_string(&inspect_log)
+            .expect("inspection command")
+            .contains(&format!("{program} _claude-provider inspect alpha"))
+    );
+    let publish_log = root.join("publish-credential-podman.log");
+    let published = run(
+        &root,
+        &stub,
+        &publish_log,
+        0,
+        &[
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            program,
+            "--request",
+            "publish",
+            "--run",
+            "R",
+            "--run-dir",
+            run_dir.to_str().expect("run directory"),
+            "--purpose",
+            "pure",
+            "--budget",
+            "3600",
+        ],
+    );
+    assert_eq!(published.status.code(), Some(0), "{published:?}");
+    let argv = fs::read_to_string(&publish_log).expect("publication command");
+    assert!(argv.contains(&format!(
+        "{program} _claude-provider publish alpha R pure 3600"
+    )));
+    for words in [
+        vec![
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            "/usr/bin/other",
+            "--request",
+            "prepare",
+        ],
+        vec![
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            program,
+            "--request",
+            "publish",
+            "--run",
+            "other",
+            "--run-dir",
+            run_dir.to_str().expect("run directory"),
+            "--purpose",
+            "ordinary",
+            "--budget",
+            "3600",
+        ],
+        vec![
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            program,
+            "--request",
+            "publish",
+        ],
+        vec![
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            program,
+            "--request",
+            "inspect",
+            "extra",
+        ],
+        vec![
+            "driver-credential",
+            "beta",
+            "--driver-bin",
+            program,
+            "--request",
+            "prepare",
+        ],
+    ] {
+        let refusal_log = root.join("refused-credential-podman.log");
+        let refused = run(&root, &stub, &refusal_log, 0, &words);
+        assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+        assert!(!refusal_log.exists());
+    }
+}
+
 /// ´claim:loophome:entry-refuses-absent-settings-root-before-launch´
 /// ´test:integration:driver-launch-missing-root-setting-refuses-by-name´
 #[test]
@@ -2173,13 +2369,14 @@ fn entry_environment_carries_custody_variables_only_when_present() {
     assert_eq!(
         custody,
         format!(
-            "bind-custody\n41001\n{}\n{}\n{}\n",
+            "bind-custody\n41001\n{}\n{}\n{}\n{}\n",
             home.display(),
             home.display(),
             directory
                 .path()
                 .join(".config/loops/alpha/private")
-                .display()
+                .display(),
+            directory.path().display()
         )
     );
     let mounts = fs::read_to_string(directory.path().join("mount.log")).expect("mount arguments");
@@ -2336,6 +2533,7 @@ fn bind_custody_refuses_a_symbolic_link_before_any_mount() {
         .arg(&home)
         .arg(&home)
         .arg(&tier)
+        .arg(directory.path())
         .output_serialized()
         .expect("private step runs");
     assert_eq!(output.status.code(), Some(1));

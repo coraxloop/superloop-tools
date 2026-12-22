@@ -175,6 +175,14 @@ impl Fixture {
         fs::set_permissions(&self.host, Permissions::from_mode(0o600)).expect("host settings mode");
     }
 
+    fn write_loop_host(&self, loop_name: &str, source: &str) {
+        let path = self
+            .home
+            .join(format!(".config/loops/{loop_name}/host-workers.toml"));
+        fs::write(&path, source).expect("loop host settings");
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).expect("loop host settings mode");
+    }
+
     fn command(&self, backend: &str, arguments: &[OsString]) -> Command {
         self.command_with_prefix(
             backend,
@@ -189,12 +197,22 @@ impl Fixture {
         prefix: &[OsString],
         arguments: &[OsString],
     ) -> Command {
+        self.command_for_loop("alpha", backend, prefix, arguments)
+    }
+
+    fn command_for_loop(
+        &self,
+        loop_name: &str,
+        backend: &str,
+        prefix: &[OsString],
+        arguments: &[OsString],
+    ) -> Command {
         let program = std::env::var_os("SUPERLOOP_TEST_BINARY")
             .expect("build the workspace binary and bind SUPERLOOP_TEST_BINARY");
         let mut command = Command::new(program);
         command
             .arg("driver-host")
-            .arg("alpha")
+            .arg(loop_name)
             .args(prefix)
             .arg("--")
             .args(arguments)
@@ -268,7 +286,8 @@ impl Drop for Fixture {
 /// ´test:integration:driver-host-public-matrix-retains-source-and-words´
 #[test]
 fn driver_host_public_matrix_retains_source_and_words() {
-    for backend in ["codex", "claude", "agy"] {
+    // A legacy Claude vector must take the same host route without an entry round.
+    for backend in ["codex", "agy", "claude"] {
         for resume in [false, true] {
             let fixture = Fixture::new();
             let mut arguments = vec![OsString::from("-n"), OsString::from("step")];
@@ -354,6 +373,78 @@ fn driver_host_public_matrix_retains_source_and_words() {
             assert!(marker.starts_with("1:alpha:"), "{marker:?}");
         }
     }
+}
+
+/// # Panics
+/// Panics if one loop's private vector enters another loop or a legacy launch
+/// enters the loop, or if a private vector fails to request private state.
+/// ´claim:loophome:claude-private-vector-is-per-loop´
+/// ´test:integration:claude-private-vector-is-per-loop-and-legacy-skips-entry´
+#[test]
+fn claude_private_vector_is_per_loop_and_legacy_skips_entry() {
+    let fixture = Fixture::new();
+    let beta_runs = fixture.home.join("beta-runs");
+    fs::create_dir(&beta_runs).expect("beta runs");
+    let beta_config = fixture.home.join(".config/loops/beta");
+    fs::create_dir(&beta_config).expect("beta configuration");
+    fs::set_permissions(&beta_config, Permissions::from_mode(0o700)).expect("beta mode");
+    let beta_claude = beta_config.join("claude");
+    fs::create_dir(&beta_claude).expect("beta Claude home");
+    fs::set_permissions(&beta_claude, Permissions::from_mode(0o700)).expect("beta Claude mode");
+    fs::write(
+        beta_config.join("workers.toml"),
+        fixture.standard_settings().replace(
+            &fixture.runs.to_string_lossy().to_string(),
+            &beta_runs.to_string_lossy(),
+        ),
+    )
+    .expect("beta workers");
+    fs::set_permissions(
+        beta_config.join("workers.toml"),
+        Permissions::from_mode(0o600),
+    )
+    .expect("beta workers mode");
+    fs::write(
+        &fixture.registry,
+        format!(
+            "namespace = \"org.superloop-tools.loophome.registry\"\nversion = [1, 0, 0]\nloops = [{{ name = \"alpha\", uid = 41001, launch = \"src\", runs_root = \"{}\" }}, {{ name = \"beta\", uid = 41002, launch = \"src\", runs_root = \"{}\" }}]\n",
+            fixture.runs.display(), beta_runs.display()
+        ),
+    ).expect("two-loop registry");
+    let private = fixture.home.join(".var/loops/alpha/private");
+    let client = private.join(".local/lib/claude-pinned/2.1.355/claude");
+    let socat = private.join(".local/lib/sandbox-pinned/socat-1.8.1.1");
+    let alpha_host = fixture.standard_host().replace(
+        &format!("backend_argv.claude = [\"{}\", \"host-fixed\"]", fixture.claude.display()),
+        &format!(
+            "backend_argv.claude = [\"/usr/bin/env\", \"PATH={}:/usr/bin:/bin\", \"CLAUDE_PIN_SHA256=74c5538dddbdbacc701f55ada9b49f5b28790929678fcefe7e2e0c0331e48eb2\", \"SOCAT_PIN_SHA256=e29926706abe1df3580a466eeb3712fdab2c5d77419051ca3166ec724d0c8764\", \"{}\"]",
+            socat.display(), client.display()
+        ),
+    );
+    fixture.write_loop_host("alpha", &alpha_host);
+    let alpha = fixture.command("claude", &[OsString::from("-nstep")]);
+    fixture.refused(alpha, "claude-custody-state");
+    let alpha_codex = fixture
+        .command("codex", &[OsString::from("-nstep")])
+        .output()
+        .expect("alpha Codex");
+    assert_eq!(alpha_codex.status.code(), Some(37), "{alpha_codex:?}");
+    let mut beta = fixture.command_for_loop(
+        "beta",
+        "claude",
+        &[OsString::from("--backend"), OsString::from("claude")],
+        &[OsString::from("-nstep")],
+    );
+    beta.env("LANE_RUNS_ROOT", &beta_runs);
+    let output = beta.output().expect("beta legacy launch");
+    assert_eq!(output.status.code(), Some(37), "{output:?}");
+    let evidence: Value =
+        serde_json::from_slice(&fs::read(fixture.home.join("evidence")).expect("evidence"))
+            .expect("JSON evidence");
+    assert_eq!(
+        evidence["host_settings_path"],
+        fixture.host.to_string_lossy().as_ref()
+    );
 }
 
 /// # Panics

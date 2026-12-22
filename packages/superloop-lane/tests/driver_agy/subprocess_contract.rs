@@ -792,7 +792,7 @@ fn agy_pure_resume_resets_config() {
     assert_eq!(first.status.code(), Some(0), "{first:?}");
     assert_eq!(
         fs::read_to_string(fixture.root.path().join("version-umask")).expect("version umask"),
-        "0022\n"
+        "0077\n"
     );
     let run_dir = fixture.fresh_run_dir("step");
     let pure = run_dir.join("agy-pure-home");
@@ -1202,11 +1202,11 @@ fn agy_ordinary_charter_link_is_managed() {
     assert_eq!(first.status.code(), Some(0), "{first:?}");
     assert_eq!(
         fs::read_to_string(fixture.root.path().join("step-umask")).expect("child umask"),
-        "0022\n"
+        "0077\n"
     );
     assert_eq!(
         fs::read_to_string(fixture.root.path().join("auth-umask")).expect("auth umask"),
-        "0022\n"
+        "0077\n"
     );
     assert_eq!(fs::read_link(&link).expect("managed link"), charter);
 

@@ -238,7 +238,7 @@ Roots derive from the caller's home and the registered loop name and identity. T
 |`~/.cache/loops/<loop>/cache/`|loop uid|0700|Created and checked; entry `XDG_CACHE_HOME`.|
 |`~/.cache/loops/<loop>/tmp/`|owner|0711|Created and checked; contains only `files/`, `lanes/` and `session/`.|
 |`~/.cache/loops/<loop>/tmp/files/`|loop uid|0700|Created and checked; entry `TMPDIR`.|
-|`~/.cache/loops/<loop>/tmp/lanes/`|owner|0700|Created and checked; host lane scratch.|
+|`~/.cache/loops/<loop>/tmp/lanes/`|owner|0700 nominal|Created and checked; host lane scratch. `ensure-roots` grants the loop uid search only through one named access ACL. The effective mode has group search through the ACL mask; no default ACL is admitted.|
 |`~/.cache/loops/<loop>/tmp/session/`|owner|0700|Created and checked; host session working files have their own tier beneath the loop cache root. Tools does not collect this tier.|
 
-The seven cache rows above have no POSIX access or default ACL. The two owner-controlled junctions admit only their declared direct children; an unexpected name is a refusal. Cache checkouts and ordinary temporary files remain beneath the loop-owned mode-0700 children, while a host writer opens and retains the owner-owned scratch leaf beneath checked directory descriptors.
+The cache rows above have no POSIX access or default ACL except the loop-specific `tmp/lanes/` search entry. Its named uid and exact permission are checked, and an unrelated access or default grant refuses. The two owner-controlled junctions admit only their declared direct children; an unexpected name is a refusal. Cache checkouts and ordinary temporary files remain beneath the loop-owned mode-0700 children, while a host writer opens and retains the owner-owned scratch leaf beneath checked directory descriptors.

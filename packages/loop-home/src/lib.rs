@@ -9,6 +9,12 @@ pub mod custody;
 pub mod door_entry;
 pub mod door_frame;
 mod driver_host;
+
+/// Recognize the loop-specific private Claude host vector before an entry round.
+#[must_use]
+pub fn private_claude_host_vector(words: &[String], entered: &std::path::Path) -> bool {
+    driver_host::private_claude_vector_form(words, entered)
+}
 mod driver_launch;
 pub mod ensure;
 pub mod entry_listing;
@@ -22,19 +28,20 @@ pub mod verify;
 pub mod workers_settings;
 
 /// Version of the protected boxed driver-entry argument interface.
-pub const DRIVER_ENTRY_INTERFACE_VERSION: u32 = 1;
+pub const DRIVER_ENTRY_INTERFACE_VERSION: u32 = 4;
 
-/// Version one fixes the private argument positions, selector and tail boundary.
+/// Version four adds private lease issue, acknowledgement and status requests.
 /// ´claim:loophome:driver-entry-interface-version-pins-private-form´
-/// ´test:unit:driver-entry-interface-one-pins-private-form´
+/// ´test:unit:driver-entry-interface-four-pins-private-form´
 #[cfg(test)]
 #[test]
-fn driver_entry_interface_one_pins_private_form() {
+#[allow(clippy::too_many_lines)]
+fn driver_entry_interface_four_pins_private_form() {
     use std::ffi::OsStr;
     use std::path::PathBuf;
 
     assert_eq!(
-        DRIVER_ENTRY_INTERFACE_VERSION, 1,
+        DRIVER_ENTRY_INTERFACE_VERSION, 4,
         "update the versioned argument contract with the interface version"
     );
     let parse = |words: Vec<&str>| {
@@ -45,6 +52,169 @@ fn driver_entry_interface_one_pins_private_form() {
             Some(OsStr::new("/fixture/owner")),
         )
     };
+    let provider = parse(vec![
+        "driver-credential",
+        "alpha",
+        "--driver-bin",
+        "/fixture/driver",
+        "--request",
+        "prepare",
+    ])
+    .expect("version two credential form");
+    assert_eq!(
+        provider.action,
+        app::Action::DriverCredential {
+            name: "alpha".into(),
+            driver_bin: PathBuf::from("/fixture/driver"),
+            request: "prepare".into(),
+            publication: None,
+            call_deadline_ms: None,
+            lease: None,
+        }
+    );
+    let publication = parse(vec![
+        "driver-credential",
+        "alpha",
+        "--driver-bin",
+        "/fixture/driver",
+        "--request",
+        "publish",
+        "--run",
+        "R",
+        "--run-dir",
+        "/fixture/runs/R",
+        "--purpose",
+        "pure",
+        "--budget",
+        "3600",
+    ])
+    .expect("bounded publication form");
+    assert_eq!(
+        publication.action,
+        app::Action::DriverCredential {
+            name: "alpha".into(),
+            driver_bin: PathBuf::from("/fixture/driver"),
+            request: "publish".into(),
+            publication: Some((
+                "R".into(),
+                PathBuf::from("/fixture/runs/R"),
+                "pure".into(),
+                3600,
+            )),
+            call_deadline_ms: None,
+            lease: None,
+        }
+    );
+    let issue = parse(vec![
+        "driver-credential",
+        "alpha",
+        "--driver-bin",
+        "/fixture/driver",
+        "--request",
+        "issue",
+        "--run",
+        "R",
+        "--run-dir",
+        "/fixture/runs/R",
+        "--purpose",
+        "boxed",
+        "--step-budget",
+        "3600",
+        "--call-deadline-ms",
+        "1799990000000",
+    ])
+    .expect("bounded lease issue form");
+    assert_eq!(
+        issue.action,
+        app::Action::DriverCredential {
+            name: "alpha".into(),
+            driver_bin: PathBuf::from("/fixture/driver"),
+            request: "issue".into(),
+            publication: Some((
+                "R".into(),
+                PathBuf::from("/fixture/runs/R"),
+                "boxed".into(),
+                3600,
+            )),
+            call_deadline_ms: Some(1_799_990_000_000),
+            lease: None,
+        }
+    );
+    let ack = parse(vec![
+        "driver-credential",
+        "alpha",
+        "--driver-bin",
+        "/fixture/driver",
+        "--request",
+        "ack",
+        "--run",
+        "R",
+        "--run-dir",
+        "/fixture/runs/R",
+        "--lease-id",
+        "a0000000000000000000000000000000",
+        "--sha256",
+        "b000000000000000000000000000000000000000000000000000000000000000",
+    ])
+    .expect("bounded lease acknowledgement form");
+    assert_eq!(
+        ack.action,
+        app::Action::DriverCredential {
+            name: "alpha".into(),
+            driver_bin: PathBuf::from("/fixture/driver"),
+            request: "ack".into(),
+            publication: None,
+            call_deadline_ms: None,
+            lease: Some((
+                "R".into(),
+                PathBuf::from("/fixture/runs/R"),
+                "a0000000000000000000000000000000".into(),
+                "b000000000000000000000000000000000000000000000000000000000000000".into(),
+            )),
+        }
+    );
+    parse(vec![
+        "driver-credential",
+        "alpha",
+        "--driver-bin",
+        "/fixture/driver",
+        "--request",
+        "publish",
+        "--run",
+        "R",
+        "--purpose",
+        "pure",
+        "--budget",
+        "3600",
+    ])
+    .expect_err("publication waits for protected launch binding");
+    for words in [
+        vec![
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            "/fixture/driver",
+        ],
+        vec![
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            "/fixture/driver",
+            "--request",
+            "publish",
+        ],
+        vec![
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            "/fixture/driver",
+            "--request",
+            "inspect",
+            "extra",
+        ],
+    ] {
+        assert!(parse(words).is_err());
+    }
     for backend in [
         driver_launch::DriverBackend::Codex,
         driver_launch::DriverBackend::Claude,

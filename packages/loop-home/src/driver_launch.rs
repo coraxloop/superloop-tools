@@ -363,6 +363,7 @@ fn parse_driver_setting(
     record: &LoopRecord,
     runs_root: Option<&Path>,
     backend: DriverBackend,
+    require_backend_argv: bool,
 ) -> Result<(PathBuf, PathBuf), LoopError> {
     let settings = crate::workers_settings::validate_workers_settings(source, path)?;
     crate::workers_settings::validate_workers_grant(&settings, record, runs_root)?;
@@ -377,13 +378,15 @@ fn parse_driver_setting(
         ));
     }
     let driver = PathBuf::from(&argv[0]);
-    crate::workers_settings::executable_argv(
-        settings
-            .get("backend_argv")
-            .and_then(toml::Value::as_table)
-            .and_then(|vendors| vendors.get(backend.name())),
-        &format!("backend_argv.{}", backend.name()),
-    )?;
+    if require_backend_argv {
+        crate::workers_settings::executable_argv(
+            settings
+                .get("backend_argv")
+                .and_then(toml::Value::as_table)
+                .and_then(|vendors| vendors.get(backend.name())),
+            &format!("backend_argv.{}", backend.name()),
+        )?;
+    }
     let runs_root = crate::workers_settings::required_runs_root(&settings, record, runs_root)?;
     select_driver_backend(&argv, backend)?;
     Ok((driver, runs_root))
@@ -430,6 +433,60 @@ pub fn validate_driver_launch_for_owner(
     owner: (u32, u32),
     backend: DriverBackend,
 ) -> Result<PinnedRunPath, LoopError> {
+    validate_driver_launch_for_owner_inner(
+        caller_home,
+        record,
+        runs_root,
+        run,
+        driver_bin,
+        run_dir,
+        owner,
+        backend,
+        true,
+    )
+}
+
+/// Validate a private provider publication without requiring a boxed vendor vector.
+///
+/// # Errors
+/// Refuses a mismatched driver, run, registry grant or unsafe path.
+pub fn validate_driver_publication(
+    caller_home: &Path,
+    record: &LoopRecord,
+    runs_root: Option<&Path>,
+    run: &str,
+    driver_bin: &Path,
+    run_dir: &Path,
+) -> Result<PinnedRunPath, LoopError> {
+    let owner = (
+        nix::unistd::Uid::effective().as_raw(),
+        nix::unistd::Gid::effective().as_raw(),
+    );
+    validate_driver_launch_for_owner_inner(
+        caller_home,
+        record,
+        runs_root,
+        run,
+        driver_bin,
+        run_dir,
+        owner,
+        DriverBackend::Claude,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_driver_launch_for_owner_inner(
+    caller_home: &Path,
+    record: &LoopRecord,
+    runs_root: Option<&Path>,
+    run: &str,
+    driver_bin: &Path,
+    run_dir: &Path,
+    owner: (u32, u32),
+    backend: DriverBackend,
+    require_backend_argv: bool,
+) -> Result<PinnedRunPath, LoopError> {
     if backend == DriverBackend::Agy {
         return Err(LoopError::refusal(
             "backend-unavailable: agy boxed driver launch is not available",
@@ -451,8 +508,14 @@ pub fn validate_driver_launch_for_owner(
         .require(&record.name)?;
     let settings = settings_path(caller_home, &record.name);
     let source = read_driver_setting(&settings, nix::unistd::Uid::effective().as_raw())?;
-    let (configured, configured_root) =
-        parse_driver_setting(&source, &settings, record, runs_root, backend)?;
+    let (configured, configured_root) = parse_driver_setting(
+        &source,
+        &settings,
+        record,
+        runs_root,
+        backend,
+        require_backend_argv,
+    )?;
     if driver_bin.as_os_str() != configured.as_os_str() {
         return Err(LoopError::refusal(format!(
             "driver path differs from workers settings: {}",

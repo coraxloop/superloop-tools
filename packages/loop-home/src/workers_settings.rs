@@ -365,8 +365,17 @@ pub fn read_host_execution_settings(
     explicit_path: Option<&Path>,
 ) -> Result<ExecutionSettings, LoopError> {
     crate::driver_launch::DriverBackend::parse(backend)?;
+    let per_loop = caller_home
+        .join(".config/loops")
+        .join(&row.name)
+        .join("host-workers.toml");
     let path = explicit_path.map_or_else(
-        || crate::driver_launch::host_settings_path(caller_home),
+        || match std::fs::symlink_metadata(&per_loop) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                crate::driver_launch::host_settings_path(caller_home)
+            }
+            _ => per_loop,
+        },
         Path::to_path_buf,
     );
     let mut settings = read_execution_settings(caller_home, row, granted_root, None)?;

@@ -1,12 +1,14 @@
 #![doc = include_str!("README.md")]
 
 mod home;
+pub(crate) mod workspace;
 
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
@@ -24,13 +26,138 @@ use lane_lifecycle::{
 };
 
 /// Claude CLI command and event-stream backend.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct ClaudeBackend {
     home: Option<PathBuf>,
+    loop_name: Option<String>,
+    private_home: Option<PathBuf>,
+    private_custody: bool,
+    workspace: Mutex<Option<workspace::WorkspaceGrant>>,
+    charter_digest: Mutex<Option<String>>,
 }
 
-const SESSION_SETTINGS: &str =
-    "{\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true}\n";
+pub(crate) const SESSION_SETTINGS: &str = "{\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true,\"sandbox\":{\"enabled\":true,\"failIfUnavailable\":true}}\n";
+pub(crate) const PRIVATE_SETTINGS: &str = "{\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true,\"sandbox\":{\"enabled\":true,\"failIfUnavailable\":true,\"allowUnsandboxedCommands\":false,\"filesystem\":{\"denyRead\":[\"~/lanes/claude\"]}},\"permissions\":{\"deny\":[\"Read(~/lanes/claude)\",\"Read(~/lanes/claude/**)\",\"Edit(~/lanes/claude)\",\"Edit(~/lanes/claude/**)\",\"Write(~/lanes/claude)\",\"Write(~/lanes/claude/**)\"]}}\n";
+
+pub(crate) fn private_settings(destination: &Path) -> Result<String, String> {
+    let mut settings: Value = serde_json::from_str(PRIVATE_SETTINGS)
+        .map_err(|error| format!("invalid private settings template: {error}"))?;
+    let denies = settings["permissions"]["deny"]
+        .as_array_mut()
+        .ok_or("private settings deny list absent")?;
+    for path in [
+        destination.join("session-settings.json"),
+        destination.join(".claude/settings.json"),
+    ] {
+        let path = path.to_str().ok_or("private settings path is not UTF-8")?;
+        for tool in ["Edit", "Write"] {
+            denies.push(Value::String(format!("{tool}(/{path})")));
+        }
+    }
+    serde_json::to_string(&settings)
+        .map_err(|error| format!("private settings serialization: {error}"))
+}
+
+impl ClaudeBackend {
+    fn private_execution_home(&self, config: &Config, run_dir: &Path) -> Result<PathBuf, String> {
+        let entry = std::env::var_os("LANE_CLAUDE_ENTRY")
+            .map(PathBuf::from)
+            .ok_or("claude-custody-entry-absent")?;
+        let loop_name = self
+            .loop_name
+            .as_deref()
+            .ok_or("claude-custody-loop-absent")?;
+        let run = run_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("claude-custody-run-invalid")?;
+        let purpose = if config.pure() { "pure" } else { "ordinary" };
+        let evidence = lane_lifecycle::execution_settings::evidence("claude")?;
+        let driver = evidence["settings"]["driver_argv"][0]
+            .as_str()
+            .ok_or("claude-custody-driver-absent")?;
+        let result = Command::new(&entry)
+            .arg("driver-credential")
+            .arg(loop_name)
+            .arg("--driver-bin")
+            .arg(driver)
+            .arg("--request")
+            .arg("publish")
+            .arg("--run")
+            .arg(run)
+            .arg("--run-dir")
+            .arg(run_dir)
+            .arg("--purpose")
+            .arg(purpose)
+            .arg("--budget")
+            .arg(config.budget().to_string())
+            .output()
+            .map_err(|error| format!("claude-custody-publish: {error}"))?;
+        if !result.status.success() {
+            return Err(format!("claude-custody-publish: refusal={}", result.status));
+        }
+        let report: Value = serde_json::from_slice(&result.stdout)
+            .map_err(|_| "claude-custody-publish: invalid entry report")?;
+        let path = report["home"]
+            .as_str()
+            .map(PathBuf::from)
+            .ok_or("claude-custody-publish: home is absent")?;
+        let expected = self
+            .private_home
+            .as_ref()
+            .ok_or("claude-custody-home-absent")?
+            .join("lanes/claude-execution")
+            .join(format!("{purpose}-{run}"));
+        if path != expected {
+            return Err("claude-custody-publish: destination differs from run binding".into());
+        }
+        let digest = report["charter_sha256"]
+            .as_str()
+            .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or("claude-custody-publish: charter digest is absent")?;
+        *self
+            .charter_digest
+            .lock()
+            .map_err(|_| "claude-custody-charter-observation: poisoned lock")? =
+            Some(digest.to_owned());
+        Ok(path)
+    }
+}
+
+fn entered_vendor_command(
+    vendor: &Command,
+    entry: &Path,
+    loop_name: &str,
+    cwd: &Path,
+    home: &Path,
+) -> Command {
+    let mut wrapped = Command::new(entry);
+    wrapped
+        .args([
+            "enter",
+            loop_name,
+            "--",
+            "/usr/bin/sh",
+            "-c",
+            "cd \"$1\" || exit 2; client=$2; socat=$3; shift 3; client_hash=$(/usr/bin/sha256sum \"$client\") || exit 2; socat_hash=$(/usr/bin/sha256sum \"$socat\") || exit 2; if [ \"${client_hash%% *}\" != 74c5538dddbdbacc701f55ada9b49f5b28790929678fcefe7e2e0c0331e48eb2 ] || [ \"${socat_hash%% *}\" != e29926706abe1df3580a466eeb3712fdab2c5d77419051ca3166ec724d0c8764 ]; then printf 'claude-custody-pin-digest: bound program changed\\n' >&2; exit 2; fi; exec \"$@\"",
+            "sh",
+        ])
+        .arg(cwd)
+        .arg(home.join(".local/lib/claude-pinned/2.1.355/claude"))
+        .arg(home.join(".local/lib/sandbox-pinned/socat-1.8.1.1/socat"))
+        .arg("/usr/bin/env");
+    for (name, value) in vendor.get_envs() {
+        if let Some(value) = value {
+            let mut assignment = name.to_os_string();
+            assignment.push("=");
+            assignment.push(value);
+            wrapped.arg(assignment);
+        }
+    }
+    wrapped.arg(vendor.get_program()).args(vendor.get_args());
+    wrapped.current_dir("/");
+    wrapped
+}
 
 /// A shared argument refusal or a Claude home-selection refusal.
 #[derive(Debug)]
@@ -62,6 +189,29 @@ impl ClaudeUsageError {
 }
 
 impl Backend for ClaudeBackend {
+    fn isolate_process_group(&self) -> bool {
+        self.private_custody
+    }
+
+    fn hard_budget(&self) -> bool {
+        self.private_custody
+    }
+    fn step_released(&self, run_dir: &Path) {
+        let held = self
+            .workspace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(held) = held
+            && let Err(error) = held.release()
+        {
+            let _written = lane_lifecycle::atomic_write(
+                &run_dir.join("claude-workspace-cleanup-error.txt"),
+                error.as_bytes(),
+            );
+        }
+    }
+
     fn name(&self) -> &'static str {
         "claude-lane"
     }
@@ -75,6 +225,7 @@ impl Backend for ClaudeBackend {
                 | "claude-home-path"
                 | "claude-home-owner-mode"
                 | "claude-home-locked"
+                | "claude-workspace-grant"
         )
         .then(|| code.to_owned())
     }
@@ -89,14 +240,43 @@ impl Backend for ClaudeBackend {
         lane_lifecycle::execution_settings::evidence("claude").map(Some)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn command(&self, config: &Config, run_dir: &Path) -> Result<Command, String> {
-        if !config.pure() && std::env::var_os("LANE_RUN_DIR").is_none() {
+        if !self.private_custody && !config.pure() && std::env::var_os("LANE_RUN_DIR").is_none() {
             let home = self.home.as_deref().ok_or("claude-home-absent")?;
             crate::signin_home::prepare_claude_charter(home)?;
         }
-        let session_settings = run_dir.join("claude-session-settings.json");
-        lane_lifecycle::atomic_write(&session_settings, SESSION_SETTINGS.as_bytes())
-            .map_err(|error| format!("session settings: {error}"))?;
+        if self.private_custody && !config.pure() {
+            let owner_home = crate::caller_home().map_err(|error| error.to_string())?;
+            let loop_name = self
+                .loop_name
+                .as_deref()
+                .ok_or("claude-custody-loop-absent")?;
+            let mut held = self
+                .workspace
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if held.is_none() {
+                *held = Some(workspace::WorkspaceGrant::begin(
+                    &owner_home,
+                    loop_name,
+                    config.workdir(),
+                )?);
+            }
+        }
+        let private_home = if self.private_custody {
+            Some(self.private_execution_home(config, run_dir)?)
+        } else {
+            None
+        };
+        let session_settings = private_home.as_ref().map_or_else(
+            || run_dir.join("claude-session-settings.json"),
+            |home| home.join("session-settings.json"),
+        );
+        if private_home.is_none() {
+            lane_lifecycle::atomic_write(&session_settings, SESSION_SETTINGS.as_bytes())
+                .map_err(|error| format!("session settings: {error}"))?;
+        }
         let mut command = lane_lifecycle::execution_settings::command("claude")?;
         command
             .args([
@@ -112,7 +292,11 @@ impl Backend for ClaudeBackend {
             .env("ENABLE_CLAUDEAI_MCP_SERVERS", "false")
             .env(
                 "CLAUDE_CONFIG_DIR",
-                self.home.as_ref().ok_or("claude-home-unregistered-loop")?,
+                private_home
+                    .as_ref()
+                    .map(|home| home.join(".claude"))
+                    .or_else(|| self.home.clone())
+                    .ok_or("claude-home-unregistered-loop")?,
             );
         if config.pure() {
             command.args([
@@ -124,6 +308,9 @@ impl Backend for ClaudeBackend {
                 "plan",
             ]);
         } else {
+            if self.private_custody {
+                command.args(["--setting-sources", "user"]);
+            }
             match config.sandbox().to_str().ok_or("sandbox is not UTF-8")? {
                 "read-only" => {
                     command.args(["--permission-mode", "plan"]);
@@ -155,13 +342,32 @@ impl Backend for ClaudeBackend {
                 command.env_remove(name);
             }
         }
-        if config.pure() {
+        if config.pure() && !self.private_custody {
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .ok_or("HOME is absent")?;
             command.env("CLAUDE_CONFIG_DIR", home.join(".claude-pure"));
         }
-        Ok(command)
+        if self.private_custody {
+            let entry = std::env::var_os("LANE_CLAUDE_ENTRY")
+                .map(PathBuf::from)
+                .ok_or("claude-custody-entry-absent")?;
+            let loop_name = self
+                .loop_name
+                .as_deref()
+                .ok_or("claude-custody-loop-absent")?;
+            Ok(entered_vendor_command(
+                &command,
+                &entry,
+                loop_name,
+                config.workdir(),
+                self.private_home
+                    .as_deref()
+                    .ok_or("claude-custody-home-absent")?,
+            ))
+        } else {
+            Ok(command)
+        }
     }
 
     fn thread_id(&self, events: &[u8]) -> Option<String> {
@@ -272,6 +478,25 @@ impl Backend for ClaudeBackend {
         self.config_dir().map(|home| home.join("CLAUDE.md"))
     }
 
+    fn charter_path_for_run(&self, config: &Config, run_dir: &Path) -> Option<PathBuf> {
+        if !self.private_custody {
+            return self.charter_path();
+        }
+        let run = run_dir.file_name()?.to_str()?;
+        let purpose = if config.pure() { "pure" } else { "ordinary" };
+        Some(
+            self.private_home
+                .as_ref()?
+                .join("lanes/claude-execution")
+                .join(format!("{purpose}-{run}"))
+                .join(".claude/CLAUDE.md"),
+        )
+    }
+
+    fn charter_digest_for_run(&self) -> Option<String> {
+        self.charter_digest.lock().ok()?.clone()
+    }
+
     fn backend_version(&self) -> &'static str {
         env!("CARGO_PKG_VERSION")
     }
@@ -281,6 +506,16 @@ impl Backend for ClaudeBackend {
     }
 
     fn configure_pure(&self, config: &mut Config, run_dir: &Path) -> Result<(), Option<String>> {
+        if self.private_custody {
+            let run = run_dir.file_name().ok_or(None)?;
+            let home = self.private_home.as_ref().ok_or(None)?;
+            config.force_pure_workdir(
+                home.join("lanes/claude-execution")
+                    .join(format!("pure-{}", run.to_string_lossy()))
+                    .join("cwd"),
+            );
+            return Ok(());
+        }
         let home = std::env::var_os("HOME").map(PathBuf::from).ok_or(None)?;
         let pure_home = home.join(".claude-pure");
         fs::create_dir_all(&pure_home).map_err(|_error| None)?;
@@ -294,7 +529,8 @@ impl Backend for ClaudeBackend {
         }
         let settings = pure_home.join("settings.json");
         if !settings.exists() {
-            File::create(&settings).map_err(|_error| None)?;
+            lane_lifecycle::atomic_write(&settings, SESSION_SETTINGS.as_bytes())
+                .map_err(|_error| None)?;
         }
         if !settings.is_file() {
             return Err(None);
@@ -394,8 +630,17 @@ where
     let budget = superloop_cli_common::driver_arguments::option_value(&arguments, b't')
         .and_then(|value| value.to_str()?.parse().ok())
         .unwrap_or(0);
-    let home = home::resolve(&arguments).map_err(|error| ClaudeUsageError::Home(error, budget))?;
-    let backend = ClaudeBackend { home: Some(home) };
+    let (home, loop_name, private_home) =
+        home::resolve(&arguments).map_err(|error| ClaudeUsageError::Home(error, budget))?;
+    let backend = ClaudeBackend {
+        home: Some(home),
+        loop_name,
+        private_home,
+        private_custody: std::env::var_os("LANE_CLAUDE_CUSTODY").as_deref()
+            == Some(std::ffi::OsStr::new("private")),
+        workspace: Mutex::default(),
+        charter_digest: Mutex::default(),
+    };
     let mut config = lane_lifecycle::parse_args(arguments).map_err(ClaudeUsageError::Shared)?;
     validate_resume(&backend, &mut config).map_err(ClaudeUsageError::Shared)?;
     Ok((config, backend))
@@ -409,7 +654,45 @@ pub fn execute(backend: &ClaudeBackend, config: &Config, prompt: &[u8]) -> LaneR
 
 #[cfg(test)]
 mod tests {
+    /// Panics if private settings permit an excluded command or SSH allow rule.
+    /// ´test:unit:private-settings-keep-command-exclusions-closed´
+    #[test]
+    fn private_settings_keep_command_exclusions_closed() {
+        let value: serde_json::Value =
+            serde_json::from_str(super::PRIVATE_SETTINGS).expect("private settings JSON");
+        assert!(value["sandbox"].get("excludedCommands").is_none());
+        assert!(value["permissions"]["allow"].is_null());
+    }
     use super::{Backend as _, ClaudeBackend};
+
+    /// # Panics
+    /// Panics if the fixture cannot be made or a changed bound program reaches its child.
+    /// ´test:unit:entered-claude-pin-digest-refuses-a-changed-program´
+    #[test]
+    fn entered_claude_pin_digest_refuses_a_changed_program() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Command;
+        let root = tempfile::tempdir().expect("fixture root");
+        let entry = root.path().join("entry");
+        fs::write(&entry, b"#!/bin/sh\nshift 3\nexec \"$@\"\n").expect("entry stub");
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).expect("entry mode");
+        let client = root.path().join(".local/lib/claude-pinned/2.1.355/claude");
+        let socat = root
+            .path()
+            .join(".local/lib/sandbox-pinned/socat-1.8.1.1/socat");
+        for path in [&client, &socat] {
+            fs::create_dir_all(path.parent().expect("pin parent")).expect("pin directory");
+            fs::write(path, b"changed pin").expect("pin stub");
+        }
+        let vendor = Command::new("/usr/bin/true");
+        let output =
+            super::entered_vendor_command(&vendor, &entry, "alpha", root.path(), root.path())
+                .output()
+                .expect("entered stub");
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("claude-custody-pin-digest"));
+    }
 
     const SESSION: &str = "22222222-2222-4222-8222-222222222222";
 

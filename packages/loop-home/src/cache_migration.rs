@@ -1690,8 +1690,8 @@ pub(crate) mod tests {
         );
         assert!(fs::read(home.join(".cache/loops/alpha/cache/fresh/file")).is_err());
         assert!(fs::read(home.join(".cache/loops/alpha/tmp/files/fresh/file")).is_err());
-        let leaf = crate::custody::pin_lane_scratch(&home, "alpha", LOOP_UID)
-            .expect("owner can open the scratch leaf");
+        let (leaf, _mapped_uid) = crate::custody::pin_mapped_lane_scratch(&home, "alpha")
+            .expect("owner can open the mapped scratch leaf");
         let file = nix::fcntl::openat(
             &leaf.leaf,
             "owner-written",
