@@ -330,7 +330,7 @@ fn prepare(request: &Request<'_>, caller_home: &Path) -> Result<Command, LoopErr
         validate_private_claude_vector(
             &settings.backend_argv["claude"],
             caller_home,
-            &record.home,
+            &record.home.join("private"),
             owner,
             settings
                 .host_settings_path

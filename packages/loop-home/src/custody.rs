@@ -245,19 +245,22 @@ pub fn pin_custody(
         open(tier, flags(), Mode::empty()).map_err(|error| refused(tier, format!("{error:?}")))?;
     let ssh_source = beneath(&tier_fd, "ssh", &ssh_source_path)?;
 
-    for (fd, path) in [
-        (&home_fd, home),
-        (&entered_fd, entered),
-        (&custody_target, custody_path.as_path()),
-        (&ssh_target, ssh_target_path.as_path()),
-        (&tier_fd, tier),
-        (&ssh_source, ssh_source_path.as_path()),
+    for (fd, path, expected) in [
+        (&home_fd, home, nix::unistd::Uid::effective().as_raw()),
+        (&entered_fd, entered, uid),
+        (&custody_target, custody_path.as_path(), uid),
+        (&ssh_target, ssh_target_path.as_path(), uid),
+        (&tier_fd, tier, uid),
+        (&ssh_source, ssh_source_path.as_path(), uid),
     ] {
         let stat = fstat(fd).map_err(|error| refused(path, format!("{error:?}")))?;
         if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR
-            || stat.st_uid != uid
+            || stat.st_uid != expected
         {
-            return Err(refused(path, format!("not a directory owned by uid {uid}")));
+            return Err(refused(
+                path,
+                format!("not a directory owned by uid {expected}"),
+            ));
         }
     }
     Ok(PinnedCustody {
