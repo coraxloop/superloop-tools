@@ -258,6 +258,23 @@ fn schedule_wakeup_without_a_marker_is_refused_with_guidance() {
     assert_eq!(output.stderr, REFUSAL_REASON);
 }
 
+/// Contract case: `schedule-wakeup-stop-passes-without-an-arm-marker`.
+fn schedule_wakeup_stop_passes_without_an_arm_marker() {
+    let directory = TestDir::new("contract-stop-without-prompt-marker");
+    enable_fixture(&directory);
+    let mut payload: serde_json::Value =
+        serde_json::from_slice(&pre_tool_payload(&directory, "ScheduleWakeup"))
+            .expect("PreToolUse payload");
+    payload["tool_input"] = json!({"stop": true});
+    let output = run_hook(
+        &directory,
+        &serde_json::to_vec(&payload).expect("serialize stop payload"),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, [] as [u8; 0]);
+    assert_eq!(output.stderr, [] as [u8; 0]);
+}
+
 /// Contract case: `schedule-wakeup-with-a-stale-marker-is-refused-and-cleans-it-up`.
 fn schedule_wakeup_with_a_stale_marker_is_refused_and_cleans_it_up() {
     let directory = TestDir::new("contract-stale-prompt-marker");
@@ -1196,6 +1213,7 @@ fn main() {
     stop_prompt_without_session_identity_writes_no_marker();
     schedule_wakeup_allows_and_consumes_a_fresh_prompt_marker();
     schedule_wakeup_without_a_marker_is_refused_with_guidance();
+    schedule_wakeup_stop_passes_without_an_arm_marker();
     schedule_wakeup_with_a_stale_marker_is_refused_and_cleans_it_up();
     two_prompted_sessions_consume_only_their_own_markers();
     arming_without_a_marker_of_its_own_is_refused();
