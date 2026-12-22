@@ -146,24 +146,27 @@ fn validate_driver_start(selected: &[String], settings_path: &Path) -> Result<()
 fn validate_private_claude_vector(
     words: &[String],
     home: &Path,
+    entered: &Path,
     owner: u32,
     settings_path: &Path,
 ) -> Result<(), LoopError> {
-    let expected_client = home.join(".local/lib/claude-pinned/2.1.355/claude");
+    let expected_client = entered.join(".local/lib/claude-pinned/2.1.355/claude");
     let socat_dir = words
         .get(1)
         .and_then(|word| word.strip_prefix("PATH="))
         .and_then(|path| path.strip_suffix(":/usr/bin:/bin"))
         .map(Path::new);
-    let expected_socat_parent = home.join(".local/lib/sandbox-pinned");
-    if words.len() != 3
+    let expected_socat_parent = entered.join(".local/lib/sandbox-pinned");
+    if words.len() != 5
         || words[0] != "/usr/bin/env"
-        || words[2] != expected_client.to_string_lossy()
+        || words[2]
+            != "CLAUDE_PIN_SHA256=74c5538dddbdbacc701f55ada9b49f5b28790929678fcefe7e2e0c0331e48eb2"
+        || words[3]
+            != "SOCAT_PIN_SHA256=e29926706abe1df3580a466eeb3712fdab2c5d77419051ca3166ec724d0c8764"
+        || words[4] != expected_client.to_string_lossy()
         || socat_dir.is_none_or(|path| {
             path.parent() != Some(expected_socat_parent.as_path())
-                || path
-                    .file_name()
-                    .is_none_or(|name| !name.to_string_lossy().starts_with("socat-"))
+                || path.file_name().is_none_or(|name| name != "socat-1.8.1.1")
         })
     {
         return Err(LoopError::refusal(format!(
@@ -171,19 +174,14 @@ fn validate_private_claude_vector(
             settings_path.display()
         )));
     }
-    let Some(socat_dir) = socat_dir else {
-        return Err(LoopError::refusal(
-            "claude-custody-vector: pinned socat path absent",
-        ));
-    };
     selected_executable(
-        &expected_client,
+        &home.join(".local/lib/claude-pinned/2.1.355/claude"),
         owner,
         "pinned Claude client",
         settings_path,
     )?;
     selected_executable(
-        &socat_dir.join("socat"),
+        &home.join(".local/lib/sandbox-pinned/socat-1.8.1.1/socat"),
         owner,
         "pinned socat",
         settings_path,
@@ -332,6 +330,7 @@ fn prepare(request: &Request<'_>, caller_home: &Path) -> Result<Command, LoopErr
         validate_private_claude_vector(
             &settings.backend_argv["claude"],
             caller_home,
+            &record.home,
             owner,
             settings
                 .host_settings_path

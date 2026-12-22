@@ -468,7 +468,7 @@ fn a_custody_tier_produces_the_exact_custody_inner_script() {
     let expected_inner = r#"set -e
 t=$1
 h=$2
-/fixture/superloop bind-custody 41001 /srv/alpha "$h" /caller/.config/loops/alpha/private
+/fixture/superloop bind-custody 41001 /srv/alpha "$h" /caller/.config/loops/alpha/private /caller
 mount --bind "$t/passwd" /etc/passwd
 mount --bind "$t/group" /etc/group
 mount --bind "$t/ssh_config.d" /etc/ssh/ssh_config.d
@@ -2453,7 +2453,7 @@ fn pinning_refuses_a_directory_the_loop_uid_does_not_own() {
 
 /// The private step has one argument form and refuses all alternatives with status two.
 ///
-/// ´claim:loophome:bind-custody-accepts-only-its-four-validated-arguments´
+/// ´claim:loophome:bind-custody-accepts-only-its-five-validated-arguments´
 /// ´test:crate:bind-custody-refuses-every-other-argument-form´
 #[test]
 fn bind_custody_refuses_every_other_argument_form() {
@@ -2467,12 +2467,12 @@ fn bind_custody_refuses_every_other_argument_form() {
         assert_eq!(bind_custody_entry(args, &mut error), 2);
         assert_eq!(
             error,
-            b"usage: superloop bind-custody UID LOOP_HOME ENTERED TIER\n"
+            b"usage: superloop bind-custody UID LOOP_HOME ENTERED TIER [OWNER_HOME]\n"
         );
     }
     let mut error = Vec::new();
     assert_eq!(
-        bind_custody_entry(["41001", "/home", "/wrong", "/tier"], &mut error),
+        bind_custody_entry(["41001", "/home", "/wrong", "/tier", "/caller"], &mut error),
         1
     );
     assert_eq!(
@@ -2481,7 +2481,10 @@ fn bind_custody_refuses_every_other_argument_form() {
     );
     let mut error = Vec::new();
     assert_eq!(
-        bind_custody_entry(["41001", "/home", "/home/.", "/tier"], &mut error),
+        bind_custody_entry(
+            ["41001", "/home", "/home/.", "/tier", "/caller"],
+            &mut error
+        ),
         1
     );
     assert_eq!(

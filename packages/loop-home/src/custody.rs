@@ -13,7 +13,7 @@ use nix::sys::stat::{Mode, SFlag, fstat};
 use crate::ensure::{StandardRoot, require_root, standard_roots};
 use crate::registry::validate_name;
 
-const USAGE: &str = "usage: superloop bind-custody UID LOOP_HOME ENTERED TIER";
+const USAGE: &str = "usage: superloop bind-custody UID LOOP_HOME ENTERED TIER [OWNER_HOME]";
 
 /// A refused custody path and its reason.
 #[derive(Debug, PartialEq, Eq)]
@@ -299,6 +299,63 @@ pub fn mount_pinned(pinned: &PinnedCustody) -> Result<(), CustodyFailure> {
     )
 }
 
+fn bind_claude_pins(uid: u32, owner_home: &Path, entered: &Path) -> Result<(), CustodyFailure> {
+    let rows = [
+        ("claude-pinned/2.1.355", "claude"),
+        ("sandbox-pinned/socat-1.8.1.1", "socat"),
+    ];
+    let targets = rows.map(|(directory, _)| entered.join(".local/lib").join(directory));
+    let sources = rows.map(|(directory, _)| owner_home.join(".local/lib").join(directory));
+    if targets.iter().all(|path| !path.exists()) || sources.iter().all(|path| !path.exists()) {
+        return Ok(());
+    }
+    for ((directory, program), target) in rows.into_iter().zip(targets) {
+        let source = owner_home.join(".local/lib").join(directory);
+        let source_fd = open(&source, flags() | OFlag::O_NOFOLLOW, Mode::empty())
+            .map_err(|error| refused(&source, format!("{error:?}")))?;
+        let target_fd = open(&target, flags() | OFlag::O_NOFOLLOW, Mode::empty())
+            .map_err(|error| refused(&target, format!("{error:?}")))?;
+        for (fd, path, expected) in [(&source_fd, &source, 0), (&target_fd, &target, uid)] {
+            let stat = fstat(fd).map_err(|error| refused(path, format!("{error:?}")))?;
+            if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR
+                || stat.st_uid != expected
+            {
+                return Err(refused(
+                    path,
+                    format!("pin directory is not owned by uid {expected}"),
+                ));
+            }
+        }
+        let binary = source.join(program);
+        let stat = std::fs::symlink_metadata(&binary)
+            .map_err(|error| refused(&binary, error.to_string()))?;
+        if !stat.is_file() || stat.file_type().is_symlink() {
+            return Err(refused(&binary, "pin executable is not a regular file"));
+        }
+        mount(
+            Some(fd_path(&source_fd).as_str()),
+            target.as_path(),
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .map_err(|error| refused(&target, format!("pin bind: {error:?}")))?;
+        mount(
+            None::<&str>,
+            target.as_path(),
+            None::<&str>,
+            MsFlags::MS_BIND
+                | MsFlags::MS_REMOUNT
+                | MsFlags::MS_RDONLY
+                | MsFlags::MS_NOSUID
+                | MsFlags::MS_NODEV,
+            None::<&str>,
+        )
+        .map_err(|error| refused(&target, format!("pin remount: {error:?}")))?;
+    }
+    Ok(())
+}
+
 /// Run the entry's private custody step from exactly four arguments.
 ///
 /// # Errors
@@ -320,7 +377,7 @@ where
         let _written = writeln!(error, "{USAGE}");
         return 2;
     };
-    let [uid, home, entered, tier] = arguments.as_slice() else {
+    let [uid, home, entered, tier, owner_home] = arguments.as_slice() else {
         let _written = writeln!(error, "{USAGE}");
         return 2;
     };
@@ -328,7 +385,7 @@ where
         .parse::<u32>()
         .ok()
         .filter(|value| (1000..=65_535).contains(value));
-    let paths = [home, entered, tier].map(Path::new);
+    let paths = [home, entered, tier, owner_home].map(Path::new);
     if uid.is_none()
         || !arguments[0].bytes().all(|byte| byte.is_ascii_digit())
         || paths.iter().any(|path| !path.is_absolute())
@@ -337,7 +394,8 @@ where
         return 2;
     }
     let result = pin_custody(uid.unwrap_or_default(), paths[0], paths[1], paths[2])
-        .and_then(|pinned| mount_pinned(&pinned));
+        .and_then(|pinned| mount_pinned(&pinned))
+        .and_then(|()| bind_claude_pins(uid.unwrap_or_default(), paths[3], paths[1]));
     match result {
         Ok(()) => 0,
         Err(failure) => {

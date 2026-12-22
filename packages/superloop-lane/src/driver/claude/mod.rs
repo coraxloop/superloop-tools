@@ -96,7 +96,13 @@ impl ClaudeBackend {
     }
 }
 
-fn entered_vendor_command(vendor: &Command, entry: &Path, loop_name: &str, cwd: &Path) -> Command {
+fn entered_vendor_command(
+    vendor: &Command,
+    entry: &Path,
+    loop_name: &str,
+    cwd: &Path,
+    home: &Path,
+) -> Command {
     let mut wrapped = Command::new(entry);
     wrapped
         .args([
@@ -105,10 +111,12 @@ fn entered_vendor_command(vendor: &Command, entry: &Path, loop_name: &str, cwd: 
             "--",
             "/usr/bin/sh",
             "-c",
-            "cd \"$1\" && shift && exec \"$@\"",
+            "cd \"$1\" || exit 2; client=$2; socat=$3; shift 3; client_hash=$(/usr/bin/sha256sum \"$client\") || exit 2; socat_hash=$(/usr/bin/sha256sum \"$socat\") || exit 2; if [ \"${client_hash%% *}\" != 74c5538dddbdbacc701f55ada9b49f5b28790929678fcefe7e2e0c0331e48eb2 ] || [ \"${socat_hash%% *}\" != e29926706abe1df3580a466eeb3712fdab2c5d77419051ca3166ec724d0c8764 ]; then printf 'claude-custody-pin-digest: bound program changed\\n' >&2; exit 2; fi; exec \"$@\"",
             "sh",
         ])
         .arg(cwd)
+        .arg(home.join(".local/lib/claude-pinned/2.1.355/claude"))
+        .arg(home.join(".local/lib/sandbox-pinned/socat-1.8.1.1/socat"))
         .arg("/usr/bin/env");
     for (name, value) in vendor.get_envs() {
         if let Some(value) = value {
@@ -313,6 +321,9 @@ impl Backend for ClaudeBackend {
                 &entry,
                 loop_name,
                 config.workdir(),
+                self.private_home
+                    .as_deref()
+                    .ok_or("claude-custody-home-absent")?,
             ))
         } else {
             Ok(command)
@@ -583,6 +594,35 @@ pub fn execute(backend: &ClaudeBackend, config: &Config, prompt: &[u8]) -> LaneR
 #[cfg(test)]
 mod tests {
     use super::{Backend as _, ClaudeBackend};
+
+    /// # Panics
+    /// Panics if the fixture cannot be made or a changed bound program reaches its child.
+    /// ´test:unit:entered-claude-pin-digest-refuses-a-changed-program´
+    #[test]
+    fn entered_claude_pin_digest_refuses_a_changed_program() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Command;
+        let root = tempfile::tempdir().expect("fixture root");
+        let entry = root.path().join("entry");
+        fs::write(&entry, b"#!/bin/sh\nshift 3\nexec \"$@\"\n").expect("entry stub");
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).expect("entry mode");
+        let client = root.path().join(".local/lib/claude-pinned/2.1.355/claude");
+        let socat = root
+            .path()
+            .join(".local/lib/sandbox-pinned/socat-1.8.1.1/socat");
+        for path in [&client, &socat] {
+            fs::create_dir_all(path.parent().expect("pin parent")).expect("pin directory");
+            fs::write(path, b"changed pin").expect("pin stub");
+        }
+        let vendor = Command::new("/usr/bin/true");
+        let output =
+            super::entered_vendor_command(&vendor, &entry, "alpha", root.path(), root.path())
+                .output()
+                .expect("entered stub");
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("claude-custody-pin-digest"));
+    }
 
     const SESSION: &str = "22222222-2222-4222-8222-222222222222";
 

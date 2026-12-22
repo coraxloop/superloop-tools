@@ -1405,6 +1405,26 @@ fn prepare_private_claude_source_at(home: &Path) -> Result<PathBuf, LaneError> {
     }
     let source = tier.join("claude");
     let _directory = open_dir(&source, owner, owner, 0o700)?;
+    let mut parent = home_dir;
+    let mut path = home.to_path_buf();
+    for component in [".local", "lib", "claude-pinned", "2.1.355"] {
+        match mkdirat(&parent, component, Mode::S_IRWXU) {
+            Ok(()) | Err(Errno::EEXIST) => {}
+            Err(error) => return Err(failure("credential-path", error.to_string())),
+        }
+        path.push(component);
+        parent = open_dir(&path, owner, owner, 0o700)?;
+    }
+    let mut parent = open_dir(&home.join(".local/lib"), owner, owner, 0o700)?;
+    let mut path = home.join(".local/lib");
+    for component in ["sandbox-pinned", "socat-1.8.1.1"] {
+        match mkdirat(&parent, component, Mode::S_IRWXU) {
+            Ok(()) | Err(Errno::EEXIST) => {}
+            Err(error) => return Err(failure("credential-path", error.to_string())),
+        }
+        path.push(component);
+        parent = open_dir(&path, owner, owner, 0o700)?;
+    }
     Ok(source)
 }
 

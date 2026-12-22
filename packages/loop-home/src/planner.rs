@@ -287,11 +287,12 @@ fn entry_plan_inner(
     let home = home_text(record);
     let custody_step = custody.map_or_else(String::new, |custody| {
         format!(
-            "{} bind-custody {} {} \"$h\" {}\n",
+            "{} bind-custody {} {} \"$h\" {} {}\n",
             shell_word(&custody.executable.to_string_lossy()),
             record.uid,
             shell_word(&home),
             shell_word(&custody.tier.to_string_lossy()),
+            shell_word(&caller_home.to_string_lossy()),
         )
     });
     let pre_custody_selection = if custody.is_none() {
