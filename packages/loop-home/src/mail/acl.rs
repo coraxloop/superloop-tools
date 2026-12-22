@@ -182,7 +182,7 @@ pub(super) fn node_no_acl(file: &File) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn node_no_default(file: &File) -> Result<()> {
+pub(crate) fn node_no_default(file: &File) -> Result<()> {
     match read_attribute(file, b"system.posix_acl_default\0") {
         Err(MailError::Io(error)) if error.raw_os_error() == Some(libc::ENODATA) => Ok(()),
         Ok(_) => Err(MailError::Invalid(
@@ -422,6 +422,18 @@ pub(crate) fn verify_ancestor(file: &File, service: u32, access: u16, nominal: u
         return Err(MailError::Invalid("unsafe-storage: ancestor ACL differs"));
     }
     Ok(())
+}
+
+/// A checked ancestor has either the exact search grant or no access ACL yet.
+pub(crate) fn ancestor_search_pending(file: &File, account: u32) -> Result<bool> {
+    match read(file) {
+        Ok(bytes) if bytes == ancestor_entries(account, 1, 0o700) => Ok(false),
+        Ok(_) => Err(MailError::Invalid(
+            "unsafe-storage: lane ancestor ACL differs",
+        )),
+        Err(MailError::Io(error)) if error.raw_os_error() == Some(libc::ENODATA) => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn grant_ancestor(file: &File, service: u32, access: u16, nominal: u32) -> Result<()> {

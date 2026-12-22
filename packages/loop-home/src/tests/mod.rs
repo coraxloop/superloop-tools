@@ -2697,7 +2697,9 @@ fn standard_roots_pin_all_table_rows() {
                 path: home.join(path),
                 owner,
                 mode,
-                acl: if path.starts_with(".cache/loops") {
+                acl: if path == ".cache/loops/alpha/tmp/lanes" {
+                    crate::ensure::RootAclPolicy::LoopSearch
+                } else if path.starts_with(".cache/loops") {
                     crate::ensure::RootAclPolicy::Absent
                 } else {
                     crate::ensure::RootAclPolicy::Existing
@@ -2744,7 +2746,22 @@ fn ensure_creates_all_required_rows_and_reports_in_order() {
         let metadata = fs::metadata(&row.path).expect("created row");
         assert!(metadata.is_dir(), "{}", row.path.display());
         assert_eq!(metadata.uid(), uid, "{}", row.path.display());
-        assert_eq!(metadata.mode() & 0o7777, row.mode, "{}", row.path.display());
+        let expected_mode = if row.acl == crate::ensure::RootAclPolicy::LoopSearch {
+            row.mode | 0o010
+        } else {
+            row.mode
+        };
+        assert_eq!(
+            metadata.mode() & 0o7777,
+            expected_mode,
+            "{}",
+            row.path.display()
+        );
+        if row.acl == crate::ensure::RootAclPolicy::LoopSearch {
+            let file = std::fs::File::open(&row.path).expect("lane ancestor");
+            crate::mail::acl::verify_ancestor(&file, uid, 1, 0o700)
+                .expect("only the loop uid can search the lane ancestor");
+        }
     }
     for row in rows.iter().filter(|row| {
         matches!(

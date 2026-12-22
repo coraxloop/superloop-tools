@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::fmt::{self, Write as _};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -109,6 +109,8 @@ pub enum RootAclPolicy {
     Existing,
     /// Neither an access ACL nor a default ACL may be present.
     Absent,
+    /// The loop uid has search, and only search, on its lane-root ancestor.
+    LoopSearch,
 }
 
 /// One row of the estate layout's loop roots table.
@@ -221,7 +223,9 @@ pub fn standard_roots(caller_home: &Path, name: &str) -> Vec<StandardRoot> {
     ];
     rows.into_iter()
         .map(|(path, owner, mode, ensure)| {
-            let acl = if path == cache_partition || path.starts_with(&loop_cache) {
+            let acl = if path == loop_cache.join("tmp/lanes") {
+                RootAclPolicy::LoopSearch
+            } else if path == cache_partition || path.starts_with(&loop_cache) {
                 RootAclPolicy::Absent
             } else {
                 RootAclPolicy::Existing
@@ -362,6 +366,28 @@ fn beneath_inspect(
     }
 }
 
+fn checked_stat(
+    fd: &OwnedFd,
+    mut stat: StatInfo,
+    row: &StandardRoot,
+    loop_uid: u32,
+    allow_pending: bool,
+) -> Result<StatInfo, EnsureFailure> {
+    check_acl(fd, row, loop_uid, allow_pending)?;
+    if row.acl == RootAclPolicy::LoopSearch {
+        let file = File::from(
+            fd.try_clone()
+                .map_err(|error| refused(&row.path, error.to_string()))?,
+        );
+        let pending = crate::mail::acl::ancestor_search_pending(&file, loop_uid)
+            .map_err(|error| refused(&row.path, error.to_string()))?;
+        if !pending {
+            stat.mode = (stat.mode & !0o7777) | ((stat.mode & 0o7777) & !0o010);
+        }
+    }
+    Ok(stat)
+}
+
 fn check(
     fd: &OwnedFd,
     stat: StatInfo,
@@ -369,18 +395,41 @@ fn check(
     owner: (u32, u32),
     loop_id: (u32, u32),
 ) -> Result<u32, EnsureFailure> {
-    check_acl(fd, row)?;
+    let stat = checked_stat(fd, stat, row, loop_id.0, true)?;
     match decision(Some(stat), row, owner, loop_id) {
         RootAction::Refuse(reason) => Err(refused(&row.path, reason)),
         _ => Ok(stat.mode & 0o7777),
     }
 }
 
-fn check_acl(fd: &OwnedFd, row: &StandardRoot) -> Result<(), EnsureFailure> {
-    if row.acl != RootAclPolicy::Absent {
-        return Ok(());
+fn check_acl(
+    fd: &OwnedFd,
+    row: &StandardRoot,
+    loop_uid: u32,
+    allow_pending: bool,
+) -> Result<(), EnsureFailure> {
+    match row.acl {
+        RootAclPolicy::Existing => Ok(()),
+        RootAclPolicy::Absent => check_no_acl(fd, &row.path),
+        RootAclPolicy::LoopSearch => {
+            let file = File::from(
+                fd.try_clone()
+                    .map_err(|error| refused(&row.path, error.to_string()))?,
+            );
+            crate::mail::acl::node_no_default(&file)
+                .map_err(|error| refused(&row.path, error.to_string()))?;
+            let pending = crate::mail::acl::ancestor_search_pending(&file, loop_uid)
+                .map_err(|error| refused(&row.path, error.to_string()))?;
+            if pending && !allow_pending {
+                Err(refused(
+                    &row.path,
+                    "loop lane ancestor search ACL is absent",
+                ))
+            } else {
+                Ok(())
+            }
+        }
     }
-    check_no_acl(fd, &row.path)
 }
 
 #[allow(unsafe_code)]
@@ -493,7 +542,7 @@ pub(crate) fn require_root(
     owner: (u32, u32),
     loop_id: (u32, u32),
 ) -> Result<(), EnsureFailure> {
-    let stat = stat_info(fd, &row.path)?;
+    let stat = checked_stat(fd, stat_info(fd, &row.path)?, row, loop_id.0, false)?;
     check(fd, stat, row, owner, loop_id)?;
     if stat.mode & 0o7777 != row.mode {
         return Err(refused(
@@ -622,7 +671,8 @@ fn created_row(
         Err(Errno::EEXIST) => false,
         Err(error) => return Err(refused(&row.path, error.to_string())),
     };
-    let readable = is_junction(row)
+    let readable = row.acl == RootAclPolicy::LoopSearch
+        || is_junction(row)
         || row
             .path
             .parent()
@@ -658,7 +708,7 @@ fn created_row(
     } else {
         check(&fd, stat_info(&fd, &row.path)?, row, owner, loop_id)?;
     }
-    check_acl(&fd, row)?;
+    check_acl(&fd, row, loop_id.0, true)?;
     if is_junction(row) {
         junction_children(&fd, row)?;
     }
@@ -970,22 +1020,28 @@ pub(crate) fn inspect_roots(
             }
             continue;
         };
-        let readable = is_junction(row) || parent_path.ends_with(".var/loops");
+        let readable = row.acl == RootAclPolicy::LoopSearch
+            || is_junction(row)
+            || parent_path.ends_with(".var/loops");
         match beneath_inspect(parent, &row.path, readable) {
             Ok((fd, atime_may_have_changed)) => match stat_info(&fd, &row.path) {
                 Ok(stat) => {
                     let mut action = decision(Some(stat), row, owner, loop_id);
                     if !matches!(action, RootAction::Refuse(_)) {
-                        if let Err(failure) = check_acl(&fd, row) {
-                            action = RootAction::Refuse(failure.reason);
-                        } else if is_junction(row)
-                            && let Err(failure) = junction_children(&fd, row)
-                        {
-                            action = RootAction::Refuse(format!(
-                                "{}: {}",
-                                failure.path.display(),
-                                failure.reason
-                            ));
+                        match checked_stat(&fd, stat, row, loop_id.0, false) {
+                            Ok(normalized) => {
+                                action = decision(Some(normalized), row, owner, loop_id)
+                            }
+                            Err(failure) => action = RootAction::Refuse(failure.reason),
+                        }
+                        if !matches!(action, RootAction::Refuse(_)) && is_junction(row) {
+                            if let Err(failure) = junction_children(&fd, row) {
+                                action = RootAction::Refuse(format!(
+                                    "{}: {}",
+                                    failure.path.display(),
+                                    failure.reason
+                                ));
+                            }
                         }
                     }
                     let mut observation =
@@ -1069,7 +1125,8 @@ pub fn ensure_roots<W: io::Write>(
             missing.push(index);
             continue;
         };
-        let readable = is_junction(row)
+        let readable = row.acl == RootAclPolicy::LoopSearch
+            || is_junction(row)
             || row
                 .path
                 .parent()
@@ -1200,6 +1257,17 @@ pub fn ensure_roots<W: io::Write>(
         )
         .map_err(|error| refused(&row.path, error.to_string()))?;
         counts.corrected += 1;
+    }
+    if let Some(lane_ancestor) = rows.iter().find(|row| row.acl == RootAclPolicy::LoopSearch) {
+        let fd = opened
+            .get(&lane_ancestor.path)
+            .ok_or_else(|| refused(&lane_ancestor.path, "loop lane ancestor absent"))?;
+        let file = File::from(
+            fd.try_clone()
+                .map_err(|error| refused(&lane_ancestor.path, error.to_string()))?,
+        );
+        crate::mail::acl::grant_ancestor(&file, loop_id.0, 1, 0o700)
+            .map_err(|error| refused(&lane_ancestor.path, error.to_string()))?;
     }
     Ok(counts)
 }
