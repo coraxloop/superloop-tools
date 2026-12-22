@@ -259,6 +259,13 @@ fn findings(
         findings
             .push(json!({"name":"sandbox-disabled","field":"/sandbox/enabled","expected":true}));
     }
+    if current
+        .as_ref()
+        .and_then(|value| value.pointer("/sandbox/failIfUnavailable"))
+        != Some(&json!(true))
+    {
+        findings.push(json!({"name":"sandbox-fallback-enabled","field":"/sandbox/failIfUnavailable","expected":true}));
+    }
     for pointer in [
         "/sandbox/filesystem/denyRead",
         "/sandbox/filesystem/allowRead",
@@ -494,6 +501,9 @@ fn append_json_member(
 fn validate_merged_settings(bytes: &[u8], narrowing: &Value) -> Result<()> {
     let merged: Value =
         serde_json::from_slice(bytes).map_err(|_| "claude-home-settings: merged JSON invalid")?;
+    if merged["sandbox"]["enabled"] != true || merged["sandbox"]["failIfUnavailable"] != true {
+        return Err("claude-home-settings: sandbox must be enabled and fail if unavailable".into());
+    }
     for field in ["denyRead", "allowRead"] {
         let present = merged["sandbox"]["filesystem"][field]
             .as_array()
@@ -528,16 +538,29 @@ fn narrowed_settings(before: Option<&[u8]>, rendered: &str) -> Result<Option<Vec
             .position(|byte| !byte.is_ascii_whitespace())
             .ok_or("claude-home-settings: empty")?;
         let end = json_value_end(&bytes, start)?;
-        append_json_member(
-            &mut bytes,
-            start..end,
-            "sandbox",
-            &json!({"filesystem":narrowing}),
-        );
+        append_json_member(&mut bytes, start..end, "sandbox", &expected["sandbox"]);
         return Ok(Some(bytes));
     }
     if !current["sandbox"].is_object() {
         return Err("claude-home-settings: sandbox object required".into());
+    }
+    for field in ["enabled", "failIfUnavailable"] {
+        if let Some(value) = current["sandbox"].get(field) {
+            if value != &Value::Bool(true) {
+                return Err(format!(
+                    "claude-home-settings: sandbox.{field} must be true"
+                ));
+            }
+        } else {
+            let root_start = bytes
+                .iter()
+                .position(|byte| !byte.is_ascii_whitespace())
+                .ok_or("claude-home-settings: empty")?;
+            let root = root_start..json_value_end(&bytes, root_start)?;
+            let sandbox = json_member(&bytes, root, "sandbox")?
+                .ok_or("claude-home-settings: sandbox absent")?;
+            append_json_member(&mut bytes, sandbox, field, &Value::Bool(true));
+        }
     }
     for field in ["denyRead", "allowRead"] {
         current =

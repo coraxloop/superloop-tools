@@ -395,7 +395,7 @@ pub(super) fn render(rows: &[Row], owner: &Path, name: &str) -> BTreeMap<String,
         .map(|command| format!("Bash({command})"))
         .collect();
     let claude_home = format!("~/.config/loops/{name}/claude");
-    files.insert(String::from("claude.owner-settings.json"), format!("{}\n", serde_json::json!({"permissions":{"allow":allows},"sandbox":{"excludedCommands":commands,"filesystem":{"denyRead":["~/.config/loops","~/.claude-pure"],"allowRead":[claude_home]}}})));
+    files.insert(String::from("claude.owner-settings.json"), format!("{}\n", serde_json::json!({"permissions":{"allow":allows},"sandbox":{"enabled":true,"failIfUnavailable":true,"excludedCommands":commands,"filesystem":{"denyRead":["~/.config/loops","~/.claude-pure"],"allowRead":[claude_home]}}})));
     files
 }
 
