@@ -2483,7 +2483,7 @@ pub(crate) fn boxed_claude_entry_call(
     if !output.status.success() {
         return Err(failure(
             "credential-lease-entry",
-            "private provider refused publication",
+            format!("private provider refused {request}"),
         ));
     }
     serde_json::from_slice(&output.stdout).map_err(|_| {
@@ -4353,12 +4353,13 @@ esac
             execution.join("session-settings.json"),
             execution.join(".claude/settings.json"),
         ] {
+            let absolute_rule_path = format!("/{}", path.display());
             for tool in ["Edit", "Write"] {
                 assert!(
                     settings["permissions"]["deny"]
                         .as_array()
                         .expect("tool denials")
-                        .contains(&json!(format!("{tool}({})", path.display())))
+                        .contains(&json!(format!("{tool}({absolute_rule_path})")))
                 );
             }
         }

@@ -9,6 +9,12 @@ pub mod custody;
 pub mod door_entry;
 pub mod door_frame;
 mod driver_host;
+
+/// Recognize the loop-specific private Claude host vector before an entry round.
+#[must_use]
+pub fn private_claude_host_vector(words: &[String], entered: &std::path::Path) -> bool {
+    driver_host::private_claude_vector_form(words, entered)
+}
 mod driver_launch;
 pub mod ensure;
 pub mod entry_listing;

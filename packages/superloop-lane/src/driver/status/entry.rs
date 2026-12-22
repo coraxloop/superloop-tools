@@ -59,7 +59,7 @@ fn run_main(started: Instant, arguments: Vec<std::ffi::OsString>) -> ExitCode {
                 }
                 Err(error) => emit_stderr(format!("{error}\n").as_bytes()),
             }
-            match private_claude_lease(&home, &name) {
+            match reported_private_lease(&config.run_dir, &home, &name) {
                 Ok(Some(lease)) => {
                     emit_stderr(format!("claude-provider-lease: {lease}\n").as_bytes());
                 }
@@ -141,6 +141,44 @@ fn private_claude_lease(
     .map_err(|error| error.to_string())
 }
 
+fn reported_private_lease(
+    run_dir: &Path,
+    owner_home: &Path,
+    loop_name: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    let evidence = std::fs::read(run_dir.join("backend-settings.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    if evidence
+        .as_ref()
+        .and_then(|value| value["backend"].as_str())
+        != Some("claude")
+    {
+        return Ok(None);
+    }
+    let registry_file = loop_home::registry_path(
+        std::env::var_os("ENTER_LOOP_REGISTRY").as_deref(),
+        owner_home,
+    );
+    let registry = loop_home::load_registry(&registry_file).map_err(|error| error.to_string())?;
+    let row = registry
+        .row(loop_name, owner_home)
+        .map_err(|error| error.to_string())?;
+    let settings = loop_home::workers_settings::read_host_execution_settings(
+        owner_home, &row, None, "claude", None,
+    );
+    let private = settings
+        .ok()
+        .and_then(|settings| settings.backend_argv.get("claude").cloned())
+        .is_some_and(|words| {
+            loop_home::private_claude_host_vector(&words, &row.home.join("private"))
+        });
+    if !private {
+        return Ok(None);
+    }
+    private_claude_lease(owner_home, loop_name)
+}
+
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|_panic| {}));
 }
@@ -169,6 +207,10 @@ mod tests {
         fs::create_dir_all(&run).expect("run");
         let registry = home.join(".config/loops/registry.toml");
         fs::create_dir_all(registry.parent().expect("registry parent")).expect("config");
+        for directory in [home.join(".config"), home.join(".config/loops")] {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+                .expect("owner settings directory mode");
+        }
         fs::write(&registry, format!("namespace = \"org.superloop-tools.loophome.registry\"\nversion = [1, 0, 0]\nloops = [{{ name = \"alpha\", uid = 41001, launch = \"src/alpha\", session = \"fixture\", runs_root = \"{}\" }}]\n", runs.display())).expect("registry");
         let (resolved_home, loop_name) = loop_for_run_at(home, &run)
             .expect("registry")
@@ -213,5 +255,83 @@ mod tests {
             .expect("lease call")
             .expect("lease");
         assert_eq!(lease["state"], "live");
+        let called = home.join("entry-called");
+        fs::write(
+            &entry,
+            format!(
+                "#!/bin/sh\nprintf called > '{}'\nprintf '{{\"state\":\"live\"}}\\n'\n",
+                called.display()
+            ),
+        )
+        .expect("entry sentinel");
+        fs::write(
+            run.join("backend-settings.json"),
+            b"{\"backend\":\"claude\"}",
+        )
+        .expect("Claude run evidence");
+        let host_settings = home.join(".config/loops/host-workers.toml");
+        fs::write(&host_settings, b"backend_argv.claude = [\"/bin/true\"]\n")
+            .expect("legacy host vector");
+        fs::set_permissions(&host_settings, fs::Permissions::from_mode(0o600))
+            .expect("host settings mode");
+        assert!(
+            reported_private_lease(&run, home, &loop_name)
+                .expect("legacy status")
+                .is_none()
+        );
+        assert!(!called.exists(), "legacy Claude status entered the loop");
+        fs::write(
+            run.join("backend-settings.json"),
+            b"{\"backend\":\"codex\"}",
+        )
+        .expect("Codex evidence");
+        assert!(
+            reported_private_lease(&run, home, &loop_name)
+                .expect("Codex status")
+                .is_none()
+        );
+        assert!(!called.exists(), "Codex status entered the loop");
+        let private = home.join(".var/loops/alpha/private");
+        let vector = format!(
+            "backend_argv.claude = [\"/usr/bin/env\", \"PATH={}:/usr/bin:/bin\", \"CLAUDE_PIN_SHA256=74c5538dddbdbacc701f55ada9b49f5b28790929678fcefe7e2e0c0331e48eb2\", \"SOCAT_PIN_SHA256=e29926706abe1df3580a466eeb3712fdab2c5d77419051ca3166ec724d0c8764\", \"{}\"]\n",
+            private
+                .join(".local/lib/sandbox-pinned/socat-1.8.1.1")
+                .display(),
+            private
+                .join(".local/lib/claude-pinned/2.1.355/claude")
+                .display(),
+        );
+        fs::write(&host_settings, vector).expect("private host vector");
+        assert!(
+            reported_private_lease(&run, home, &loop_name)
+                .expect("Codex private status")
+                .is_none()
+        );
+        assert!(!called.exists(), "Codex status used private Claude vector");
+        fs::write(
+            run.join("backend-settings.json"),
+            b"{\"backend\":\"claude\"}",
+        )
+        .expect("Claude evidence");
+        let registry = loop_home::load_registry(&registry).expect("fixture registry");
+        let row = registry.row(&loop_name, home).expect("fixture row");
+        let host = loop_home::workers_settings::read_host_execution_settings(
+            home, &row, None, "claude", None,
+        )
+        .expect("fixture host settings");
+        assert!(
+            loop_home::private_claude_host_vector(
+                &host.backend_argv["claude"],
+                &row.home.join("private")
+            ),
+            "fixture private vector: {:?} vs {}",
+            host.backend_argv["claude"],
+            row.home.display()
+        );
+        let lease = reported_private_lease(&run, home, &loop_name)
+            .expect("private status")
+            .expect("private lease");
+        assert_eq!(lease["state"], "live");
+        assert!(called.exists(), "private Claude status skipped the entry");
     }
 }

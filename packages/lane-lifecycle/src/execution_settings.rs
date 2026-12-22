@@ -109,7 +109,7 @@ pub fn evidence(backend: &str) -> Result<Value, String> {
     {
         return Err("workers settings evidence host_settings_path must be an absolute path".into());
     }
-    Ok(serde_json::json!({"program": selected[0], "settings": source}))
+    Ok(serde_json::json!({"backend": backend, "program": selected[0], "settings": source}))
 }
 
 pub(crate) fn token(text: &str) -> String {

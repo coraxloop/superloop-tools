@@ -52,7 +52,7 @@ pub(crate) fn private_settings(destination: &Path) -> Result<String, String> {
     ] {
         let path = path.to_str().ok_or("private settings path is not UTF-8")?;
         for tool in ["Edit", "Write"] {
-            denies.push(Value::String(format!("{tool}({path})")));
+            denies.push(Value::String(format!("{tool}(/{path})")));
         }
     }
     serde_json::to_string(&settings)
