@@ -330,6 +330,10 @@ pub(super) fn known_hosts(rows: &[Row]) -> String {
     known
 }
 
+fn shell_word(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
 pub(super) fn render(rows: &[Row], owner: &Path, name: &str) -> BTreeMap<String, String> {
     let mut files = BTreeMap::new();
     let known = known_hosts(rows);
@@ -385,29 +389,34 @@ pub(super) fn render(rows: &[Row], owner: &Path, name: &str) -> BTreeMap<String,
         files.insert(format!("{artifact}.ssh_config"), config);
         files.insert(format!("{artifact}.known_hosts"), known.clone());
     }
-    let wrapper = crate::signin_home::claude_home(owner, name).join("node-ssh");
+    let claude_path = crate::signin_home::claude_home(owner, name);
+    let wrapper = claude_path.join("node-ssh");
     let aliases = rows
         .iter()
         .map(|row| row["worker_alias"].as_str())
         .collect::<Vec<_>>()
         .join("|");
-    let aliases = if aliases.is_empty() {
-        "never-valid-node-ssh-alias"
-    } else {
-        &aliases
+    let dispatch = match rows {
+        [] => "echo 'node-ssh: no route' >&2; exit 64".to_owned(),
+        [row] => format!("target='{}'", row["worker_alias"]),
+        _ => format!(
+            "case \"${{1-}}\" in {aliases}) target=$1;; *) echo 'node-ssh: unknown alias' >&2; exit 64;; esac\nshift"
+        ),
     };
+    let owner_home = shell_word(&owner.to_string_lossy());
+    let config = shell_word(&claude_path.join("ssh_config").to_string_lossy());
     let script = format!(
-        "#!/bin/bash -p\ncase \"${{1-}}\" in {aliases}) target=$1;; *) echo 'node-ssh: unknown alias' >&2; exit 64;; esac\nshift\ncase \"${{1-}}\" in ''|-*) echo 'node-ssh: command required and may not start with a dash' >&2; exit 64;; esac\nexec /usr/bin/env -i HOME=\"$HOME\" PATH=/usr/bin:/bin /usr/bin/ssh -F \"$HOME/.config/loops/{name}/claude/ssh_config\" -o BatchMode=yes -o ConnectTimeout=15 \"$target\" -- \"$@\"\n"
+        "#!/bin/bash -p\n{dispatch}\ncase \"${{1-}}\" in ''|-*) echo 'node-ssh: command required and may not start with a dash' >&2; exit 64;; esac\nexec /usr/bin/env -i HOME={owner_home} PATH=/usr/bin:/bin /usr/bin/ssh -F {config} -o BatchMode=yes -o ConnectTimeout=15 \"$target\" -- \"$@\"\n"
     );
     files.insert(String::from("claude.node-ssh"), script);
     let commands = if rows.is_empty() {
         vec![]
     } else {
-        vec![wrapper.display().to_string()]
+        vec![format!("{} *", wrapper.display())]
     };
     let allows: Vec<String> = commands
         .iter()
-        .map(|command| format!("Bash({command} *)"))
+        .map(|command| format!("Bash({command})"))
         .collect();
     let claude_home = format!("~/.config/loops/{name}/claude");
     files.insert(String::from("claude.owner-settings.json"), format!("{}\n", serde_json::json!({"permissions":{"allow":allows},"sandbox":{"enabled":true,"failIfUnavailable":true,"excludedCommands":commands,"filesystem":{"denyRead":["~/.config/loops","~/.claude-pure"],"allowRead":[claude_home]}}})));
