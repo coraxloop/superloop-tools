@@ -3147,7 +3147,8 @@ fn expected_base_opening_trace(rows: &[StandardRoot], home: &Path) -> Vec<(Strin
     ));
     trace.push((String::from("fstat"), config));
     for row in rows.iter().filter(|row| row.ensure != EnsureClass::Checked) {
-        let operation = if crate::ensure::is_junction(row)
+        let operation = if row.acl == crate::ensure::RootAclPolicy::LoopSearch
+            || crate::ensure::is_junction(row)
             || row
                 .path
                 .parent()
@@ -3206,7 +3207,8 @@ fn prepare_walk_matches_base_opens_for_complete_home_and_each_table_refusal() {
             ));
             expected.push((String::from("fstat"), config));
             for row in rows.iter().filter(|row| row.ensure != EnsureClass::Checked) {
-                let operation = if crate::ensure::is_junction(row)
+                let operation = if row.acl == crate::ensure::RootAclPolicy::LoopSearch
+                    || crate::ensure::is_junction(row)
                     || row
                         .path
                         .parent()
