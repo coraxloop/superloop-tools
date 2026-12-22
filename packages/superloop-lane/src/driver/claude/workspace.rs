@@ -155,7 +155,10 @@ fn marker_record(file: &mut File, scratch: &Path) -> Result<(PathBuf, u32), Stri
 }
 
 /// Read crash-left grants for a run without changing markers or ACLs.
-pub(crate) fn stale_grants_for_run(run_dir: &Path) -> Result<Vec<(PathBuf, u32)>, String> {
+///
+/// # Errors
+/// Refuses an unsafe or unreadable marker and an invalid recorded workspace.
+pub fn stale_grants_for_run(run_dir: &Path) -> Result<Vec<(PathBuf, u32)>, String> {
     let Some(runs) = run_dir
         .parent()
         .filter(|path| path.file_name().is_some_and(|n| n == "runs"))
