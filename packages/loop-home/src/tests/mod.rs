@@ -2467,7 +2467,7 @@ fn bind_custody_refuses_every_other_argument_form() {
         assert_eq!(bind_custody_entry(args, &mut error), 2);
         assert_eq!(
             error,
-            b"usage: superloop bind-custody UID LOOP_HOME ENTERED TIER [OWNER_HOME]\n"
+            b"usage: superloop bind-custody UID LOOP_HOME ENTERED TIER OWNER_HOME\n"
         );
     }
     let mut error = Vec::new();

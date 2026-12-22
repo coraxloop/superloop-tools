@@ -13,7 +13,7 @@ use nix::sys::stat::{Mode, SFlag, fstat};
 use crate::ensure::{StandardRoot, require_root, standard_roots};
 use crate::registry::validate_name;
 
-const USAGE: &str = "usage: superloop bind-custody UID LOOP_HOME ENTERED TIER [OWNER_HOME]";
+const USAGE: &str = "usage: superloop bind-custody UID LOOP_HOME ENTERED TIER OWNER_HOME";
 
 /// A refused custody path and its reason.
 #[derive(Debug, PartialEq, Eq)]
@@ -359,7 +359,7 @@ fn bind_claude_pins(uid: u32, owner_home: &Path, entered: &Path) -> Result<(), C
     Ok(())
 }
 
-/// Run the entry's private custody step from exactly four arguments.
+/// Run the entry's private custody step from exactly five arguments.
 ///
 /// # Errors
 ///
