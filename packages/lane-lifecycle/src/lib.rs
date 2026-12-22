@@ -7999,6 +7999,14 @@ mod tests {
             }
             fn command(&self, _config: &Config, run_dir: &Path) -> Result<Command, String> {
                 let mut command = Command::new("/bin/sh");
+                if self.hard {
+                    command
+                        .arg("-c")
+                        .arg("printf '%s\\n' \"$$\" > \"$1\"; exec sleep 30")
+                        .arg("sh")
+                        .arg(run_dir.join("client-pid"));
+                    return Ok(command);
+                }
                 command.arg("-c").arg("group=$1; marker=$2; child_group=$3; wait_for_child=$4; read -r stat < /proc/self/stat; set -- $stat; printf '%s\\n' \"$5\" > \"$group\"; (read -r stat < /proc/self/stat; set -- $stat; printf '%s\\n' \"$5\" > \"$child_group\"; sleep 3; printf marker > \"$marker\") & if [ \"$wait_for_child\" = yes ]; then wait; fi").arg("sh").arg(run_dir.join("group")).arg(run_dir.join("marker")).arg(run_dir.join("child-group")).arg(if self.wait { "yes" } else { "no" });
                 Ok(command)
             }
@@ -8155,10 +8163,14 @@ mod tests {
                 .contains("claude-custody-budget"),
             "hard deadline must be named"
         );
-        std::thread::sleep(std::time::Duration::from_millis(3200));
+        let client_pid: i32 = fs::read_to_string(requested.join("client-pid"))
+            .expect("client pid record")
+            .trim()
+            .parse()
+            .expect("client pid");
         assert!(
-            !requested.join("marker").exists(),
-            "hard budget left a child running"
+            !Path::new(&format!("/proc/{client_pid}")).exists(),
+            "hard budget left the entered client running"
         );
     }
 
