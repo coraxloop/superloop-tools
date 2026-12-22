@@ -1842,8 +1842,12 @@ fn full_launch_preview_fixture(claude_preview: bool) {
             concat!(env!("CARGO_PKG_VERSION"), "-incompatible"),
         ),
         ENTRY_INTERFACE_PROBE.replace(
-            concat!(" ", env!("CARGO_PKG_VERSION"), " 1"),
-            concat!(" ", env!("CARGO_PKG_VERSION"), " 0"),
+            &format!(
+                " {} {}",
+                env!("CARGO_PKG_VERSION"),
+                loop_home::DRIVER_ENTRY_INTERFACE_VERSION
+            ),
+            &format!(" {} 0", env!("CARGO_PKG_VERSION")),
         ),
         String::new(),
         "malformed".into(),
@@ -1856,7 +1860,7 @@ fn full_launch_preview_fixture(claude_preview: bool) {
         for dry_run in [true, false] {
             request.dry_run = dry_run;
             let error = run(home, &request).expect_err("entry mismatch refuses first");
-            assert_eq!(error.kind, "entry-version");
+            assert_eq!(error.kind, "entry-version", "{error:?}");
             assert!(error.detail.contains(ENTRY_INTERFACE_PROBE), "{error:?}");
             assert!(error.detail.contains(&format!("{response:?}")), "{error:?}");
             assert_eq!(fs::read_dir(&runs).expect("runs root").count(), 0);
