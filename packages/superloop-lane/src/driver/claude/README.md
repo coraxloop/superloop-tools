@@ -49,7 +49,7 @@ These host mappings are read against (`[ORCHESTRATION-def:lanes:sandbox-modes]`)
 
 Rendered Claude settings set `sandbox.enabled` and `sandbox.failIfUnavailable` to true. Preparation adds either missing flag without changing unrelated owner fields and refuses an explicit false value; inspection reports either missing or false flag. The fail-closed setting prevents a missing Linux sandbox dependency from silently giving Bash an unsandboxed fallback.
 
-Operations' 2026-12-22 reading of the pinned Claude Code 2.1.355 found that the host lacked `socat` and Bash would otherwise run unsandboxed. The entered `bwrap` fixture proved namespace startup and denial mechanics, but the signed-in 2.1.355 Bash, Read, bypass and workspace-exclusion attempts remain the cutover's first-act measurement under (`[ORCHESTRATION-req:lanes:sandbox-mode-mapping-evidence]`).
+Operations' 2026-12-22 reading of the pinned Claude Code 2.1.355 found that the host lacked `socat` and Bash would otherwise run unsandboxed; its `failIfUnavailable` trial refused the missing sandbox as required by (`[ORCHESTRATION-req:lanes:sandbox-mode-mapping-evidence]`). The entered `bwrap` fixture proved namespace startup and denial mechanics, but the signed-in 2.1.355 Bash, Read, bypass and workspace-exclusion attempts remain the cutover's first-act measurement under (`[ORCHESTRATION-req:lanes:sandbox-mode-mapping-evidence]`).
 
 The first `system`/`init` event supplies `session_id`. The last nonempty terminal `result` string supplies `last-message.txt`; an empty terminal result falls back to the last nonempty text block in an `assistant` event. Events remain byte-for-byte Claude stream JSON for the schema-agnostic `lane-feed` consumer.
 

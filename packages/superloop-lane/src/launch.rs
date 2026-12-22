@@ -2033,6 +2033,8 @@ pub(crate) fn check_mount_roots(
             loop_config.join("claude"),
             loop_config.join("lanes/codex"),
             loop_config.join("agy"),
+            loop_root.join("private"),
+            loop_root.join("lanes/claude"),
         ];
         if source == owner_home
             || sign_ins
@@ -8023,6 +8025,9 @@ mod tests {
             owner.join(".config/loops/alpha/agy"),
             owner.join(".config/loops/alpha/agy/.gemini/antigravity-cli"),
             owner.join(".config/loops/alpha"),
+            loop_root.join("private"),
+            loop_root.join("private/lanes/claude"),
+            loop_root.join("lanes/claude"),
         ] {
             let plan = crate::plan::Plan {
                 home: loop_root.join("worker-homes/R"),

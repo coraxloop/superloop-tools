@@ -584,7 +584,7 @@ mod mapped_lane_tests {
             .expect("mapped read");
         assert!(read.status.success());
         assert_eq!(read.stdout, b"instance charter\n");
-        assert!(
+        assert_ne!(
             std::process::Command::new("/usr/bin/setpriv")
                 .args([
                     "--reuid=41001",
@@ -598,8 +598,8 @@ mod mapped_lane_tests {
                 .arg(&target)
                 .status()
                 .expect("mapped write probe")
-                .code()
-                != Some(0)
+                .code(),
+            Some(0)
         );
     }
 

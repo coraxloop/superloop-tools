@@ -78,6 +78,9 @@ const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 /// before authority access (´proto:superlooplane:claude-owner-program-binding´).
 pub(crate) const CLAUDE_SCHEMA_PROGRAM_SHA256: &str =
     "708c77b204db30086ff6f1ed34577bda03e1be74ced80557cbf7b54249ebf0bd";
+/// Reviewed host Claude 2.1.355 program for private entered publication.
+const CLAUDE_HOST_SCHEMA_PROGRAM_SHA256: &str =
+    "74c5538dddbdbacc701f55ada9b49f5b28790929678fcefe7e2e0c0331e48eb2";
 const REFRESH_AHEAD: Duration = Duration::from_secs(10 * 60);
 const MAX_AUTH_BYTES: u64 = 65_536;
 const MAX_EVIDENCE_BYTES: u64 = 65_536;
@@ -1819,12 +1822,12 @@ fn verify_private_claude_program(home: &Path) -> Result<(), LaneError> {
             if home.join("lanes/.fixture-private-program").exists() {
                 expected
             } else {
-                CLAUDE_SCHEMA_PROGRAM_SHA256
+                CLAUDE_HOST_SCHEMA_PROGRAM_SHA256
             }
         }
         #[cfg(not(test))]
         {
-            CLAUDE_SCHEMA_PROGRAM_SHA256
+            CLAUDE_HOST_SCHEMA_PROGRAM_SHA256
         }
     };
     if record["phase"] != "complete" || expected != structure {
@@ -1851,7 +1854,7 @@ fn verify_private_claude_program(home: &Path) -> Result<(), LaneError> {
         ));
     }
     let mut hash = Sha256::new();
-    let mut buffer = [0_u8; 65536];
+    let mut buffer = [0_u8; 16384];
     loop {
         let count = file
             .read(&mut buffer)
