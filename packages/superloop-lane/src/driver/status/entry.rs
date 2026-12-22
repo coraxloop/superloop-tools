@@ -41,32 +41,34 @@ fn run_main(started: Instant, arguments: Vec<std::ffi::OsString>) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let loop_row = loop_for_run(&config.run_dir);
-    match loop_row
-        .as_ref()
-        .map_err(Clone::clone)
-        .and_then(|(home, name)| {
-            crate::driver::claude::workspace::stale_grants_for_run(
-                &home.join(".cache/loops").join(name).join("tmp/lanes"),
-            )
-        }) {
-        Ok(grants) => {
-            for (path, uid) in grants {
-                emit_stderr(
-                    format!(
-                        "claude-workspace-grant: stale {}\n",
-                        serde_json::json!({"path":path,"loop_uid":uid})
-                    )
-                    .as_bytes(),
-                );
+    match loop_for_run(&config.run_dir) {
+        Ok(Some((home, name))) => {
+            match crate::driver::claude::workspace::stale_grants_for_run(
+                &home.join(".cache/loops").join(&name).join("tmp/lanes"),
+            ) {
+                Ok(grants) => {
+                    for (path, uid) in grants {
+                        emit_stderr(
+                            format!(
+                                "claude-workspace-grant: stale {}\n",
+                                serde_json::json!({"path":path,"loop_uid":uid})
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                }
+                Err(error) => emit_stderr(format!("{error}\n").as_bytes()),
+            }
+            match private_claude_lease(&home, &name) {
+                Ok(Some(lease)) => {
+                    emit_stderr(format!("claude-provider-lease: {lease}\n").as_bytes());
+                }
+                Ok(None) => {}
+                Err(error) => emit_stderr(format!("claude-provider-lease: {error}\n").as_bytes()),
             }
         }
-        Err(error) => emit_stderr(format!("{error}\n").as_bytes()),
-    }
-    match loop_row.and_then(|(home, name)| private_claude_lease(&home, &name)) {
-        Ok(Some(lease)) => emit_stderr(format!("claude-provider-lease: {lease}\n").as_bytes()),
         Ok(None) => {}
-        Err(error) => emit_stderr(format!("claude-provider-lease: {error}\n").as_bytes()),
+        Err(error) => emit_stderr(format!("claude-provider-status: {error}\n").as_bytes()),
     }
     let status = observation.verdict().status();
     let stdout = io::stdout();
@@ -78,7 +80,7 @@ fn run_main(started: Instant, arguments: Vec<std::ffi::OsString>) -> ExitCode {
     ExitCode::from(status)
 }
 
-fn loop_for_run(run_dir: &Path) -> Result<(std::path::PathBuf, String), String> {
+fn loop_for_run(run_dir: &Path) -> Result<Option<(std::path::PathBuf, String)>, String> {
     let owner_home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .ok_or("HOME is absent")?;
@@ -88,17 +90,26 @@ fn loop_for_run(run_dir: &Path) -> Result<(std::path::PathBuf, String), String> 
 fn loop_for_run_at(
     owner_home: &Path,
     run_dir: &Path,
-) -> Result<(std::path::PathBuf, String), String> {
+) -> Result<Option<(std::path::PathBuf, String)>, String> {
     let registry_file = loop_home::registry_path(
         std::env::var_os("ENTER_LOOP_REGISTRY").as_deref(),
-        &owner_home,
+        owner_home,
     );
+    match std::fs::symlink_metadata(&registry_file) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    }
     let registry = loop_home::load_registry(&registry_file).map_err(|error| error.to_string())?;
     let runs_root = run_dir.parent().ok_or("run directory has no parent")?;
-    let loop_name = registry
-        .matching_runs_root(&owner_home, runs_root)
-        .map_err(|error| format!("run directory has no unique loop: {error:?}"))?;
-    Ok((owner_home.to_path_buf(), loop_name))
+    let loop_name = match registry.matching_runs_root(owner_home, runs_root) {
+        Ok(name) => name,
+        Err(loop_home::registry::RunsRootMatchError::Missing) => return Ok(None),
+        Err(loop_home::registry::RunsRootMatchError::Ambiguous) => {
+            return Err("run directory has multiple registered loops".into());
+        }
+    };
+    Ok(Some((owner_home.to_path_buf(), loop_name)))
 }
 
 fn private_claude_lease(
@@ -159,7 +170,9 @@ mod tests {
         let registry = home.join(".config/loops/registry.toml");
         fs::create_dir_all(registry.parent().expect("registry parent")).expect("config");
         fs::write(&registry, format!("namespace = \"org.superloop-tools.loophome.registry\"\nversion = [1, 0, 0]\nloops = [{{ name = \"alpha\", uid = 41001, launch = \"src/alpha\", session = \"fixture\", runs_root = \"{}\" }}]\n", runs.display())).expect("registry");
-        let (resolved_home, loop_name) = loop_for_run_at(home, &run).expect("registered run");
+        let (resolved_home, loop_name) = loop_for_run_at(home, &run)
+            .expect("registry")
+            .expect("registered run");
         assert_eq!(loop_name, "alpha");
         let scratch = home.join(".cache/loops/alpha/tmp/lanes");
         let workspace = scratch.join("one");

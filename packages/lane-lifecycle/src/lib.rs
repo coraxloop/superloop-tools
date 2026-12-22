@@ -2254,9 +2254,22 @@ fn record_charter_observation(
             "at_utc": utc_stamp(),
         })
     } else {
-        let mut observation = if let Some(digest) = backend.charter_digest_for_run() {
-            let source = backend.charter_path_for_run(config, run_dir);
-            serde_json::json!({
+        let mut observation = backend.charter_digest_for_run().map_or_else(
+            || {
+                charter_observation(
+                    backend.charter_path_for_run(config, run_dir).as_deref(),
+                    config.pure(),
+                    backend.backend_version(),
+                    if config.session.is_some() {
+                        "resume"
+                    } else {
+                        "fresh"
+                    },
+                )
+            },
+            |digest| {
+                let source = backend.charter_path_for_run(config, run_dir);
+                serde_json::json!({
                 "meaning": "observed_for_launch",
                 "loaded": "unknown",
                 "state": "observed",
@@ -2268,19 +2281,9 @@ fn record_charter_observation(
                 "backend_version": backend.backend_version(),
                 "backend_version_source": "driver_package",
                 "form": if config.session.is_some() { "resume" } else { "fresh" },
-            })
-        } else {
-            charter_observation(
-                backend.charter_path_for_run(config, run_dir).as_deref(),
-                config.pure(),
-                backend.backend_version(),
-                if config.session.is_some() {
-                    "resume"
-                } else {
-                    "fresh"
-                },
-            )
-        };
+                })
+            },
+        );
         if let Some(override_path) = backend.charter_override_path() {
             observation["override_path"] = override_path.to_string_lossy().into_owned().into();
             match fs::symlink_metadata(&override_path) {

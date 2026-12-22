@@ -303,7 +303,7 @@ pub fn stale_grants_for_run(scratch: &Path) -> Result<Vec<(PathBuf, u32)>, Strin
         let Ok(mut lock) = Flock::lock(file, FlockArg::LockExclusiveNonblock) else {
             continue;
         };
-        stale.push(marker_record(&mut lock, &scratch)?);
+        stale.push(marker_record(&mut lock, scratch)?);
     }
     stale.sort();
     Ok(stale)

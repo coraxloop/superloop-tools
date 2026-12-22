@@ -1729,27 +1729,7 @@ fn publish_private_claude_source_at(
     }
     lane_lifecycle::atomic_write(&destination.join(".claude/CLAUDE.md"), &charter)
         .map_err(|error| failure("credential-charter", error.to_string()))?;
-    for name in ["node-ssh", "ssh_config"] {
-        let route = fs::read(
-            home.join(".local/share/orchestration-instance/docs/tools")
-                .join(name),
-        )
-        .map_err(|error| failure("credential-route", error.to_string()))?;
-        if route.is_empty() {
-            continue;
-        }
-        if route.len() > 1024 * 1024 {
-            return Err(failure("credential-route", "bound route has invalid size"));
-        }
-        let target = destination.join(".claude").join(name);
-        lane_lifecycle::atomic_write(&target, &route)
-            .map_err(|error| failure("credential-route", error.to_string()))?;
-        if name == "node-ssh" {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&target, fs::Permissions::from_mode(0o700))
-                .map_err(|error| failure("credential-route", error.to_string()))?;
-        }
-    }
+    publish_private_routes(home, &destination)?;
     let settings = crate::driver::claude::private_settings(&destination)
         .map_err(|error| failure("credential-publish", error))?;
     lane_lifecycle::atomic_write(
@@ -1794,6 +1774,31 @@ fn publish_private_claude_source_at(
     Ok(
         json!({"home":destination,"authority":report,"charter_sha256":hex_bytes(&Sha256::digest(&charter))}),
     )
+}
+
+fn publish_private_routes(home: &Path, destination: &Path) -> Result<(), LaneError> {
+    for name in ["node-ssh", "ssh_config"] {
+        let route = fs::read(
+            home.join(".local/share/orchestration-instance/docs/tools")
+                .join(name),
+        )
+        .map_err(|error| failure("credential-route", error.to_string()))?;
+        if route.is_empty() {
+            continue;
+        }
+        if route.len() > 1024 * 1024 {
+            return Err(failure("credential-route", "bound route has invalid size"));
+        }
+        let target = destination.join(".claude").join(name);
+        lane_lifecycle::atomic_write(&target, &route)
+            .map_err(|error| failure("credential-route", error.to_string()))?;
+        if name == "node-ssh" {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o700))
+                .map_err(|error| failure("credential-route", error.to_string()))?;
+        }
+    }
+    Ok(())
 }
 
 fn verify_private_claude_program(home: &Path) -> Result<(), LaneError> {

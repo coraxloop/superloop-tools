@@ -82,6 +82,20 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn install_refusing_entry(&self) {
+        let entry = self.home.join("entry-probe");
+        let script = format!(
+            "#!/bin/sh\nprintf called > '{}'\nexit 91\n",
+            self.home.join("entry-probe-called").display()
+        );
+        superloop_test_support::publish_new(&entry, script.as_bytes(), 0o700).expect("entry probe");
+        self.write_settings(&format!(
+            "{}entry_bin = \"{}\"\n",
+            self.standard_settings(),
+            entry.display()
+        ));
+    }
+
     fn new() -> Self {
         let home = std::env::temp_dir().join(format!(
             "driver-host-{}-{}",
@@ -273,18 +287,7 @@ fn driver_host_public_matrix_retains_source_and_words() {
         for resume in [false, true] {
             let fixture = Fixture::new();
             if backend == "claude" {
-                let entry = fixture.home.join("entry-probe");
-                let script = format!(
-                    "#!/bin/sh\nprintf called > '{}'\nexit 91\n",
-                    fixture.home.join("entry-probe-called").display()
-                );
-                superloop_test_support::publish_new(&entry, script.as_bytes(), 0o700)
-                    .expect("entry probe");
-                fixture.write_settings(&format!(
-                    "{}entry_bin = \"{}\"\n",
-                    fixture.standard_settings(),
-                    entry.display()
-                ));
+                fixture.install_refusing_entry();
             }
             let mut arguments = vec![OsString::from("-n"), OsString::from("step")];
             if resume {
