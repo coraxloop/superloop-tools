@@ -371,11 +371,10 @@ pub fn read_host_execution_settings(
         .join("host-workers.toml");
     let path = explicit_path.map_or_else(
         || match std::fs::symlink_metadata(&per_loop) {
-            Ok(_) => per_loop,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 crate::driver_launch::host_settings_path(caller_home)
             }
-            Err(_) => per_loop,
+            _ => per_loop,
         },
         Path::to_path_buf,
     );

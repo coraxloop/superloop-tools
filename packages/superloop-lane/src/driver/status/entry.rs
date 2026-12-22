@@ -199,6 +199,7 @@ mod tests {
     /// Panics if one registered run cannot show both its stale grant and lease.
     /// ´test:unit:claude-status-finds-grant-and-lease-for-one-run´
     #[test]
+    #[allow(clippy::too_many_lines)] // One run keeps its grant while vectors and backend evidence change.
     fn claude_status_finds_grant_and_lease_for_one_run() {
         let root = tempfile::tempdir().expect("status root");
         let home = root.path();

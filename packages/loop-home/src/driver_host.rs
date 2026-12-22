@@ -143,7 +143,7 @@ fn validate_driver_start(selected: &[String], settings_path: &Path) -> Result<()
     Ok(())
 }
 
-pub(crate) fn private_claude_vector_form(words: &[String], entered: &Path) -> bool {
+pub fn private_claude_vector_form(words: &[String], entered: &Path) -> bool {
     let expected_client = entered.join(".local/lib/claude-pinned/2.1.355/claude");
     let socat_dir = words
         .get(1)
