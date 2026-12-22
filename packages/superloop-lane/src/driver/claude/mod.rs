@@ -1,7 +1,7 @@
 #![doc = include_str!("README.md")]
 
 mod home;
-mod workspace;
+pub(crate) mod workspace;
 
 use std::ffi::OsString;
 use std::fs::{self, File};

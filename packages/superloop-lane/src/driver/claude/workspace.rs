@@ -136,6 +136,93 @@ fn record(lock: &mut Flock<File>, workspace: &Path, loop_uid: u32) -> Result<(),
     lock.sync_all().map_err(refusal)
 }
 
+fn marker_record(file: &mut File, scratch: &Path) -> Result<(PathBuf, u32), String> {
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(refusal)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(refusal)?;
+    let workspace = value["workspace"]
+        .as_str()
+        .map(PathBuf::from)
+        .ok_or_else(|| refusal("stale workspace marker has no path"))?;
+    let uid = value["uid"]
+        .as_u64()
+        .and_then(|uid| u32::try_from(uid).ok())
+        .ok_or_else(|| refusal("stale workspace marker has no uid"))?;
+    if workspace.parent() != Some(scratch) || !workspace.is_dir() {
+        return Err(refusal("stale workspace marker names an invalid workspace"));
+    }
+    Ok((workspace, uid))
+}
+
+/// Read crash-left grants for a run without changing markers or ACLs.
+pub(crate) fn stale_grants_for_run(run_dir: &Path) -> Result<Vec<(PathBuf, u32)>, String> {
+    let Some(runs) = run_dir
+        .parent()
+        .filter(|path| path.file_name().is_some_and(|n| n == "runs"))
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(loop_dir) = runs.parent() else {
+        return Ok(Vec::new());
+    };
+    let Some(loop_name) = loop_dir.file_name() else {
+        return Ok(Vec::new());
+    };
+    let Some(loops) = loop_dir
+        .parent()
+        .filter(|path| path.file_name().is_some_and(|n| n == "loops"))
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(var) = loops
+        .parent()
+        .filter(|path| path.file_name().is_some_and(|n| n == ".var"))
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(owner_home) = var.parent() else {
+        return Ok(Vec::new());
+    };
+    let scratch = owner_home
+        .join(".cache/loops")
+        .join(loop_name)
+        .join("tmp/lanes");
+    let markers = scratch.join(".claude-workspace-grants");
+    let entries = match fs::read_dir(&markers) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(refusal(error)),
+    };
+    let host_uid = nix::unistd::Uid::effective().as_raw();
+    let stat = fs::symlink_metadata(&markers).map_err(refusal)?;
+    if !stat.is_dir() || stat.uid() != host_uid || stat.mode() & 0o7777 != 0o700 {
+        return Err(refusal("workspace marker directory is unsafe"));
+    }
+    let mut stale = Vec::new();
+    for entry in entries {
+        let marker = entry.map_err(refusal)?.path();
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&marker)
+            .map_err(refusal)?;
+        let stat = file.metadata().map_err(refusal)?;
+        if !stat.is_file()
+            || stat.uid() != host_uid
+            || stat.mode() & 0o7777 != 0o600
+            || stat.nlink() != 1
+        {
+            return Err(refusal(format!("unsafe marker {}", marker.display())));
+        }
+        let Ok(mut lock) = Flock::lock(file, FlockArg::LockExclusiveNonblock) else {
+            continue;
+        };
+        stale.push(marker_record(&mut lock, &scratch)?);
+    }
+    stale.sort();
+    Ok(stale)
+}
+
 fn reconcile(markers: &Path, scratch: &Path, host_uid: u32) -> Result<(), String> {
     for entry in fs::read_dir(markers).map_err(refusal)? {
         let marker = entry.map_err(refusal)?.path();
@@ -143,20 +230,7 @@ fn reconcile(markers: &Path, scratch: &Path, host_uid: u32) -> Result<(), String
         let Ok(mut lock) = Flock::lock(file, FlockArg::LockExclusiveNonblock) else {
             continue;
         };
-        let mut bytes = Vec::new();
-        lock.read_to_end(&mut bytes).map_err(refusal)?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(refusal)?;
-        let workspace = value["workspace"]
-            .as_str()
-            .map(PathBuf::from)
-            .ok_or_else(|| refusal("stale workspace marker has no path"))?;
-        let uid = value["uid"]
-            .as_u64()
-            .and_then(|uid| u32::try_from(uid).ok())
-            .ok_or_else(|| refusal("stale workspace marker has no uid"))?;
-        if workspace.parent() != Some(scratch) || !workspace.is_dir() {
-            return Err(refusal("stale workspace marker names an invalid workspace"));
-        }
+        let (workspace, uid) = marker_record(&mut lock, scratch)?;
         change(&workspace, uid, host_uid, false)?;
         fs::remove_file(&marker).map_err(refusal)?;
     }
@@ -240,6 +314,32 @@ impl WorkspaceGrant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Panics if a status inspection changes a crash marker or omits its path and uid.
+    /// [TOOLS-claim:claudelane:step-workspace-grant-inspection-is-read-only]
+    /// ´test:unit:step-workspace-grant-inspection-is-read-only´
+    #[test]
+    fn step_workspace_grant_inspection_is_read_only() {
+        let root = tempfile::tempdir().expect("root");
+        let run = root.path().join(".var/loops/alpha/runs/R");
+        let scratch = root.path().join(".cache/loops/alpha/tmp/lanes");
+        let workspace = scratch.join("one");
+        let markers = scratch.join(".claude-workspace-grants");
+        fs::create_dir_all(&run).expect("run");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir(&markers).expect("markers");
+        fs::set_permissions(&markers, fs::Permissions::from_mode(0o700)).expect("mode");
+        let marker = markers.join("marker");
+        let bytes = serde_json::to_vec(&serde_json::json!({"workspace":workspace,"uid":41001}))
+            .expect("record");
+        fs::write(&marker, &bytes).expect("marker");
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).expect("mode");
+        assert_eq!(
+            stale_grants_for_run(&run).expect("inspect"),
+            vec![(workspace, 41001)]
+        );
+        assert_eq!(fs::read(marker).expect("marker survives"), bytes);
+    }
 
     fn entered_fixture() -> (PathBuf, PathBuf) {
         let base = PathBuf::from(std::env::var_os("CUSTODY_TEST_ROOT").expect("fixture root"));

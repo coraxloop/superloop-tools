@@ -40,6 +40,20 @@ fn run_main(started: Instant, arguments: Vec<std::ffi::OsString>) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    match crate::driver::claude::workspace::stale_grants_for_run(&config.run_dir) {
+        Ok(grants) => {
+            for (path, uid) in grants {
+                emit_stderr(
+                    format!(
+                        "claude-workspace-grant: stale {}\n",
+                        serde_json::json!({"path":path,"loop_uid":uid})
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+        Err(error) => emit_stderr(format!("{error}\n").as_bytes()),
+    }
     let status = observation.verdict().status();
     let stdout = io::stdout();
     let mut output = stdout.lock();
