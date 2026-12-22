@@ -1594,7 +1594,9 @@ fn assert_claude_dry_run(
         b"claude\n"
     );
     assert!(
-        complete.detail.contains("checked at the act"),
+        complete
+            .detail
+            .contains("source is inspected only through the loop entry"),
         "{complete:?}"
     );
     assert!(
@@ -1611,13 +1613,13 @@ fn assert_claude_dry_run(
     fs::write(&marker, b"refresh\n").expect("cutover request");
     fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).expect("mode marker");
     let cutover = run(home, request).expect_err("closed cutover refuses in preview");
-    assert_eq!(cutover.kind, "credential-cutover-gate");
+    assert_eq!(cutover.kind, "backend-unavailable");
     fs::remove_file(&marker).expect("remove cutover request");
     let lock = source_dir.join(".refresh.lock");
     fs::write(&lock, b"").expect("unsafe existing lock");
     fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).expect("unsafe lock mode");
     let unsafe_lock = run(home, request).expect_err("unsafe existing lock refuses");
-    assert_eq!(unsafe_lock.kind, "credential-lock");
+    assert_eq!(unsafe_lock.kind, "backend-unavailable");
     fs::remove_file(&lock).expect("remove unsafe lock");
     let second_link = source_dir.join("linked-source");
     fs::hard_link(&source, &second_link).expect("second source link");

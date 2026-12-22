@@ -901,6 +901,16 @@ fn driver_credential_binds_loop_and_fixed_private_request() {
     let directory = TestDir::new_safe("driver-credential");
     let (root, stub) = directory.prepare();
     let (_, driver, _, run_dir) = driver_fixture(&directory);
+    let workers = root.join(".config/loops/alpha/workers.toml");
+    let settings = fs::read_to_string(&workers).expect("worker settings");
+    fs::write(
+        &workers,
+        settings.replace(
+            "backend_argv = { codex = [\"/usr/bin/codex\"] }",
+            "backend_argv = { codex = [\"/usr/bin/codex\"], claude = [\"/usr/bin/claude\"] }",
+        ),
+    )
+    .expect("Claude provider backend vector");
     let log = root.join("credential-podman.log");
     let program = driver.to_str().expect("driver path");
     let accepted = run(
@@ -2309,13 +2319,14 @@ fn entry_environment_carries_custody_variables_only_when_present() {
     assert_eq!(
         custody,
         format!(
-            "bind-custody\n41001\n{}\n{}\n{}\n",
+            "bind-custody\n41001\n{}\n{}\n{}\n{}\n",
             home.display(),
             home.display(),
             directory
                 .path()
                 .join(".config/loops/alpha/private")
-                .display()
+                .display(),
+            directory.path().display()
         )
     );
     let mounts = fs::read_to_string(directory.path().join("mount.log")).expect("mount arguments");
@@ -2472,6 +2483,7 @@ fn bind_custody_refuses_a_symbolic_link_before_any_mount() {
         .arg(&home)
         .arg(&home)
         .arg(&tier)
+        .arg(directory.path())
         .output_serialized()
         .expect("private step runs");
     assert_eq!(output.status.code(), Some(1));
