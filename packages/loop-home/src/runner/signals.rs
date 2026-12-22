@@ -372,15 +372,16 @@ mod tests {
     #[allow(unsafe_code)]
     fn termination_reaches_entered_client_group() {
         use std::os::unix::fs::PermissionsExt as _;
-        let fixture = if let Some(root) = std::env::var_os("CUSTODY_TEST_ROOT") {
-            let path = PathBuf::from(root).join(format!("signal-relay-{}", std::process::id()));
-            std::fs::create_dir(&path).expect("mapped signal fixture");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777))
-                .expect("mapped fixture traversal");
-            crate::tests::TestDir { path }
-        } else {
-            crate::tests::TestDir::new("signal-relay")
-        };
+        let fixture = std::env::var_os("CUSTODY_TEST_ROOT").map_or_else(
+            || crate::tests::TestDir::new("signal-relay"),
+            |root| {
+                let path = PathBuf::from(root).join(format!("signal-relay-{}", std::process::id()));
+                std::fs::create_dir(&path).expect("mapped signal fixture");
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777))
+                    .expect("mapped fixture traversal");
+                crate::tests::TestDir { path }
+            },
+        );
         let ready = fixture.path.join("ready");
         let survived = fixture.path.join("survived");
         let mut signals = Signals::new(None).expect("entry signal relay");
