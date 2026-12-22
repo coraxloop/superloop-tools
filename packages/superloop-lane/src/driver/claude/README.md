@@ -53,7 +53,7 @@ The separate charter observation records the bytes observed immediately before l
 
 ## Pure mode · `sec:claudelane:pure-mode`
 
-`-P` selects `HOME/.claude-pure`, links `.credentials.json` from the resolved Claude configuration directory only when the link is absent, creates an empty `settings.json`, refuses a `CLAUDE.md`, forces an empty run-local `cwd` and read-only operation, and passes `--tools "" --setting-sources "" --permission-mode plan`. Deployment records the pure link's `readlink` before and after the per-loop moves; the move command refuses the pure home.
+`-P` forces an empty run-local `cwd` and read-only operation, and passes `--tools "" --setting-sources "" --permission-mode plan`. Before a loop's private cutover, the legacy path selects `HOME/.claude-pure`, links `.credentials.json` from the resolved Claude configuration directory only when the link is absent, creates an empty `settings.json`, and refuses a `CLAUDE.md`. After private cutover, the entry prepares a separate loop-owned pure execution directory with an access-only credential file and the required sandbox settings; it creates no pure sign-in link. Deployment records any legacy pure link's `readlink` before and after the per-loop move, and the move command refuses the legacy pure home.
 
 ## Rate limits · `sec:claudelane:rate-limits`
 
