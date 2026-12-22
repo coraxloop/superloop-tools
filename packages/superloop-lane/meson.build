@@ -276,6 +276,7 @@ pkg_superloop_lane_rust += files(
   'src/driver/claude/entry.rs',
   'src/driver/claude/home.rs',
   'src/driver/claude/mod.rs',
+  'src/driver/claude/workspace.rs',
   'src/driver/codex/entry.rs',
   'src/driver/codex/mod.rs',
   'src/driver/follow/entry.rs',
