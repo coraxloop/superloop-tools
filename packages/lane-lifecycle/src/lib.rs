@@ -335,6 +335,11 @@ pub trait Backend {
         None
     }
 
+    /// Path of the charter selected for this run after command preparation.
+    fn charter_path_for_run(&self, _config: &Config, _run_dir: &Path) -> Option<PathBuf> {
+        self.charter_path()
+    }
+
     /// Path whose presence replaces the ordinary charter for this backend.
     fn charter_override_path(&self) -> Option<PathBuf> {
         None
@@ -2246,7 +2251,7 @@ fn record_charter_observation(
         })
     } else {
         let mut observation = charter_observation(
-            backend.charter_path().as_deref(),
+            backend.charter_path_for_run(config, run_dir).as_deref(),
             config.pure(),
             backend.backend_version(),
             if config.session.is_some() {
@@ -4610,7 +4615,11 @@ fn run_child(
         // and no bound is read from it. The monitor sees awake time only.
         let decision = monitor.probe(now.monotonic, size);
         let readings = MonitorReadings {
-            wall: now.awake_elapsed_since(start),
+            wall: if backend.hard_budget() {
+                now.boottime_elapsed_since(start)
+            } else {
+                now.awake_elapsed_since(start)
+            },
             budget: config.budget,
             event_size: monitor.last_size(),
             last_growth: monitor.last_growth().saturating_sub(start.monotonic),
@@ -4649,6 +4658,13 @@ fn run_child(
         }
         if backend.hard_budget() && readings.wall >= readings.budget {
             if child_status.is_none() {
+                if backend.isolate_process_group() {
+                    let _ignored = nix::sys::signal::killpg(
+                        nix::unistd::Pid::from_raw(child.id().cast_signed()),
+                        nix::sys::signal::Signal::SIGTERM,
+                    );
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
                 stop_child(&mut child, backend.isolate_process_group())
                     .map_err(|()| format!("stop {program}: child wait failed"))?;
             }
@@ -7972,6 +7988,7 @@ mod tests {
         struct GroupBackend {
             isolated: bool,
             wait: bool,
+            hard: bool,
         }
         impl Backend for GroupBackend {
             fn name(&self) -> &'static str {
@@ -8016,6 +8033,9 @@ mod tests {
             fn isolate_process_group(&self) -> bool {
                 self.isolated
             }
+            fn hard_budget(&self) -> bool {
+                self.hard
+            }
         }
         let mut group_config = None;
         for (isolated, wait) in [(false, false), (true, false)] {
@@ -8038,7 +8058,15 @@ mod tests {
                 prompt: Prompt::Argument(OsString::from("prompt")),
                 step_letter: None,
             };
-            let result = super::execute(&GroupBackend { isolated, wait }, &config, b"prompt");
+            let result = super::execute(
+                &GroupBackend {
+                    isolated,
+                    wait,
+                    hard: false,
+                },
+                &config,
+                b"prompt",
+            );
             assert_eq!(result.status(), 0);
             let group: i32 = fs::read_to_string(requested.join("group"))
                 .expect("group record")
@@ -8075,6 +8103,7 @@ mod tests {
         let backend = GroupBackend {
             isolated: true,
             wait: true,
+            hard: false,
         };
         let mut command = backend
             .command(&group_config.expect("group config"), &fixture.0)
@@ -8091,6 +8120,46 @@ mod tests {
         super::stop_child(&mut child, true).expect("stop group");
         std::thread::sleep(std::time::Duration::from_millis(3200));
         assert!(!fixture.0.join("marker").exists());
+
+        let budget_fixture = FreshRunFixture::new("hard-budget-child-group");
+        let requested = budget_fixture.0.join("requested-dispatch");
+        let budget_config = Config {
+            budget: 1,
+            pool_threshold: DEFAULT_POOL_THRESHOLD,
+            ignore_pool: true,
+            gateway_lane: None,
+            workdir: budget_fixture.0.clone(),
+            sandbox: OsString::from("workspace-write"),
+            model: None,
+            effort: None,
+            name: String::from("dispatch"),
+            session: None,
+            resume_dir: Some(requested.clone()),
+            crash_recovery: None,
+            pure: false,
+            prompt: Prompt::Argument(OsString::from("prompt")),
+            step_letter: None,
+        };
+        let result = super::execute(
+            &GroupBackend {
+                isolated: true,
+                wait: true,
+                hard: true,
+            },
+            &budget_config,
+            b"prompt",
+        );
+        assert_ne!(result.status(), 0);
+        assert!(
+            String::from_utf8_lossy(result.diagnostic().unwrap_or_default())
+                .contains("claude-custody-budget"),
+            "hard deadline must be named"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(3200));
+        assert!(
+            !requested.join("marker").exists(),
+            "hard budget left a child running"
+        );
     }
 
     /// ´claim:lanelifecycle:resume-diagnostics-use-the-backend-binary-name´

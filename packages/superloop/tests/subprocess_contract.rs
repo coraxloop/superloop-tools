@@ -897,12 +897,41 @@ fn driver_launch_forwards_argv_and_child_status() {
 /// ´claim:entry:driver-credential-binds-loop-and-fixed-private-request´
 /// ´test:integration:driver-credential-binds-loop-and-fixed-private-request´
 #[test]
+#[allow(clippy::too_many_lines)]
 fn driver_credential_binds_loop_and_fixed_private_request() {
     let directory = TestDir::new_safe("driver-credential");
     let (root, stub) = directory.prepare();
     let (_, driver, _, run_dir) = driver_fixture(&directory);
     let workers = root.join(".config/loops/alpha/workers.toml");
     let settings = fs::read_to_string(&workers).expect("worker settings");
+    let host_only_log = root.join("host-only-credential-podman.log");
+    let host_only = run(
+        &root,
+        &stub,
+        &host_only_log,
+        0,
+        &[
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            driver.to_str().expect("driver path"),
+            "--request",
+            "publish",
+            "--run",
+            "R",
+            "--run-dir",
+            run_dir.to_str().expect("run directory"),
+            "--purpose",
+            "ordinary",
+            "--budget",
+            "60",
+        ],
+    );
+    assert_eq!(
+        host_only.status.code(),
+        Some(0),
+        "host publication requires no box vector: {host_only:?}"
+    );
     fs::write(
         &workers,
         settings.replace(
@@ -930,6 +959,27 @@ fn driver_credential_binds_loop_and_fixed_private_request() {
     assert_eq!(accepted.status.code(), Some(0), "{accepted:?}");
     let argv = fs::read_to_string(&log).expect("entered command");
     assert!(argv.contains(&format!("{program} _claude-provider prepare alpha")));
+    let state_log = root.join("state-credential-podman.log");
+    let stated = run(
+        &root,
+        &stub,
+        &state_log,
+        0,
+        &[
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            program,
+            "--request",
+            "state",
+        ],
+    );
+    assert_eq!(stated.status.code(), Some(0), "{stated:?}");
+    assert!(
+        fs::read_to_string(&state_log)
+            .expect("state entered command")
+            .contains(&format!("{program} _claude-provider state alpha"))
+    );
     let inspect_log = root.join("inspect-credential-podman.log");
     let inspected = run(
         &root,

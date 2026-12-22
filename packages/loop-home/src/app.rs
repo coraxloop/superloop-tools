@@ -970,15 +970,26 @@ fn execute<R: Runner, W: io::Write>(
                 .map(|(run, run_dir, _, _)| (run, run_dir))
                 .or_else(|| lease.as_ref().map(|(run, run_dir, _, _)| (run, run_dir)))
                 .map(|(run, run_dir)| {
-                    validate_driver_launch(
-                        caller_home,
-                        record,
-                        runs_root,
-                        run,
-                        driver_bin,
-                        run_dir,
-                        crate::driver_launch::DriverBackend::Claude,
-                    )
+                    if request == "publish" {
+                        crate::driver_launch::validate_driver_publication(
+                            caller_home,
+                            record,
+                            runs_root,
+                            run,
+                            driver_bin,
+                            run_dir,
+                        )
+                    } else {
+                        validate_driver_launch(
+                            caller_home,
+                            record,
+                            runs_root,
+                            run,
+                            driver_bin,
+                            run_dir,
+                            crate::driver_launch::DriverBackend::Claude,
+                        )
+                    }
                 })
                 .transpose()?;
             let command = vec![

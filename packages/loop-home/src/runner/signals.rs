@@ -204,6 +204,17 @@ impl Signals {
                     Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
                     Err(error) => return Err(io_error(error)),
                 }
+                if signal == Signal::SIGTERM {
+                    // The driver can kill the entry's group at its deadline,
+                    // but the entered command has a separate group. Relay a
+                    // catchable stop, then end that group before the entry
+                    // itself can disappear under the driver's hard kill.
+                    std::thread::sleep(Duration::from_secs(1));
+                    match killpg(group, Signal::SIGKILL) {
+                        Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+                        Err(error) => return Err(io_error(error)),
+                    }
+                }
             }
             if let WaitStatus::Stopped(_, signal) =
                 match waitid(Id::Pid(group), WaitPidFlag::WSTOPPED | WaitPidFlag::WNOHANG) {

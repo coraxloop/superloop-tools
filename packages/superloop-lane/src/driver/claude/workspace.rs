@@ -3,11 +3,14 @@
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Seek as _, Write as _};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
+use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
 use sha2::{Digest as _, Sha256};
 
 const MAX_ENTRIES: usize = 100_000;
@@ -25,12 +28,18 @@ fn refusal(detail: impl std::fmt::Display) -> String {
     format!("claude-workspace-grant: {detail}")
 }
 
-fn command(program: &str, arguments: &[&str], paths: &[PathBuf]) -> Result<(), String> {
-    for batch in paths.chunks(256) {
+fn command(program: &str, arguments: &[&str], files: &[File]) -> Result<(), String> {
+    for batch in files.chunks(256) {
+        // The parent holds every descriptor until setfacl exits. The child
+        // resolves these proc links to pinned inodes, never workspace names.
+        let paths: Vec<_> = batch
+            .iter()
+            .map(|file| format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd()))
+            .collect();
         let status = Command::new(program)
             .args(arguments)
             .arg("--")
-            .args(batch)
+            .args(paths)
             .status()
             .map_err(refusal)?;
         if !status.success() {
@@ -40,38 +49,65 @@ fn command(program: &str, arguments: &[&str], paths: &[PathBuf]) -> Result<(), S
     Ok(())
 }
 
-fn scan(workspace: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
-    let root = fs::symlink_metadata(workspace).map_err(refusal)?;
-    if !root.is_dir() {
+fn open_beneath(root: &File, relative: &Path) -> Result<File, Errno> {
+    let fd = openat2(
+        root,
+        relative,
+        OpenHow::new()
+            .flags(OFlag::O_PATH | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW)
+            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS),
+    )?;
+    Ok(File::from(fd))
+}
+
+fn scan(root: &File, grant: bool) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    let root_stat = root.metadata().map_err(refusal)?;
+    if !root_stat.is_dir() {
         return Err(refusal("workspace root is not a directory"));
     }
-    let mut pending = vec![workspace.to_path_buf()];
+    let mut pending = vec![PathBuf::from(".")];
     let mut entries = Vec::new();
     let mut directories = Vec::new();
-    while let Some(path) = pending.pop() {
-        let stat = fs::symlink_metadata(&path).map_err(refusal)?;
-        if stat.dev() != root.dev() {
+    while let Some(relative) = pending.pop() {
+        let held = match open_beneath(root, &relative) {
+            Ok(held) => held,
+            Err(Errno::ELOOP) => continue,
+            Err(error) if !grant => {
+                tracing::warn!(path = %relative.display(), %error, "claude workspace revocation skipped entry");
+                continue;
+            }
+            Err(error) => return Err(refusal(error)),
+        };
+        let stat = held.metadata().map_err(refusal)?;
+        if stat.dev() != root_stat.dev() {
             return Err(refusal(format!(
                 "workspace crosses a filesystem at {}",
-                path.display()
+                relative.display()
             )));
         }
         if stat.is_symlink() {
             continue;
         }
         if stat.is_dir() {
-            directories.push(path.clone());
-            for entry in fs::read_dir(&path).map_err(refusal)? {
-                pending.push(entry.map_err(refusal)?.path());
+            directories.push(relative.clone());
+            let held_path = format!("/proc/self/fd/{}", held.as_raw_fd());
+            for entry in fs::read_dir(held_path).map_err(refusal)? {
+                pending.push(relative.join(entry.map_err(refusal)?.file_name()));
             }
-        } else if !stat.is_file() || stat.nlink() != 1 {
+        } else if !stat.is_file() || (grant && stat.nlink() != 1) {
+            if !grant {
+                tracing::warn!(path = %relative.display(), "claude workspace revocation skipped unsupported inode");
+                continue;
+            }
             return Err(refusal(format!(
                 "workspace has an unsupported or linked inode at {}",
-                path.display()
+                relative.display()
             )));
         }
-        entries.push(path);
-        if entries.len() > MAX_ENTRIES {
+        if stat.is_file() {
+            entries.push(relative);
+        }
+        if entries.len() + directories.len() > MAX_ENTRIES {
             return Err(refusal("workspace exceeds 100000 entries"));
         }
     }
@@ -79,29 +115,72 @@ fn scan(workspace: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
 }
 
 fn change(workspace: &Path, loop_uid: u32, host_uid: u32, grant: bool) -> Result<(), String> {
-    let (entries, directories) = scan(workspace)?;
-    let owner_paths = |paths: Vec<PathBuf>| -> Result<Vec<PathBuf>, String> {
-        paths
-            .into_iter()
-            .filter_map(|path| match fs::symlink_metadata(&path) {
-                Ok(stat) if stat.uid() == host_uid => Some(Ok(path)),
-                Ok(_) => None,
-                Err(error) => Some(Err(refusal(error))),
-            })
-            .collect()
-    };
-    let entries = owner_paths(entries)?;
-    let directories = owner_paths(directories)?;
+    change_with_hook(workspace, loop_uid, host_uid, grant, || {})
+}
+
+fn change_with_hook(
+    workspace: &Path,
+    loop_uid: u32,
+    host_uid: u32,
+    grant: bool,
+    after_scan: impl FnOnce(),
+) -> Result<(), String> {
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(workspace)
+        .map_err(refusal)?;
+    let (entries, mut directories) = scan(&root, grant)?;
+    after_scan();
+    let root_device = root.metadata().map_err(refusal)?.dev();
+    if grant {
+        directories.reverse();
+    }
     let loop_spec = format!("u:{loop_uid}:rwX");
     let loop_remove = format!("u:{loop_uid}");
     let host_default = format!("d:u:{host_uid}:rwx");
     let host_remove = format!("d:u:{host_uid}");
+    let apply = |paths: &[PathBuf], arguments: &[&str]| -> Result<(), String> {
+        for batch in paths.chunks(256) {
+            let mut held = Vec::new();
+            for relative in batch {
+                match open_beneath(&root, relative) {
+                    Ok(file) => {
+                        let stat = file.metadata().map_err(refusal)?;
+                        if stat.dev() != root_device || stat.is_symlink() {
+                            if grant {
+                                return Err(refusal(format!(
+                                    "workspace entry changed at {}",
+                                    relative.display()
+                                )));
+                            }
+                            tracing::warn!(path = %relative.display(), "claude workspace revocation skipped changed entry");
+                            continue;
+                        }
+                        if stat.uid() == host_uid {
+                            held.push(file);
+                        }
+                    }
+                    Err(error) if !grant => {
+                        tracing::warn!(path = %relative.display(), %error, "claude workspace revocation skipped entry");
+                    }
+                    Err(error) => return Err(refusal(error)),
+                }
+            }
+            command("/usr/bin/setfacl", arguments, &held)?;
+        }
+        Ok(())
+    };
     if grant {
-        command("/usr/bin/setfacl", &["-m", &loop_spec], &entries)?;
-        command("/usr/bin/setfacl", &["-m", &host_default], &directories)
+        apply(&entries, &["-m", &loop_spec])?;
+        // The root is last so the loop uid cannot enter while the grant grows.
+        apply(&directories, &["-m", &host_default])?;
+        apply(&directories, &["-m", &loop_spec])
     } else {
-        command("/usr/bin/setfacl", &["-x", &loop_remove], &entries)?;
-        command("/usr/bin/setfacl", &["-x", &host_remove], &directories)
+        // Remove traversal before descending into entries left by the step.
+        apply(&directories, &["-x", &loop_remove])?;
+        apply(&entries, &["-x", &loop_remove])?;
+        apply(&directories, &["-x", &host_remove])
     }
 }
 
@@ -317,6 +396,74 @@ impl WorkspaceGrant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn named_acl(path: &Path) -> bool {
+        let output = Command::new("/usr/bin/getfacl")
+            .args(["-cp", "--"])
+            .arg(path)
+            .output()
+            .expect("getfacl");
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout).contains("user:41001:")
+    }
+
+    /// Panics if a swapped link gains an ACL on its external target.
+    /// ´test:unit:step-workspace-grant-symlink-swap-stays-beneath-root´
+    #[test]
+    #[ignore = "run under podman unshare with CUSTODY_TEST_ROOT"]
+    fn step_workspace_grant_symlink_swap_stays_beneath_root() {
+        let base = PathBuf::from(std::env::var_os("CUSTODY_TEST_ROOT").expect("fixture root"));
+        let workspace = base.join(format!("workspace-swap-{}", std::process::id()));
+        let outside = base.join(format!("workspace-outside-{}", std::process::id()));
+        fs::create_dir(&workspace).expect("workspace");
+        fs::write(&outside, b"outside\n").expect("outside");
+        fs::write(workspace.join("swap"), b"inside\n").expect("inside");
+        let result = change_with_hook(
+            &workspace,
+            41001,
+            nix::unistd::Uid::effective().as_raw(),
+            true,
+            || {
+                fs::remove_file(workspace.join("swap")).expect("remove inside");
+                std::os::unix::fs::symlink(&outside, workspace.join("swap")).expect("swap link");
+            },
+        );
+        if result.is_ok() {
+            change(
+                &workspace,
+                41001,
+                nix::unistd::Uid::effective().as_raw(),
+                false,
+            )
+            .expect("release after skipped link");
+        }
+        assert!(!named_acl(&outside), "external target gained a named ACL");
+    }
+
+    /// Panics if a FIFO, socket or hard link prevents revoking other entries.
+    /// ´test:unit:step-workspace-revocation-survives-special-and-linked-inodes´
+    #[test]
+    #[ignore = "run under podman unshare with CUSTODY_TEST_ROOT"]
+    fn step_workspace_revocation_survives_special_and_linked_inodes() {
+        let base = PathBuf::from(std::env::var_os("CUSTODY_TEST_ROOT").expect("fixture root"));
+        let workspace = base.join(format!("workspace-special-{}", std::process::id()));
+        fs::create_dir(&workspace).expect("workspace");
+        let regular = workspace.join("regular");
+        fs::write(&regular, b"inside\n").expect("regular");
+        let host_uid = nix::unistd::Uid::effective().as_raw();
+        change(&workspace, 41001, host_uid, true).expect("grant");
+        nix::unistd::mkfifo(
+            workspace.join("pipe").as_path(),
+            nix::sys::stat::Mode::S_IRUSR,
+        )
+        .expect("fifo");
+        let _socket =
+            std::os::unix::net::UnixListener::bind(workspace.join("socket")).expect("socket");
+        fs::hard_link(&regular, workspace.join("linked")).expect("hard link");
+        change(&workspace, 41001, host_uid, false).expect("revoke through special entries");
+        assert!(!named_acl(&workspace));
+        assert!(!named_acl(&regular));
+    }
 
     /// Panics if a status inspection changes a crash marker or omits its path and uid.
     /// [TOOLS-claim:claudelane:step-workspace-grant-inspection-is-read-only]

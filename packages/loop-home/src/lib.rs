@@ -26,11 +26,11 @@ pub const DRIVER_ENTRY_INTERFACE_VERSION: u32 = 4;
 
 /// Version four adds private lease issue, acknowledgement and status requests.
 /// ´claim:loophome:driver-entry-interface-version-pins-private-form´
-/// ´test:unit:driver-entry-interface-one-pins-private-form´
+/// ´test:unit:driver-entry-interface-four-pins-private-form´
 #[cfg(test)]
 #[test]
 #[allow(clippy::too_many_lines)]
-fn driver_entry_interface_one_pins_private_form() {
+fn driver_entry_interface_four_pins_private_form() {
     use std::ffi::OsStr;
     use std::path::PathBuf;
 

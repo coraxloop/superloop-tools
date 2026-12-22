@@ -337,15 +337,24 @@ fn bind_claude_pins(uid: u32, owner_home: &Path, entered: &Path) -> Result<(), C
         }
         mount(
             Some(fd_path(&source_fd).as_str()),
-            target.as_path(),
+            fd_path(&target_fd).as_str(),
             None::<&str>,
             MsFlags::MS_BIND,
             None::<&str>,
         )
         .map_err(|error| refused(&target, format!("pin bind: {error:?}")))?;
+        let mounted_fd = open(&target, flags() | OFlag::O_NOFOLLOW, Mode::empty())
+            .map_err(|error| refused(&target, format!("pin mounted target: {error:?}")))?;
+        let source_stat =
+            fstat(&source_fd).map_err(|error| refused(&source, format!("{error:?}")))?;
+        let mounted_stat =
+            fstat(&mounted_fd).map_err(|error| refused(&target, format!("{error:?}")))?;
+        if source_stat.st_dev != mounted_stat.st_dev || source_stat.st_ino != mounted_stat.st_ino {
+            return Err(refused(&target, "pin bind target changed before remount"));
+        }
         mount(
             None::<&str>,
-            target.as_path(),
+            fd_path(&mounted_fd).as_str(),
             None::<&str>,
             MsFlags::MS_BIND
                 | MsFlags::MS_REMOUNT
@@ -355,6 +364,96 @@ fn bind_claude_pins(uid: u32, owner_home: &Path, entered: &Path) -> Result<(), C
             None::<&str>,
         )
         .map_err(|error| refused(&target, format!("pin remount: {error:?}")))?;
+    }
+    Ok(())
+}
+
+fn bind_claude_file(uid: u32, source: &Path, target: &Path) -> Result<(), CustodyFailure> {
+    let file_flags = OFlag::O_PATH | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+    let source_fd = open(source, file_flags, Mode::empty())
+        .map_err(|error| refused(source, format!("charter source: {error:?}")))?;
+    let target_fd = open(target, file_flags, Mode::empty())
+        .map_err(|error| refused(target, format!("charter target: {error:?}")))?;
+    for (fd, path, expected) in [(&source_fd, source, 0), (&target_fd, target, uid)] {
+        let stat = fstat(fd).map_err(|error| refused(path, format!("{error:?}")))?;
+        if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG
+            || stat.st_uid != expected
+        {
+            return Err(refused(
+                path,
+                "charter bind requires a regular file with expected owner",
+            ));
+        }
+    }
+    mount(
+        Some(fd_path(&source_fd).as_str()),
+        fd_path(&target_fd).as_str(),
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .map_err(|error| refused(target, format!("charter bind: {error:?}")))?;
+    let mounted_fd = open(target, file_flags, Mode::empty())
+        .map_err(|error| refused(target, format!("charter mounted target: {error:?}")))?;
+    let source_stat = fstat(&source_fd).map_err(|error| refused(source, format!("{error:?}")))?;
+    let mounted_stat = fstat(&mounted_fd).map_err(|error| refused(target, format!("{error:?}")))?;
+    if source_stat.st_dev != mounted_stat.st_dev || source_stat.st_ino != mounted_stat.st_ino {
+        return Err(refused(
+            target,
+            "charter bind target changed before remount",
+        ));
+    }
+    mount(
+        None::<&str>,
+        fd_path(&mounted_fd).as_str(),
+        None::<&str>,
+        MsFlags::MS_BIND
+            | MsFlags::MS_REMOUNT
+            | MsFlags::MS_RDONLY
+            | MsFlags::MS_NOSUID
+            | MsFlags::MS_NODEV,
+        None::<&str>,
+    )
+    .map_err(|error| refused(target, format!("charter remount: {error:?}")))
+}
+
+fn bind_claude_charter(
+    uid: u32,
+    owner_home: &Path,
+    entered: &Path,
+    tier: &Path,
+) -> Result<(), CustodyFailure> {
+    let target_directory = entered.join(".local/share/orchestration-instance/docs/tools");
+    if !target_directory.join("worker-charter.md").exists() {
+        return Ok(());
+    }
+    let loop_name = tier
+        .parent()
+        .and_then(Path::file_name)
+        .ok_or_else(|| refused(tier, "cannot select lane route loop"))?;
+    let lane = owner_home
+        .join(".config/loops")
+        .join(loop_name)
+        .join("claude");
+    for (name, source) in [
+        (
+            "worker-charter.md",
+            owner_home.join(".local/share/orchestration-instance/docs/tools/worker-charter.md"),
+        ),
+        ("node-ssh", lane.join("node-ssh")),
+        ("ssh_config", lane.join("ssh_config")),
+        (
+            "install-generation.json",
+            owner_home
+                .join(".config/loops")
+                .join(loop_name)
+                .join("install-generation.json"),
+        ),
+    ] {
+        if !source.exists() {
+            continue;
+        }
+        bind_claude_file(uid, &source, &target_directory.join(name))?;
     }
     Ok(())
 }
@@ -398,7 +497,8 @@ where
     }
     let result = pin_custody(uid.unwrap_or_default(), paths[0], paths[1], paths[2])
         .and_then(|pinned| mount_pinned(&pinned))
-        .and_then(|()| bind_claude_pins(uid.unwrap_or_default(), paths[3], paths[1]));
+        .and_then(|()| bind_claude_pins(uid.unwrap_or_default(), paths[3], paths[1]))
+        .and_then(|()| bind_claude_charter(uid.unwrap_or_default(), paths[3], paths[1], paths[2]));
     match result {
         Ok(()) => 0,
         Err(failure) => {
@@ -411,6 +511,97 @@ where
 #[cfg(test)]
 mod mapped_lane_tests {
     use super::*;
+
+    /// Panics if descriptor-target pin binds cannot be read by the mapped UID.
+    /// ´claim:loophome:private-pin-bind-through-held-targets´
+    /// ´test:unit:private-pin-bind-through-held-targets´
+    #[test]
+    #[ignore = "run under podman unshare with CUSTODY_TEST_ROOT"]
+    fn private_pin_bind_through_held_targets() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = PathBuf::from(std::env::var_os("CUSTODY_TEST_ROOT").expect("fixture root"));
+        let root = base.join(format!("pin-bind-{}", std::process::id()));
+        let owner = root.join("owner");
+        let entered = root.join("entered");
+        for (directory, program) in [
+            ("claude-pinned/2.1.355", "claude"),
+            ("sandbox-pinned/socat-1.8.1.1", "socat"),
+        ] {
+            let source = owner.join(".local/lib").join(directory);
+            let target = entered.join(".local/lib").join(directory);
+            fs::create_dir_all(&source).expect("source directory");
+            fs::create_dir_all(&target).expect("target directory");
+            fs::write(source.join(program), b"program\n").expect("source program");
+            assert!(
+                std::process::Command::new("/usr/bin/chown")
+                    .args(["41001:41001"])
+                    .arg(&target)
+                    .status()
+                    .expect("chown target")
+                    .success()
+            );
+        }
+        for path in [&owner, &entered] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("root mode");
+        }
+        bind_claude_pins(41001, &owner, &entered).expect("bind pin directories");
+    }
+
+    /// Panics if a mapped loop uid cannot read the bound instance charter or
+    /// if the bind fails to keep the host source read-only in the loop view.
+    /// ´claim:loophome:private-charter-bind-publishes-to-mapped-loop-uid´
+    /// ´test:unit:private-charter-bind-publishes-to-mapped-loop-uid´
+    #[test]
+    #[ignore = "run under podman unshare with CUSTODY_TEST_ROOT"]
+    fn private_charter_bind_publishes_to_mapped_loop_uid() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = PathBuf::from(std::env::var_os("CUSTODY_TEST_ROOT").expect("fixture root"));
+        let directory = base.join(format!("charter-bind-{}", std::process::id()));
+        fs::create_dir(&directory).expect("directory");
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).expect("mode");
+        let source = directory.join("source");
+        let target = directory.join("target");
+        fs::write(&source, b"instance charter\n").expect("source");
+        fs::write(&target, b"").expect("target");
+        let owned = std::process::Command::new("/usr/bin/chown")
+            .args(["41001:41001"])
+            .arg(&target)
+            .status()
+            .expect("chown target");
+        assert!(owned.success());
+        bind_claude_file(41001, &source, &target).expect("bind charter");
+        let read = std::process::Command::new("/usr/bin/setpriv")
+            .args([
+                "--reuid=41001",
+                "--regid=41001",
+                "--clear-groups",
+                "/usr/bin/cat",
+            ])
+            .arg(&target)
+            .output()
+            .expect("mapped read");
+        assert!(read.status.success());
+        assert_eq!(read.stdout, b"instance charter\n");
+        assert!(
+            std::process::Command::new("/usr/bin/setpriv")
+                .args([
+                    "--reuid=41001",
+                    "--regid=41001",
+                    "--clear-groups",
+                    "/usr/bin/sh",
+                    "-c"
+                ])
+                .arg("printf x >> \"$1\"")
+                .arg("sh")
+                .arg(&target)
+                .status()
+                .expect("mapped write probe")
+                .code()
+                != Some(0)
+        );
+    }
 
     /// Panics if a fixture prepared under a user namespace cannot be pinned
     /// from its host view using the mapped ACL uid.

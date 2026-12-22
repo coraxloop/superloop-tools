@@ -37,7 +37,7 @@ pub struct ClaudeBackend {
 
 pub(crate) const SESSION_SETTINGS: &str =
     "{\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true}\n";
-pub(crate) const PRIVATE_SETTINGS: &str = "{\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true,\"sandbox\":{\"enabled\":true,\"failIfUnavailable\":true,\"filesystem\":{\"denyRead\":[\"~/lanes/claude\"]}},\"permissions\":{\"deny\":[\"Read(~/lanes/claude)\",\"Read(~/lanes/claude/**)\",\"Edit(~/lanes/claude)\",\"Edit(~/lanes/claude/**)\",\"Write(~/lanes/claude)\",\"Write(~/lanes/claude/**)\"]}}\n";
+pub(crate) const PRIVATE_SETTINGS: &str = "{\"syncClaudeAiPlugins\":false,\"disableClaudeAiConnectors\":true,\"sandbox\":{\"enabled\":true,\"failIfUnavailable\":true,\"allowUnsandboxedCommands\":false,\"filesystem\":{\"denyRead\":[\"~/lanes/claude\"]}},\"permissions\":{\"deny\":[\"Read(~/lanes/claude)\",\"Read(~/lanes/claude/**)\",\"Edit(~/lanes/claude)\",\"Edit(~/lanes/claude/**)\",\"Write(~/lanes/claude)\",\"Write(~/lanes/claude/**)\"]}}\n";
 
 impl ClaudeBackend {
     fn private_execution_home(&self, config: &Config, run_dir: &Path) -> Result<PathBuf, String> {
@@ -262,6 +262,9 @@ impl Backend for ClaudeBackend {
                 "plan",
             ]);
         } else {
+            if self.private_custody {
+                command.args(["--setting-sources", "user"]);
+            }
             match config.sandbox().to_str().ok_or("sandbox is not UTF-8")? {
                 "read-only" => {
                     command.args(["--permission-mode", "plan"]);
@@ -309,12 +312,17 @@ impl Backend for ClaudeBackend {
                 .ok_or("claude-custody-loop-absent")?;
             if !config.pure() {
                 let owner_home = crate::caller_home().map_err(|error| error.to_string())?;
-                let grant =
-                    workspace::WorkspaceGrant::begin(&owner_home, loop_name, config.workdir())?;
-                *self
+                let mut held = self
                     .workspace
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(grant);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if held.is_none() {
+                    *held = Some(workspace::WorkspaceGrant::begin(
+                        &owner_home,
+                        loop_name,
+                        config.workdir(),
+                    )?);
+                }
             }
             Ok(entered_vendor_command(
                 &command,
@@ -436,6 +444,21 @@ impl Backend for ClaudeBackend {
 
     fn charter_path(&self) -> Option<PathBuf> {
         self.config_dir().map(|home| home.join("CLAUDE.md"))
+    }
+
+    fn charter_path_for_run(&self, config: &Config, run_dir: &Path) -> Option<PathBuf> {
+        if !self.private_custody {
+            return self.charter_path();
+        }
+        let run = run_dir.file_name()?.to_str()?;
+        let purpose = if config.pure() { "pure" } else { "ordinary" };
+        Some(
+            self.private_home
+                .as_ref()?
+                .join("lanes/claude-execution")
+                .join(format!("{purpose}-{run}"))
+                .join(".claude/CLAUDE.md"),
+        )
     }
 
     fn backend_version(&self) -> &'static str {

@@ -1500,6 +1500,7 @@ fn entered_claude_home(home: &Path) -> Result<(crate::home::PrivateHomeGuard, Ow
 }
 
 fn prepare_private_claude_source_at(home: &Path) -> Result<PathBuf, LaneError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
     let (_guard, home_dir) = entered_claude_home(home)?;
     let tier = home.join("lanes");
     let owner = owner_identity().0;
@@ -1534,6 +1535,61 @@ fn prepare_private_claude_source_at(home: &Path) -> Result<PathBuf, LaneError> {
         path.push(component);
         parent = open_dir(&path, owner, owner, 0o700)?;
     }
+    let mut parent = open_dir(&home.join(".local"), owner, owner, 0o700)?;
+    let mut path = home.join(".local");
+    for component in ["share", "orchestration-instance", "docs", "tools"] {
+        match mkdirat(&parent, component, Mode::S_IRWXU) {
+            Ok(()) | Err(Errno::EEXIST) => {}
+            Err(error) => return Err(failure("credential-path", error.to_string())),
+        }
+        path.push(component);
+        parent = open_dir(&path, owner, owner, 0o700)?;
+    }
+    for name in [
+        "worker-charter.md",
+        "node-ssh",
+        "ssh_config",
+        "install-generation.json",
+    ] {
+        let target = path.join(name);
+        if !target.exists() {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&target)
+                .map_err(|error| failure("credential-path", error.to_string()))?;
+            file.sync_all()
+                .map_err(|error| failure("credential-path", error.to_string()))?;
+        }
+        #[cfg(test)]
+        if name != "install-generation.json"
+            && fs::metadata(&target).is_ok_and(|stat| stat.len() == 0)
+        {
+            fs::write(&target, b"synthetic worker charter or route\n")
+                .map_err(|error| failure("credential-path", error.to_string()))?;
+        }
+    }
+    #[cfg(test)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let program = home.join(".local/lib/claude-pinned/2.1.355/claude");
+        if !program.exists() {
+            fs::write(&program, b"synthetic-private-program\n")
+                .map_err(|error| failure("credential-path", error.to_string()))?;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700))
+                .map_err(|error| failure("credential-path", error.to_string()))?;
+        }
+        let digest = Sha256::digest(
+            fs::read(&program).map_err(|error| failure("credential-path", error.to_string()))?,
+        );
+        let record = json!({"phase":"complete","claude_sha256":hex_bytes(&digest)});
+        fs::write(path.join("install-generation.json"), record.to_string())
+            .map_err(|error| failure("credential-path", error.to_string()))?;
+        fs::write(home.join("lanes/.fixture-private-program"), b"fixture\n")
+            .map_err(|error| failure("credential-path", error.to_string()))?;
+    }
     Ok(source)
 }
 
@@ -1557,10 +1613,37 @@ pub fn private_claude_source_state() -> Result<Value, LaneError> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| failure("credential-path", "entered HOME is absent"))?;
-    let (_guard, _home_dir) = entered_claude_home(&home)?;
-    let path = home.join("lanes/claude");
-    match fs::symlink_metadata(&path) {
-        Ok(_) => Ok(json!({"state":"private"})),
+    private_claude_source_state_at(&home)
+}
+
+fn private_claude_source_state_at(home: &Path) -> Result<Value, LaneError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let (_guard, _home_dir) = entered_claude_home(home)?;
+    let marker = home.join("lanes/.claude-private-active");
+    match fs::symlink_metadata(&marker) {
+        Ok(stat) => {
+            if !stat.is_file()
+                || stat.uid() != owner_identity().0
+                || stat.mode() & 0o7777 != 0o600
+                || stat.nlink() != 1
+            {
+                return Err(failure(
+                    "credential-cutover-marker",
+                    "activation marker is unsafe",
+                ));
+            }
+            let source = home.join("lanes/claude");
+            if !fs::symlink_metadata(&source)
+                .map_err(|error| failure("credential-path", error.to_string()))?
+                .is_dir()
+            {
+                return Err(failure(
+                    "credential-cutover-marker",
+                    "private source is absent",
+                ));
+            }
+            Ok(json!({"state":"private"}))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({"state":"legacy"})),
         Err(error) => Err(failure("credential-path", error.to_string())),
     }
@@ -1569,19 +1652,12 @@ pub fn private_claude_source_state() -> Result<Value, LaneError> {
 fn inspect_private_claude_source_at(home: &Path) -> Result<Value, LaneError> {
     let (_guard, _home_dir) = entered_claude_home(home)?;
     let source = home.join("lanes/claude");
-    with_claude_authority_mode(
-        ClaudeMode::Read,
-        &source,
-        now_seconds()?,
-        || {
-            Err(failure(
-                "credential-cutover-gate",
-                "refresh is not admitted",
-            ))
-        },
-        now_milliseconds,
-        |authority| Ok(json!({"expires_at_ms":authority.expires_ms,"source":"loop-private"})),
-    )
+    let owner = owner_identity().0;
+    let directory = open_dir(&source, owner, owner, 0o700)?;
+    let _source_guard = lock_with(&directory, FlockArg::LockExclusive)?;
+    let authority = read_claude_source(&source)?;
+    let due = authority.needs_refresh(now_seconds()?);
+    Ok(json!({"expires_at_ms":authority.expires_ms,"source":"loop-private","due":due}))
 }
 
 /// Publish access-only Claude authority to one provider-selected execution
@@ -1616,6 +1692,7 @@ fn publish_private_claude_source_at(
     budget: u64,
 ) -> Result<Value, LaneError> {
     let (_guard, _home_dir) = entered_claude_home(home)?;
+    verify_private_claude_program(home)?;
     let tier = home.join("lanes");
     let owner = owner_identity().0;
     let parent = open_dir(&tier, owner, owner, 0o700)?;
@@ -1644,6 +1721,36 @@ fn publish_private_claude_source_at(
         Err(error) => return Err(failure("credential-path", error.to_string())),
     }
     let _state = open_dir(&destination.join(".claude"), owner, owner, 0o700)?;
+    let charter_source =
+        home.join(".local/share/orchestration-instance/docs/tools/worker-charter.md");
+    let charter = fs::read(&charter_source)
+        .map_err(|error| failure("credential-charter", error.to_string()))?;
+    if charter.is_empty() || charter.len() > 1024 * 1024 {
+        return Err(failure(
+            "credential-charter",
+            "bound charter has invalid size",
+        ));
+    }
+    lane_lifecycle::atomic_write(&destination.join(".claude/CLAUDE.md"), &charter)
+        .map_err(|error| failure("credential-charter", error.to_string()))?;
+    for name in ["node-ssh", "ssh_config"] {
+        let route = fs::read(
+            home.join(".local/share/orchestration-instance/docs/tools")
+                .join(name),
+        )
+        .map_err(|error| failure("credential-route", error.to_string()))?;
+        if route.is_empty() || route.len() > 1024 * 1024 {
+            return Err(failure("credential-route", "bound route has invalid size"));
+        }
+        let target = destination.join(".claude").join(name);
+        lane_lifecycle::atomic_write(&target, &route)
+            .map_err(|error| failure("credential-route", error.to_string()))?;
+        if name == "node-ssh" {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o700))
+                .map_err(|error| failure("credential-route", error.to_string()))?;
+        }
+    }
     lane_lifecycle::atomic_write(
         &destination.join("session-settings.json"),
         crate::driver::claude::PRIVATE_SETTINGS.as_bytes(),
@@ -1684,6 +1791,87 @@ fn publish_private_claude_source_at(
         },
     )?;
     Ok(json!({"home":destination,"authority":report}))
+}
+
+fn verify_private_claude_program(home: &Path) -> Result<(), LaneError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let record_path =
+        home.join(".local/share/orchestration-instance/docs/tools/install-generation.json");
+    let record_bytes = fs::read(&record_path)
+        .map_err(|error| failure("credential-program-pin", error.to_string()))?;
+    if record_bytes.is_empty() || record_bytes.len() > 1024 * 1024 {
+        return Err(failure(
+            "credential-program-pin",
+            "bound installation record has invalid size",
+        ));
+    }
+    let record: Value = serde_json::from_slice(&record_bytes)
+        .map_err(|error| failure("credential-program-pin", error.to_string()))?;
+    let expected = record["claude_sha256"].as_str().ok_or_else(|| {
+        failure(
+            "credential-program-pin",
+            "installation has no Claude digest",
+        )
+    })?;
+    let structure = {
+        #[cfg(test)]
+        {
+            if home.join("lanes/.fixture-private-program").exists() {
+                expected
+            } else {
+                CLAUDE_SCHEMA_PROGRAM_SHA256
+            }
+        }
+        #[cfg(not(test))]
+        {
+            CLAUDE_SCHEMA_PROGRAM_SHA256
+        }
+    };
+    if record["phase"] != "complete" || expected != structure {
+        return Err(failure(
+            "credential-program-pin",
+            "installation differs from credential structure record",
+        ));
+    }
+    let program = home.join(".local/lib/claude-pinned/2.1.355/claude");
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&program)
+        .map_err(|error| failure("credential-program-pin", error.to_string()))?;
+    let before = nix::sys::stat::fstat(&file)
+        .map_err(|error| failure("credential-program-pin", error.to_string()))?;
+    if SFlag::from_bits_truncate(before.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG
+        || before.st_size <= 0
+        || before.st_size > 1024 * 1024 * 1024
+    {
+        return Err(failure(
+            "credential-program-pin",
+            "bound Claude program is invalid",
+        ));
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; 65536];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|error| failure("credential-program-pin", error.to_string()))?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    let after = nix::sys::stat::fstat(&file)
+        .map_err(|error| failure("credential-program-pin", error.to_string()))?;
+    if FileStamp::from_stat(&before) != FileStamp::from_stat(&after)
+        || hex_bytes(&hash.finalize()) != expected
+    {
+        return Err(failure(
+            "credential-program-pin",
+            "bound Claude program changed or differs from reviewed digest",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4087,6 +4275,17 @@ esac
         let tier = root.path().join("lanes");
         let source = prepare_private_claude_source_at(root.path()).expect("source directory");
         assert_eq!(
+            private_claude_source_state_at(root.path()).expect("preparation is dormant")["state"],
+            "legacy"
+        );
+        let marker = tier.join(".claude-private-active");
+        fs::write(&marker, b"active\n").expect("cutover marker");
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).expect("marker mode");
+        assert_eq!(
+            private_claude_source_state_at(root.path()).expect("activated source")["state"],
+            "private"
+        );
+        assert_eq!(
             fs::metadata(&tier)
                 .expect("created private tier")
                 .permissions()
@@ -4111,10 +4310,29 @@ esac
         .expect("authority mode");
         let report = inspect_private_claude_source_at(root.path()).expect("value-free report");
         assert_eq!(report["expires_at_ms"], FAR_FUTURE_MS);
-        assert_eq!(report.as_object().expect("report fields").len(), 2);
+        assert_eq!(report.as_object().expect("report fields").len(), 3);
+        assert_eq!(report["due"], false);
+        let program = root.path().join(".local/lib/claude-pinned/2.1.355/claude");
+        let reviewed_program = fs::read(&program).expect("reviewed program");
+        fs::write(&program, b"changed-program\n").expect("change bound program");
+        assert_eq!(
+            publish_private_claude_source_at(root.path(), "run-1", "pure", 60)
+                .expect_err("changed program refuses publication")
+                .kind,
+            "credential-program-pin"
+        );
+        fs::write(&program, reviewed_program).expect("restore reviewed program");
         let publication = publish_private_claude_source_at(root.path(), "run-1", "pure", 60)
             .expect("access-only publication");
         let execution = PathBuf::from(publication["home"].as_str().expect("execution home"));
+        for name in ["CLAUDE.md", "node-ssh", "ssh_config"] {
+            assert!(
+                fs::read(execution.join(".claude").join(name))
+                    .expect("bound charter or route")
+                    .starts_with(b"synthetic"),
+                "{name} must be published to the loaded execution home"
+            );
+        }
         let projected: Value = serde_json::from_slice(
             &fs::read(execution.join(".claude/.credentials.json")).expect("projection"),
         )
