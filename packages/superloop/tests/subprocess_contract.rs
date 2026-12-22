@@ -900,16 +900,7 @@ fn driver_launch_forwards_argv_and_child_status() {
 fn driver_credential_binds_loop_and_fixed_private_request() {
     let directory = TestDir::new_safe("driver-credential");
     let (root, stub) = directory.prepare();
-    let (_, driver, settings, _) = driver_fixture(&directory);
-    let configured = fs::read_to_string(&settings).expect("workers settings");
-    fs::write(
-        &settings,
-        configured.replace(
-            "backend_argv = { codex = [\"/usr/bin/codex\"] }",
-            "backend_argv = { codex = [\"/usr/bin/codex\"], claude = [\"/usr/bin/claude\"] }",
-        ),
-    )
-    .expect("Claude vendor configuration");
+    let (_, driver, _, _) = driver_fixture(&directory);
     let log = root.join("credential-podman.log");
     let program = driver.to_str().expect("driver path");
     let accepted = run(
@@ -929,7 +920,36 @@ fn driver_credential_binds_loop_and_fixed_private_request() {
     assert_eq!(accepted.status.code(), Some(0), "{accepted:?}");
     let argv = fs::read_to_string(&log).expect("entered command");
     assert!(argv.contains(&format!("{program} _claude-provider prepare alpha")));
+    let inspect_log = root.join("inspect-credential-podman.log");
+    let inspected = run(
+        &root,
+        &stub,
+        &inspect_log,
+        0,
+        &[
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            program,
+            "--request",
+            "inspect",
+        ],
+    );
+    assert_eq!(inspected.status.code(), Some(0), "{inspected:?}");
+    assert!(
+        fs::read_to_string(&inspect_log)
+            .expect("inspection command")
+            .contains(&format!("{program} _claude-provider inspect alpha"))
+    );
     for words in [
+        vec![
+            "driver-credential",
+            "alpha",
+            "--driver-bin",
+            "/usr/bin/other",
+            "--request",
+            "prepare",
+        ],
         vec![
             "driver-credential",
             "alpha",

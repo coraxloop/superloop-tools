@@ -821,7 +821,7 @@ fn execute<R: Runner, W: io::Write>(
                 caller_home,
                 record,
                 runs_root,
-                Some("claude"),
+                None,
             )?;
             if Path::new(&settings.driver_argv[0]) != driver_bin {
                 return Err(LoopError::refusal(
