@@ -3014,7 +3014,7 @@ fn execute_with_clock(
                 forwarded_signal().unwrap_or("unknown")
             ))
         }
-        Err(_) if capacity_seen => Some("driver-error".to_owned()),
+        Err(_) if capacity_seen && refusal.is_none() => Some("driver-error".to_owned()),
         _ => None,
     };
     let natural_signal = match &child_result {
