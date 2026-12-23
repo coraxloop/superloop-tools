@@ -96,7 +96,7 @@ An item's area is the subject of what must change to discharge it, and the secti
 
 **Problem (Child results carry typed driver error kinds)** · `prob:driver:child-errors-have-typed-kinds`
 
-**OPEN.** (2026-12-23, release review D1 and better option B) Child results currently carry `Err(String)`, and report cause and refusal token are chosen partly by message prefix. Give refusals, pool refusals, budget stops and driver failures distinct error kinds, then choose the report cause and refusal token by kind so a new cause arm cannot swallow a known refusal. The capacity-only `driver-error` arm is the narrow repair for this release; the typed result belongs to a later change.
+**OPEN.** (2026-12-23) A new cause arm put `cause=driver-error` beside a classed refusal's `refusal=` token. Child results carry `Err(String)`, and report cause and refusal token are chosen partly by message prefix. Give refusals, pool refusals, budget stops and driver failures distinct error kinds, then choose the report cause and refusal token by kind so a new arm cannot swallow a known refusal. The capacity-only `driver-error` arm repairs the observed line; the typed result belongs to a later change.
 
 **Problem (A command refusal has a countable event)** · `prob:driver:command-refusals-have-countable-events`
 
