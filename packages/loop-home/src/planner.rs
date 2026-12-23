@@ -318,7 +318,7 @@ fn entry_plan_inner(
                 )
             });
         let absent_keyring = if gpg_bridge && !keyless_query {
-            "if [ ! -d \"$gpg_dir\" ]; then printf 'superloop: gpg-keyring-absent: registered directory %s is missing (default: %s); create it at mode 0700 and establish a fresh key there. Keep the default directory until a signature through the registered one verifies; for owner-authorized carry see ~/.local/share/doc/superloop-tools/packages/loop-home/README.md.\\n' \"$gpg_dir\" \"$h/.gnupg\" >&2; exit 1; fi\n"
+            "if [ ! -d \"$gpg_dir\" ]; then printf 'superloop: gpg-keyring-absent: registered directory %s is missing (default: %s); create it at mode 0700 and establish a fresh key there (alg:signing:establish-a-loop-signing-key). Keep the default directory until a signature through the registered one verifies; for owner-authorized carry see ~/.local/share/doc/superloop-tools/packages/loop-home/README.md.\\n' \"$gpg_dir\" \"$h/.gnupg\" >&2; exit 1; fi\n"
         } else {
             ""
         };

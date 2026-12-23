@@ -74,18 +74,13 @@ impl AttemptWall {
         (result.bound_seconds > 0 && result.wall_seconds >= result.bound_seconds).then_some(result)
     }
 
-    /// Add the cause to a failed run report without changing its verdict.
-    pub fn annotate_report(self, report: &mut Vec<u8>) {
-        if report.last() == Some(&b'\n') {
-            report.pop();
-        }
-        report.extend_from_slice(
-            format!(
-                " cause=attempt-wall attempt_elapsed_seconds={} attempt_bound_seconds={}\n",
-                self.wall_seconds, self.bound_seconds
-            )
-            .as_bytes(),
-        );
+    /// Format the cause selected for a failed attempt-wall end.
+    #[must_use]
+    pub fn cause(self) -> String {
+        format!(
+            "attempt-wall attempt_elapsed_seconds={} attempt_bound_seconds={}",
+            self.wall_seconds, self.bound_seconds
+        )
     }
 }
 
@@ -2970,6 +2965,7 @@ fn execute_with_clock(
         )
         .is_ok()
     });
+    let natural_child_end = matches!(&child_result, Ok(ChildResult::Natural(_)));
     let failed_result = matches!(&child_result, Ok(ChildResult::Natural(exit)) if !exit.success())
         || matches!(&child_result, Ok(ChildResult::Terminal(result)) if result.is_error());
     let rejection = (failed_result
@@ -3009,6 +3005,16 @@ fn execute_with_clock(
             forwarded_signal().unwrap_or("unknown")
         )),
         Ok(ChildResult::NotStarted(signal)) => Some(format!("driver-signal-{signal}")),
+        Ok(ChildResult::Natural(_))
+            if capacity_end == "model-at-capacity; retry-stopped"
+                && forwarded_signal().is_some() =>
+        {
+            Some(format!(
+                "driver-signal-{}",
+                forwarded_signal().unwrap_or("unknown")
+            ))
+        }
+        Err(_) => Some("driver-error".to_owned()),
         _ => None,
     };
     let natural_signal = match &child_result {
@@ -3097,7 +3103,11 @@ fn execute_with_clock(
         attempt_wall,
         provider_cause: if rejection.is_some() {
             Some("rate-limit")
-        } else if capacity_seen && capacity_end.starts_with("model-at-capacity") {
+        } else if natural_child_end
+            && driver_cause.is_none()
+            && capacity_seen
+            && capacity_end.starts_with("model-at-capacity")
+        {
             Some("model-at-capacity")
         } else {
             None
@@ -5458,27 +5468,20 @@ struct CauseEvidence {
 
 impl CauseEvidence {
     fn select(self) -> Option<String> {
-        self.attempt_wall
-            .map(|end| {
-                format!(
-                    "attempt-wall attempt_elapsed_seconds={} attempt_bound_seconds={}",
-                    end.wall_seconds, end.bound_seconds
-                )
-            })
-            .or_else(|| {
-                if let Some(provider_cause) = self.provider_cause {
-                    Some(provider_cause.to_owned())
-                } else if let Some(driver_cause) = self.driver_cause {
-                    Some(driver_cause)
-                } else if self.parent_lost {
-                    Some("parent-loss".to_owned())
-                } else if let Some(natural_signal) = self.natural_signal {
-                    Some(natural_signal)
-                } else {
-                    self.incomplete_client
-                        .map(|exit| client_end_observation(exit, self.stderr_published))
-                }
-            })
+        self.attempt_wall.map(AttemptWall::cause).or_else(|| {
+            if let Some(provider_cause) = self.provider_cause {
+                Some(provider_cause.to_owned())
+            } else if let Some(driver_cause) = self.driver_cause {
+                Some(driver_cause)
+            } else if self.parent_lost {
+                Some("parent-loss".to_owned())
+            } else if let Some(natural_signal) = self.natural_signal {
+                Some(natural_signal)
+            } else {
+                self.incomplete_client
+                    .map(|exit| client_end_observation(exit, self.stderr_published))
+            }
+        })
     }
 }
 
@@ -7980,7 +7983,7 @@ mod tests {
         );
         let mut report =
             super::report_bytes("dispatch", 1, 10, 2, super::Verdict::Failed, 0, "/runs/R");
-        end.annotate_report(&mut report);
+        super::annotate_cause(&mut report, &end.cause());
         assert_eq!(report, b"RUN-REPORT lane=dispatch exit=1 wall=10s budget=2s verdict=FAILED dir=/runs/R cause=attempt-wall attempt_elapsed_seconds=9 attempt_bound_seconds=8\n");
         for invalid in [
             "attempt-wall wall_seconds=9 bound_seconds=0\n",

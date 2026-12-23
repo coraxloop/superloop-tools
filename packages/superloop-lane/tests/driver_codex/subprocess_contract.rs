@@ -1713,6 +1713,7 @@ fn capacity_early_exits_name_the_signal_or_runtime_failure() {
             "model-at-capacity; retry-stopped",
         ),
         ("clock", "capacity-before-retry", "clock sample failed"),
+        ("clock", "capacity-waiting", "clock sample failed"),
         ("clock", "capacity-wait-recorded", "clock sample failed"),
         ("brief", "capacity-before-retry", "capacity resume brief:"),
         ("input", "capacity-before-retry", "capacity resume input:"),
@@ -1766,6 +1767,14 @@ fn capacity_early_exits_name_the_signal_or_runtime_failure() {
         assert!(!record.contains("bound-reached"), "{record}");
         assert!(!String::from_utf8_lossy(&harness.read("argv")).contains("resume\n"));
         assert!(String::from_utf8_lossy(&result.stdout).contains("capacity_attempts=1"));
+        let report = String::from_utf8_lossy(&result.stdout);
+        let expected_cause = if fault == "signal" {
+            "cause=driver-signal-SIGTERM"
+        } else {
+            "cause=driver-error"
+        };
+        assert!(report.contains(expected_cause), "{fault}: {report}");
+        assert!(!report.contains("cause=model-at-capacity"), "{fault}: {report}");
         if fault != "signal" {
             assert!(String::from_utf8_lossy(&result.stdout).contains("runtime_failure"));
         }
@@ -1885,6 +1894,10 @@ fn termination_during_a_controlled_capacity_wait_stops_retry() {
     assert!(!String::from_utf8_lossy(&harness.read("argv")).contains("resume\n"));
     assert!(
         String::from_utf8_lossy(&result.stdout).contains("capacity_attempts=1 capacity_waits=0s")
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("cause=driver-signal-SIGTERM"),
+        "{result:?}"
     );
 }
 

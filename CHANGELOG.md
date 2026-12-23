@@ -8,16 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- A failed client process without a terminal turn event reports its observed status only after known causes (attempt wall, rate limit, capacity, driver signal and parent loss); stderr evidence is named when published.
-
-### Compatibility
-
-- A signal ending without a turn result now uses `cause=client-ended-without-turn-result client_status=signal-N` instead of `cause=child-signal-N`.
-- The pre-custody GnuPG bridge refuses signing when its registered directory is absent, naming that directory and the default home; create the registered directory at mode 0700 and establish a fresh key there (`[ORCHESTRATION-alg:signing:establish-a-loop-signing-key]`), or carry only its signing subkey with owner authorization (`[ORCHESTRATION-alg:signing:migrate-loops-under-one-identity]`), setting aside the default directory only after a signature verifies.
+- A failed client process without a terminal turn event reports its observed status only after known causes (attempt wall, rate limit, capacity, driver signal and parent loss); stderr evidence is named when published, while the routine approval notice is excluded as a cause.
 
 ### Changed
 
+- Compatibility: `RATE-LIMITED` and exhausted-capacity lines now carry `cause=rate-limit` and `cause=model-at-capacity`; `parent-loss` outranks a child signal; Agy lines add `denied_actions=N`. The cause appears once, after capacity and denied-action fields. A driver error during capacity retry uses `cause=driver-error`, and a forwarded stop uses `cause=driver-signal-SIGTERM`. A signal ending without a turn result now uses `cause=client-ended-without-turn-result client_status=signal-N` instead of `cause=child-signal-N`.
+
+- Compatibility: The pre-custody GnuPG bridge refuses every call except version, help and configuration queries when its registered directory is absent, naming that directory and the default home; create the registered directory at mode 0700 and establish a fresh key there (`[ORCHESTRATION-alg:signing:establish-a-loop-signing-key]`), or carry only its signing subkey with owner authorization (`[ORCHESTRATION-alg:signing:migrate-loops-under-one-identity]`), setting aside the default directory only after a signature verifies.
+
 - Select superloop-lint v0.33.0 for the tools build and checks.
+
 - Count Agy result `denied_actions` beside the verdict; record the remaining Codex event and real Claude stream evidence as open work without inferring a count from worker prose.
 
 ## [0.30.1] - 2026-12-22
@@ -56,13 +56,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - Add host-owned mode-0700 `tmp/session/` beneath each loop's temporary cache root for host session files. Ordinary entry and provisioning create or check it; inspection remains read-only. Compatibility: `superloop verify` reports status 3 for an existing loop missing the tier until its next ordinary entry or provisioning. Entry does not move files from `tmp/lanes/session/`; a correctly owned tier with another mode is corrected to 0700 without replacing its contents.
+
 - Add a documented, ignored measurement B fixture with independently filed small and tenfold unrelated-history request stores, alternating four samples per store and reporting its build profiles. Request-lock release lines now carry `read_bytes`, `hashed_bytes`, `byte_overflow`, `owner_thread_cpu_ms` and `helper_cpu_ms:null`; helper-process CPU remains unavailable. Two thread observer functions in `request-core` and `execute-command` count digest submissions under a held request lock. This is fixture evidence, not an installed measurement command or live-node acceptance.
+
 - Record workspace route receipt, node-start acknowledgement, terminal reception and final-frame write on the door's clock, with observed final-write attempts and successes. The node sends `started` after receiving `start` under workspace protocol 2. Workspace effects record the directly observed judgement wall; workspace `mediation_wall_seconds` is always null, while unobserved compute spans and final-write counts remain null. The reply uses the effect's observed walls.
 
-### Changed
-
 - Select `superloop-lint` v0.28.1 for tools builds and checks. Compatibility: operations installs that linter before building; Meson admits only a checker whose embedded commit matches the selected revision, supplied through `SUPERLOOP_LINTER_BINARY`.
+
 - Require a prepared Claude home for ordinary launch. Preparation creates the managed `CLAUDE.md` link to a nonempty, readable instance publication; launch refuses a missing, regular or foreign link with the remedy `prepare-signin-home --backend claude LOOP --dry-run`. Compatibility: retire every estate Claude `CLAUDE.md` copy map before preparing homes, including periodic and instance-install reapplication; then dry-run, review and apply preparation before launch. A map that writes through a managed link changes the publication. Preparation replaces an exact regular copy; remove a differing copy before retrying. `--charter` is refused for Claude. Claude launch now emits `refusal=claude-charter-source`, `refusal=claude-charter-link`, `refusal=claude-home-path`, `refusal=claude-home-owner-mode` and `refusal=claude-home-locked`. Derived read narrowing takes effect only when `sandbox.enabled` is true; preparation and drift output report a disabled sandbox but do not enable it. Absent `settings.json` is recreated with required read entries while preserving owner settings. Codex preparation refuses `AGENTS.override.md` as `codex-charter-override`; inspection errors use `codex-charter-override-inspection:<kind>`. Charter observation gains `override_path`, nullable `override_present` and `override_error_kind` in `backend-settings.json`.
+
 - Require a paired install of the door service, boxed stub, box template and node runner for workspace protocol 2. A mixed pair refuses workspace requests; an older boxed stub can refuse a reply after output was delivered because it requires numeric final walls. Older record readers refuse the new optional `workspace_route`, `judgement_wall_seconds` and nullable completed-workspace walls. Retained runs receive the stub through the explicit repin step before their next round.
 
 ### Fixed
