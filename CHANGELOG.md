@@ -18,7 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - Select superloop-lint v0.33.0 for the tools build and checks.
-- Record the missing command-refusal event evidence as open work; no refusal count is inferred from worker prose or a completed turn.
+- Count Agy result `denied_actions` beside the verdict; record the remaining Codex event and real Claude stream evidence as open work without inferring a count from worker prose.
 
 ## [0.30.1] - 2026-12-22
 

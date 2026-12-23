@@ -1381,6 +1381,7 @@ fn agy_empty_denied_result_refuses() {
         report.contains(" refusal=agy-denied-action-empty-result\n"),
         "{report}"
     );
+    assert!(report.contains(" denied_actions=1"), "{report}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("RUN-REPORT lane=step exit=1"));
     let stderr = fs::read_to_string(run_dir.join("stderr.txt")).expect("stderr evidence");
     assert!(stderr.contains("denied_actions=[read_file]"), "{stderr}");
