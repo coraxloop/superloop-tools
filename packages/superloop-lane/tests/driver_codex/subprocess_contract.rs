@@ -1774,7 +1774,10 @@ fn capacity_early_exits_name_the_signal_or_runtime_failure() {
             "cause=driver-error"
         };
         assert!(report.contains(expected_cause), "{fault}: {report}");
-        assert!(!report.contains("cause=model-at-capacity"), "{fault}: {report}");
+        assert!(
+            !report.contains("cause=model-at-capacity"),
+            "{fault}: {report}"
+        );
         if fault != "signal" {
             assert!(String::from_utf8_lossy(&result.stdout).contains("runtime_failure"));
         }
