@@ -14,11 +14,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- Compatibility: `RATE-LIMITED` and exhausted-capacity lines now carry `cause=rate-limit` and `cause=model-at-capacity`; `parent-loss` outranks a child signal; Agy lines add `denied_actions=N`. The cause appears once, after capacity and denied-action fields. A driver error during capacity retry uses `cause=driver-error`, and a forwarded stop uses `cause=driver-signal-SIGTERM`. A signal ending without a turn result now uses `cause=client-ended-without-turn-result client_status=signal-N` instead of `cause=child-signal-N`.
+- Compatibility: `RATE-LIMITED` and exhausted-capacity lines now carry `cause=rate-limit` and `cause=model-at-capacity`; `parent-loss` outranks a child signal; Agy lines add `denied_actions=N`. The cause appears once, after capacity and denied-action fields. After a capacity rejection, a driver error uses `cause=driver-error` and a forwarded stop uses `cause=driver-signal-SIGTERM` or `cause=driver-signal-SIGINT`. Classed refusals keep their `refusal=` token without a conflicting driver cause. A signal ending without a turn result now uses `cause=client-ended-without-turn-result client_status=signal-N` instead of `cause=child-signal-N`.
 
 - Compatibility: The pre-custody GnuPG bridge refuses every call except version, help and configuration queries when its registered directory is absent, naming that directory and the default home; create the registered directory at mode 0700 and establish a fresh key there (`[ORCHESTRATION-alg:signing:establish-a-loop-signing-key]`), or carry only its signing subkey with owner authorization (`[ORCHESTRATION-alg:signing:migrate-loops-under-one-identity]`), setting aside the default directory only after a signature verifies.
 
-- Select superloop-lint v0.33.0 for the tools build and checks.
+- Select superloop-lint v0.33.0 for the tools build and checks. Compatibility: operations installs the 0.33.0 checker and selects it through `SUPERLOOP_LINTER_BINARY` before building.
 
 - Count Agy result `denied_actions` beside the verdict; record the remaining Codex event and real Claude stream evidence as open work without inferring a count from worker prose.
 

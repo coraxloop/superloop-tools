@@ -3014,7 +3014,7 @@ fn execute_with_clock(
                 forwarded_signal().unwrap_or("unknown")
             ))
         }
-        Err(_) => Some("driver-error".to_owned()),
+        Err(_) if capacity_seen => Some("driver-error".to_owned()),
         _ => None,
     };
     let natural_signal = match &child_result {
@@ -6805,9 +6805,12 @@ mod tests {
             let report =
                 fs::read_to_string(run_dir.join("run-report.txt")).expect("durable report");
             if token {
-                assert!(
-                    report.contains(" refusal=test-input-too-large\n"),
-                    "{report}"
+                assert_eq!(
+                    report,
+                    format!(
+                        "RUN-REPORT lane=dispatch exit=1 wall=0s budget=60s verdict=FAILED dir={} refusal=test-input-too-large\n",
+                        run_dir.display()
+                    )
                 );
             } else {
                 assert!(!report.contains(" refusal="), "{report}");
