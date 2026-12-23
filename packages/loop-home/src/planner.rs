@@ -296,8 +296,18 @@ fn entry_plan_inner(
         )
     });
     let pre_custody_selection = if custody.is_none() {
+        let gpg_bridge = command.first().is_some_and(|word| word == "/usr/bin/gpg");
+        let keyless_query = command.len() == 2
+            && command
+                .get(1)
+                .is_some_and(|word| matches!(word.as_str(), "--version" | "--help" | "-h"));
+        let absent_keyring = if gpg_bridge && !keyless_query {
+            "if [ ! -d \"$gpg_dir\" ]; then printf 'superloop: gpg-keyring-absent: create the registered directory %s first; if this loop has a key in the GnuPG default directory, this loop must enter its own entry, export and import that key into the registered directory, then empty the default directory.\\n' \"$gpg_dir\" >&2; exit 1; fi\n"
+        } else {
+            ""
+        };
         format!(
-            "gpg_dir=\"$h\"/.config/gpg-loops/{}\ngpg_environment=\nif [ -d \"$gpg_dir\" ]; then gpg_environment=\"GNUPGHOME=$gpg_dir\"; fi\n",
+            "gpg_dir=\"$h\"/.config/gpg-loops/{}\ngpg_environment=\n{absent_keyring}if [ -d \"$gpg_dir\" ]; then gpg_environment=\"GNUPGHOME=$gpg_dir\"; fi\n",
             shell_word(&record.name),
         )
     } else {

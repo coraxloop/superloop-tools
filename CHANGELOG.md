@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - A failed client process without a terminal turn event now identifies its observed status and the unknown cause in the run report; the routine Codex approval notice is excluded from stderr causes.
+- Compatibility: the pre-custody GnuPG bridge now refuses signing when its registered keyring directory is absent, naming that directory; each affected loop creates it, enters its own entry to export any key from the GnuPG default directory and import it into the registered directory, then empties the default directory. Exact `--version` and help queries still run without the registered directory.
 
 ### Changed
 
