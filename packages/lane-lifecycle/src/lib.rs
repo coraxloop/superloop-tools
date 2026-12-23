@@ -3093,28 +3093,22 @@ fn execute_with_clock(
     let attempt_wall = (failed_result && !zero_exit_terminal_error)
         .then(|| step_attempt_wall(backend, &run_dir))
         .flatten();
-    let cause = attempt_wall
-        .map(|end| {
-            format!(
-                "attempt-wall attempt_elapsed_seconds={} attempt_bound_seconds={}",
-                end.wall_seconds, end.bound_seconds
-            )
-        })
-        .or_else(|| {
-            if rejection.is_some() {
-                Some("rate-limit".to_owned())
-            } else if capacity_seen && capacity_end.starts_with("model-at-capacity") {
-                Some("model-at-capacity".to_owned())
-            } else if let Some(driver_cause) = driver_cause {
-                Some(driver_cause)
-            } else if parent_lost {
-                Some("parent-loss".to_owned())
-            } else if let Some(natural_signal) = natural_signal {
-                Some(natural_signal)
-            } else {
-                incomplete_client.map(|exit| client_end_observation(exit, diagnostic.is_some()))
-            }
-        });
+    let cause = CauseEvidence {
+        attempt_wall,
+        provider_cause: if rejection.is_some() {
+            Some("rate-limit")
+        } else if capacity_seen && capacity_end.starts_with("model-at-capacity") {
+            Some("model-at-capacity")
+        } else {
+            None
+        },
+        driver_cause,
+        parent_lost,
+        natural_signal,
+        incomplete_client,
+        stderr_published: diagnostic.is_some(),
+    }
+    .select();
     if let Some(cause) = &cause {
         annotate_cause(&mut report, cause);
     }
@@ -5449,6 +5443,43 @@ fn create_append_file(path: &Path) -> io::Result<()> {
         .append(true)
         .open(path)
         .map(|_file| ())
+}
+
+/// Facts from the step, kept separate so report cause precedence has one owner.
+struct CauseEvidence {
+    attempt_wall: Option<AttemptWall>,
+    provider_cause: Option<&'static str>,
+    driver_cause: Option<String>,
+    parent_lost: bool,
+    natural_signal: Option<String>,
+    incomplete_client: Option<ExitStatus>,
+    stderr_published: bool,
+}
+
+impl CauseEvidence {
+    fn select(self) -> Option<String> {
+        self.attempt_wall
+            .map(|end| {
+                format!(
+                    "attempt-wall attempt_elapsed_seconds={} attempt_bound_seconds={}",
+                    end.wall_seconds, end.bound_seconds
+                )
+            })
+            .or_else(|| {
+                if let Some(provider_cause) = self.provider_cause {
+                    Some(provider_cause.to_owned())
+                } else if let Some(driver_cause) = self.driver_cause {
+                    Some(driver_cause)
+                } else if self.parent_lost {
+                    Some("parent-loss".to_owned())
+                } else if let Some(natural_signal) = self.natural_signal {
+                    Some(natural_signal)
+                } else {
+                    self.incomplete_client
+                        .map(|exit| client_end_observation(exit, self.stderr_published))
+                }
+            })
+    }
 }
 
 /// Describe an incomplete client exit without inferring the cause from a runtime status.
@@ -7889,9 +7920,21 @@ mod tests {
     /// ´test:unit:parent-loss-report-line-has-one-cause´
     #[test]
     fn parent_loss_report_line_has_one_cause() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let cause = super::CauseEvidence {
+            attempt_wall: None,
+            provider_cause: None,
+            driver_cause: None,
+            parent_lost: true,
+            natural_signal: None,
+            incomplete_client: Some(std::process::ExitStatus::from_raw(1 << 8)),
+            stderr_published: false,
+        }
+        .select()
+        .expect("parent loss cause");
         let mut report =
             super::report_bytes("lane", 1, 0, 60, super::Verdict::Failed, 0, "/runs/R");
-        super::annotate_cause(&mut report, "parent-loss");
+        super::annotate_cause(&mut report, &cause);
         assert_eq!(report, b"RUN-REPORT lane=lane exit=1 wall=0s budget=60s verdict=FAILED dir=/runs/R cause=parent-loss\n");
     }
 
