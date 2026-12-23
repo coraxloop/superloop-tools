@@ -540,7 +540,7 @@ fn host_child_neither_receives_nor_publishes_an_attempt_end() {
         b"attempt-wall wall_seconds=9 bound_seconds=8\n"
     );
     let expected = format!(
-        "RUN-REPORT lane=host exit=1 wall=0s budget=2s verdict=FAILED dir={}\n",
+        "RUN-REPORT lane=host exit=1 wall=0s budget=2s verdict=FAILED dir={} cause=client-ended-without-turn-result client_status=runtime-exit-1 client_cause=unknown-to-driver\n",
         directory.display()
     );
     assert_eq!(without_settings(&result.stdout), expected.as_bytes());
@@ -3067,7 +3067,7 @@ fn undeclared_child_status_is_mapped_to_shared_failure() {
     );
 
     assert_eq!(result.status.code(), Some(1));
-    let expected = b"RUN-REPORT lane=lane exit=1 wall=Ns budget=60s verdict=FAILED dir=$RUN_DIR\n";
+    let expected = b"RUN-REPORT lane=lane exit=1 wall=Ns budget=60s verdict=FAILED dir=$RUN_DIR cause=client-ended-without-turn-result client_status=runtime-exit-7 client_cause=unknown-to-driver\n";
     assert_eq!(normalize(&harness, &run_dir, &result.stdout), expected);
 }
 

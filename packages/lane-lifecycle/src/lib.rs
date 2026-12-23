@@ -385,6 +385,7 @@ fn step_stderr_diagnostic(name: &str, path: &Path, start: u64) -> Option<Vec<u8>
     let mut lines = text
         .lines()
         .filter(|line| !line.is_empty())
+        .filter(|line| !line.contains("This thread is configured to ask a human for approval"))
         .rev()
         .take(3)
         .collect::<Vec<_>>();
@@ -2996,6 +2997,17 @@ fn execute_with_clock(
         _ if initial_parent != nix::unistd::getppid() => Some("parent-loss".to_owned()),
         _ => None,
     };
+    let incomplete_client = match &child_result {
+        Ok(ChildResult::Natural(exit))
+            if !exit.success() && step_attempt_wall(backend, &run_dir).is_none() =>
+        {
+            step_region
+                .as_deref()
+                .is_none_or(|events| backend.terminal_result(events).is_none())
+                .then(|| client_end_observation(*exit))
+        }
+        _ => None,
+    };
     let (status, verdict, diagnostic, mut stderr_diagnostic) = match child_result {
         Ok(ChildResult::Natural(exit)) if exit.success() && wall > effective.budget => {
             (0, Verdict::OverBudget, None, None)
@@ -3055,8 +3067,11 @@ fn execute_with_clock(
         suspend_gap,
         &run_text,
     );
-    if let Some(cause) = &exit_cause {
+    if let Some(cause) = &exit_cause.filter(|_| incomplete_client.is_none()) {
         annotate_cause(&mut report, cause);
+    }
+    if let Some(observation) = &incomplete_client {
+        annotate_cause(&mut report, observation);
     }
     annotate_suspend_resumes(&mut report, suspend_resumes);
     annotate_capacity_attempts(&mut report, capacity_seen, attempts, &capacity_waits);
@@ -5402,6 +5417,23 @@ fn create_append_file(path: &Path) -> io::Result<()> {
 /// not. It is a measurement rather than an outcome, so it qualifies whichever
 /// verdict the step earned instead of replacing it, and it is what makes the
 /// awake `wall` reconcile with the time an observer outside the host saw pass.
+fn client_end_observation(status: ExitStatus) -> String {
+    if let Some(signal) = status.signal() {
+        return format!("client-ended-without-turn-result client_status=signal-{signal}");
+    }
+    let code = status.code().unwrap_or_default();
+    if code > 128 {
+        format!(
+            "client-ended-without-turn-result client_status=runtime-exit-{code} signal_consistent_with={0}",
+            code - 128
+        )
+    } else {
+        format!(
+            "client-ended-without-turn-result client_status=runtime-exit-{code} client_cause=unknown-to-driver"
+        )
+    }
+}
+
 fn report_bytes(
     name: &str,
     status: u8,
@@ -7777,6 +7809,37 @@ mod tests {
             diagnostic,
             b"test-lane: runtime_failure: child stderr: error: unexpected argument '--ask-for-approval' found\n"
         );
+    }
+
+    /// The runtime status is evidence, while a cause inside the runtime is not.
+    /// ´claim:lifecycle:client-end-report-names-only-observed-status´
+    /// ´test:unit:client-end-report-uses-observed-status-without-guessing-a-cause´
+    #[test]
+    fn client_end_report_uses_observed_status_without_guessing_a_cause() {
+        use std::os::unix::process::ExitStatusExt as _;
+        assert_eq!(
+            super::client_end_observation(std::process::ExitStatus::from_raw(1 << 8)),
+            "client-ended-without-turn-result client_status=runtime-exit-1 client_cause=unknown-to-driver"
+        );
+        assert_eq!(
+            super::client_end_observation(std::process::ExitStatus::from_raw(143 << 8)),
+            "client-ended-without-turn-result client_status=runtime-exit-143 signal_consistent_with=15"
+        );
+    }
+
+    /// A routine launch notice cannot explain a failed child.
+    /// ´claim:lifecycle:routine-approval-notice-is-not-a-failure-cause´
+    /// ´test:unit:routine-approval-notice-is-not-a-stderr-cause´
+    #[test]
+    fn routine_approval_notice_is_not_a_stderr_cause() {
+        let fixture = FreshRunFixture::new("stderr-notice");
+        let path = fixture.candidate(1);
+        fs::write(
+            &path,
+            b"This thread is configured to ask a human for approval before commands run.\n",
+        )
+        .expect("stderr fixture");
+        assert!(super::step_stderr_diagnostic("test-lane", &path, 0).is_none());
     }
 
     /// # Panics

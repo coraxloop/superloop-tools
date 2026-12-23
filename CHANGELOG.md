@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- A failed client process without a terminal turn event now identifies its observed status and the unknown cause in the run report; the routine Codex approval notice is excluded from stderr causes.
+
 ## [0.30.1] - 2026-12-22
 
 ### Fixed
