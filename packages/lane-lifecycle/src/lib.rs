@@ -7885,6 +7885,7 @@ mod tests {
     }
 
     /// Parent loss remains the named cause in the complete report shape.
+    /// ´claim:lifecycle:parent-loss-remains-one-report-cause´
     /// ´test:unit:parent-loss-report-line-has-one-cause´
     #[test]
     fn parent_loss_report_line_has_one_cause() {
