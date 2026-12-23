@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - A failed client process without a terminal turn event now identifies its observed status and the unknown cause in the run report; the routine Codex approval notice is excluded from stderr causes.
 
+### Changed
+
+- Record the missing command-refusal event evidence as open work; no refusal count is inferred from worker prose or a completed turn.
+
 ## [0.30.1] - 2026-12-22
 
 ### Fixed

@@ -1,5 +1,9 @@
 # Backlog of the tools repository · `plan:toolsbacklog:superloop-tools-backlog`
 
+**Problem (A command refusal has a countable event)** · `prob:driver:command-refusals-have-countable-events`
+
+**OPEN.** (2026-12-23) The recorded Codex fixtures carry assistant messages and turn endings, Claude fixtures carry result endings, and Agy fixtures carry denied-action aggregates for pure-mode policy, but none establishes a per-command event that distinguishes a sandbox refusal before execution from a command that ran and failed. The shared lifecycle must not infer that count from prose, stderr or a successful turn. Capture and specify a stable refusal event for each backend that supplies one, then count only that event in the run report as an observation beside the verdict; the backend event reader owns interpretation and lane-lifecycle owns report publication.
+
 This backlog holds the open work that a change to this repository discharges: its packages, its Meson layer, the linter, the public pack, the lane drivers and the capability door, with their tests and their documents. It holds open work only, and every item keeps the label it was minted with for life: the kind of the label says what the item is, and the first word of its first paragraph says where the item stands.
 
 ## Priorities · `sec:toolsbacklog:priorities`
