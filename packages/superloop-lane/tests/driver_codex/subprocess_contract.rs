@@ -540,7 +540,7 @@ fn host_child_neither_receives_nor_publishes_an_attempt_end() {
         b"attempt-wall wall_seconds=9 bound_seconds=8\n"
     );
     let expected = format!(
-        "RUN-REPORT lane=host exit=1 wall=0s budget=2s verdict=FAILED dir={}\n",
+        "RUN-REPORT lane=host exit=1 wall=0s budget=2s verdict=FAILED dir={} cause=client-ended-without-turn-result client_status=runtime-exit-1 client_cause=unknown-to-driver\n",
         directory.display()
     );
     assert_eq!(without_settings(&result.stdout), expected.as_bytes());
@@ -1713,6 +1713,7 @@ fn capacity_early_exits_name_the_signal_or_runtime_failure() {
             "model-at-capacity; retry-stopped",
         ),
         ("clock", "capacity-before-retry", "clock sample failed"),
+        ("clock", "capacity-waiting", "clock sample failed"),
         ("clock", "capacity-wait-recorded", "clock sample failed"),
         ("brief", "capacity-before-retry", "capacity resume brief:"),
         ("input", "capacity-before-retry", "capacity resume input:"),
@@ -1766,6 +1767,17 @@ fn capacity_early_exits_name_the_signal_or_runtime_failure() {
         assert!(!record.contains("bound-reached"), "{record}");
         assert!(!String::from_utf8_lossy(&harness.read("argv")).contains("resume\n"));
         assert!(String::from_utf8_lossy(&result.stdout).contains("capacity_attempts=1"));
+        let report = String::from_utf8_lossy(&result.stdout);
+        let expected_cause = if fault == "signal" {
+            "cause=driver-signal-SIGTERM"
+        } else {
+            "cause=driver-error"
+        };
+        assert!(report.contains(expected_cause), "{fault}: {report}");
+        assert!(
+            !report.contains("cause=model-at-capacity"),
+            "{fault}: {report}"
+        );
         if fault != "signal" {
             assert!(String::from_utf8_lossy(&result.stdout).contains("runtime_failure"));
         }
@@ -1885,6 +1897,10 @@ fn termination_during_a_controlled_capacity_wait_stops_retry() {
     assert!(!String::from_utf8_lossy(&harness.read("argv")).contains("resume\n"));
     assert!(
         String::from_utf8_lossy(&result.stdout).contains("capacity_attempts=1 capacity_waits=0s")
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("cause=driver-signal-SIGTERM"),
+        "{result:?}"
     );
 }
 
@@ -2162,6 +2178,25 @@ fn model_capacity_stops_at_the_fourth_attempt() {
         "attempt=1 result=model-at-capacity retry_in=60s\nattempt=1 waited=60s\nattempt=2 result=model-at-capacity retry_in=120s\nattempt=2 waited=120s\nattempt=3 result=model-at-capacity retry_in=240s\nattempt=3 waited=240s\nattempt=4 result=model-at-capacity; bound-reached\ncapacity_attempts=4 capacity_waits=60,120,240s\n"
     );
     assert!(String::from_utf8_lossy(&result.stdout).contains("wall=420s"));
+    let report = String::from_utf8_lossy(&result.stdout);
+    let evidence: serde_json::Value = serde_json::from_slice(
+        &fs::read(run_dir.join("backend-settings.json")).expect("settings evidence"),
+    )
+    .expect("JSON evidence");
+    let digest = report
+        .split(" settings_sha256=")
+        .nth(1)
+        .expect("settings digest")
+        .trim();
+    assert_eq!(
+        report,
+        format!(
+            "RUN-REPORT lane=lane exit=1 wall=420s budget=600s verdict=FAILED dir={} capacity_attempts=4 capacity_waits=60,120,240s cause=model-at-capacity backend_program={} settings={} settings_sha256={digest}\n",
+            run_dir.display(),
+            evidence["program"].as_str().expect("program"),
+            evidence["settings"]["path"].as_str().expect("path")
+        )
+    );
 }
 
 /// # Panics
@@ -3067,7 +3102,7 @@ fn undeclared_child_status_is_mapped_to_shared_failure() {
     );
 
     assert_eq!(result.status.code(), Some(1));
-    let expected = b"RUN-REPORT lane=lane exit=1 wall=Ns budget=60s verdict=FAILED dir=$RUN_DIR\n";
+    let expected = b"RUN-REPORT lane=lane exit=1 wall=Ns budget=60s verdict=FAILED dir=$RUN_DIR cause=client-ended-without-turn-result client_status=runtime-exit-7 client_cause=unknown-to-driver\n";
     assert_eq!(normalize(&harness, &run_dir, &result.stdout), expected);
 }
 

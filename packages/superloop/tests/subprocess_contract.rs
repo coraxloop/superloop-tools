@@ -2272,12 +2272,12 @@ fn gpg_bridge_selects_the_pre_custody_keyring_without_a_tier() {
     assert!(!directory.path().join("custody.log").exists());
 }
 
-/// Without either keyring location, the bridge passes no `GnuPG` home to the loop.
+/// A missing registered keyring refuses signing with its migration route while a version query remains available.
 ///
-/// ´claim:loophome:the-gpg-bridge-leaves-the-keyring-unselected-without-a-tier-or-old-directory´
-/// ´test:integration:no-keyring-is-selected-without-a-tier-or-a-pre-custody-directory´
+/// ´claim:loophome:the-gpg-bridge-refuses-without-a-registered-keyring-directory´
+/// ´test:integration:gpg-bridge-refuses-without-a-registered-keyring-directory´
 #[test]
-fn no_keyring_is_selected_without_a_tier_or_a_pre_custody_directory() {
+fn gpg_bridge_refuses_without_a_registered_keyring_directory() {
     let directory = TestDir::new("gpg-bridge-no-keyring");
     let (root, podman_stub) = directory.prepare();
     let home = directory.path().join(".var/loops/alpha");
@@ -2290,20 +2290,57 @@ fn no_keyring_is_selected_without_a_tier_or_a_pre_custody_directory() {
         &podman_stub,
         &log,
         0,
+        &["run-bridge", "gpg", "alpha", "--", "--sign"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let output = execute_outer(&directory, &recorded_outer(&log));
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "superloop: gpg-keyring-absent: registered directory {} is missing (default: {}); create it at mode 0700 and establish a fresh key there (alg:signing:establish-a-loop-signing-key). Keep the default directory until a signature through the registered one verifies; for owner-authorized carry see ~/.local/share/doc/superloop-tools/packages/loop-home/README.md.\n",
+            home.join(".config/gpg-loops/alpha").display(),
+            home.join(".gnupg").display()
+        )
+    );
+    assert!(!directory.path().join("setpriv.log").exists());
+    assert!(!directory.path().join("custody.log").exists());
+
+    let output = run(
+        &root,
+        &podman_stub,
+        &log,
+        0,
         &["run-bridge", "gpg", "alpha", "--", "--version"],
     );
     assert_eq!(output.status.code(), Some(0));
     let output = execute_outer(&directory, &recorded_outer(&log));
-    assert!(
-        output.status.success(),
-        "GnuPG bridge failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let setpriv =
-        fs::read_to_string(directory.path().join("setpriv.log")).expect("setpriv arguments");
-    assert!(!setpriv.lines().any(|word| word.starts_with("GNUPGHOME=")));
+    assert_eq!(output.status.code(), Some(0));
+    let setpriv = fs::read_to_string(directory.path().join("setpriv.log"))
+        .expect("version query reached GnuPG");
+    assert!(!setpriv.contains("GNUPGHOME="));
     assert!(setpriv.contains("/usr/bin/gpg\n--version\n"));
-    assert!(!directory.path().join("custody.log").exists());
+
+    let output = run(
+        &root,
+        &podman_stub,
+        &log,
+        0,
+        &[
+            "run-bridge",
+            "gpg",
+            "alpha",
+            "--",
+            "--batch",
+            "--list-config",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let output = execute_outer(&directory, &recorded_outer(&log));
+    assert_eq!(output.status.code(), Some(0));
+    let setpriv = fs::read_to_string(directory.path().join("setpriv.log"))
+        .expect("configuration query reached GnuPG");
+    assert!(!setpriv.contains("GNUPGHOME="));
 }
 
 /// Separate compositions select the two custody exports only with a tier.

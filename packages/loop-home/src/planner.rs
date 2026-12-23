@@ -296,8 +296,34 @@ fn entry_plan_inner(
         )
     });
     let pre_custody_selection = if custody.is_none() {
+        // This also catches an ordinary entry that names the bridge's fixed command word.
+        let gpg_bridge = command.first().is_some_and(|word| word == "/usr/bin/gpg");
+        let keyless_query = gpg_bridge
+            && command.iter().skip(1).all(|word| {
+                matches!(
+                    word.as_str(),
+                    "--version"
+                        | "--help"
+                        | "-h"
+                        | "--with-colons"
+                        | "--batch"
+                        | "--list-config"
+                        | "--dump-options"
+                )
+            })
+            && command.iter().skip(1).any(|word| {
+                matches!(
+                    word.as_str(),
+                    "--version" | "--help" | "-h" | "--list-config" | "--dump-options"
+                )
+            });
+        let absent_keyring = if gpg_bridge && !keyless_query {
+            "if [ ! -d \"$gpg_dir\" ]; then printf 'superloop: gpg-keyring-absent: registered directory %s is missing (default: %s); create it at mode 0700 and establish a fresh key there (alg:signing:establish-a-loop-signing-key). Keep the default directory until a signature through the registered one verifies; for owner-authorized carry see ~/.local/share/doc/superloop-tools/packages/loop-home/README.md.\\n' \"$gpg_dir\" \"$h/.gnupg\" >&2; exit 1; fi\n"
+        } else {
+            ""
+        };
         format!(
-            "gpg_dir=\"$h\"/.config/gpg-loops/{}\ngpg_environment=\nif [ -d \"$gpg_dir\" ]; then gpg_environment=\"GNUPGHOME=$gpg_dir\"; fi\n",
+            "gpg_dir=\"$h\"/.config/gpg-loops/{}\ngpg_environment=\n{absent_keyring}if [ -d \"$gpg_dir\" ]; then gpg_environment=\"GNUPGHOME=$gpg_dir\"; fi\n",
             shell_word(&record.name),
         )
     } else {

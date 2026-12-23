@@ -794,6 +794,11 @@ impl Backend for AgyBackend {
         Some(TerminalResult::new(status != "SUCCESS", None))
     }
 
+    fn denied_actions(&self, events: &[u8]) -> Option<usize> {
+        let value = event(last_complete_line(events)?, "result")?;
+        Some(value["result"]["denied_actions"].as_array()?.len())
+    }
+
     fn stream_policy_refusal(&self, config: &Config, events: &[u8]) -> Option<String> {
         if !config.pure() {
             return workspace_mode_refusal(config, events)
@@ -1266,6 +1271,10 @@ mod tests {
         assert_eq!(
             denied_action_names(&[br#"{"event":"result","result":{"status":"SUCCESS","denied_actions":[{"action":""},{"action":"read_file"},{"action":"line\nfeed"}]}}"#.as_slice(), b"\n"].concat()),
             Some("<unnamed>,read_file,line\\nfeed".into())
+        );
+        assert_eq!(
+            backend.denied_actions(b"{\"event\":\"result\",\"result\":{\"denied_actions\":[{\"action\":\"write_file\"}]}}\n"),
+            Some(1)
         );
         assert_eq!(
             backend.refusal_token("agy-auth-absent: absent"),

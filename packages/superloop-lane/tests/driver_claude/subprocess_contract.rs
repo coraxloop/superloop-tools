@@ -976,6 +976,28 @@ fn a_rejected_dispatch_reports_rate_limited_with_its_reset_time() {
 
     assert_eq!(result.status.code(), Some(1));
     assert_report(&result, "limited", 1800, "RATE-LIMITED");
+    let report = String::from_utf8_lossy(&result.stdout);
+    let evidence: serde_json::Value = serde_json::from_slice(
+        &fs::read(harness.run_dir("limited").join("backend-settings.json"))
+            .expect("settings evidence"),
+    )
+    .expect("JSON evidence");
+    let digest = report
+        .split(" settings_sha256=")
+        .nth(1)
+        .expect("settings digest")
+        .split_whitespace()
+        .next()
+        .expect("digest token");
+    assert_eq!(
+        report,
+        format!(
+            "RUN-REPORT lane=limited exit=1 wall=0s budget=1800s verdict=RATE-LIMITED dir={} cause=rate-limit backend_program={} settings={} settings_sha256={digest} session_load=partial\n",
+            harness.run_dir("limited").display(),
+            evidence["program"].as_str().expect("program"),
+            evidence["settings"]["path"].as_str().expect("path")
+        )
+    );
     assert_eq!(
         result.stderr,
         format!(
