@@ -262,6 +262,11 @@ pub trait Backend {
     /// Extract the last nonempty assistant message from an event stream.
     fn last_message(&self, events: &[u8]) -> Option<Vec<u8>>;
 
+    /// Count actions the backend reports as denied before execution.
+    fn denied_actions(&self, _events: &[u8]) -> Option<usize> {
+        None
+    }
+
     /// Read the backend's first session-start record from this step's stream.
     /// A backend without such a record format leaves this evidence absent.
     fn session_start_evidence(&self, _events: &[u8]) -> Option<serde_json::Value> {
@@ -385,7 +390,10 @@ fn step_stderr_diagnostic(name: &str, path: &Path, start: u64) -> Option<Vec<u8>
     let mut lines = text
         .lines()
         .filter(|line| !line.is_empty())
-        .filter(|line| !line.contains("This thread is configured to ask a human for approval"))
+        // The known Codex notice is exact; a backend hook would add plumbing for one line.
+        .filter(|line| {
+            *line != "This thread is configured to ask a human for approval before commands run."
+        })
         .rev()
         .take(3)
         .collect::<Vec<_>>();
@@ -2984,19 +2992,6 @@ fn execute_with_clock(
     {
         let _ignored = record_pool_state(backend, &state, &run_text);
     }
-    let exit_cause = match &child_result {
-        Ok(ChildResult::Natural(exit)) if exit.signal().is_some() => Some(format!(
-            "child-signal-{}",
-            exit.signal().unwrap_or_default()
-        )),
-        Ok(ChildResult::Terminated) => Some(format!(
-            "driver-signal-{}",
-            forwarded_signal().unwrap_or("unknown")
-        )),
-        Ok(ChildResult::NotStarted(signal)) => Some(format!("driver-signal-{signal}")),
-        _ if initial_parent != nix::unistd::getppid() => Some("parent-loss".to_owned()),
-        _ => None,
-    };
     let incomplete_client = match &child_result {
         Ok(ChildResult::Natural(exit))
             if !exit.success() && step_attempt_wall(backend, &run_dir).is_none() =>
@@ -3004,10 +2999,30 @@ fn execute_with_clock(
             step_region
                 .as_deref()
                 .is_none_or(|events| backend.terminal_result(events).is_none())
-                .then(|| client_end_observation(*exit))
+                .then_some(*exit)
         }
         _ => None,
     };
+    let driver_cause = match &child_result {
+        Ok(ChildResult::Terminated) => Some(format!(
+            "driver-signal-{}",
+            forwarded_signal().unwrap_or("unknown")
+        )),
+        Ok(ChildResult::NotStarted(signal)) => Some(format!("driver-signal-{signal}")),
+        _ => None,
+    };
+    let natural_signal = match &child_result {
+        Ok(ChildResult::Natural(exit))
+            if exit.signal().is_some() && incomplete_client.is_none() =>
+        {
+            Some(format!(
+                "child-signal-{}",
+                exit.signal().unwrap_or_default()
+            ))
+        }
+        _ => None,
+    };
+    let parent_lost = initial_parent != nix::unistd::getppid();
     let (status, verdict, diagnostic, mut stderr_diagnostic) = match child_result {
         Ok(ChildResult::Natural(exit)) if exit.success() && wall > effective.budget => {
             (0, Verdict::OverBudget, None, None)
@@ -3067,19 +3082,41 @@ fn execute_with_clock(
         suspend_gap,
         &run_text,
     );
-    if let Some(cause) = &exit_cause.filter(|_| incomplete_client.is_none()) {
-        annotate_cause(&mut report, cause);
-    }
-    if let Some(observation) = &incomplete_client {
-        annotate_cause(&mut report, observation);
-    }
     annotate_suspend_resumes(&mut report, suspend_resumes);
     annotate_capacity_attempts(&mut report, capacity_seen, attempts, &capacity_waits);
-    if failed_result
-        && !zero_exit_terminal_error
-        && let Some(end) = step_attempt_wall(backend, &run_dir)
+    if let Some(count) = step_region
+        .as_deref()
+        .and_then(|events| backend.denied_actions(events))
     {
-        end.annotate_report(&mut report);
+        annotate_denied_actions(&mut report, count);
+    }
+    let attempt_wall = (failed_result && !zero_exit_terminal_error)
+        .then(|| step_attempt_wall(backend, &run_dir))
+        .flatten();
+    let cause = attempt_wall
+        .map(|end| {
+            format!(
+                "attempt-wall attempt_elapsed_seconds={} attempt_bound_seconds={}",
+                end.wall_seconds, end.bound_seconds
+            )
+        })
+        .or_else(|| {
+            if rejection.is_some() {
+                Some("rate-limit".to_owned())
+            } else if capacity_seen && capacity_end.starts_with("model-at-capacity") {
+                Some("model-at-capacity".to_owned())
+            } else if let Some(driver_cause) = driver_cause {
+                Some(driver_cause)
+            } else if parent_lost {
+                Some("parent-loss".to_owned())
+            } else if let Some(natural_signal) = natural_signal {
+                Some(natural_signal)
+            } else {
+                incomplete_client.map(|exit| client_end_observation(exit, diagnostic.is_some()))
+            }
+        });
+    if let Some(cause) = &cause {
+        annotate_cause(&mut report, cause);
     }
     if let Some(evidence) = &execution_evidence {
         execution_settings::annotate(&mut report, evidence);
@@ -3108,11 +3145,14 @@ fn execute_with_clock(
         );
         annotate_suspend_resumes(&mut failed_report, suspend_resumes);
         annotate_capacity_attempts(&mut failed_report, capacity_seen, attempts, &capacity_waits);
-        if failed_result
-            && !zero_exit_terminal_error
-            && let Some(end) = step_attempt_wall(backend, &run_dir)
+        if let Some(count) = step_region
+            .as_deref()
+            .and_then(|events| backend.denied_actions(events))
         {
-            end.annotate_report(&mut failed_report);
+            annotate_denied_actions(&mut failed_report, count);
+        }
+        if let Some(cause) = &cause {
+            annotate_cause(&mut failed_report, cause);
         }
         if let Some(evidence) = &execution_evidence {
             execution_settings::annotate(&mut failed_report, evidence);
@@ -5411,29 +5451,35 @@ fn create_append_file(path: &Path) -> io::Result<()> {
         .map(|_file| ())
 }
 
-/// Form one report line, disclosing a host sleep beside the earned verdict.
-///
-/// `suspend_gap` is seconds the host slept during the step, zero when it did
-/// not. It is a measurement rather than an outcome, so it qualifies whichever
-/// verdict the step earned instead of replacing it, and it is what makes the
-/// awake `wall` reconcile with the time an observer outside the host saw pass.
-fn client_end_observation(status: ExitStatus) -> String {
+/// Describe an incomplete client exit without inferring the cause from a runtime status.
+fn client_end_observation(status: ExitStatus, stderr_published: bool) -> String {
     if let Some(signal) = status.signal() {
         return format!("client-ended-without-turn-result client_status=signal-{signal}");
     }
     let code = status.code().unwrap_or_default();
-    if code > 128 {
+    if (129..=192).contains(&code) {
         format!(
             "client-ended-without-turn-result client_status=runtime-exit-{code} signal_consistent_with={0}",
             code - 128
         )
     } else {
         format!(
-            "client-ended-without-turn-result client_status=runtime-exit-{code} client_cause=unknown-to-driver"
+            "client-ended-without-turn-result client_status=runtime-exit-{code} client_cause={}",
+            if stderr_published {
+                "see-stderr"
+            } else {
+                "unknown-to-driver"
+            }
         )
     }
 }
 
+/// Form one report line, disclosing a host sleep beside the earned verdict.
+///
+/// `suspend_gap` is seconds the host slept during the step, zero when it did
+/// not. It is a measurement rather than an outcome, so it qualifies whichever
+/// verdict the step earned instead of replacing it, and it is what makes the
+/// awake `wall` reconcile with the time an observer outside the host saw pass.
 fn report_bytes(
     name: &str,
     status: u8,
@@ -5470,6 +5516,13 @@ fn annotate_cause(report: &mut Vec<u8>, cause: &str) {
         report.pop();
     }
     report.extend_from_slice(format!(" cause={cause}\n").as_bytes());
+}
+
+fn annotate_denied_actions(report: &mut Vec<u8>, count: usize) {
+    if report.last() == Some(&b'\n') {
+        report.pop();
+    }
+    report.extend_from_slice(format!(" denied_actions={count}\n").as_bytes());
 }
 
 /// Classed evidence that an earlier step's text was not published as this
@@ -7818,13 +7871,27 @@ mod tests {
     fn client_end_report_uses_observed_status_without_guessing_a_cause() {
         use std::os::unix::process::ExitStatusExt as _;
         assert_eq!(
-            super::client_end_observation(std::process::ExitStatus::from_raw(1 << 8)),
+            super::client_end_observation(std::process::ExitStatus::from_raw(1 << 8), false),
             "client-ended-without-turn-result client_status=runtime-exit-1 client_cause=unknown-to-driver"
         );
         assert_eq!(
-            super::client_end_observation(std::process::ExitStatus::from_raw(143 << 8)),
+            super::client_end_observation(std::process::ExitStatus::from_raw(143 << 8), false),
             "client-ended-without-turn-result client_status=runtime-exit-143 signal_consistent_with=15"
         );
+        assert_eq!(
+            super::client_end_observation(std::process::ExitStatus::from_raw(255 << 8), true),
+            "client-ended-without-turn-result client_status=runtime-exit-255 client_cause=see-stderr"
+        );
+    }
+
+    /// Parent loss remains the named cause in the complete report shape.
+    /// ´test:unit:parent-loss-report-line-has-one-cause´
+    #[test]
+    fn parent_loss_report_line_has_one_cause() {
+        let mut report =
+            super::report_bytes("lane", 1, 0, 60, super::Verdict::Failed, 0, "/runs/R");
+        super::annotate_cause(&mut report, "parent-loss");
+        assert_eq!(report, b"RUN-REPORT lane=lane exit=1 wall=0s budget=60s verdict=FAILED dir=/runs/R cause=parent-loss\n");
     }
 
     /// A routine launch notice cannot explain a failed child.
@@ -7840,6 +7907,12 @@ mod tests {
         )
         .expect("stderr fixture");
         assert!(super::step_stderr_diagnostic("test-lane", &path, 0).is_none());
+        fs::write(
+            &path,
+            b"error: This thread is configured to ask a human for approval before commands run.\n",
+        )
+        .expect("quoted notice fixture");
+        assert!(super::step_stderr_diagnostic("test-lane", &path, 0).is_some());
     }
 
     /// # Panics

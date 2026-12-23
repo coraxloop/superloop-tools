@@ -2162,6 +2162,25 @@ fn model_capacity_stops_at_the_fourth_attempt() {
         "attempt=1 result=model-at-capacity retry_in=60s\nattempt=1 waited=60s\nattempt=2 result=model-at-capacity retry_in=120s\nattempt=2 waited=120s\nattempt=3 result=model-at-capacity retry_in=240s\nattempt=3 waited=240s\nattempt=4 result=model-at-capacity; bound-reached\ncapacity_attempts=4 capacity_waits=60,120,240s\n"
     );
     assert!(String::from_utf8_lossy(&result.stdout).contains("wall=420s"));
+    let report = String::from_utf8_lossy(&result.stdout);
+    let evidence: serde_json::Value = serde_json::from_slice(
+        &fs::read(run_dir.join("backend-settings.json")).expect("settings evidence"),
+    )
+    .expect("JSON evidence");
+    let digest = report
+        .split(" settings_sha256=")
+        .nth(1)
+        .expect("settings digest")
+        .trim();
+    assert_eq!(
+        report,
+        format!(
+            "RUN-REPORT lane=lane exit=1 wall=420s budget=600s verdict=FAILED dir={} capacity_attempts=4 capacity_waits=60,120,240s cause=model-at-capacity backend_program={} settings={} settings_sha256={digest}\n",
+            run_dir.display(),
+            evidence["program"].as_str().expect("program"),
+            evidence["settings"]["path"].as_str().expect("path")
+        )
+    );
 }
 
 /// # Panics

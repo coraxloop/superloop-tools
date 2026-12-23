@@ -8,10 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- A failed client process without a terminal turn event now identifies its observed status and the unknown cause in the run report; the routine Codex approval notice is excluded from stderr causes.
+- A failed client process without a terminal turn event reports its observed status only after known causes (attempt wall, rate limit, capacity, driver signal and parent loss); stderr evidence is named when published.
 
 ### Compatibility
 
+- A signal ending without a turn result now uses `cause=client-ended-without-turn-result client_status=signal-N` instead of `cause=child-signal-N`.
 - The pre-custody GnuPG bridge refuses signing when its registered directory is absent, naming that directory and the default home; create the registered directory at mode 0700 and establish a fresh key there (`[ORCHESTRATION-alg:signing:establish-a-loop-signing-key]`), or carry only its signing subkey with owner authorization (`[ORCHESTRATION-alg:signing:migrate-loops-under-one-identity]`), setting aside the default directory only after a signature verifies.
 
 ### Changed
