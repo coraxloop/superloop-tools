@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-23
+
 ### Fixed
 
 - A failed client process without a terminal turn event reports its observed status only after known causes (attempt wall, rate limit, capacity, driver signal and parent loss); stderr evidence is named when published, while the routine approval notice is excluded as a cause.
@@ -1678,7 +1680,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.30.1...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.31.0...HEAD
+[0.31.0]: https://github.com/coraxloop/superloop-tools/compare/v0.30.1...v0.31.0
 [0.30.1]: https://github.com/coraxloop/superloop-tools/compare/v0.30.0...v0.30.1
 [0.30.0]: https://github.com/coraxloop/superloop-tools/compare/v0.29.0...v0.30.0
 [0.29.0]: https://github.com/coraxloop/superloop-tools/compare/v0.28.0...v0.29.0
