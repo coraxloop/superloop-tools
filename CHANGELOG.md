@@ -1676,7 +1676,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.29.0...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.30.1...HEAD
+[0.30.1]: https://github.com/coraxloop/superloop-tools/compare/v0.30.0...v0.30.1
+[0.30.0]: https://github.com/coraxloop/superloop-tools/compare/v0.29.0...v0.30.0
 [0.29.0]: https://github.com/coraxloop/superloop-tools/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/coraxloop/superloop-tools/compare/v0.27.1...v0.28.0
 [0.27.1]: https://github.com/coraxloop/superloop-tools/compare/v0.27.0...v0.27.1

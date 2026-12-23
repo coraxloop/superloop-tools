@@ -2298,7 +2298,7 @@ fn gpg_bridge_refuses_without_a_registered_keyring_directory() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "superloop: gpg-keyring-absent: registered directory {} is missing (default: {}); create it at mode 0700 and establish a fresh key there. For owner-authorized signing-subkey carry, see packages/loop-home/README.md.\n",
+            "superloop: gpg-keyring-absent: registered directory {} is missing (default: {}); create it at mode 0700 and establish a fresh key there. Keep the default directory until a signature through the registered one verifies; for owner-authorized carry see ~/.local/share/doc/superloop-tools/packages/loop-home/README.md.\n",
             home.join(".config/gpg-loops/alpha").display(),
             home.join(".gnupg").display()
         )
