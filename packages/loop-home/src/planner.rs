@@ -296,13 +296,29 @@ fn entry_plan_inner(
         )
     });
     let pre_custody_selection = if custody.is_none() {
+        // This also catches an ordinary entry that names the bridge's fixed command word.
         let gpg_bridge = command.first().is_some_and(|word| word == "/usr/bin/gpg");
-        let keyless_query = command.len() == 2
-            && command
-                .get(1)
-                .is_some_and(|word| matches!(word.as_str(), "--version" | "--help" | "-h"));
+        let keyless_query = gpg_bridge
+            && command.iter().skip(1).all(|word| {
+                matches!(
+                    word.as_str(),
+                    "--version"
+                        | "--help"
+                        | "-h"
+                        | "--with-colons"
+                        | "--batch"
+                        | "--list-config"
+                        | "--dump-options"
+                )
+            })
+            && command.iter().skip(1).any(|word| {
+                matches!(
+                    word.as_str(),
+                    "--version" | "--help" | "-h" | "--list-config" | "--dump-options"
+                )
+            });
         let absent_keyring = if gpg_bridge && !keyless_query {
-            "if [ ! -d \"$gpg_dir\" ]; then printf 'superloop: gpg-keyring-absent: create the registered directory %s first; if this loop has a key in the GnuPG default directory, this loop must enter its own entry, export and import that key into the registered directory, then empty the default directory.\\n' \"$gpg_dir\" >&2; exit 1; fi\n"
+            "if [ ! -d \"$gpg_dir\" ]; then printf 'superloop: gpg-keyring-absent: registered directory %s is missing (default: %s); create it at mode 0700 and establish a fresh key there. For owner-authorized signing-subkey carry, see packages/loop-home/README.md.\\n' \"$gpg_dir\" \"$h/.gnupg\" >&2; exit 1; fi\n"
         } else {
             ""
         };

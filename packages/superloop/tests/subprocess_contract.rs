@@ -2298,8 +2298,9 @@ fn gpg_bridge_refuses_without_a_registered_keyring_directory() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "superloop: gpg-keyring-absent: create the registered directory {} first; if this loop has a key in the GnuPG default directory, this loop must enter its own entry, export and import that key into the registered directory, then empty the default directory.\n",
-            home.join(".config/gpg-loops/alpha").display()
+            "superloop: gpg-keyring-absent: registered directory {} is missing (default: {}); create it at mode 0700 and establish a fresh key there. For owner-authorized signing-subkey carry, see packages/loop-home/README.md.\n",
+            home.join(".config/gpg-loops/alpha").display(),
+            home.join(".gnupg").display()
         )
     );
     assert!(!directory.path().join("setpriv.log").exists());
@@ -2319,6 +2320,27 @@ fn gpg_bridge_refuses_without_a_registered_keyring_directory() {
         .expect("version query reached GnuPG");
     assert!(!setpriv.contains("GNUPGHOME="));
     assert!(setpriv.contains("/usr/bin/gpg\n--version\n"));
+
+    let output = run(
+        &root,
+        &podman_stub,
+        &log,
+        0,
+        &[
+            "run-bridge",
+            "gpg",
+            "alpha",
+            "--",
+            "--batch",
+            "--list-config",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let output = execute_outer(&directory, &recorded_outer(&log));
+    assert_eq!(output.status.code(), Some(0));
+    let setpriv = fs::read_to_string(directory.path().join("setpriv.log"))
+        .expect("configuration query reached GnuPG");
+    assert!(!setpriv.contains("GNUPGHOME="));
 }
 
 /// Separate compositions select the two custody exports only with a tier.
