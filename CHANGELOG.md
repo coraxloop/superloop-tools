@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 These changes concern people who build or maintain the tools. If you install them, no action is needed.
 
 - For a landing without a release, ``python3 packages/build-sync/gate.py RECORD --pages BASE`` checks eligible page edits in seconds. Use the commit you will land on as `BASE` so the check sees the entire change.
+- For a release that changes only text and the version stamp, give ``python3 packages/build-sync/gate.py RECORD --since WHOLE`` the directory of a GREEN whole check as `WHOLE`. With the same tools and dependencies, it runs the complete locked build and release checks and skips the workspace tests.
 - The permission tests run over 40 percent fewer trials. When a trial reaches its time limit, the test passes and prints a `SKIP ` line. The whole check refuses that result.
 - Three more owners declare the seven label checks that upcoming linter releases expect.
 

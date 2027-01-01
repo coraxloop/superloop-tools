@@ -163,6 +163,7 @@ def changes(base):
     ]).split(b"\0")
     if diff == [b""] and args.pages is not None:
         refuse("no changes")
+    reasons, pages = [], []
     entries = iter(diff[:-1])
     for header, raw in zip(entries, entries, strict=True):
         old, new, _, _, status = header.decode().split()
@@ -174,19 +175,20 @@ def changes(base):
             version = release(base).encode()
             if before.count(version) != 1 or before.replace(version, release(commit).encode()) != at(commit, path):
                 refuse(f"{path} changed beyond the version stamp")
-            yield f"{path}: version stamp only"
+            reasons.append(f"{path}: version stamp only")
             continue
         if path.suffix != ".md":
             refuse(f"{path} needs the whole check")
         if path.is_relative_to("docs/shared"):
             if args.pages is not None:
                 refuse(f"{path} feeds the shared library via public-set.shared.toml")
-            yield f"{path}: shared page"
+            reasons.append(f"{path}: shared page")
             continue
         if args.pages is None and len(path.parts) == 3 and path.match("packages/*/README.md"):
             if not package_page(path):
                 refuse(f"{path} has readers beyond rustdoc")
-            yield f"{path}: package documentation"
+            pages.append(path)
+            reasons.append(f"{path}: package documentation")
             continue
         named = readers(path)
         if path == Path("CHANGELOG.md"):
@@ -195,14 +197,15 @@ def changes(base):
                 refuse(f"{path} has new readers: " + ", ".join(sorted(extra)))
             if first_release(base) != first_release(commit):
                 refuse(f"{path} section 0.1.0 changed; cut-tree-acceptance reads it")
-            yield ("CHANGELOG.md: cut-tree-acceptance reads section 0.1.0, which is unchanged. "
+            reasons.append("CHANGELOG.md: cut-tree-acceptance reads section 0.1.0, which is unchanged. "
                    "The packer checks the new section for a heading and body at release.")
         elif named:
             refuse(f"{path} named by " + ", ".join(sorted(named)))
         elif not path.is_relative_to("docs"):
             refuse(f"{path} outside docs/ (reader uncertain)")
         else:
-            yield f"{path}: no named readers"
+            reasons.append(f"{path}: no named readers")
+    return reasons, pages
 
 
 def package_page(path):
@@ -216,10 +219,21 @@ def package_page(path):
         data = reader.read_bytes()
         if reader == library:
             data = data.removeprefix(include)
+        # The shared projection lists pages for publication alongside the root inventory.
+        if reader == Path("public-set.shared.toml"):
+            row = b'[[include.rows]]\npattern = "' + os.fsencode(path) + b'"\n'
+            data = data.replace(row, b"", 1)
         if os.fsencode(path.parent.name + "/README.md") in data:
             return False
+        # Exempt the installation inventory alone. A second use still counts.
         if reader == path.parent / "meson.build":
-            data = data.replace(b"  'README.md',", b"", 1)
+            key = os.fsencode(path.parent.name.replace("-", "_"))
+            inventory = rb"(?m)^pkg_" + key + rb"_prose \+?= files\((?:\s*'[^']+',?)*\s*\)$"
+            data = re.sub(inventory, b"", data)
+        # A module's own page resolves beside its source, below the package root.
+        if (reader.suffix == ".rs" and reader.is_relative_to(path.parent / "src")
+                and (reader.parent / "README.md").is_file()):
+            data = re.sub(rb'(?m)^#!\[doc = include_str!\("README\.md"\)\]$', b"", data)
         if reader.is_relative_to(path.parent) and b"README.md" in data:
             return False
     return True
@@ -257,7 +271,7 @@ def check_pages():
     identity = f"PAGES {commit} over {base}"
     verdict = record / "verdict"
     verdict.write_text(f"RED {identity} incomplete\n")
-    reasons = list(changes(base))
+    reasons, _ = changes(base)
     plan = (f"PLAN {identity}: clean checkout and selection complete. Verify linter, check, project, "
             "fmt --check, git diff --check and recheck checkout. Skip resolution, build, docs and "
             "all suites because this check covers prose landings only.")
@@ -309,7 +323,7 @@ def comparison(directory):
     if len(verdict) != 2 or verdict[0] != "GREEN" or not re.fullmatch("[0-9a-f]{40}", verdict[1]):
         sys.exit("RED supply a GREEN whole record")
     base = verdict[1]
-    reasons = list(changes(base))
+    reasons, pages = changes(base)
     lock = directory / "Cargo.lock"
     checksum = hashlib.sha256(lock.read_bytes()).hexdigest()
     if (directory / "lock.sha256").read_text().split()[:1] != [checksum]:
@@ -326,7 +340,7 @@ def comparison(directory):
 
     if identity(directory) != identity(record):
         raise ValueError("linter changed")
-    return base, reasons
+    return base, reasons, pages
 
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -336,6 +350,8 @@ mode.add_argument("--known", type=Path)
 mode.add_argument("--pages", metavar="BASE", help="check edits to existing pages for landing only")
 parser.add_argument("--since", type=Path, help="directory of a GREEN whole check")
 args = parser.parse_args()
+if args.since and not (args.since / "verdict").is_file():
+    parser.error(f"RED no whole record at {args.since}")
 if args.pages is not None and args.since is not None:
     parser.error("choose either --pages or --since")
 record = args.record.resolve()
@@ -392,28 +408,27 @@ if run("resolve", sys.executable, "packages/build-sync/workspace.py", "resolve",
 selected = digest()
 shutil.copyfile("Cargo.lock", record / "Cargo.lock")
 (record / "lock.sha256").write_text(selected + "  Cargo.lock\n")
-base, reasons = None, ["whole requested"]
+base, reasons, pages = None, ["whole requested"], []
 if args.since:
     try:
-        base, reasons = comparison(args.since)
+        base, reasons, pages = comparison(args.since)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         reasons = ["Whole check required: " + str(error)]
-docs = base and any(reason.endswith(": package documentation") for reason in reasons)
 all_suites = ("lint", "cargo", "release", "shared-release", "slow")
 suites = ("lint", "release", "shared-release") if base else all_suites
 plan = [f"PLAN TEXT {commit} over {base}" if base else f"PLAN WHOLE {commit}", *reasons,
         "Run the locked build and " + ", ".join(suites)]
 if base:
     plan.append("Omit the cargo and slow suites because only text or the stamp changed.")
-    plan.append("Run Clippy, rustdoc and doctests for package pages." if docs else
+    plan.append("Run Clippy, rustdoc and doctests for package pages." if pages else
                 "Omit Clippy, rustdoc and doctests because no package page changed.")
 (record / "coverage").write_text("\n".join(plan) + "\n")
 print("\n".join(plan), flush=True)
 check("setup", "meson", "setup", "-Ddomain=server", str(build), ".")
 check("build", "ninja", "-k0", "-j4", "-C", str(build))
-if not base or docs:
+if not base or pages:
     check("docs", "cargo", "doc", "--locked", "--workspace", "--no-deps")
-if docs:
+if pages:
     check("clippy", "cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings")
     check("doctests", "cargo", "test", "--locked", "--workspace", "--doc")
 inventory = build / "meson-info/intro-tests.json"
