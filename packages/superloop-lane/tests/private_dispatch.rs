@@ -15,7 +15,7 @@ fn subject_roots_preserve_private_helper_argv_streams_and_status() {
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).expect("mode");
     let mut account = Command::new(std::env::var_os("SUPERLOOP_TEST_BINARY").expect(concat!(
         "SUPERLOOP_TEST_BINARY must name the registered superloop executable; ",
-        "the cargo-test test in root meson.build supplies this binding; superloop is declared in packages/superloop/meson.build; ",
+        "the cargo-test test in root meson.build supplies this binding; superloop is declared in the root program table; ",
         "lane route: on the assigned worker node run cargo build --locked --workspace --bins, then ",
         "export SUPERLOOP_TEST_BINARY=\"$CARGO_TARGET_DIR/debug/superloop\" ",
         "before cargo test --locked with --no-fail-fast"

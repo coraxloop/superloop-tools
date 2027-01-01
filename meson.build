@@ -164,87 +164,61 @@ endif
 # Defines staged: installed name to program and build record.
 subdir('programs')
 
-# Typed fixtures are declared by their members; this takes only build definitions and untyped fixture outputs and data.
 excluded_pattern = '(^|/)meson[.](build|options)$|^packages/[^/]+/(src/)?tests/(driver_(claude|codex|follow|status)/)?(fixtures|topology)/(.*/)?([^./]+|[^/]*[.]([^mrt./][^./]*|m|m[^d./][^./]*|md[^./]+|r|r[^s./][^./]*|rs[^./]+|t|t[^o./][^./]*|to|to[^m./][^./]*|tom|tom[^l./][^./]*|toml[^./]+))$'
 
-prose_files = files(
-  'README.md',
-  'CONTRIBUTING.md',
-  'SECURITY.md',
-  'CHANGELOG.md',
-  'packages/README.md',
-)
+excluded_paths = [
+  'packages/superloop-install/tests/fixtures/maps/charter.toml',
+  'packages/superloop-install/tests/fixtures/maps/copy.toml',
+  'packages/superloop-install/tests/fixtures/maps/render.toml',
+  'packages/superloop-install/tests/fixtures/registry.toml',
+]
 
+prose_files = []
+package_documents = []
 rust_files = []
-declaration_files = files(
-  'public-set.toml',
-  'public-set.shared.toml',
-  'docs/shared/gitattributes',
-  'docs/shared/gitignore',
-  'docs/shared/linter/owners.toml',
-  'docs/shared/linter/policies.toml',
-  'docs/shared/linter/lists.toml',
-  'docs/shared/linter/shape.toml',
-  'LICENSE-CODE',
-  'LICENSE-DOCS',
-  '.gitattributes',
-  '.gitignore',
-  '.cargo/config.toml',
-  'packages/build-sync/gate.py',
-  'deny.toml',
-  'Cargo.toml',
-  'clippy.toml',
-  'packages/superloop-runtime/Cargo.toml',
-  'packages/superloop-claude-desktop/Cargo.toml',
-  'packages/superloop-node-status/Cargo.toml',
-  'packages/superloop-steward/Cargo.toml',
-  'packages/superloop-correspondence/Cargo.toml',
-  'rust-toolchain.toml',
-  'packages/build-sync/Cargo.toml',
-  'packages/superloop-chat-export/Cargo.toml',
-  'packages/superloop-cli-common/Cargo.toml',
-  'packages/superloop-byte-match/Cargo.toml',
-  'packages/superloop-source-identity/Cargo.toml',
-  'packages/superloop-file-publication/Cargo.toml',
-  'packages/superloop-machine-output/Cargo.toml',
-  'packages/superloop-publication-selection/Cargo.toml',
-  'packages/superloop-test-support/Cargo.toml',
-  'packages/superloop-execwrap/Cargo.toml',
-  'packages/lane-gateway/Cargo.toml',
-  'packages/lane-lifecycle/Cargo.toml',
-  'packages/superloop-capture-admit/Cargo.toml',
-  'packages/superloop-credential-custody/Cargo.toml',
-  'packages/superloop-gate-submit/Cargo.toml',
-  'packages/loop-home/Cargo.toml',
-  'packages/superloop/Cargo.toml',
-  'packages/permission-triage/Cargo.toml',
-  'packages/superloop-pack/Cargo.toml',
-  'packages/superloop-install/Cargo.toml',
-  'packages/superloop-run-report/Cargo.toml',
-  'packages/run-worker/Cargo.toml',
-  'packages/staff-provision/Cargo.toml',
-  'packages/session-core/Cargo.toml',
-  'packages/request-core/Cargo.toml',
-  'packages/execute-command/Cargo.toml',
-  'packages/superloop-claude-hook/Cargo.toml',
-  'packages/superloop-antigravity-hook/Cargo.toml',
-  'packages/superloop-lane/Cargo.toml',
-  'tests/meson-paths.in',
-  'ci/test_docstring_carrier.py',
-)
-
+declaration_files = []
+install_inputs = []
 foreach path : source_paths
-  if path.startswith('.linter/') or path == 'docs/public/unpublished-labels.toml'
+  if path.endswith('/meson.build') or path in ['meson.build', 'meson.options']
+    continue
+  endif
+  if path.endswith('.rs')
+    rust_files += files(path)
+  elif path.endswith('.md')
+    prose_files += files(path)
+    if path.startswith('packages/') and path != 'packages/README.md'
+      package_documents += files(path)
+    endif
+  elif path.endswith('.toml')
+    if path not in excluded_paths
+      declaration_files += files(path)
+    endif
+  elif path.startswith('.linter/') or path.startswith('docs/shared/') or not path.contains('/')
+    declaration_files += files(path)
+  elif path.startswith('packages/')
+    # Untyped fixtures are covered by the census pattern.
+    if path.contains('/tests/fixtures/') or path.contains('/tests/topology/')
+      continue
+    endif
+    if path.contains('/tests/driver_') and path.contains('/fixtures/')
+      continue
+    endif
+
+    # Keep launch and node probes with the test inputs.
+    probe = path.contains('/src/launch/') or path.contains('/src/door/compute_') or path.contains('/src/door/retire_')
+    source = path.endswith('/gate.py') or (path.contains('/src/') and path.endswith('.py'))
+    support = path.contains('/tests/support/') or path.contains('/tests/claude_pool_')
+    if (source or support) and not probe
+      declaration_files += files(path)
+    elif path != 'packages/build-sync/workspace.py'
+      install_inputs += files(path)
+    endif
+  elif path.startswith('ci/') or path == 'tests/meson-paths.in'
     declaration_files += files(path)
   endif
 endforeach
 
-install_inputs = []
-
-excluded_subjects = []
-
 subdir('docs')
-prose_files += docs_prose
 foreach document : docs_prose
   relative = fs.relative_to(document, meson.project_source_root())
   if public_paths.contains(relative)
@@ -257,74 +231,21 @@ install_inputs += harnesses
 install_inputs += version_smoke_checker
 
 subdir('infra')
-prose_files += infra_documents
 install_inputs += infra_kits
 
-foreach member : [
-  'superloop-correspondence',
-  'superloop-steward',
-  'superloop-node-status',
-  'superloop-claude-desktop',
-  'build-sync',
-  'superloop-chat-export',
-  'superloop-cli-common',
-  'superloop-byte-match',
-  'superloop-source-identity',
-  'superloop-file-publication',
-  'superloop-machine-output',
-  'superloop-publication-selection',
-  'superloop-test-support',
-  'superloop-execwrap',
-  'lane-gateway',
-  'superloop-claude-hook',
-  'superloop-antigravity-hook',
-  'execute-command',
-  'request-core',
-  'session-core',
-  'lane-lifecycle',
-  'superloop-gate-submit',
-  'superloop-capture-admit',
-  'superloop-credential-custody',
-  'loop-home',
-  'superloop',
-  'permission-triage',
-  'superloop-pack',
-  'superloop-install',
-  'superloop-run-report',
-  'superloop-runtime',
-  'run-worker',
-  'staff-provision',
-  'superloop-lane',
-]
-  subdir('packages' / member)
-  key = 'pkg_' + member.replace('-', '_') + '_'
-  rust_files += get_variable(key + 'rust')
-  prose_files += get_variable(key + 'prose')
-  declaration_files += get_variable(key + 'toml')
-  install_inputs += get_variable(key + 'install')
-  foreach kind : ['rust', 'prose', 'toml']
-    excluded_subjects += get_variable(key + 'excluded_' + kind)
-  endforeach
-endforeach
-install_inputs += pkg_superloop_lane_probe + files('programs/installed.txt')
-
-declared_files = prose_files + rust_files + declaration_files + install_inputs + workspace_builder
-
-package_documents = []
-foreach document : prose_files
-  relative = fs.relative_to(document, meson.project_source_root())
-  if relative.startswith('packages/') and relative != 'packages/README.md'
-    package_documents += document
+foreach path : source_paths
+  parts = path.split('/')
+  if parts.length() == 3 and parts[0] == 'packages' and parts[2] == 'meson.build'
+    subdir('packages' / parts[1])
   endif
 endforeach
+
+install_inputs += files('programs/installed.txt')
+declared_files = prose_files + rust_files + declaration_files + install_inputs + workspace_builder
 
 declared_paths = []
 foreach subject : declared_files
   declared_paths += fs.relative_to(subject, meson.project_source_root())
-endforeach
-excluded_paths = []
-foreach subject : excluded_subjects
-  excluded_paths += fs.relative_to(subject, meson.project_source_root())
 endforeach
 declared_configuration = configuration_data()
 declared_configuration.set('PATHS', '\n'.join(declared_paths))

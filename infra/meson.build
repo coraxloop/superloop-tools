@@ -1,10 +1,3 @@
-infra_documents = files(
-  'cargo-clean/README.md',
-  'correspondence-watch/README.md',
-  'steward/README.md',
-  'steward/charter.md',
-)
-
 infra_kits = files(
   'gate/run-slot.sh',
   'cargo-clean/target-clean',

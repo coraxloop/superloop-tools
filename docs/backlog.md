@@ -814,8 +814,6 @@ We can stop when people can follow the installed instructions, find the right de
 
 **Problem (A kit script can escape syntax checks)** · `prob:build:kit-shell-list` **OPEN.** Six scripts occur twice in ``infra/meson.build``. Done when the kit includes the declared shell subset directly and a script added there reaches both installation and syntax checking.
 
-**Problem (Where do I declare a JSON test fixture?)** · `prob:build:data-fixtures-are-inventoried-or-the-guide-names-the-kinds-it-means` **OPEN.** The guide asks for a package declaration as well as a public classification. Existing lane JSON fixtures have only the latter. Done when the guide identifies which data need package entries and a contributor can follow the same rule for a new fixture and the existing examples.
-
 **Problem (Every build warns `unused dependency tracing`)** · `prob:build:deliberate-tracing-dependency-warns-in-no-gate` **OPEN.** 21 packages list `tracing` and do not use it, because a comment in ``Cargo.toml`` says that every package depends on it. The shared crates have dropped it already. A new and real warning gets lost between these lines. Done when only packages that write events list it, the comment says so, and a build prints no unused-dependency warning.
 
 **Explain accepted commands**

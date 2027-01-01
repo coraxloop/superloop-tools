@@ -13,7 +13,7 @@ pub fn binary() -> &'static Path {
             let path = PathBuf::from(std::env::var_os("SUPERLOOP_TEST_REQUESTS_HELPER")
                 .expect(concat!(
                     "SUPERLOOP_TEST_REQUESTS_HELPER must name the registered requests-helper executable; ",
-                    "the cargo-test test in root meson.build supplies this binding; requests-helper is declared in packages/permission-triage/meson.build; ",
+                    "the cargo-test test in root meson.build supplies this binding; requests-helper is declared in the root program table; ",
                     "lane route: on the assigned worker node run cargo build --locked --workspace --bins, then ",
                     "export SUPERLOOP_TEST_REQUESTS_HELPER=\"$CARGO_TARGET_DIR/debug/requests-helper\" ",
                     "before cargo test --locked with --no-fail-fast"

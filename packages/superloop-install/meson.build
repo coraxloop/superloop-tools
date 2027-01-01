@@ -1,36 +1,4 @@
-pkg_superloop_install_rust = files(
-  'src/bin/superloop-install.rs',
-  'src/lib.rs',
-  'src/pages.rs',
-  'src/retirement.rs',
-  'src/retirement/filesystem.rs',
-  'src/tests.rs',
-  'tests/subprocess_contract.rs',
-  'tests/retirement_contract.rs',
-)
-
-pkg_superloop_install_prose = files(
-  'README.md',
-  'tests/fixtures/repository/base.md',
-  'tests/fixtures/repository/copy.md',
-  'tests/fixtures/repository/overlay.md',
-)
-
-pkg_superloop_install_toml = []
-
-pkg_superloop_install_install = []
-
-pkg_superloop_install_excluded_rust = []
-
-pkg_superloop_install_excluded_prose = []
-
-pkg_superloop_install_excluded_toml = files(
-  'tests/fixtures/maps/charter.toml',
-  'tests/fixtures/maps/copy.toml',
-  'tests/fixtures/maps/render.toml',
-  'tests/fixtures/registry.toml',
-)
-
+# Generate and install the document index.
 page_dir = get_option('datadir') / 'superloop-tools' / 'docs'
 page_release = release_tag == '' ? 'unreleased' : release_tag
 page_state = 'unknown'

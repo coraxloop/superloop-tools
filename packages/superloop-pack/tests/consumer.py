@@ -235,9 +235,9 @@ def shared_refusals(proof, source, tag, published):
          'name = "superloop-execwrap"\nreadme = "missing.md"',
          'package.readme'),
         ('extra-cargo-manifest', args.shared_manifest,
-         '[[exclude.rows]]\npattern = "packages/superloop-execwrap/meson.build"',
+         '[[include.rows]]\npattern = "packages/superloop-execwrap/tests/"',
          '[[include.rows]]\npattern = "packages/superloop-execwrap/fixture/"\n'
-         '[[exclude.rows]]\npattern = "packages/superloop-execwrap/meson.build"',
+         '[[include.rows]]\npattern = "packages/superloop-execwrap/tests/"',
          'workspace.members'),
     )
     for name, path, old, new, field in changes:

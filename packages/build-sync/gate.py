@@ -129,7 +129,7 @@ def digest():
 # These files name the root changelog for installation, packing or fixtures.
 # Review new uses in these files too. A filename search only catches new files.
 CHANGELOG_READERS = {
-    "docs/meson.build", "meson.build", "public-set.shared.toml", "packages/build-sync/gate.py",
+    "docs/meson.build", "public-set.shared.toml", "packages/build-sync/gate.py",
     "packages/superloop-pack/src/bin/superloop-pack.rs", "packages/superloop-pack/src/cut.rs",
     "packages/superloop-pack/tests/cut.rs", "packages/superloop-pack/tests/release.rs",
 }
@@ -225,11 +225,6 @@ def package_page(path):
             data = data.replace(row, b"", 1)
         if os.fsencode(path.parent.name + "/README.md") in data:
             return False
-        # Exempt the installation inventory alone. A second use still counts.
-        if reader == path.parent / "meson.build":
-            key = os.fsencode(path.parent.name.replace("-", "_"))
-            inventory = rb"(?m)^pkg_" + key + rb"_prose \+?= files\((?:\s*'[^']+',?)*\s*\)$"
-            data = re.sub(inventory, b"", data)
         # A module's own page resolves beside its source, below the package root.
         if (reader.suffix == ".rs" and reader.is_relative_to(path.parent / "src")
                 and (reader.parent / "README.md").is_file()):
