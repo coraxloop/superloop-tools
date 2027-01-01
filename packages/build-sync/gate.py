@@ -1,4 +1,4 @@
-"""Run the release checks from a clean workspace and keep the evidence outside it."""
+"""Run the whole or page checks from a clean workspace and keep the evidence outside it."""
 
 import argparse
 import hashlib
@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from datetime import datetime, timezone
 
 
@@ -124,9 +125,84 @@ def digest():
     return hashlib.sha256(lock.read_bytes()).hexdigest()
 
 
+def page_changes(base):
+    # Disable rename detection so both ends of a move fail the ordinary-edit test.
+    changes = subprocess.check_output([
+        "git", "diff", "--raw", "--no-renames", "-z", base, commit, "--"
+    ]).split(b"\0")
+    if changes == [b""]:
+        sys.exit("RED pages: no changes")
+    changed = []
+    entries = iter(changes[:-1])
+    for header, raw in zip(entries, entries, strict=True):
+        old, new, _, _, status = header.decode().split()
+        path = Path(os.fsdecode(raw))
+        if (old, new, status, path.suffix) != (":100644", "100644", "M", ".md"):
+            sys.exit(f"RED pages: {path} needs the whole check ({os.fsdecode(header)})")
+        if path.is_relative_to("docs/shared"):
+            sys.exit(f"RED pages: {path} feeds the shared library via public-set.shared.toml")
+        changed.append(path)
+
+    # Look for the leaf even when a reader constructs the directory at run time.
+    # Prose links, publication inventories and linter declarations describe pages.
+    for page in changed:
+        hits = subprocess.run([
+            "git", "grep", "--cached", "-l", "-z", "-F", "-e", page.name, "--", ".",
+            ":!*.md", ":!.linter/", ":!docs/shared/linter/", ":!public-set.toml", ":!programs/installed.txt",
+        ], stdout=subprocess.PIPE)
+        if hits.returncode == 0:
+            readers = os.fsdecode(hits.stdout).rstrip("\0").split("\0")
+            sys.exit(f"RED pages: {page} named by " + ", ".join(readers))
+        if hits.returncode != 1:
+            sys.exit(f"RED pages: reader search failed for {page}")
+        # Package and installation inputs can be selected by directory alone.
+        if not page.is_relative_to("docs"):
+            sys.exit(f"RED pages: {page} outside docs/ (reader uncertain)")
+    prose = subprocess.check_output(["git", "ls-files", "-z", "*.md"])
+    return os.fsdecode(prose).split("\0")[:-1]
+
+
+def check_pages():
+    base = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", args.pages + "^{commit}"],
+        text=True).strip()
+    identity = f"PAGES {commit} over {base}"
+    verdict = record / "verdict"
+    verdict.write_text(f"RED {identity} incomplete\n")
+    print("PLAN", identity, "select pages, verify linter, check, project, fmt --check,",
+          "git diff --check, recheck checkout", flush=True)
+    pages = page_changes(base)
+    if run("version", linter, "--version"):
+        sys.exit("RED pages: cannot identify linter")
+    with Path("Cargo.toml").open("rb") as manifest:
+        dependencies = tomllib.load(manifest)["workspace"]["dependencies"]
+    pin = dependencies["superloop-lint"]
+    revision = pin.get("rev")
+    if not revision:
+        sys.exit(f"RED pages: expected a commit pin for superloop-lint, found {pin.get('tag')}")
+    info = json.loads((record / "version.log").read_text())["identity"]
+    if (info["repository"], info["source_state"], info["source_commit"]) != ("superloop-lint", "release", revision):
+        sys.exit("RED pages: expected superloop-lint release at " + revision)
+    for action in ("check", "project"):
+        if run(action, linter, action, "--root", str(Path.cwd())):
+            red.append(action)
+    if run("fmt", linter, "fmt", "--check", *pages):
+        red.append("fmt")
+    if run("diff", "git", "diff", "--check", base, commit, "--"):
+        red.append("diff")
+    if source() != [commit, ""]:
+        red.append("checkout changed")
+    result = "FAIL" if red else "PASS"
+    verdict.write_text(f"{identity} {result}\n")
+    print(identity, result, record, *red)
+    sys.exit(bool(red))
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("record", type=Path)
-parser.add_argument("--known", type=Path)
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument("--known", type=Path)
+mode.add_argument("--pages", metavar="BASE", help="check edits to existing pages for landing only")
 args = parser.parse_args()
 record = args.record.resolve()
 if record.is_relative_to(Path.cwd()):
@@ -144,6 +220,10 @@ for name in set(os.environ) - set("""PATH HOME USER LOGNAME SHELL LANG TERM TMPD
 os.environ["RUSTUP_AUTO_INSTALL"] = "0"
 if not shutil.which("git"):
     sys.exit("RED missing git")
+if args.pages is not None:
+    print("PAGES checking clean checkout against", args.pages, flush=True)
+    if subprocess.check_output(["git", "rev-parse", "--show-prefix"]).strip():
+        sys.exit("RED pages: start at the checkout root")
 initial = source()
 if not initial:
     sys.exit("RED run the check in a Git checkout with a commit")
@@ -161,6 +241,20 @@ build = record / "build"
 red, seen = [], set()
 linter = os.environ.get("SUPERLOOP_LINTER_BINARY", "superloop-lint")
 os.environ.setdefault("SUPERLOOP_LINTER_BINARY", linter)
+if args.pages is not None:
+    try:
+        check_pages()
+    except SystemExit as failure:
+        if isinstance(failure.code, str):
+            (record / "verdict").write_text(f"PAGES {commit} refused {failure.code}\n")
+        raise
+    finally:
+        ran = [json.loads(line)["name"] for line in (record / "batteries.jsonl").read_text().splitlines()]
+        account = ("PAGES ran clean-tree check and attempted page selection. Commands run: "
+                   + ", ".join(ran) + ". Skipped resolution, build, docs and all suites "
+                   "because this check covers prose landings only.")
+        (record / "coverage").write_text(account + "\n")
+        print(account)
 os.environ["RUSTDOCFLAGS"] = "-D warnings"
 for tool in ("rustc", "cargo", "git", "rustup", "cargo-deny", "cargo-fmt", "cargo-clippy", "rustdoc",
              "meson", "ninja", "unzip", "/usr/bin/podman", "gpg", "cc", "setpriv", "unshare", linter):
