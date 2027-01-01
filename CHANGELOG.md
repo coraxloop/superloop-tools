@@ -14,6 +14,7 @@ These changes concern people who build or maintain the tools. If you install the
 - For a release that changes only text and the version stamp, give ``python3 packages/build-sync/gate.py RECORD --since WHOLE`` the directory of a GREEN whole check as `WHOLE`. With the same tools and dependencies, it runs the complete locked build and release checks and skips the workspace tests.
 - The permission tests run over 40 percent fewer trials. When a trial reaches its time limit, the test passes and prints a `SKIP ` line. The whole check refuses that result.
 - Three more owners declare the seven label checks that upcoming linter releases expect.
+- Give each new file a row in ``public-set.toml``. Add an owner in ``.linter/owners.toml`` only if no existing partition covers it. Meson now finds source files and test fixtures such as JSON samples by their paths. After adding, removing or renaming a file, run ``meson setup --reconfigure BUILD`` in an existing build directory (``prob:build:data-fixtures-are-inventoried-or-the-guide-names-the-kinds-it-means``).
 
 ## [0.38.1] - 2027-01-01
 
