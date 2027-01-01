@@ -326,7 +326,7 @@ endforeach
 
 test('release-linter-check', pinned_linter, args: ['check', '--root', meson.project_source_root()], suite: 'release', timeout: 900)
 test('release-python-docstring-carrier', python,
-  args: ['-I', '-B', '-m', 'unittest', 'discover', '-s', meson.project_source_root() / 'ci', '-p', 'test_docstring_carrier.py'],
+  args: ['-I', '-B', '-m', 'unittest', 'discover', '-s', meson.project_source_root() / 'ci', '-p', 'test_*.py'],
   suite: 'release', timeout: 900)
 test('release-census', pinned_linter, args: ['census', '--root', meson.project_source_root(), '--declared', declared_list, '--excluded', excluded_list, '--pattern', excluded_pattern], suite: 'release', timeout: 900)
 foreach name, synced : staged
