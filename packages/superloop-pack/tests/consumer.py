@@ -552,8 +552,40 @@ if args.battery == 'archive':
         bodies = {
             'owners': 'root_owner = "PROJECTA"\nowners = ["PROJECTA"]\npartitions = [{ name = "fixture", owner = "PROJECTA", pattern = "*VCHAR" }]\nmay_cite = []\n',
             'environments': 'environments = []\n',
-            'policies': 'policies = [{ owner = "PROJECTA", policy = "public-pack.values-absent" }, { owner = "PROJECTA", policy = "labels.mints-well-formed" }]\n',
-            'lists': '[PROJECTA."public-pack.values-absent"]\npath_counts = []\n[PROJECTA."labels.mints-well-formed"]\nallowances = []\n',
+            'policies': '''policies = [
+  { owner = "PROJECTA", policy = "public-pack.values-absent" },
+  { owner = "PROJECTA", policy = "labels.mints-well-formed" },
+  { owner = "PROJECTA", policy = "labels.mints-kind-conform" },
+  { owner = "PROJECTA", policy = "labels.mints-unique" },
+  { owner = "PROJECTA", policy = "labels.citations-local-resolve" },
+  { owner = "PROJECTA", policy = "labels.citations-import-form" },
+  { owner = "PROJECTA", policy = "labels.citations-imported-resolve" },
+  { owner = "PROJECTA", policy = "labels.citations-layer-conform" },
+  { owner = "PROJECTA", policy = "labels.generated-regions-conform" },
+  { owner = "PROJECTA", policy = "owners.reach-conform" },
+]
+''',
+            'lists': '''[PROJECTA."public-pack.values-absent"]
+path_counts = []
+[PROJECTA."labels.mints-well-formed"]
+allowances = []
+[PROJECTA."labels.mints-kind-conform"]
+allowances = []
+[PROJECTA."labels.mints-unique"]
+allowances = []
+[PROJECTA."labels.citations-local-resolve"]
+allowances = []
+[PROJECTA."labels.citations-import-form"]
+allowances = []
+[PROJECTA."labels.citations-imported-resolve"]
+allowances = []
+[PROJECTA."labels.citations-layer-conform"]
+allowances = []
+[PROJECTA."labels.generated-regions-conform"]
+allowances = []
+[PROJECTA."owners.reach-conform"]
+allowances = []
+''',
             'shape': 'universe = "git-tracked"\nignore = []\n',
             'policy-public-pack-values': '[owners.PROJECTA]\nsurface = "*VCHAR"\nvalues = "local/burn-register.toml"\nexclude = \'%s"local" [ "/" *VCHAR ]\'\n',
         }

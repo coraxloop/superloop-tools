@@ -17,10 +17,73 @@ allowances = []
 [SUPERLOOPPACK."labels.mints-well-formed"]
 allowances = []
 
+[SUPERLOOPPACK."labels.mints-kind-conform"]
+allowances = []
+
+[SUPERLOOPPACK."labels.mints-unique"]
+allowances = []
+
+[SUPERLOOPPACK."labels.citations-local-resolve"]
+allowances = []
+
+[SUPERLOOPPACK."labels.citations-import-form"]
+allowances = []
+
+[SUPERLOOPPACK."labels.citations-imported-resolve"]
+allowances = []
+
+[SUPERLOOPPACK."labels.citations-layer-conform"]
+allowances = []
+
+[SUPERLOOPPACK."labels.generated-regions-conform"]
+allowances = []
+
 [SUPERLOOPINSTALL."labels.mints-well-formed"]
 allowances = []
 
+[SUPERLOOPINSTALL."labels.mints-kind-conform"]
+allowances = []
+
+[SUPERLOOPINSTALL."labels.mints-unique"]
+allowances = []
+
+[SUPERLOOPINSTALL."labels.citations-local-resolve"]
+allowances = []
+
+[SUPERLOOPINSTALL."labels.citations-import-form"]
+allowances = []
+
+[SUPERLOOPINSTALL."labels.citations-imported-resolve"]
+allowances = []
+
+[SUPERLOOPINSTALL."labels.citations-layer-conform"]
+allowances = []
+
+[SUPERLOOPINSTALL."labels.generated-regions-conform"]
+allowances = []
+
 [RUNWORKER."labels.mints-well-formed"]
+allowances = []
+
+[RUNWORKER."labels.mints-kind-conform"]
+allowances = []
+
+[RUNWORKER."labels.mints-unique"]
+allowances = []
+
+[RUNWORKER."labels.citations-local-resolve"]
+allowances = []
+
+[RUNWORKER."labels.citations-import-form"]
+allowances = []
+
+[RUNWORKER."labels.citations-imported-resolve"]
+allowances = []
+
+[RUNWORKER."labels.citations-layer-conform"]
+allowances = []
+
+[RUNWORKER."labels.generated-regions-conform"]
 allowances = []
 
 [BUILDSYNC."labels.mints-well-formed"]
