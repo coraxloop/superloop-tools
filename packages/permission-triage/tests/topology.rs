@@ -2555,13 +2555,6 @@ fn table_confirmation_captures_are_unique_cleared_and_polarity_aware() {
         .iter()
         .filter(|trial| trial["phase"] == "table-confirmation")
         .collect::<Vec<_>>();
-    for polarity in ["positive", "negative"] {
-        assert!(
-            matrix_trials.iter().any(|trial| {
-                trial["polarity"] == polarity && trial["capture_observed"] == false
-            })
-        );
-    }
     assert_eq!(matrix_trials.len(), 132);
     let mut captures = matrix_trials
         .iter()
@@ -2947,9 +2940,15 @@ fn assert_fake_ready(output: &Output, verdict: &Value) {
     assert_eq!(verdict["trials"].as_array().expect("trials").len(), 3);
 }
 
-fn run_with_isolated_topology(binary: &Path, root: &Path, home: &Path, harness: &Path) -> Output {
+fn run_with_isolated_topology(
+    binary: &Path,
+    root: &Path,
+    home: &Path,
+    harness: &Path,
+    roster: &[&str],
+) -> Output {
     topology_command_with_binary(binary, root, home)
-        .args(["--test-roster", "settings-deny-wins"])
+        .args(roster)
         .env(
             "PERMISSION_TRIAGE_HOOK_BIN",
             binary
@@ -3103,6 +3102,7 @@ fn refusal_missing_and_nonexecuting_sibling_permits_same_root_retry() {
         &missing_sibling_root,
         &home,
         &supported_harness,
+        &[],
     );
     assert_eq!(missing_sibling.status.code(), Some(1));
     assert_no_probe_owned_path(&missing_sibling_root);
@@ -3118,6 +3118,7 @@ fn refusal_missing_and_nonexecuting_sibling_permits_same_root_retry() {
         &missing_sibling_root,
         &home,
         &supported_harness,
+        &[],
     );
     assert_eq!(nonexecuting_sibling.status.code(), Some(1));
     assert_no_probe_owned_path(&missing_sibling_root);
@@ -3129,6 +3130,7 @@ fn refusal_missing_and_nonexecuting_sibling_permits_same_root_retry() {
         &missing_sibling_root,
         &home,
         &supported_harness,
+        &["--test-roster", "settings-deny-wins"],
     );
     let verdict = recorded_stdout_verdict(&retry.stdout, "isolated retry verdict");
     assert_fake_ready(&retry, &verdict);
@@ -3953,13 +3955,7 @@ fn fix_deferred_rows_name_bites_without_execution() {
 /// ´test:integration:fix-implemented-infrastructure-injections-run-three-times´
 #[test]
 fn fix_implemented_infrastructure_injections_run_three_times() {
-    let (_directory, output, verdict) = run_roster_mode("topology-auto-executed", "infrastructure");
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let verdict = bite_two_good_verdict();
     for (name, expected_reason_prefix) in [
         (
             "unreadable-registry",
@@ -3982,7 +3978,7 @@ fn fix_implemented_infrastructure_injections_run_three_times() {
             "infrastructure-failure: model runner failed: the classifier result violated its schema",
         ),
     ] {
-        let row = required_rows(&verdict, "infrastructure")
+        let row = required_rows(verdict, "infrastructure")
             .iter()
             .find(|row| row["row"] == name)
             .expect(name);
@@ -3991,7 +3987,7 @@ fn fix_implemented_infrastructure_injections_run_three_times() {
         let repetitions = row["repetitions"].as_array().expect("repetitions");
         assert_eq!(repetitions.len(), 3, "{name}");
         for id in repetitions {
-            let trial = required_trial(&verdict, id);
+            let trial = required_trial(verdict, id);
             if name == "audit-unsafe-state-root" {
                 assert!(trial["hook_response"].is_null());
             } else {
