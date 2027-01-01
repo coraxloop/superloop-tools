@@ -1,4 +1,4 @@
-"""Run the whole or page checks from a clean workspace and keep the evidence outside it."""
+"""Run the whole, text or page checks from a clean workspace and keep the evidence outside it."""
 
 import argparse
 import hashlib
@@ -96,6 +96,7 @@ def check(name, *command):
         if not tests:
             red.append(name + " ran no tests")
     for test in tests:
+        outcomes.append(f"{test['name']} {test['result']}")
         for field in ("stdout", "stderr"):
             red.extend(test["name"] + " " + line for line in (test.get(field) or "").splitlines()
                        if line.startswith("SKIP "))
@@ -134,27 +135,94 @@ CHANGELOG_READERS = {
 }
 
 
+STAMP = ("Cargo.toml", "meson.build", "README.md")
+
+
 def refuse(reason):
+    if args.pages is None:
+        raise ValueError(reason)
     (record / "verdict").write_text(f"RED PAGES {commit} over {args.pages} refused: {reason}\n")
     sys.exit("RED pages: " + reason)
 
 
+def at(revision, path):
+    return subprocess.check_output(["git", "show", f"{revision}:{path}"])
+
+
+def release(revision):
+    version = tomllib.loads(at(revision, "Cargo.toml").decode())["workspace"]["package"]["version"]
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError(f"Cargo.toml: uncertain workspace version at {revision}")
+    return version
+
+
 def changes(base):
     # Disable rename detection so both ends of a move fail the ordinary-edit test.
-    changes = subprocess.check_output([
+    diff = subprocess.check_output([
         "git", "diff", "--raw", "--no-renames", "-z", base, commit, "--"
     ]).split(b"\0")
-    if changes == [b""]:
+    if diff == [b""] and args.pages is not None:
         refuse("no changes")
-    changed = []
-    entries = iter(changes[:-1])
+    entries = iter(diff[:-1])
     for header, raw in zip(entries, entries, strict=True):
         old, new, _, _, status = header.decode().split()
         path = Path(os.fsdecode(raw))
-        if (old, new, status, path.suffix) != (":100644", "100644", "M", ".md"):
+        if (old, new, status) != (":100644", "100644", "M"):
             refuse(f"{path} needs the whole check ({os.fsdecode(header)})")
-        changed.append(path)
-    return changed
+        if args.pages is None and str(path) in STAMP:
+            before = at(base, path)
+            version = release(base).encode()
+            if before.count(version) != 1 or before.replace(version, release(commit).encode()) != at(commit, path):
+                refuse(f"{path} changed beyond the version stamp")
+            yield f"{path}: version stamp only"
+            continue
+        if path.suffix != ".md":
+            refuse(f"{path} needs the whole check")
+        if path.is_relative_to("docs/shared"):
+            if args.pages is not None:
+                refuse(f"{path} feeds the shared library via public-set.shared.toml")
+            yield f"{path}: shared page"
+            continue
+        if args.pages is None and len(path.parts) == 3 and path.match("packages/*/README.md"):
+            if not package_page(path):
+                refuse(f"{path} has readers beyond rustdoc")
+            yield f"{path}: package documentation"
+            continue
+        named = readers(path)
+        if path == Path("CHANGELOG.md"):
+            extra = named - CHANGELOG_READERS
+            if extra:
+                refuse(f"{path} has new readers: " + ", ".join(sorted(extra)))
+            if first_release(base) != first_release(commit):
+                refuse(f"{path} section 0.1.0 changed; cut-tree-acceptance reads it")
+            yield ("CHANGELOG.md: cut-tree-acceptance reads section 0.1.0, which is unchanged. "
+                   "The packer checks the new section for a heading and body at release.")
+        elif named:
+            refuse(f"{path} named by " + ", ".join(sorted(named)))
+        elif not path.is_relative_to("docs"):
+            refuse(f"{path} outside docs/ (reader uncertain)")
+        else:
+            yield f"{path}: no named readers"
+
+
+def package_page(path):
+    # A bare README.md normally refers to the reader's own package.
+    library = path.parent / "src/lib.rs"
+    include = b'#![doc = include_str!("../README.md")]'
+    if not library.is_file() or library.read_bytes().splitlines()[:1] != [include]:
+        return False
+    for name in readers(path):
+        reader = Path(name)
+        data = reader.read_bytes()
+        if reader == library:
+            data = data.removeprefix(include)
+        if os.fsencode(path.parent.name + "/README.md") in data:
+            return False
+        if reader == path.parent / "meson.build":
+            data = data.replace(b"  'README.md',", b"", 1)
+        if reader.is_relative_to(path.parent) and b"README.md" in data:
+            return False
+    return True
 
 
 def readers(page):
@@ -179,25 +247,6 @@ def first_release(revision):
     return re.sub(rb"(?m)^[ \t]*\[[^]\n]+\]:[ \t]*\S.*$", b"", section).rstrip()
 
 
-def select_pages(base):
-    for page in changes(base):
-        if page.is_relative_to("docs/shared"):
-            refuse(f"{page} feeds the shared library via public-set.shared.toml")
-        named = readers(page)
-        if page == Path("CHANGELOG.md"):
-            extra = named - CHANGELOG_READERS
-            if extra:
-                refuse(f"{page} has new readers: " + ", ".join(sorted(extra)))
-            if first_release(base) != first_release(commit):
-                refuse(f"{page} section 0.1.0 changed; cut-tree-acceptance reads it")
-            yield ("CHANGELOG.md: cut-tree-acceptance reads section 0.1.0, which is unchanged. "
-                   "The packer checks the new section for a heading and body at release.")
-        elif named:
-            refuse(f"{page} named by " + ", ".join(sorted(named)))
-        elif not page.is_relative_to("docs"):
-            refuse(f"{page} outside docs/ (reader uncertain)")
-
-
 def check_pages():
     found = subprocess.run([
         "git", "rev-parse", "--verify", "--quiet", "--end-of-options", args.pages + "^{commit}"
@@ -208,7 +257,7 @@ def check_pages():
     identity = f"PAGES {commit} over {base}"
     verdict = record / "verdict"
     verdict.write_text(f"RED {identity} incomplete\n")
-    reasons = list(select_pages(base))
+    reasons = list(changes(base))
     plan = (f"PLAN {identity}: clean checkout and selection complete. Verify linter, check, project, "
             "fmt --check, git diff --check and recheck checkout. Skip resolution, build, docs and "
             "all suites because this check covers prose landings only.")
@@ -247,12 +296,48 @@ def check_pages():
     sys.exit(bool(red))
 
 
+def resolved(lock, version):
+    data = tomllib.loads(lock.read_text())
+    for package in data["package"]:
+        if "source" not in package and package["version"] == version:
+            package["version"] = ""
+    return data
+
+
+def comparison(directory):
+    verdict = (directory / "verdict").read_text().split()
+    if len(verdict) != 2 or verdict[0] != "GREEN" or not re.fullmatch("[0-9a-f]{40}", verdict[1]):
+        sys.exit("RED supply a GREEN whole record")
+    base = verdict[1]
+    reasons = list(changes(base))
+    lock = directory / "Cargo.lock"
+    checksum = hashlib.sha256(lock.read_bytes()).hexdigest()
+    if (directory / "lock.sha256").read_text().split()[:1] != [checksum]:
+        raise ValueError("invalid record lock digest")
+    if resolved(lock, release(base)) != resolved(record / "Cargo.lock", release(commit)):
+        raise ValueError("resolution changed")
+    for tool in ("rustc", "cargo", "meson"):
+        if (directory / (tool + ".log")).read_bytes() != (record / (tool + ".log")).read_bytes():
+            raise ValueError(tool + " changed")
+
+    def identity(folder):
+        log, = folder.glob("superloop-lint*.log")
+        return json.loads(log.read_text())["identity"]
+
+    if identity(directory) != identity(record):
+        raise ValueError("linter changed")
+    return base, reasons
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("record", type=Path)
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--known", type=Path)
 mode.add_argument("--pages", metavar="BASE", help="check edits to existing pages for landing only")
+parser.add_argument("--since", type=Path, help="directory of a GREEN whole check")
 args = parser.parse_args()
+if args.pages is not None and args.since is not None:
+    parser.error("choose either --pages or --since")
 record = args.record.resolve()
 if record.is_relative_to(Path.cwd()):
     parser.error("choose a new record directory outside the checkout")
@@ -285,7 +370,7 @@ summary = (record / "batteries.jsonl").open("x")
 (record / "known").write_text("".join(row + "\n" for row in sorted(known)))
 group = Path("/sys/fs/cgroup") / Path("/proc/self/cgroup").read_text().split("0::")[-1].strip().lstrip("/")
 build = record / "build"
-red, seen = [], set()
+red, seen, outcomes = [], set(), []
 linter = os.environ.get("SUPERLOOP_LINTER_BINARY", "superloop-lint")
 os.environ.setdefault("SUPERLOOP_LINTER_BINARY", linter)
 if args.pages is not None:
@@ -307,14 +392,34 @@ if run("resolve", sys.executable, "packages/build-sync/workspace.py", "resolve",
 selected = digest()
 shutil.copyfile("Cargo.lock", record / "Cargo.lock")
 (record / "lock.sha256").write_text(selected + "  Cargo.lock\n")
+base, reasons = None, ["whole requested"]
+if args.since:
+    try:
+        base, reasons = comparison(args.since)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        reasons = ["Whole check required: " + str(error)]
+docs = base and any(reason.endswith(": package documentation") for reason in reasons)
+all_suites = ("lint", "cargo", "release", "shared-release", "slow")
+suites = ("lint", "release", "shared-release") if base else all_suites
+plan = [f"PLAN TEXT {commit} over {base}" if base else f"PLAN WHOLE {commit}", *reasons,
+        "Run the locked build and " + ", ".join(suites)]
+if base:
+    plan.append("Omit the cargo and slow suites because only text or the stamp changed.")
+    plan.append("Run Clippy, rustdoc and doctests for package pages." if docs else
+                "Omit Clippy, rustdoc and doctests because no package page changed.")
+(record / "coverage").write_text("\n".join(plan) + "\n")
+print("\n".join(plan), flush=True)
 check("setup", "meson", "setup", "-Ddomain=server", str(build), ".")
 check("build", "ninja", "-k0", "-j4", "-C", str(build))
-check("docs", "cargo", "doc", "--locked", "--workspace", "--no-deps")
-suites = ("lint", "cargo", "release", "shared-release", "slow")
+if not base or docs:
+    check("docs", "cargo", "doc", "--locked", "--workspace", "--no-deps")
+if docs:
+    check("clippy", "cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings")
+    check("doctests", "cargo", "test", "--locked", "--workspace", "--doc")
 inventory = build / "meson-info/intro-tests.json"
 if inventory.is_file():
     for test in json.loads(inventory.read_text()):
-        if not any(group.split(":")[-1] in suites for group in test["suite"]):
+        if not any(group.split(":")[-1] in all_suites for group in test["suite"]):
             red.append("no gate suite covers " + test["name"])
 else:
     red.append("missing Meson test inventory")
@@ -328,12 +433,22 @@ for suite in suites:
 (record / "failures").write_text("".join(row + "\n" for row in sorted(seen)))
 if source() != [commit, ""]:
     red.append("the checkout changed during the check")
-(record / "verdict").write_text(f"{'RED' if red else 'GREEN'} {commit}\n")
+status = "Outside test coverage:" if base else "No longer failing or absent:"
+with (record / "coverage").open("a") as report:
+    print("COVERAGE", commit, file=report)
+    print(*outcomes, sep="\n", file=report)
+    for case in sorted(known - seen):
+        print(status, case, file=report)
+    for error in red:
+        print("RED", error, file=report)
+verdict = "RED" if red else "TEXT" if base else "GREEN"
+identity = f"{commit} over {base}" if base else commit
+(record / "verdict").write_text(f"{verdict} {identity}\n")
 for case in sorted(known - seen):
-    print("No longer failing or absent:", case)
+    print(status, case)
 for case in sorted(seen & known):
     print("Recorded failure:", case)
 for error in red:
     print("RED", error)
-print("RED" if red else "GREEN", record)
+print(verdict, identity, record)
 sys.exit(bool(red))
