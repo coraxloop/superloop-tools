@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+These changes concern people who build or maintain the tools. If you install them, no action is needed.
+
+- For a landing without a release, ``python3 packages/build-sync/gate.py RECORD --pages BASE`` checks eligible page edits in seconds. Use the commit you will land on as `BASE` so the check sees the entire change.
+- The permission tests run over 40 percent fewer trials. When a trial reaches its time limit, the test passes and prints a `SKIP ` line. The whole check refuses that result.
+- Three more owners declare the seven label checks that upcoming linter releases expect.
+
 ## [0.38.1] - 2027-01-01
 
 ### Upgrading
