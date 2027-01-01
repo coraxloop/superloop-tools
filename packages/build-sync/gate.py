@@ -125,64 +125,109 @@ def digest():
     return hashlib.sha256(lock.read_bytes()).hexdigest()
 
 
-def page_changes(base):
+# These files name the root changelog for installation, packing or fixtures.
+# Review new uses in these files too. A filename search only catches new files.
+CHANGELOG_READERS = {
+    "docs/meson.build", "meson.build", "public-set.shared.toml", "packages/build-sync/gate.py",
+    "packages/superloop-pack/src/bin/superloop-pack.rs", "packages/superloop-pack/src/cut.rs",
+    "packages/superloop-pack/tests/cut.rs", "packages/superloop-pack/tests/release.rs",
+}
+
+
+def refuse(reason):
+    (record / "verdict").write_text(f"RED PAGES {commit} over {args.pages} refused: {reason}\n")
+    sys.exit("RED pages: " + reason)
+
+
+def changes(base):
     # Disable rename detection so both ends of a move fail the ordinary-edit test.
     changes = subprocess.check_output([
         "git", "diff", "--raw", "--no-renames", "-z", base, commit, "--"
     ]).split(b"\0")
     if changes == [b""]:
-        sys.exit("RED pages: no changes")
+        refuse("no changes")
     changed = []
     entries = iter(changes[:-1])
     for header, raw in zip(entries, entries, strict=True):
         old, new, _, _, status = header.decode().split()
         path = Path(os.fsdecode(raw))
         if (old, new, status, path.suffix) != (":100644", "100644", "M", ".md"):
-            sys.exit(f"RED pages: {path} needs the whole check ({os.fsdecode(header)})")
-        if path.is_relative_to("docs/shared"):
-            sys.exit(f"RED pages: {path} feeds the shared library via public-set.shared.toml")
+            refuse(f"{path} needs the whole check ({os.fsdecode(header)})")
         changed.append(path)
+    return changed
 
-    # Look for the leaf even when a reader constructs the directory at run time.
+
+def readers(page):
+    # Match the leaf even when a reader constructs the directory at run time.
     # Prose links, publication inventories and linter declarations describe pages.
-    for page in changed:
-        hits = subprocess.run([
-            "git", "grep", "--cached", "-l", "-z", "-F", "-e", page.name, "--", ".",
-            ":!*.md", ":!.linter/", ":!docs/shared/linter/", ":!public-set.toml", ":!programs/installed.txt",
-        ], stdout=subprocess.PIPE)
-        if hits.returncode == 0:
-            readers = os.fsdecode(hits.stdout).rstrip("\0").split("\0")
-            sys.exit(f"RED pages: {page} named by " + ", ".join(readers))
-        if hits.returncode != 1:
-            sys.exit(f"RED pages: reader search failed for {page}")
-        # Package and installation inputs can be selected by directory alone.
-        if not page.is_relative_to("docs"):
-            sys.exit(f"RED pages: {page} outside docs/ (reader uncertain)")
-    prose = subprocess.check_output(["git", "ls-files", "-z", "*.md"])
-    return os.fsdecode(prose).split("\0")[:-1]
+    hits = subprocess.run([
+        "git", "grep", "--cached", "-l", "-z", "-F", "-e", page.name, "--", ".",
+        ":!*.md", ":!.linter/", ":!docs/shared/linter/", ":!public-set.toml", ":!programs/installed.txt",
+    ], stdout=subprocess.PIPE)
+    if hits.returncode not in (0, 1):
+        refuse(f"reader search failed for {page}")
+    return set(os.fsdecode(hits.stdout).split("\0")[:-1])
+
+
+def first_release(revision):
+    # The packer ignores link definitions after the last release notes.
+    text = subprocess.check_output(["git", "show", revision + ":CHANGELOG.md"])
+    headings = list(re.finditer(rb"^## \[0\.1\.0\] - \d{4}-\d{2}-\d{2}$", text, re.M))
+    if len(headings) != 1:
+        refuse(f"CHANGELOG.md needs one dated 0.1.0 heading at {revision}")
+    section = text[headings[0].start():].partition(b"\n## ")[0]
+    return re.sub(rb"(?m)^[ \t]*\[[^]\n]+\]:[ \t]*\S.*$", b"", section).rstrip()
+
+
+def select_pages(base):
+    for page in changes(base):
+        if page.is_relative_to("docs/shared"):
+            refuse(f"{page} feeds the shared library via public-set.shared.toml")
+        named = readers(page)
+        if page == Path("CHANGELOG.md"):
+            extra = named - CHANGELOG_READERS
+            if extra:
+                refuse(f"{page} has new readers: " + ", ".join(sorted(extra)))
+            if first_release(base) != first_release(commit):
+                refuse(f"{page} section 0.1.0 changed; cut-tree-acceptance reads it")
+            yield ("CHANGELOG.md: cut-tree-acceptance reads section 0.1.0, which is unchanged. "
+                   "The packer checks the new section for a heading and body at release.")
+        elif named:
+            refuse(f"{page} named by " + ", ".join(sorted(named)))
+        elif not page.is_relative_to("docs"):
+            refuse(f"{page} outside docs/ (reader uncertain)")
 
 
 def check_pages():
-    base = subprocess.check_output(
-        ["git", "rev-parse", "--verify", "--end-of-options", args.pages + "^{commit}"],
-        text=True).strip()
+    found = subprocess.run([
+        "git", "rev-parse", "--verify", "--quiet", "--end-of-options", args.pages + "^{commit}"
+    ], stdout=subprocess.PIPE, text=True)
+    base = found.stdout.strip()
+    if found.returncode or subprocess.run(["git", "merge-base", "--is-ancestor", base, commit]).returncode:
+        refuse(f"{args.pages} must resolve to an ancestor of {commit}")
     identity = f"PAGES {commit} over {base}"
     verdict = record / "verdict"
     verdict.write_text(f"RED {identity} incomplete\n")
-    print("PLAN", identity, "select pages, verify linter, check, project, fmt --check,",
-          "git diff --check, recheck checkout", flush=True)
-    pages = page_changes(base)
+    reasons = list(select_pages(base))
+    plan = (f"PLAN {identity}: clean checkout and selection complete. Verify linter, check, project, "
+            "fmt --check, git diff --check and recheck checkout. Skip resolution, build, docs and "
+            "all suites because this check covers prose landings only.")
+    coverage = "\n".join([plan, *reasons])
+    (record / "coverage").write_text(coverage + "\n")
+    print(coverage, flush=True)
+    prose = subprocess.check_output(["git", "ls-files", "-z", "*.md"])
+    pages = os.fsdecode(prose).split("\0")[:-1]
     if run("version", linter, "--version"):
-        sys.exit("RED pages: cannot identify linter")
+        refuse("cannot identify linter")
     with Path("Cargo.toml").open("rb") as manifest:
         dependencies = tomllib.load(manifest)["workspace"]["dependencies"]
     pin = dependencies["superloop-lint"]
     revision = pin.get("rev")
     if not revision:
-        sys.exit(f"RED pages: expected a commit pin for superloop-lint, found {pin.get('tag')}")
+        refuse(f"expected a commit pin for superloop-lint, found {pin.get('tag')}")
     info = json.loads((record / "version.log").read_text())["identity"]
     if (info["repository"], info["source_state"], info["source_commit"]) != ("superloop-lint", "release", revision):
-        sys.exit("RED pages: expected superloop-lint release at " + revision)
+        refuse("expected superloop-lint release at " + revision)
     for action in ("check", "project"):
         if run(action, linter, action, "--root", str(Path.cwd())):
             red.append(action)
@@ -193,8 +238,12 @@ def check_pages():
     if source() != [commit, ""]:
         red.append("checkout changed")
     result = "FAIL" if red else "PASS"
-    verdict.write_text(f"{identity} {result}\n")
-    print(identity, result, record, *red)
+    outcome = f"{identity} {result}"
+    if red:
+        outcome = "RED " + outcome
+    verdict.write_text(outcome + "\n")
+    print(outcome, record, *red)
+    print(coverage.replace("PLAN", "COVERAGE", 1))
     sys.exit(bool(red))
 
 
@@ -220,13 +269,11 @@ for name in set(os.environ) - set("""PATH HOME USER LOGNAME SHELL LANG TERM TMPD
 os.environ["RUSTUP_AUTO_INSTALL"] = "0"
 if not shutil.which("git"):
     sys.exit("RED missing git")
-if args.pages is not None:
-    print("PAGES checking clean checkout against", args.pages, flush=True)
-    if subprocess.check_output(["git", "rev-parse", "--show-prefix"]).strip():
-        sys.exit("RED pages: start at the checkout root")
 initial = source()
 if not initial:
     sys.exit("RED run the check in a Git checkout with a commit")
+if subprocess.check_output(["git", "rev-parse", "--show-prefix"]).strip():
+    sys.exit("RED start at the checkout root")
 commit, state = initial
 if state:
     sys.exit("RED the checkout is not clean:\n" + state)
@@ -242,19 +289,7 @@ red, seen = [], set()
 linter = os.environ.get("SUPERLOOP_LINTER_BINARY", "superloop-lint")
 os.environ.setdefault("SUPERLOOP_LINTER_BINARY", linter)
 if args.pages is not None:
-    try:
-        check_pages()
-    except SystemExit as failure:
-        if isinstance(failure.code, str):
-            (record / "verdict").write_text(f"PAGES {commit} refused {failure.code}\n")
-        raise
-    finally:
-        ran = [json.loads(line)["name"] for line in (record / "batteries.jsonl").read_text().splitlines()]
-        account = ("PAGES ran clean-tree check and attempted page selection. Commands run: "
-                   + ", ".join(ran) + ". Skipped resolution, build, docs and all suites "
-                   "because this check covers prose landings only.")
-        (record / "coverage").write_text(account + "\n")
-        print(account)
+    check_pages()
 os.environ["RUSTDOCFLAGS"] = "-D warnings"
 for tool in ("rustc", "cargo", "git", "rustup", "cargo-deny", "cargo-fmt", "cargo-clippy", "rustdoc",
              "meson", "ninja", "unzip", "/usr/bin/podman", "gpg", "cc", "setpriv", "unshare", linter):

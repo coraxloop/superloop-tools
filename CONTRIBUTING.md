@@ -127,13 +127,13 @@ For an urgent advisory fix, run ``python3 packages/build-sync/workspace.py resol
 
 A failed resolution can leave evidence in ``target/Cargo.lock.refused``. Keep it with the audit report. For a withdrawn version, resolve afresh. If a fix is unavailable or maintenance has ceased, replace the dependency or record a reviewed exception in ``deny.toml`` under `[advisories]` with `ignore = [{ id = "RUSTSEC-YYYY-NNNN", reason = "why it cannot affect this build | removal condition | backlog item" }]`. Operations leaves the installation in place, sends the audit result to the maintainer and waits for a corrected release. Only maintainers change the exceptions.
 
-For a landing without a release, try the pages check when only existing Markdown pages changed. From the clean checkout root, give the last landed commit as `BASE`, a fresh record directory outside the tree and the pinned checker as `SUPERLOOP_LINTER_BINARY`. The gate searches tracked sources for page names. It refuses uncertain inputs, including the shared library and the changelog that the packer reads. Use the whole check on refusal or for code changes.
+For a landing without a release, try the pages check for edits to existing Markdown pages under ``docs/`` outside ``docs/shared/``, or to the root ``CHANGELOG.md`` outside section 0.1.0. You need Git, Python 3.11 or later and the pinned checker described below as `SUPERLOOP_LINTER_BINARY`. Work at the root of a clean checkout. Set `RECORD` to a new directory outside the tree and `BASE` to the commit you will land on. Check all commits in the landing together. Using the last commit’s parent hides earlier edits. The gate searches tracked sources for page names. Use the whole check if it refuses the change.
 
 ```sh
-python3 packages/build-sync/gate.py "$RECORD" --pages BASE
+python3 packages/build-sync/gate.py "$RECORD" --pages "$BASE"
 ```
 
-The pages check runs `check`, `project`, `fmt --check` and `git diff --check` without resolving dependencies or compiling. A passing record starts with PAGES and names both commits. It covers only that landing. A release or a comparison needs separate evidence.
+The pages check runs `check`, `project`, `fmt --check` and `git diff --check` without resolving dependencies or compiling. Only a passing verdict starts with PAGES. It names both commits and covers only that landing. A release or a baseline requires separate evidence.
 
 For the whole check, start in a clean checkout on Linux. You need Python 3.11 or later, Git, Meson, Ninja, cargo-deny, unzip, GnuPG (`gpg`), a C compiler (`cc`), `setpriv`, `unshare`, rootless Podman at ``/usr/bin/podman`` and rustup with nightly (rustfmt and Clippy), stable and 1.90.0. Build the checker from the `superloop-lint` revision named in ``Cargo.toml`` and set `SUPERLOOP_LINTER_BINARY` to it. The check keeps only the variables named in ``gate.py``. Put a proxy or linker flags into Git's and Cargo's own settings. Choose a new record directory outside the checkout for every attempt. A whole run takes the better part of an hour on a fast machine and longer elsewhere.
 
