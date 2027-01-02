@@ -57,6 +57,7 @@ workspace_lock = files('Cargo.lock')
 resolution = fs.hash('Cargo.lock', 'sha256')
 source_checker = files('packages/build-sync/source.py')
 source_root = meson.project_source_root()
+# Meson sets up again when a file named here changes.
 inspection = run_command(python, '-I', '-B', source_checker, source_root,
   release_tag, get_option('tools_source_commit'), cargo,
   files('Cargo.toml', 'Cargo.lock', 'public-set.toml'), check: false)
