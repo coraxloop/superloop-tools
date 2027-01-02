@@ -6,17 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.38.2] - 2027-01-02
+
+### Upgrading
+
+**Compatibility.** If you use the installed tools from 0.38.1, you can skip this release. Installed programs behave as before, and the shared library stays at 0.38.1.
+
+If you install 0.38.2, install the lane and entry programs together and repeat the door checks for each loop as described under 0.38.0. From 0.38.0 or earlier, follow the 0.38.1 instructions below with the 0.38.2 tools.
+
 ### Changed
 
-These changes concern people who build or maintain the tools. If you install them, no action is needed.
+Page checks took 6 to 18 seconds and a text and version check took 7 minutes on one busy build machine on 1 and 2 January 2027. On that machine whole checks took 48 to 87 minutes before these changes and 20 to 36 minutes with them. The load and the number of threads varied, so your saving may differ.
 
-- For a landing without a release, ``python3 packages/build-sync/gate.py RECORD --pages BASE`` checks eligible page edits in seconds. Use the commit you will land on as `BASE` so the check sees the entire change.
-- For a release that changes only text and the version stamp, give ``python3 packages/build-sync/gate.py RECORD --since WHOLE`` the directory of a GREEN whole check as `WHOLE`. With the same tools and dependencies, it runs the complete locked build and release checks and skips the workspace tests.
-- The permission tests run over 40 percent fewer trials. When a trial reaches its time limit, the test passes and prints a `SKIP ` line. The whole check refuses that result.
-- Three more owners declare the seven label checks that upcoming linter releases expect.
-- Give each new file a row in ``public-set.toml``. Add an owner in ``.linter/owners.toml`` only if no existing partition covers it. Meson now finds source files and test fixtures such as JSON samples by their paths. After adding, removing or renaming a file, run ``meson setup --reconfigure BUILD`` in an existing build directory (``prob:build:data-fixtures-are-inventoried-or-the-guide-names-the-kinds-it-means``).
-- Meson now inspects the source tree once, in ``packages/build-sync/source.py``. When setup refuses a tree, its message says what to do. File names may contain a colon, and a name with a line break is refused. If you replace the checker or edit its pin, Meson repeats the identity check before building.
-- The output contract now says that `superloop-lint` writes the same bytes to a terminal and a pipe. For a refused document, look in the formatter’s message for the reporting routes the build declares. Share only the smallest non-private example that reproduces the refusal.
+- To land eligible page edits without a release, run ``python3 packages/build-sync/gate.py RECORD --pages BASE``. Set `BASE` to the commit you will land on so the check sees the entire change.
+- For text and version changes, including a release, run ``python3 packages/build-sync/gate.py RECORD --since WHOLE``. Set `WHOLE` to the record directory of a trusted GREEN whole check. With the same tools and dependencies, you keep the locked build and release checks and skip the workspace tests. For other changes, run ``python3 packages/build-sync/gate.py RECORD``.
+- The permission tests run over 40 percent fewer trials. A trial that times out prints a `SKIP ` line. The test passes, but the whole check refuses the result.
+- You can add source files and test fixtures without listing them in Meson. Give each new file a row in ``public-set.toml`` and add an owner in ``.linter/owners.toml`` only if no partition covers it. After adding, removing or renaming files, run ``meson setup --reconfigure BUILD`` in an existing build directory.
+- Under the build directory, checker reports moved to ``tests/``, and configured kit scripts, units and their records to ``infra/``. If your installation maps or scripts select them, adjust the paths.
+- If setup refuses a source tree, the message tells you how to fix it. Meson inspects the tree once. File names may contain colons but no line breaks. After you replace the checker at the same path or edit its pin, Meson repeats the identity check before building. If you point `SUPERLOOP_LINTER_BINARY` at another path, reconfigure.
+- Three more owners declare the seven label checks that upcoming linter releases expect. `superloop-lint` writes the same bytes to a terminal and a pipe. The output contract now asks the formatter to name the reporting routes its build declares. If it refuses a document, share only the smallest non-private example that reproduces the refusal.
+
+### Backlog
+
+- Since 0.38.1, no items arrived. One closed when Meson began finding fixtures by path: “Where do I declare a JSON test fixture?” (``prob:build:data-fixtures-are-inventoried-or-the-guide-names-the-kinds-it-means``). The backlog holds 322 items. The 320 given for 0.38.1 was three too low.
 
 ## [0.38.1] - 2027-01-01
 
@@ -1996,7 +2008,8 @@ If you are upgrading from 0.31.0, follow the 0.34.0 procedure below with tools 0
 - `superloop-claude-hook` and `permission-triage-hook` for handling harness events and command permissions.
 - GPL-3.0-or-later code and CC0-1.0 documents, with no backwards compatibility before 1.0.
 
-[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.38.1...HEAD
+[Unreleased]: https://github.com/coraxloop/superloop-tools/compare/v0.38.2...HEAD
+[0.38.2]: https://github.com/coraxloop/superloop-tools/compare/v0.38.1...v0.38.2
 [0.38.1]: https://github.com/coraxloop/superloop-tools/compare/v0.38.0...v0.38.1
 [0.38.0]: https://github.com/coraxloop/superloop-tools/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/coraxloop/superloop-tools/compare/v0.36.0...v0.37.0
