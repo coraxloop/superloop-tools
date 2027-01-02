@@ -1,3 +1,5 @@
+version_smoke_checker = files('../tests/version-smoke.py')
+
 infra_kits = files(
   'gate/run-slot.sh',
   'cargo-clean/target-clean',
