@@ -247,15 +247,15 @@ server_kit_test_env = [
   'SIGNIN_TEST_BINARY=' + staged['superloop-lane'][0].full_path(),
   'SUPERLOOP_TEST_BINARY=' + staged['superloop'][0].full_path(),
   'RUNTIME_TEST_BINARY=' + staged['superloop-runtime'][0].full_path(),
-  'STEWARD_TEST_EXPORTER=' + meson.project_build_root() / 'versioned-infra-steward-transcript-export',
-  'STEWARD_TEST_RUNNER=' + meson.project_build_root() / 'versioned-infra-steward-steward-runner',
-  'GATEWAY_RUNNER_TEST_BINARY=' + meson.project_build_root() / 'versioned-libexec-gateway-runner',
-  'STEWARD_TEST_APPEND=' + meson.project_build_root() / 'versioned-infra-steward-steward-spool-append',
-  'STEWARD_TEST_SERVICE=' + meson.project_build_root() / 'superloop-steward.service',
-  'STEWARD_TEST_TIMER=' + meson.project_build_root() / 'superloop-steward.timer',
-  'CORRESPONDENCE_TEST_SCAN=' + meson.project_build_root() / 'versioned-infra-correspondence-watch-correspondence-scan',
-  'TARGET_CLEAN_TEST_BINARY=' + meson.project_build_root() / 'versioned-infra-cargo-clean-target-clean',
-  'SERVER_KIT_PRIVATE_DIR=' + get_option('prefix') / get_option('libexecdir') / 'superloop',
+  'STEWARD_TEST_EXPORTER=' + configured_scripts['infra/steward/transcript-export'],
+  'STEWARD_TEST_RUNNER=' + configured_scripts['infra/steward/steward-runner'],
+  'GATEWAY_RUNNER_TEST_BINARY=' + configured_scripts['libexec/gateway-runner'],
+  'STEWARD_TEST_APPEND=' + configured_scripts['infra/steward/steward-spool-append'],
+  'STEWARD_TEST_SERVICE=' + configured_units['superloop-steward.service'],
+  'STEWARD_TEST_TIMER=' + configured_units['superloop-steward.timer'],
+  'CORRESPONDENCE_TEST_SCAN=' + configured_scripts['infra/correspondence-watch/correspondence-scan'],
+  'TARGET_CLEAN_TEST_BINARY=' + configured_scripts['infra/cargo-clean/target-clean'],
+  'SERVER_KIT_PRIVATE_DIR=' + private_dir,
 ]
 
 foreach script : harness_runs
@@ -285,91 +285,6 @@ foreach name, synced : staged
   test('version-' + class + '-' + name, python, args: version_args, depends: synced, suite: 'release', timeout: 900)
 endforeach
 
-steward_projects_root = get_option('steward_projects_root')
-assert(not get_option('server_kits') or steward_projects_root != '', 'server_kits requires -Dsteward_projects_root=PATH')
-if steward_projects_root != ''
-  assert(steward_projects_root.startswith('/') and steward_projects_root != '/', 'steward_projects_root must be an absolute projects directory, not /')
-  assert(not steward_projects_root.contains('\n') and not steward_projects_root.contains('\r'), 'steward_projects_root must be a single line')
-endif
-# Escape the configured path for the exporter's double-quoted shell literal.
-steward_projects_root_shell = steward_projects_root.replace('\\', '\\\\').replace('"', '\\"').replace('$', '\\$').replace('`', '\\`')
-
-# The installed identity names the build record. A package supplies the version
-# unless the script has its own release. An empty tag means build only.
-scripts = {
-  'libexec/gateway-runner': {'package': 'lane-gateway', 'release_group': 'lane-gateway', 'source': 'packages/lane-gateway/gateway-runner', 'tag': 'runtime'},
-  'infra/steward/transcript-export': {'package': 'superloop-steward', 'release_group': 'steward', 'tag': 'server-steward'},
-  'infra/cargo-clean/target-clean': {'package': 'cargo-clean', 'release_group': 'cargo-clean', 'version': '0.1.0', 'tag': 'server-target-clean'},
-  'infra/correspondence-watch/correspondence-scan': {'package': 'superloop-correspondence', 'release_group': 'correspondence', 'tag': 'server-correspondence'},
-  'infra/steward/steward-runner': {'package': 'superloop-steward', 'release_group': 'steward', 'tag': 'server-steward'},
-  'infra/steward/steward-spool-append': {'package': 'superloop-steward', 'release_group': 'steward', 'tag': 'server-steward'},
-  'infra/gate/run-slot.sh': {'package': 'gate-slot', 'release_group': 'gate-slot', 'version': '0.1.0'},
-}
-script_records = []
-foreach identity, script : scripts
-  source = script.get('source', identity)
-  package = script['package']
-  release_group = script['release_group']
-  script_version = script.get('version', versions.get(package, ''))
-  tag = script.get('tag', '')
-  assert(script_version != '', 'Give ' + package + ' a script or Cargo version')
-  config = configuration_data()
-  config.set('VERSION', script_version)
-  config.set('STEWARD_PROJECTS_ROOT', steward_projects_root_shell)
-  config.set('CHARTER_FILE', get_option('prefix') / get_option('sysconfdir') / 'steward' / 'charter.md')
-  config.set('PRIVATE_DIR', get_option('prefix') / get_option('libexecdir') / 'superloop')
-  output_name = 'versioned-' + identity.replace('/', '-')
-  program = configure_file(input: source, output: output_name, configuration: config)
-  installed = tag == 'runtime' or (tag != '' and get_option('server_kits'))
-  record = custom_target('record-' + output_name,
-    input: program, output: output_name + '.build.json',
-    command: [find_program('env'), staged['build-sync'][0].full_path(), build_identity_args, '--domain', domain, '--record', '@INPUT@',
-      '--owner', package, '--release-group', release_group, '--program-version', script_version,
-      '--installed-name', fs.name(source), '--producer', meson_program.full_path()],
-    depends: staged['build-sync'], build_by_default: true,
-    install: installed,
-    install_dir: get_option('datadir') / 'superloop' / 'build-records',
-    install_tag: tag)
-  if installed
-    script_records += [record]
-    install_data(program, install_dir: get_option('libexecdir') / 'superloop',
-      rename: fs.name(source), install_mode: 'rwxr-xr-x', install_tag: tag)
-  endif
-  test('version-' + source.replace('/', '-'), python,
-    args: [version_smoke_checker[0], '--binary', program, '--installed-name', fs.name(source), '--expected-version', script_version, '--release-group', release_group, '--record', record, '--record-commit', tools_source_commit, '--repository', meson.project_name()],
-    depends: record, suite: 'release', timeout: 900)
-endforeach
-
-server_kit_units = {
-  'infra/steward/superloop-steward.service': 'server-steward',
-  'infra/steward/superloop-steward.timer': 'server-steward',
-  'infra/correspondence-watch/superloop-correspondence-scan.service': 'server-correspondence',
-  'infra/correspondence-watch/superloop-correspondence-scan.timer': 'server-correspondence',
-  'infra/cargo-clean/superloop-target-clean@.service': 'server-target-clean',
-  'infra/cargo-clean/superloop-target-clean@.timer': 'server-target-clean',
-}
-kit_configuration = configuration_data()
-kit_configuration.set('PRIVATE_DIR', get_option('prefix') / get_option('libexecdir') / 'superloop')
-foreach source, tag : server_kit_units
-  configure_file(input: source, output: fs.name(source), configuration: kit_configuration,
-    install: get_option('server_kits'), install_dir: get_option('system_unitdir'), install_tag: tag)
-endforeach
-
-if get_option('server_kits')
-  install_data('infra/steward/charter.md', install_dir: get_option('sysconfdir') / 'steward', install_tag: 'server-steward')
-endif
-
-codex_publish_config = configuration_data()
-codex_publish_config.set('BINDIR', get_option('prefix') / get_option('bindir'))
-configure_file(input: 'infra/codex-publish/superloop-codex-publish@.service.in',
-  output: 'superloop-codex-publish@.service', configuration: codex_publish_config,
-  install: true, install_dir: get_option('datadir') / 'superloop-tools' / 'systemd' / 'user', install_tag: 'runtime')
-configure_file(input: 'infra/codex-publish/superloop-codex-publish-notice@.service.in',
-  output: 'superloop-codex-publish-notice@.service', configuration: codex_publish_config,
-  install: true, install_dir: get_option('datadir') / 'superloop-tools' / 'systemd' / 'user', install_tag: 'runtime')
-install_data('infra/codex-publish/superloop-codex-publish@.timer',
-  install_dir: get_option('datadir') / 'superloop-tools' / 'systemd' / 'user', install_tag: 'runtime')
-
 # Staging targets share one workspace build and retain the declared installed names.
 alias_target('binary-syncs', staged.values())
 
@@ -387,7 +302,7 @@ test('cargo-test', cargo,
     'SUPERLOOP_TEST_CLAUDE_HOOK': test_bin / 'superloop-claude-hook',
     'SUPERLOOP_TEST_ANTIGRAVITY_HOOK': test_bin / 'superloop-antigravity-hook',
     'RUNTIME_TEST_BINARY': test_bin / 'superloop-runtime',
-    'STEWARD_TEST_EXPORTER': meson.project_build_root() / 'versioned-infra-steward-transcript-export',
+    'STEWARD_TEST_EXPORTER': configured_scripts['infra/steward/transcript-export'],
     'PUBLIC_PACK_TEST_LINTER': pinned_linter.full_path(),
     'SUPERLOOP_TEST_REQUESTS_HELPER': test_bin / 'requests-helper',
   },
