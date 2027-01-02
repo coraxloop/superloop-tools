@@ -14,7 +14,7 @@ def revision(root):
         dependencies = tomllib.load(source)['workspace']['dependencies']
     dependency = dependencies['superloop-publication-profile']
     revision = dependency['rev']
-    if not (len(revision) == 40 and all(c in '0123456789abcdef' for c in revision)):
+    if not re.fullmatch('[0-9a-f]{40}', revision):
         raise SystemExit('select a full linter commit')
     siblings = [item for item in dependencies.values()
                 if isinstance(item, dict) and item.get('git') == dependency['git']]
@@ -43,11 +43,13 @@ def check_identity(report, commit):
 
 def publication(root):
     manifest = tomllib.loads((root / 'public-set.toml').read_text())
+
     def selector(pattern):
         if pattern.endswith('/'):
             return pattern, True
         expression = b''.join(b'[^/]*' if c == 42 else b'[^/]' if c == 63 else re.escape(bytes([c])) for c in pattern.encode())
         return re.compile(expression), False
+
     selectors = [(kind, *selector(row['pattern'])) for kind in ('include', 'exclude', 'reserved') for row in manifest.get(kind, {}).get('rows', [])]
     if (root / '.git').exists():
         paths = subprocess.check_output(['git', '-C', str(root), 'ls-files', '-z']).decode().split('\0')
@@ -117,7 +119,12 @@ def facts(root, tag, supplied, cargo):
         sys.exit("Set SUPERLOOP_LINTER_BINARY to the checker built from the pinned linter repository.")
     commit = revision(root)
     report = subprocess.run([checker, "--version"], check=True, capture_output=True)
-    check_identity(json.loads(report.stderr), commit)
+    try:
+        version = json.loads(report.stderr)
+    except json.JSONDecodeError:
+        sys.exit("Expected a JSON identity on the checker's standard error. "
+                 "Set SUPERLOOP_LINTER_BINARY to the checker built from the reviewed release.")
+    check_identity(version, commit)
     yield "linter", checker
     metadata = subprocess.check_output([cargo, "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=root)
     yield from cargo_facts(json.loads(metadata))
@@ -134,4 +141,9 @@ def emit(rows):
 
 if __name__ == "__main__":
     directory, tag, supplied, cargo, *_ = sys.argv[1:]
-    emit(facts(pathlib.Path(directory), tag, supplied, cargo))
+    try:
+        emit(facts(pathlib.Path(directory), tag, supplied, cargo))
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"Check the setup command {error.cmd!r}, which exited with {error.returncode}.")
+    except OSError as error:
+        sys.exit(f"Check the setup input or program: {error}")

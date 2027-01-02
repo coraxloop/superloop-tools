@@ -59,7 +59,10 @@ source_checker = files('packages/build-sync/source.py')
 source_root = meson.project_source_root()
 inspection = run_command(python, '-I', '-B', source_checker, source_root,
   release_tag, get_option('tools_source_commit'), cargo,
-  files('Cargo.toml', 'Cargo.lock', 'public-set.toml'), check: true)
+  files('Cargo.toml', 'Cargo.lock', 'public-set.toml'), check: false)
+if inspection.returncode() != 0
+  error(inspection.stderr().strip())
+endif
 
 facts = {}
 versions = {}
@@ -122,7 +125,7 @@ foreach path : source_paths
     check_inputs += files(path)
   elif package and (fixture or driver_fixture)
     excluded_paths += path
-  elif package and path != 'packages/build-sync/workspace.py'
+  elif package
     check_inputs += files(path)
   elif path.endswith('.toml') or path.startswith('.linter/') or path.startswith('docs/shared/') or not path.contains('/')
     check_inputs += files(path)
