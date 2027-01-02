@@ -15,6 +15,7 @@ These changes concern people who build or maintain the tools. If you install the
 - The permission tests run over 40 percent fewer trials. When a trial reaches its time limit, the test passes and prints a `SKIP ` line. The whole check refuses that result.
 - Three more owners declare the seven label checks that upcoming linter releases expect.
 - Give each new file a row in ``public-set.toml``. Add an owner in ``.linter/owners.toml`` only if no existing partition covers it. Meson now finds source files and test fixtures such as JSON samples by their paths. After adding, removing or renaming a file, run ``meson setup --reconfigure BUILD`` in an existing build directory (``prob:build:data-fixtures-are-inventoried-or-the-guide-names-the-kinds-it-means``).
+- Meson now inspects the source tree once, in ``packages/build-sync/source.py``. When setup refuses a tree, its message says what to do. File names may contain a colon, and a name with a line break is refused. If you replace the checker or edit its pin, Meson repeats the identity check before building.
 - The output contract now says that `superloop-lint` writes the same bytes to a terminal and a pipe. For a refused document, look in the formatter’s message for the reporting routes the build declares. Share only the smallest non-private example that reproduces the refusal.
 
 ## [0.38.1] - 2027-01-01
