@@ -32,6 +32,7 @@ class SourceTests(unittest.TestCase):
         self.git("tag", "--no-sign", "v1")
 
     def test_release(self):
+        """´test:integration:test-release´"""
         self.repository()
         head = self.git("rev-parse", "HEAD")
         facts = dict(source.checkout(self.root, "v1", ""))
@@ -42,6 +43,7 @@ class SourceTests(unittest.TestCase):
         self.assertNotIn("ref", dict(source.checkout(self.root, "v1", "")))
 
     def test_wrong_tag(self):
+        """´test:integration:test-wrong-tag´"""
         self.repository()
         for tag in ("absent", "v1~0"):
             with self.subTest(tag=tag), self.assertRaisesRegex(SystemExit, "Fetch the release tag"):
@@ -51,6 +53,7 @@ class SourceTests(unittest.TestCase):
             dict(source.checkout(self.root, "v1", ""))
 
     def test_dirty_release(self):
+        """´test:integration:test-dirty-release´"""
         self.repository()
         (self.root / "extra").touch()
         for staged in (False, True):
@@ -60,6 +63,7 @@ class SourceTests(unittest.TestCase):
                 dict(source.checkout(self.root, "v1", ""))
 
     def test_archive(self):
+        """´test:integration:test-archive´"""
         with self.assertRaisesRegex(SystemExit, "tools_source_commit"):
             dict(source.checkout(self.root, "", ""))
         with self.assertRaisesRegex(SystemExit, "clean Git checkout"):
@@ -67,6 +71,7 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(dict(source.checkout(self.root, "", "abc")), {"commit": "abc", "state": "unknown"})
 
     def test_revision(self):
+        """´test:integration:test-revision´"""
         pin = "a" * 40
         manifest = self.root / "Cargo.toml"
         lock = self.root / "Cargo.lock"
@@ -91,6 +96,8 @@ class SourceTests(unittest.TestCase):
             source.revision(self.root)
 
     def test_checker(self):
+        """´test:integration:test-checker´"""
+
         with mock.patch.dict(os.environ, clear=True), self.assertRaisesRegex(SystemExit, "Set SUPERLOOP_LINTER_BINARY"):
             list(source.facts(self.root, "", "abc", "cargo"))
         identity = dict(repository="superloop-lint", source_state="release", source_commit="a")
@@ -100,6 +107,7 @@ class SourceTests(unittest.TestCase):
                 source.check_identity({"identity": identity | {key: wrong}}, "a")
 
     def test_paths(self):
+        """´test:integration:test-paths´"""
         manifest = self.root / "public-set.toml"
         row = '[[include.rows]]\npattern = "*"\n'
         manifest.write_text(row)
@@ -117,6 +125,7 @@ class SourceTests(unittest.TestCase):
             list(source.publication(self.root))
 
     def test_cargo_facts(self):
+        """´test:integration:test-cargo-facts´"""
         metadata = {
             "target_directory": "/build:here",
             "packages": [{"manifest_path": "/packages/one/Cargo.toml", "version": "2.0.0"}],

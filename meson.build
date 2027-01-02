@@ -113,15 +113,18 @@ foreach path : source_paths
   if path.endswith('/meson.build') or path in ['meson.build', 'meson.options']
     continue
   endif
+  package = path.startswith('packages/')
+  fixture = path.contains('/tests/fixtures/') or path.contains('/tests/topology/')
+  driver_fixture = path.contains('/tests/driver_') and path.contains('/fixtures/')
   if path.endswith('.md')
     prose_files += files(path)
   elif path.endswith('.rs')
     check_inputs += files(path)
-  elif path.startswith('packages/') and (path.contains('/tests/fixtures/') or path.contains('/tests/topology/') or (path.contains('/tests/driver_') and path.contains('/fixtures/')))
+  elif package and (fixture or driver_fixture)
     excluded_paths += path
-  elif path.endswith('.toml') or path.startswith('.linter/') or path.startswith('docs/shared/') or not path.contains('/')
+  elif package and path != 'packages/build-sync/workspace.py'
     check_inputs += files(path)
-  elif path.startswith('packages/') and path != 'packages/build-sync/workspace.py'
+  elif path.endswith('.toml') or path.startswith('.linter/') or path.startswith('docs/shared/') or not path.contains('/')
     check_inputs += files(path)
   elif path.startswith('ci/') or path == 'tests/meson-paths.in'
     check_inputs += files(path)
