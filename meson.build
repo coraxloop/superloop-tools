@@ -100,7 +100,7 @@ foreach watch : ['head', 'ref']
 endforeach
 
 root_manifest = source_root / 'Cargo.toml'
-build_identity_args = ['--source-root', meson.project_source_root(), '--source-repository', meson.project_name(), '--source-commit', tools_source_commit]
+build_identity_args = ['--source-root', source_root, '--source-repository', meson.project_name(), '--source-commit', tools_source_commit]
 
 # One compile environment for every deployed binary; staging never invokes Cargo.
 workspace_builder = files('packages/build-sync/workspace.py')
@@ -131,7 +131,7 @@ endforeach
 
 subdir('docs')
 foreach document : docs_prose
-  relative = fs.relative_to(document, meson.project_source_root())
+  relative = fs.relative_to(document, source_root)
   if public_paths.contains(relative)
     install_data(document, install_dir: get_option('datadir') / 'superloop-tools' / fs.parent(relative))
   endif

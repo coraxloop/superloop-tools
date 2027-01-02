@@ -9,7 +9,7 @@ installed_pages = custom_target(
   depends: staged['superloop-install'],
   command: [find_program('env'), staged['superloop-install'][0].full_path(), 'pages',
     '--installed', meson.project_build_root() / 'meson-info' / 'intro-installed.json',
-    '--source-root', meson.project_source_root(),
+    '--source-root', source_root,
     '--directory', get_option('prefix') / page_dir,
     '--output', meson.current_build_dir() / 'INDEX.md',
     '--repository', meson.project_name(), '--release', page_release,
