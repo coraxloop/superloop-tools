@@ -104,57 +104,27 @@ workspace_builder = files('packages/build-sync/workspace.py')
 # Defines staged: installed name to program and build record.
 subdir('programs')
 
-excluded_pattern = '(^|/)meson[.](build|options)$|^packages/[^/]+/(src/)?tests/(driver_(claude|codex|follow|status)/)?(fixtures|topology)/(.*/)?([^./]+|[^/]*[.]([^mrt./][^./]*|m|m[^d./][^./]*|md[^./]+|r|r[^s./][^./]*|rs[^./]+|t|t[^o./][^./]*|to|to[^m./][^./]*|tom|tom[^l./][^./]*|toml[^./]+))$'
-
-excluded_paths = [
-  'packages/superloop-install/tests/fixtures/maps/charter.toml',
-  'packages/superloop-install/tests/fixtures/maps/copy.toml',
-  'packages/superloop-install/tests/fixtures/maps/render.toml',
-  'packages/superloop-install/tests/fixtures/registry.toml',
-]
-
+excluded_pattern = '(^|/)meson[.](build|options)$'
+excluded_paths = []
 prose_files = []
-package_documents = []
-rust_files = []
-declaration_files = []
+check_inputs = []
 install_inputs = []
 foreach path : source_paths
   if path.endswith('/meson.build') or path in ['meson.build', 'meson.options']
     continue
   endif
-  if path.endswith('.rs')
-    rust_files += files(path)
-  elif path.endswith('.md')
+  if path.endswith('.md')
     prose_files += files(path)
-    if path.startswith('packages/') and path != 'packages/README.md'
-      package_documents += files(path)
-    endif
-  elif path.endswith('.toml')
-    if path not in excluded_paths
-      declaration_files += files(path)
-    endif
-  elif path.startswith('.linter/') or path.startswith('docs/shared/') or not path.contains('/')
-    declaration_files += files(path)
-  elif path.startswith('packages/')
-    # Untyped fixtures are covered by the census pattern.
-    if path.contains('/tests/fixtures/') or path.contains('/tests/topology/')
-      continue
-    endif
-    if path.contains('/tests/driver_') and path.contains('/fixtures/')
-      continue
-    endif
-
-    # Keep launch and node probes with the test inputs.
-    probe = path.contains('/src/launch/') or path.contains('/src/door/compute_') or path.contains('/src/door/retire_')
-    source = path.endswith('/gate.py') or (path.contains('/src/') and path.endswith('.py'))
-    support = path.contains('/tests/support/') or path.contains('/tests/claude_pool_')
-    if (source or support) and not probe
-      declaration_files += files(path)
-    elif path != 'packages/build-sync/workspace.py'
-      install_inputs += files(path)
-    endif
+  elif path.endswith('.rs')
+    check_inputs += files(path)
+  elif path.startswith('packages/') and (path.contains('/tests/fixtures/') or path.contains('/tests/topology/') or (path.contains('/tests/driver_') and path.contains('/fixtures/')))
+    excluded_paths += path
+  elif path.endswith('.toml') or path.startswith('.linter/') or path.startswith('docs/shared/') or not path.contains('/')
+    check_inputs += files(path)
+  elif path.startswith('packages/') and path != 'packages/build-sync/workspace.py'
+    check_inputs += files(path)
   elif path.startswith('ci/') or path == 'tests/meson-paths.in'
-    declaration_files += files(path)
+    check_inputs += files(path)
   endif
 endforeach
 
@@ -181,10 +151,10 @@ foreach path : source_paths
 endforeach
 
 install_inputs += files('programs/installed.txt')
-declared_files = prose_files + rust_files + declaration_files + install_inputs + workspace_builder
+linter_inputs = prose_files + check_inputs + install_inputs
 
 declared_paths = []
-foreach subject : declared_files
+foreach subject : linter_inputs
   declared_paths += fs.relative_to(subject, meson.project_source_root())
 endforeach
 declared_configuration = configuration_data()
@@ -196,14 +166,14 @@ excluded_list = configure_file(input: 'tests/meson-paths.in', output: 'excluded-
 
 linter_check = custom_target(
   'linter-check',
-  input: prose_files + rust_files + declaration_files + install_inputs,
+  input: linter_inputs,
   output: ['linter-check.stamp', 'linter-check.json'],
   command: [pinned_linter, 'check', '--root', meson.project_source_root(), '--write-report', '@OUTPUT1@', '--write-stamp', '@OUTPUT0@'],
   build_by_default: true,
 )
 linter_project = custom_target(
   'linter-project',
-  input: rust_files + package_documents + declaration_files,
+  input: linter_inputs,
   output: ['linter-project.stamp', 'linter-project.json'],
   command: [pinned_linter, 'project', '--root', meson.project_source_root(), '--write-report', '@OUTPUT1@', '--write-stamp', '@OUTPUT0@'],
   build_by_default: true,
