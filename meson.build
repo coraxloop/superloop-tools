@@ -57,15 +57,34 @@ workspace_lock = files('Cargo.lock')
 resolution = fs.hash('Cargo.lock', 'sha256')
 source_checker = files('packages/build-sync/source.py')
 source_root = meson.project_source_root()
+inspection = run_command(python, '-I', '-B', source_checker, source_root,
+  release_tag, get_option('tools_source_commit'), cargo,
+  files('Cargo.toml', 'Cargo.lock', 'public-set.toml'), check: true)
+
 facts = {}
-foreach row : run_command(python, '-I', '-B', source_checker, 'facts', source_root,
-    release_tag, get_option('tools_source_commit'), cargo,
-  files('Cargo.toml', 'Cargo.lock', 'public-set.toml'), check: true).stdout().split('\n')
-  if row != ''
-    key = row.substring(0, 8).strip()
-    facts += {key: row.substring(9)}
+versions = {}
+source_paths = []
+public_paths = []
+# The first nine columns identify the fact. Paths may themselves contain colons.
+foreach row : inspection.stdout().split('\n')
+  if row == ''
+    continue
+  endif
+  key = row.substring(0, 8).strip()
+  value = row.substring(9)
+  if key in ['include', 'exclude', 'reserved']
+    source_paths += value
+    if key == 'include'
+      public_paths += value
+    endif
+  elif key == 'version'
+    package = value.split(':')
+    versions += {package[0]: package[1]}
+  else
+    facts += {key: value}
   endif
 endforeach
+
 pinned_linter = find_program(facts['linter'])
 # Meson sets up again when a program it ran is replaced.
 run_command(pinned_linter, '--version', check: true)
@@ -74,19 +93,6 @@ test_target = facts['target']
 foreach watch : ['head', 'ref']
   if watch in facts
     configure_file(input: facts[watch], output: 'workspace-source-' + watch, copy: true)
-  endif
-endforeach
-
-source_paths = []
-public_paths = []
-foreach row : run_command(python, '-I', '-B', source_checker, 'paths', source_root, check: true).stdout().split('\n')
-  if row != ''
-    key = row.substring(0, 8).strip()
-    path = row.substring(9)
-    source_paths += path
-    if key == 'include'
-      public_paths += path
-    endif
   endif
 endforeach
 
@@ -304,13 +310,9 @@ foreach identity, script : scripts
   source = script.get('source', identity)
   package = script['package']
   release_group = script['release_group']
-  script_version = script.get('version', '')
+  script_version = script.get('version', versions.get(package, ''))
   tag = script.get('tag', '')
-  if script_version == ''
-    manifest = files('packages' / package / 'Cargo.toml')
-    script_version = run_command(python, '-I', '-B', source_checker, 'version', source_root, manifest,
-      check: true).stdout().strip().split(':')[1]
-  endif
+  assert(script_version != '', 'Give ' + package + ' a script or Cargo version')
   config = configuration_data()
   config.set('VERSION', script_version)
   config.set('STEWARD_PROJECTS_ROOT', steward_projects_root_shell)

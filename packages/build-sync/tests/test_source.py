@@ -116,13 +116,12 @@ class SourceTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, r"a\\nb"):
             list(source.publication(self.root))
 
-    def test_version(self):
-        manifest = self.root / "package.toml"
-        manifest.write_text('[package]\nversion = "1.0.0"')
-        self.assertEqual(source.version(self.root, manifest), "1.0.0")
-        manifest.write_text("[package]\nversion.workspace = true")
-        (self.root / "Cargo.toml").write_text('[workspace.package]\nversion = "2.0.0"')
-        self.assertEqual(source.version(self.root, manifest), "2.0.0")
+    def test_cargo_facts(self):
+        metadata = {
+            "target_directory": "/build:here",
+            "packages": [{"manifest_path": "/packages/one/Cargo.toml", "version": "2.0.0"}],
+        }
+        self.assertEqual(list(source.cargo_facts(metadata)), [("target", "/build:here"), ("version", "one:2.0.0")])
 
 
 if __name__ == "__main__":

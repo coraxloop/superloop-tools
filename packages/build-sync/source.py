@@ -103,13 +103,11 @@ def checkout(root, tag, supplied):
             yield "ref", path
 
 
-def version(root, manifest):
-    with open(manifest, "rb") as source:
-        value = tomllib.load(source)["package"]["version"]
-    if value == {"workspace": True}:
-        with open(root / "Cargo.toml", "rb") as source:
-            return tomllib.load(source)["workspace"]["package"]["version"]
-    return value
+def cargo_facts(metadata):
+    yield "target", metadata["target_directory"]
+    for package in metadata["packages"]:
+        directory = pathlib.Path(package["manifest_path"]).parent
+        yield "version", directory.name + ":" + package["version"]
 
 
 def facts(root, tag, supplied, cargo):
@@ -122,7 +120,8 @@ def facts(root, tag, supplied, cargo):
     check_identity(json.loads(report.stderr), commit)
     yield "linter", checker
     metadata = subprocess.check_output([cargo, "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=root)
-    yield "target", json.loads(metadata)["target_directory"]
+    yield from cargo_facts(json.loads(metadata))
+    yield from publication(root)
 
 
 def emit(rows):
@@ -134,11 +133,5 @@ def emit(rows):
 
 
 if __name__ == "__main__":
-    command, directory, *arguments = sys.argv[1:]
-    root = pathlib.Path(directory)
-    if command == "facts":
-        emit(facts(root, *arguments))
-    elif command == "paths":
-        emit(publication(root))
-    elif command == "version":
-        emit([("version", version(root, *arguments))])
+    directory, tag, supplied, cargo, *_ = sys.argv[1:]
+    emit(facts(pathlib.Path(directory), tag, supplied, cargo))
