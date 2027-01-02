@@ -16,7 +16,7 @@ If you install 0.38.2, install the lane and entry programs together and repeat t
 
 ### Changed
 
-Page checks took 6 to 18 seconds and a text and version check took 7 minutes on one busy build machine on 1 and 2 January 2027. On that machine whole checks took 48 to 87 minutes before these changes and 20 to 36 minutes with them. The load and the number of threads varied, so your saving may differ.
+Page checks took 6 to 18 seconds and a text and version check took 7 minutes on one busy build machine on 1 and 2 January 2027. On that machine whole checks took 48 to 87 minutes before these changes. Four checks with them took 20, 30, 36 and 48 minutes, depending on what else the machine was doing.
 
 - To land eligible page edits without a release, run ``python3 packages/build-sync/gate.py RECORD --pages BASE``. Set `BASE` to the commit you will land on so the check sees the entire change.
 - For text and version changes, including a release, run ``python3 packages/build-sync/gate.py RECORD --since WHOLE``. Set `WHOLE` to the record directory of a trusted GREEN whole check. With the same tools and dependencies, you keep the locked build and release checks and skip the workspace tests. For other changes, run ``python3 packages/build-sync/gate.py RECORD``.
