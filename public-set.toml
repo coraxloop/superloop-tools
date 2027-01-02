@@ -265,9 +265,6 @@ pattern = "packages/build-sync/README.md"
 pattern = "programs/installed.txt"
 
 [[include.rows]]
-pattern = "packages/build-sync/meson.build"
-
-[[include.rows]]
 pattern = "packages/build-sync/src/census.rs"
 
 [[include.rows]]
@@ -310,6 +307,12 @@ pattern = "packages/build-sync/tests/support/temporary_root.rs"
 pattern = "packages/build-sync/gate.py"
 
 [[include.rows]]
+pattern = "packages/build-sync/source.py"
+
+[[include.rows]]
+pattern = "packages/build-sync/tests/test_source.py"
+
+[[include.rows]]
 pattern = "packages/build-sync/workspace.py"
 
 [[include.rows]]
@@ -317,9 +320,6 @@ pattern = "packages/execute-command/Cargo.toml"
 
 [[include.rows]]
 pattern = "packages/execute-command/README.md"
-
-[[include.rows]]
-pattern = "packages/execute-command/meson.build"
 
 [[include.rows]]
 pattern = "packages/execute-command/src/checks.rs"
@@ -418,9 +418,6 @@ pattern = "packages/lane-gateway/README.md"
 pattern = "packages/lane-gateway/gateway-runner"
 
 [[include.rows]]
-pattern = "packages/lane-gateway/meson.build"
-
-[[include.rows]]
 pattern = "packages/lane-gateway/src/README.md"
 
 [[include.rows]]
@@ -490,9 +487,6 @@ pattern = "packages/lane-lifecycle/Cargo.toml"
 pattern = "packages/lane-lifecycle/README.md"
 
 [[include.rows]]
-pattern = "packages/lane-lifecycle/meson.build"
-
-[[include.rows]]
 pattern = "packages/lane-lifecycle/src/dead_pid.rs"
 
 [[include.rows]]
@@ -515,9 +509,6 @@ pattern = "packages/loop-home/Cargo.toml"
 
 [[include.rows]]
 pattern = "packages/loop-home/README.md"
-
-[[include.rows]]
-pattern = "packages/loop-home/meson.build"
 
 [[include.rows]]
 pattern = "packages/loop-home/src/allocations.rs"
@@ -796,9 +787,6 @@ pattern = "packages/permission-triage/deploy/settings-fragment.json"
 pattern = "packages/permission-triage/deploy/settings-fragment.md"
 
 [[include.rows]]
-pattern = "packages/permission-triage/meson.build"
-
-[[include.rows]]
 pattern = "packages/permission-triage/rubrics/general.md"
 
 [[include.rows]]
@@ -976,9 +964,6 @@ pattern = "packages/request-core/Cargo.toml"
 pattern = "packages/request-core/README.md"
 
 [[include.rows]]
-pattern = "packages/request-core/meson.build"
-
-[[include.rows]]
 pattern = "packages/request-core/src/gateway.rs"
 
 [[include.rows]]
@@ -1045,9 +1030,6 @@ pattern = "packages/run-worker/Cargo.toml"
 pattern = "packages/run-worker/README.md"
 
 [[include.rows]]
-pattern = "packages/run-worker/meson.build"
-
-[[include.rows]]
 pattern = "packages/run-worker/src/alloc.rs"
 
 [[include.rows]]
@@ -1096,9 +1078,6 @@ pattern = "packages/session-core/Cargo.toml"
 pattern = "packages/session-core/README.md"
 
 [[include.rows]]
-pattern = "packages/session-core/meson.build"
-
-[[include.rows]]
 pattern = "packages/session-core/src/heartbeat.rs"
 
 [[include.rows]]
@@ -1133,9 +1112,6 @@ pattern = "packages/staff-provision/Cargo.toml"
 
 [[include.rows]]
 pattern = "packages/staff-provision/README.md"
-
-[[include.rows]]
-pattern = "packages/staff-provision/meson.build"
 
 [[include.rows]]
 pattern = "packages/staff-provision/src/app.rs"
@@ -1195,9 +1171,6 @@ pattern = "packages/superloop-byte-match/Cargo.toml"
 pattern = "packages/superloop-byte-match/README.md"
 
 [[include.rows]]
-pattern = "packages/superloop-byte-match/meson.build"
-
-[[include.rows]]
 pattern = "packages/superloop-byte-match/src/lib.rs"
 
 [[include.rows]]
@@ -1205,9 +1178,6 @@ pattern = "packages/superloop-capture-admit/Cargo.toml"
 
 [[include.rows]]
 pattern = "packages/superloop-capture-admit/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-capture-admit/meson.build"
 
 [[include.rows]]
 pattern = "packages/superloop-capture-admit/src/cli.rs"
@@ -1238,9 +1208,6 @@ pattern = "packages/superloop-chat-export/assets/chat-export.css"
 
 [[include.rows]]
 pattern = "packages/superloop-chat-export/assets/chat-export.js"
-
-[[include.rows]]
-pattern = "packages/superloop-chat-export/meson.build"
 
 [[include.rows]]
 pattern = "packages/superloop-chat-export/src/agents.rs"
@@ -1438,9 +1405,6 @@ pattern = "packages/superloop-claude-desktop/Cargo.toml"
 pattern = "packages/superloop-claude-desktop/README.md"
 
 [[include.rows]]
-pattern = "packages/superloop-claude-desktop/meson.build"
-
-[[include.rows]]
 pattern = "packages/superloop-claude-desktop/src/codec.rs"
 
 [[include.rows]]
@@ -1469,9 +1433,6 @@ pattern = "packages/superloop-antigravity-hook/README.md"
 
 [[include.rows]]
 pattern = "packages/superloop-antigravity-hook/docs/heartbeat.md"
-
-[[include.rows]]
-pattern = "packages/superloop-antigravity-hook/meson.build"
 
 [[include.rows]]
 pattern = "packages/superloop-antigravity-hook/src/lib.rs"
@@ -1678,9 +1639,6 @@ pattern = "packages/superloop-cli-common/Cargo.toml"
 pattern = "packages/superloop-cli-common/README.md"
 
 [[include.rows]]
-pattern = "packages/superloop-cli-common/meson.build"
-
-[[include.rows]]
 pattern = "packages/superloop-cli-common/src/bound_roots.rs"
 
 [[include.rows]]
@@ -1702,9 +1660,6 @@ pattern = "packages/superloop-correspondence/Cargo.toml"
 pattern = "packages/superloop-correspondence/README.md"
 
 [[include.rows]]
-pattern = "packages/superloop-correspondence/meson.build"
-
-[[include.rows]]
 pattern = "packages/superloop-correspondence/src/cursor.rs"
 
 [[include.rows]]
@@ -1721,9 +1676,6 @@ pattern = "packages/superloop-credential-custody/Cargo.toml"
 
 [[include.rows]]
 pattern = "packages/superloop-credential-custody/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-credential-custody/meson.build"
 
 [[include.rows]]
 pattern = "packages/superloop-credential-custody/src/fixture.rs"
@@ -1921,9 +1873,6 @@ pattern = "packages/superloop-execwrap/Cargo.toml"
 pattern = "packages/superloop-execwrap/README.md"
 
 [[include.rows]]
-pattern = "packages/superloop-execwrap/meson.build"
-
-[[include.rows]]
 pattern = "packages/superloop-execwrap/src/lib.rs"
 
 [[include.rows]]
@@ -1942,9 +1891,6 @@ pattern = "packages/superloop-file-publication/Cargo.toml"
 pattern = "packages/superloop-file-publication/README.md"
 
 [[include.rows]]
-pattern = "packages/superloop-file-publication/meson.build"
-
-[[include.rows]]
 pattern = "packages/superloop-file-publication/src/lib.rs"
 
 [[include.rows]]
@@ -1955,9 +1901,6 @@ pattern = "packages/superloop-gate-submit/Cargo.toml"
 
 [[include.rows]]
 pattern = "packages/superloop-gate-submit/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-gate-submit/meson.build"
 
 [[include.rows]]
 pattern = "packages/superloop-gate-submit/reference/superloop-gate-submit.sh"
@@ -3496,9 +3439,6 @@ pattern = "packages/superloop-machine-output/Cargo.toml"
 pattern = "packages/superloop-machine-output/README.md"
 
 [[include.rows]]
-pattern = "packages/superloop-machine-output/meson.build"
-
-[[include.rows]]
 pattern = "packages/superloop-machine-output/src/lib.rs"
 
 [[include.rows]]
@@ -3547,9 +3487,6 @@ pattern = "packages/superloop-pack/Cargo.toml"
 pattern = "packages/superloop-pack/README.md"
 
 [[include.rows]]
-pattern = "packages/superloop-pack/meson.build"
-
-[[include.rows]]
 pattern = "packages/superloop-pack/src/bin/superloop-pack.rs"
 
 [[include.rows]]
@@ -3592,9 +3529,6 @@ pattern = "packages/superloop-publication-selection/Cargo.toml"
 pattern = "packages/superloop-publication-selection/README.md"
 
 [[include.rows]]
-pattern = "packages/superloop-publication-selection/meson.build"
-
-[[include.rows]]
 pattern = "packages/superloop-publication-selection/src/lib.rs"
 
 [[include.rows]]
@@ -3602,9 +3536,6 @@ pattern = "packages/superloop-run-report/Cargo.toml"
 
 [[include.rows]]
 pattern = "packages/superloop-run-report/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-run-report/meson.build"
 
 [[include.rows]]
 pattern = "packages/superloop-run-report/src/bin/superloop-run-report.rs"
@@ -3623,9 +3554,6 @@ pattern = "packages/superloop-runtime/Cargo.toml"
 
 [[include.rows]]
 pattern = "packages/superloop-runtime/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-runtime/meson.build"
 
 [[include.rows]]
 pattern = "packages/superloop-runtime/src/main.rs"
@@ -3649,9 +3577,6 @@ pattern = "packages/superloop-source-identity/Cargo.toml"
 pattern = "packages/superloop-source-identity/README.md"
 
 [[include.rows]]
-pattern = "packages/superloop-source-identity/meson.build"
-
-[[include.rows]]
 pattern = "packages/superloop-source-identity/src/lib.rs"
 
 [[include.rows]]
@@ -3659,9 +3584,6 @@ pattern = "packages/superloop-steward/Cargo.toml"
 
 [[include.rows]]
 pattern = "packages/superloop-steward/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-steward/meson.build"
 
 [[include.rows]]
 pattern = "packages/superloop-steward/src/cursor.rs"
@@ -3689,9 +3611,6 @@ pattern = "packages/superloop-test-support/Cargo.toml"
 
 [[include.rows]]
 pattern = "packages/superloop-test-support/README.md"
-
-[[include.rows]]
-pattern = "packages/superloop-test-support/meson.build"
 
 [[include.rows]]
 pattern = "packages/superloop-test-support/src/lib.rs"

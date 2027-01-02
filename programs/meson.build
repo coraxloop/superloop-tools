@@ -49,7 +49,7 @@ workspace_build = custom_target(
   input: workspace_builder + files('../Cargo.toml') + workspace_lock,
   output: ['workspace-build.json'] + workspace_artifacts,
   depfile: 'workspace-build.d',
-  command: [python, workspace_builder, 'build', meson.project_source_root(), '@OUTPUT0@', cargo, get_option('tools_source_commit'), release_tag, resolution, members],
+  command: [python, workspace_builder, 'build', source_root, '@OUTPUT0@', cargo, get_option('tools_source_commit'), release_tag, resolution, members],
   env: workspace_environment,
   build_by_default: true,
   console: true,
@@ -78,5 +78,5 @@ foreach binary, program : artifacts
   )
   staged += {name: target}
   program_classes += {name: place in ['bin', 'build'] ? place : 'libexec'}
-  program_manifests += {name: meson.project_source_root() / 'packages' / program['package'] / 'Cargo.toml'}
+  program_manifests += {name: source_root / 'packages' / program['package'] / 'Cargo.toml'}
 endforeach

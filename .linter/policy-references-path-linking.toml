@@ -3,8 +3,7 @@ namespace = "class.linter.policy.references.path-linking"
 version = [1, 0, 0]
 
 [owners.EXECUTECOMMAND.path-references]
-# The Meson file list has no region reader; it is measured by the file census.
-exclude = [{ name = "execute-command-meson-build", pattern = '%s"packages/execute-command/meson.build"' }]
+exclude = []
 
 [owners.TOOLS.path-references]
 exclude = [

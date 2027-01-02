@@ -12,7 +12,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.38.1"
+version = "0.38.2"
 edition = "2024"
 # The shared crates promise Rust 1.90 and exercise it in the consumer suite.
 rust-version = "1.90"

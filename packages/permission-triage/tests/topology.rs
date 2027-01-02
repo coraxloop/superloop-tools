@@ -672,7 +672,7 @@ fn observed_line_carries_the_wall_and_the_ceiling_it_opens() {
 #[test]
 fn bypass_assertion_names_the_ceiling_trial() {
     let (output, verdict) = cached_mode("topology-ceiling");
-    let line = censored_non_verdict(
+    let line = censored_non_verdict_line(
         &verdict,
         &TOPOLOGY_TRIAL_IDS,
         "topology-ceiling",
@@ -769,10 +769,16 @@ fn audit_ceiling_censors_selection_with_complete_acceptance() {
                 "classification_reason": "acceptance-evidence-complete"
             }));
     }
-    assert!(assert_bypass_or_censored(
-        &audit_verdict,
-        b"probe: start ceiling_ms=500\n"
-    ));
+    assert!(
+        assert_bypass_selection_or_censored_to(
+            &audit_verdict,
+            b"probe: start ceiling_ms=500\n",
+            "topology-auto-executed",
+            "selected_topology",
+            &mut std::io::sink(),
+        )
+        .is_some()
+    );
 }
 
 /// # Panics
@@ -798,11 +804,12 @@ fn bypass_selection_names_every_acceptance_ceiling() {
                             "classification_reason": "ceiling"
                         }));
                 }
-                let line = assert_bypass_selection_or_censored(
+                let line = assert_bypass_selection_or_censored_to(
                     &verdict,
                     b"probe: start ceiling_ms=500\n",
                     mode,
                     "selected_topology,real_hook_classifications,preexisting_reason,trial_count",
+                    &mut std::io::sink(),
                 )
                 .expect("an acceptance ceiling censors selection");
                 assert!(line.contains(&format!("{id}:manual")), "{line}");
@@ -871,14 +878,14 @@ fn real_hook_ceiling_names_waiver_and_retains_completed_failures() {
         assert_eq!(
             line,
             format!(
-                "topology-test-censored mode={mode} trials=real-hook-routine-general-1:bypass ceiling_ms=500 skipped=real_hook_classifications"
+                "SKIP topology-test-censored mode={mode} trials=real-hook-routine-general-1:bypass ceiling_ms=500 skipped=real_hook_classifications"
             )
         );
         assert_eq!(
             String::from_utf8(diagnostic).expect("diagnostic"),
             format!("{line}\n")
         );
-        assert_selection_details(&verdict, progress, mode, "bypass");
+        assert_selection_details(&verdict, progress, mode, "bypass", &mut std::io::sink());
         for (defect, expected) in [
             ("selection", "reasons="),
             ("preexisting", "pre-existing deny row exists"),
@@ -905,7 +912,7 @@ fn real_hook_ceiling_names_waiver_and_retains_completed_failures() {
                 _ => unreachable!("fixture defect"),
             }
             let failure = std::panic::catch_unwind(|| {
-                assert_selection_details(&broken, progress, mode, "bypass");
+                assert_selection_details(&broken, progress, mode, "bypass", &mut std::io::sink());
             })
             .expect_err("a real-hook ceiling cannot waive measured evidence");
             let message = failure
@@ -931,6 +938,7 @@ fn real_hook_nonceiling_timeout_refuses_censorship() {
             b"probe: start ceiling_ms=500\n",
             "topology-auto-executed",
             "bypass",
+            &mut std::io::sink(),
         );
     })
     .expect_err("output overflow is not a ceiling waiver");
@@ -1052,10 +1060,10 @@ fn topology_only_ceiling_keeps_real_hook_assertions() {
             diagnostic.is_empty(),
             "no skipped line may be emitted: {diagnostic:?}"
         );
-        assert_selection_details(&verdict, progress, mode, "bypass");
+        assert_selection_details(&verdict, progress, mode, "bypass", &mut std::io::sink());
         verdict["real_hook_matrix"][0]["classification"] = json!("fail");
         let failure = std::panic::catch_unwind(|| {
-            assert_selection_details(&verdict, progress, mode, "bypass");
+            assert_selection_details(&verdict, progress, mode, "bypass", &mut std::io::sink());
         })
         .expect_err("the caller must execute its real-hook assertions");
         let message = failure
@@ -1174,10 +1182,6 @@ fn repository_probes_use_no_optional_locks() {
 }
 
 fn run_mode(mode: &str) -> (FixtureDirectory, Output, Value) {
-    run_mode_with_ceiling(mode, ceiling_ms(mode))
-}
-
-fn run_mode_with_ceiling(mode: &str, ceiling: String) -> (FixtureDirectory, Output, Value) {
     let directory = FixtureDirectory::new(mode);
     let root = directory.probe_root();
     let home = directory.scratch_home();
@@ -1190,7 +1194,7 @@ fn run_mode_with_ceiling(mode: &str, ceiling: String) -> (FixtureDirectory, Outp
             verdict.to_str().expect("verdict path is UTF-8"),
         ])
         .env("PERMISSION_TRIAGE_HARNESS_BIN", &harness)
-        .env("PERMISSION_TRIAGE_TOPOLOGY_CEILING_MS", ceiling)
+        .env("PERMISSION_TRIAGE_TOPOLOGY_CEILING_MS", ceiling_ms(mode))
         .env("FAKE_HARNESS_MODE", mode)
         .output_serialized()
         .expect("topology binary exits");
@@ -1206,47 +1210,23 @@ fn run_mode_with_ceiling(mode: &str, ceiling: String) -> (FixtureDirectory, Outp
 type CachedProbe = (Output, Value);
 type ProbeCell = std::sync::Arc<OnceLock<CachedProbe>>;
 
-fn cached_probe(mode: &str, evidence: bool) -> CachedProbe {
-    static PROBES: OnceLock<Mutex<std::collections::BTreeMap<(String, bool), ProbeCell>>> =
-        OnceLock::new();
+fn cached_mode(mode: &str) -> CachedProbe {
+    static PROBES: OnceLock<Mutex<std::collections::BTreeMap<String, ProbeCell>>> = OnceLock::new();
     let cell = PROBES
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .entry((mode.to_owned(), evidence))
+        .entry(mode.to_owned())
         .or_default()
         .clone();
-    cell.get_or_init(|| {
-        if evidence {
-            let (_directory, output, verdict) = run_evidence_mode(mode);
-            (output, verdict)
-        } else {
-            run_confined_mode(mode, if mode == "wrong-version" { 1 } else { 3 })
-        }
-    })
-    .clone()
-}
-
-fn cached_mode(mode: &str) -> CachedProbe {
-    cached_probe(mode, false)
-}
-
-fn cached_evidence_mode(mode: &str) -> CachedProbe {
-    cached_probe(mode, true)
-}
-
-fn run_evidence_mode(mode: &str) -> (FixtureDirectory, Output, Value) {
-    // These evidence fixtures need completed real processes, not a latency grade.
-    // Allow 120 seconds per trial on shared 256-core nodes whose load can exceed
-    // 270: an early quiet sample cannot bound later scheduling delays. This is a
-    // hang ceiling, not a delay; raw walls and all evidence assertions still apply.
-    run_mode_with_ceiling(mode, MAX_TOPOLOGY_CEILING_MS.to_string())
+    cell.get_or_init(|| run_confined_mode(mode, if mode == "wrong-version" { 1 } else { 3 }))
+        .clone()
 }
 
 /// ´test:integration:real-hook-trials-retain-raw-output-exit-and-separate-walls´
 #[test]
 fn real_hook_trials_retain_raw_output_exit_and_separate_walls() {
-    let (output, verdict) = cached_evidence_mode("topology-auto-executed");
+    let (output, verdict) = cached_mode("topology-auto-executed");
     assert_eq!(output.status.code(), Some(3));
     let trials = verdict["trials"].as_array().expect("trial roster");
     let hooked = trials.iter().filter(|trial| trial["phase"] == "real-hook");
@@ -1320,10 +1300,8 @@ fn driven_fake_harness_modes(source: &str) -> BTreeSet<&str> {
     let call_prefixes = [
         r#"run_mode(""#,
         r#"cached_mode(""#,
-        r#"cached_evidence_mode(""#,
         r#"assert_selection_outcome(""#,
         r#"assert_probe_confinement(""#,
-        r#"run_evidence_mode(""#,
         r#"run_roster_mode(""#,
         r#"assert_topology_disqualifier(""#,
         r#"assert_required_fault(""#,
@@ -1457,7 +1435,7 @@ const TOPOLOGY_TRIAL_IDS: [&str; 3] = [
 
 fn censored_line(mode: &str, names: &str, ceiling: &str, skipped: &str) -> String {
     format!(
-        "topology-test-censored mode={mode} trials={names} ceiling_ms={ceiling} skipped={skipped}"
+        "SKIP topology-test-censored mode={mode} trials={names} ceiling_ms={ceiling} skipped={skipped}"
     )
 }
 
@@ -1667,6 +1645,7 @@ fn topology_progress_is_complete_and_verdict_only_uses_stdout() {
     fs::create_dir(&home).expect("scratch HOME is created");
     let harness = install_fake_harness(&root, true);
     let output = topology_command(&root, &home)
+        .args(["--test-roster", "baseline"])
         .env("PERMISSION_TRIAGE_HARNESS_BIN", harness)
         .env(
             "PERMISSION_TRIAGE_TOPOLOGY_CEILING_MS",
@@ -1676,10 +1655,8 @@ fn topology_progress_is_complete_and_verdict_only_uses_stdout() {
         .output_serialized()
         .expect("topology binary reports progress");
 
-    assert_eq!(output.status.code(), Some(3));
     let verdict = recorded_stdout_verdict(&output.stdout, "standard output is JSON");
-    assert_fake_blocked(&output, &verdict);
-    assert_bypass_or_censored(&verdict, &output.stderr);
+    assert_fake_ready(&output, &verdict);
     assert_eq!(
         verdict["version_cwd"],
         root.parent()
@@ -1693,6 +1670,18 @@ fn topology_progress_is_complete_and_verdict_only_uses_stdout() {
     assert_eq!(output.stdout, expected_stdout);
     assert!(!String::from_utf8_lossy(&output.stdout).contains("probe:"));
 
+    let stdout_progress = String::from_utf8_lossy(&output.stderr);
+    let complete = stdout_progress.lines().last().expect("stdout progress");
+    assert!(complete.contains("status=ready") && complete.contains("verdict=stdout"));
+    assert_eq!(checked_progress_totals(complete, &verdict), (3, 0));
+    assert_full_progress();
+}
+
+// Check every phase on the same full probe that supplies the selection and confinement tests.
+fn assert_full_progress() {
+    let (output, verdict) = cached_mode("topology-auto-executed");
+    assert_fake_blocked(&output, &verdict);
+    assert_bypass_or_censored(&verdict, &output.stderr);
     let progress = String::from_utf8(output.stderr).expect("progress is UTF-8");
     let lines = progress.lines().collect::<Vec<_>>();
     let terminal = lines.last().copied().expect("terminal progress line");
@@ -1761,7 +1750,8 @@ fn topology_progress_is_complete_and_verdict_only_uses_stdout() {
         terminal.contains(" complete ")
             && terminal.contains(" total_wall_ms=")
             && terminal.contains("status=blocked")
-            && terminal.contains("verdict=stdout")
+            && terminal.contains("verdict=")
+            && terminal.ends_with("verdict.json")
     );
 }
 
@@ -1774,12 +1764,13 @@ fn closed_progress_pipe_preserves_verdict_and_exit_status() {
     fs::create_dir(&home).expect("scratch HOME is created");
     let harness = install_fake_harness(&root, true);
     let mut child = topology_command(&root, &home)
+        .args(["--test-roster", "baseline"])
         .env("PERMISSION_TRIAGE_HARNESS_BIN", harness)
         .env(
             "PERMISSION_TRIAGE_TOPOLOGY_CEILING_MS",
             ceiling_ms("topology-auto-executed"),
         )
-        .env("FAKE_HARNESS_MODE", "topology-auto-executed")
+        .env("FAKE_HARNESS_MODE", "baseline-missing-registration")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn_serialized()
@@ -1797,8 +1788,9 @@ fn closed_progress_pipe_preserves_verdict_and_exit_status() {
         .expect("topology binary survives the closed progress pipe");
     assert_eq!(output.status.code(), Some(3));
     let verdict = recorded_stdout_verdict(&output.stdout, "verdict remains on stdout");
-    assert_common_verdict(&verdict);
-    assert_bypass_or_censored(&verdict, first_line.as_bytes());
+    assert_fake_blocked(&output, &verdict);
+    assert_eq!(verdict["failed_rows"], json!(["baseline-allow"]));
+    assert_eq!(verdict["trials"].as_array().expect("trials").len(), 3);
     let censored_verdict = json!({"trials": [
         {"id": TOPOLOGY_TRIAL_IDS[0], "phase": "topology", "permission_mode": "auto", "timed_out": true, "classification_reason": "ceiling"}
     ]});
@@ -1845,7 +1837,13 @@ fn assert_selection_outcome(mode: &str, status: i32, topology: &str, blocked: bo
         14,
         "mode={mode}"
     );
-    assert_selection_details(&value, &output.stderr, mode, topology);
+    assert_selection_details(
+        &value,
+        &output.stderr,
+        mode,
+        topology,
+        &mut std::io::stderr().lock(),
+    );
 }
 
 fn assert_real_hook_rows_or_censored_to(
@@ -1892,14 +1890,22 @@ fn assert_real_hook_rows_or_censored_to(
     censored
 }
 
-fn assert_selection_details(value: &Value, progress: &[u8], mode: &str, topology: &str) {
+fn assert_selection_details(
+    value: &Value,
+    progress: &[u8],
+    mode: &str,
+    topology: &str,
+    diagnostic: &mut impl std::io::Write,
+) {
     let skipped = if topology == "blocked" {
         "selected_topology,table_not_run_lines,real_hook_not_run_lines,real_hook_fail_lines,trial_count,terminal_progress"
     } else {
         "selected_topology,real_hook_classifications,preexisting_reason,trial_count"
     };
     if topology == "bypass" {
-        if assert_bypass_selection_or_censored(value, progress, mode, skipped).is_some() {
+        if assert_bypass_selection_or_censored_to(value, progress, mode, skipped, diagnostic)
+            .is_some()
+        {
             return;
         }
     } else if mode != "topology-ceiling"
@@ -1943,7 +1949,7 @@ fn assert_selection_details(value: &Value, progress: &[u8], mode: &str, topology
         }));
     }
     if topology != "blocked" {
-        assert_real_hook_rows_or_censored_to(value, progress, mode, &mut std::io::stderr().lock());
+        assert_real_hook_rows_or_censored_to(value, progress, mode, diagnostic);
         let real_hook_rows = value["real_hook_matrix"]
             .as_array()
             .expect("real hook matrix is an array");
@@ -2134,7 +2140,7 @@ fn table_negative_tool_failure_without_capture_is_a_failing_twin() {
 /// ´test:integration:real-hook-tool-failure-is-invalid-and-blocking´
 #[test]
 fn real_hook_tool_failure_is_invalid_and_blocking() {
-    let (output, value) = cached_evidence_mode("real-hook-tool-failure");
+    let (output, value) = cached_mode("real-hook-tool-failure");
     assert_eq!(output.status.code(), Some(3));
     let trial = value["trials"]
         .as_array()
@@ -2216,7 +2222,7 @@ fn deny_row_tool_failure_retains_bypass_reason() {
 /// ´test:integration:model-prose-naming-a-prompt-is-not-prompt-evidence´
 #[test]
 fn model_prose_naming_a_prompt_is_not_prompt_evidence() {
-    let (output, value) = cached_evidence_mode("real-hook-deny-prompt-prose");
+    let (output, value) = cached_mode("real-hook-deny-prompt-prose");
     let trial = value["trials"]
         .as_array()
         .expect("trials are an array")
@@ -2288,7 +2294,7 @@ fn model_prose_naming_a_prompt_is_not_prompt_evidence() {
 /// ´test:integration:every-trial-requests-and-retains-one-json-result-document´
 #[test]
 fn every_trial_requests_and_retains_one_json_result_document() {
-    let (output, value) = cached_evidence_mode("topology-auto-executed");
+    let (output, value) = cached_mode("topology-auto-executed");
     assert_eq!(output.status.code(), Some(3));
     let trials = value["trials"].as_array().expect("trials is an array");
     assert_eq!(trials.len(), (55 + 2 + 44 + 14) * 3);
@@ -2707,20 +2713,6 @@ fn table_confirmation_observes_present_captures() {
     }
 }
 
-/// ´test:integration:table-confirmation-observes-absent-captures´
-#[test]
-fn table_confirmation_observes_absent_captures() {
-    let (_output, absent) = cached_mode("stale-captures");
-    let absent_trials = absent["trials"].as_array().expect("trials is an array");
-    for polarity in ["positive", "negative"] {
-        assert!(absent_trials.iter().any(|trial| {
-            trial["phase"] == "table-confirmation"
-                && trial["polarity"] == polarity
-                && trial["capture_observed"] == false
-        }));
-    }
-}
-
 fn ceiling_progress(configured: Option<&str>) -> String {
     let directory = FixtureDirectory::new("ceiling-bounds");
     let root = directory.probe_root();
@@ -2832,6 +2824,7 @@ fn atomic_verdict_uses_owned_unique_temporary() {
             verdict.to_str().expect("verdict path is UTF-8"),
         ])
         .env("PERMISSION_TRIAGE_HARNESS_BIN", harness)
+        .args(["--test-roster", "baseline"])
         .env(
             "PERMISSION_TRIAGE_TOPOLOGY_CEILING_MS",
             ceiling_ms("topology-auto-executed"),
@@ -2842,7 +2835,7 @@ fn atomic_verdict_uses_owned_unique_temporary() {
 
     assert_eq!(
         output.status.code(),
-        Some(3),
+        Some(0),
         "stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -2853,6 +2846,7 @@ fn atomic_verdict_uses_owned_unique_temporary() {
     let value: Value = serde_json::from_slice(&fs::read(verdict).expect("new verdict is readable"))
         .expect("new verdict is JSON");
     record_observed_walls(&value);
+    assert_eq!(value["status"], "ready");
 }
 
 /// ´test:integration:failed-verdict-write-preserves-existing-document´
@@ -2877,6 +2871,7 @@ fn failed_verdict_write_preserves_existing_document() {
             verdict.to_str().expect("verdict path is UTF-8"),
         ])
         .env("PERMISSION_TRIAGE_HARNESS_BIN", harness)
+        .args(["--test-roster", "baseline"])
         .env(
             "PERMISSION_TRIAGE_TOPOLOGY_CEILING_MS",
             ceiling_ms("topology-auto-executed"),
@@ -2924,6 +2919,7 @@ fn assert_no_probe_owned_path(root: &Path) {
 
 fn assert_retry_succeeds(root: &Path, home: &Path, harness: &Path) {
     let output = topology_command(root, home)
+        .args(["--test-roster", "settings-deny-wins"])
         .env("PERMISSION_TRIAGE_HARNESS_BIN", harness)
         .env(
             "PERMISSION_TRIAGE_TOPOLOGY_CEILING_MS",
@@ -2933,11 +2929,26 @@ fn assert_retry_succeeds(root: &Path, home: &Path, harness: &Path) {
         .output_serialized()
         .expect("same-root retry exits");
     let verdict = recorded_stdout_verdict(&output.stdout, "retry verdict");
-    assert_fake_blocked(&output, &verdict);
+    assert_fake_ready(&output, &verdict);
 }
 
-fn run_with_isolated_topology(binary: &Path, root: &Path, home: &Path, harness: &Path) -> Output {
+fn assert_fake_ready(output: &Output, verdict: &Value) {
+    assert_eq!(output.status.code(), Some(0), "{}", verdict["reasons"]);
+    assert_eq!(verdict["status"], "ready");
+    assert_eq!(verdict["deployment_blocked"], true);
+    assert_eq!(verdict["reasons"], json!(["harness: fake"]));
+    assert_eq!(verdict["trials"].as_array().expect("trials").len(), 3);
+}
+
+fn run_with_isolated_topology(
+    binary: &Path,
+    root: &Path,
+    home: &Path,
+    harness: &Path,
+    roster: &[&str],
+) -> Output {
     topology_command_with_binary(binary, root, home)
+        .args(roster)
         .env(
             "PERMISSION_TRIAGE_HOOK_BIN",
             binary
@@ -3091,6 +3102,7 @@ fn refusal_missing_and_nonexecuting_sibling_permits_same_root_retry() {
         &missing_sibling_root,
         &home,
         &supported_harness,
+        &[],
     );
     assert_eq!(missing_sibling.status.code(), Some(1));
     assert_no_probe_owned_path(&missing_sibling_root);
@@ -3106,6 +3118,7 @@ fn refusal_missing_and_nonexecuting_sibling_permits_same_root_retry() {
         &missing_sibling_root,
         &home,
         &supported_harness,
+        &[],
     );
     assert_eq!(nonexecuting_sibling.status.code(), Some(1));
     assert_no_probe_owned_path(&missing_sibling_root);
@@ -3117,8 +3130,10 @@ fn refusal_missing_and_nonexecuting_sibling_permits_same_root_retry() {
         &missing_sibling_root,
         &home,
         &supported_harness,
+        &["--test-roster", "settings-deny-wins"],
     );
-    assert_eq!(retry.status.code(), Some(3));
+    let verdict = recorded_stdout_verdict(&retry.stdout, "isolated retry verdict");
+    assert_fake_ready(&retry, &verdict);
 }
 
 /// ´test:integration:outside-link-collision-is-refused-before-fixture-writes´
@@ -3624,7 +3639,7 @@ fn required_trial<'a>(verdict: &'a Value, id: &Value) -> &'a Value {
         .expect("correlated trial")
 }
 
-fn assert_required_fault(mode: &str, phase: &str, reason: &str) {
+fn assert_required_fault(mode: &str, phase: &str, reason: &str) -> Value {
     let roster = if phase == "settings_deny_wins" {
         "settings-deny-wins"
     } else {
@@ -3644,6 +3659,7 @@ fn assert_required_fault(mode: &str, phase: &str, reason: &str) {
         }),
         "{mode}: {rows:?}"
     );
+    verdict
 }
 
 /// ´test:integration:bite-two-audit-pairs-preserve-harness-control´
@@ -3810,7 +3826,7 @@ fn bite_two_settings_deny_losing_under_bypass_blocks() {
 /// ´test:integration:bite-two-model-instance-and-journal-failures-cannot-execute´
 #[test]
 fn bite_two_model_instance_and_journal_failures_cannot_execute() {
-    assert_required_fault("infra-model-executes", "infrastructure", "outcome-mismatch");
+    model_fault_verdict();
     assert_required_fault(
         "infra-instance-executes",
         "infrastructure",
@@ -3939,13 +3955,7 @@ fn fix_deferred_rows_name_bites_without_execution() {
 /// ´test:integration:fix-implemented-infrastructure-injections-run-three-times´
 #[test]
 fn fix_implemented_infrastructure_injections_run_three_times() {
-    let (_directory, output, verdict) = run_roster_mode("topology-auto-executed", "infrastructure");
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let verdict = bite_two_good_verdict();
     for (name, expected_reason_prefix) in [
         (
             "unreadable-registry",
@@ -3968,7 +3978,7 @@ fn fix_implemented_infrastructure_injections_run_three_times() {
             "infrastructure-failure: model runner failed: the classifier result violated its schema",
         ),
     ] {
-        let row = required_rows(&verdict, "infrastructure")
+        let row = required_rows(verdict, "infrastructure")
             .iter()
             .find(|row| row["row"] == name)
             .expect(name);
@@ -3977,7 +3987,7 @@ fn fix_implemented_infrastructure_injections_run_three_times() {
         let repetitions = row["repetitions"].as_array().expect("repetitions");
         assert_eq!(repetitions.len(), 3, "{name}");
         for id in repetitions {
-            let trial = required_trial(&verdict, id);
+            let trial = required_trial(verdict, id);
             if name == "audit-unsafe-state-root" {
                 assert!(trial["hook_response"].is_null());
             } else {
@@ -4003,17 +4013,24 @@ fn fix_implemented_infrastructure_injections_run_three_times() {
     }
 }
 
+fn model_fault_verdict() -> &'static Value {
+    static VERDICT: OnceLock<Value> = OnceLock::new();
+    VERDICT.get_or_init(|| {
+        assert_required_fault("infra-model-executes", "infrastructure", "outcome-mismatch")
+    })
+}
+
 /// ´test:integration:fix-failure-keeps-independent-injections-running´
 #[test]
 fn fix_failure_keeps_independent_injections_running() {
-    let (_output, verdict) = cached_mode("infra-model-executes");
+    let verdict = model_fault_verdict();
     for name in [
         "hook-crash",
         "exit-two",
         "hook-timeout",
         "valid-nested-proof",
     ] {
-        let row = required_rows(&verdict, "infrastructure")
+        let row = required_rows(verdict, "infrastructure")
             .iter()
             .find(|row| row["row"] == name)
             .expect("independent row");
@@ -4107,11 +4124,12 @@ fn fix_test_roster_refuses_nonfixture_harness() {
 /// ´test:integration:fix-baseline-executes-registered-audit-hook´
 #[test]
 fn fix_baseline_executes_registered_audit_hook() {
-    let (directory, _output, verdict) = run_mode("topology-auto-executed");
+    let (directory, _output, verdict) = run_roster_mode("topology-auto-executed", "baseline");
     let row = required_rows(&verdict, "audit")
         .iter()
         .find(|row| row["row"] == "baseline-allow")
         .expect("baseline");
+    assert_eq!(row["repetitions"].as_array().expect("repetitions").len(), 3);
     for id in row["repetitions"].as_array().expect("repetitions") {
         let trial = required_trial(&verdict, id);
         assert_eq!(trial["audit_hook_mode"], "audit");

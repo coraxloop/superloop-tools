@@ -266,6 +266,43 @@ version.workspace = true
 tracing.workspace = true
 "#;
 
+const SHARED_POLICIES: &str = r#"namespace = "org.example.linter.policies"
+version = [1, 0, 0]
+policies = [
+  { owner = "PROJECTA", policy = "labels.mints-well-formed" },
+  { owner = "PROJECTA", policy = "labels.mints-kind-conform" },
+  { owner = "PROJECTA", policy = "labels.mints-unique" },
+  { owner = "PROJECTA", policy = "labels.citations-local-resolve" },
+  { owner = "PROJECTA", policy = "labels.citations-import-form" },
+  { owner = "PROJECTA", policy = "labels.citations-imported-resolve" },
+  { owner = "PROJECTA", policy = "labels.citations-layer-conform" },
+  { owner = "PROJECTA", policy = "labels.generated-regions-conform" },
+  { owner = "PROJECTA", policy = "owners.reach-conform" },
+]
+"#;
+
+const SHARED_LISTS: &str = r#"namespace = "class.linter.lists"
+version = [1, 0, 0]
+[PROJECTA."labels.mints-well-formed"]
+allowances = []
+[PROJECTA."labels.mints-kind-conform"]
+allowances = []
+[PROJECTA."labels.mints-unique"]
+allowances = []
+[PROJECTA."labels.citations-local-resolve"]
+allowances = []
+[PROJECTA."labels.citations-import-form"]
+allowances = []
+[PROJECTA."labels.citations-imported-resolve"]
+allowances = []
+[PROJECTA."labels.citations-layer-conform"]
+allowances = []
+[PROJECTA."labels.generated-regions-conform"]
+allowances = []
+[PROJECTA."owners.reach-conform"]
+allowances = []
+"#;
+
 fn shared_fixture() -> tempfile::TempDir {
     let root = tempfile::tempdir().expect("shared fixture");
     let source = root.path().join("source");
@@ -306,14 +343,8 @@ fn shared_fixture() -> tempfile::TempDir {
             ".linter/environments.toml",
             "namespace = \"org.example.linter.environments\"\nversion = [1, 0, 0]\nenvironments = []\n",
         ),
-        (
-            ".linter/policies.toml",
-            "namespace = \"org.example.linter.policies\"\nversion = [1, 0, 0]\npolicies = [{ owner = \"PROJECTA\", policy = \"labels.mints-well-formed\" }]\n",
-        ),
-        (
-            ".linter/lists.toml",
-            "namespace = \"class.linter.lists\"\nversion = [1, 0, 0]\n[PROJECTA.\"labels.mints-well-formed\"]\nallowances = []\n",
-        ),
+        (".linter/policies.toml", SHARED_POLICIES),
+        (".linter/lists.toml", SHARED_LISTS),
         (
             ".linter/shape.toml",
             "namespace = \"org.example.linter.shape\"\nversion = [1, 0, 0]\nuniverse = \"git-tracked\"\nignore = []\n",
