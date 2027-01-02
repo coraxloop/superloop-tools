@@ -110,8 +110,7 @@ subdir('programs')
 excluded_pattern = '(^|/)meson[.](build|options)$'
 excluded_paths = []
 prose_files = []
-check_inputs = []
-install_inputs = []
+linter_inputs = []
 foreach path : source_paths
   if path.endswith('/meson.build') or path in ['meson.build', 'meson.options']
     continue
@@ -121,16 +120,12 @@ foreach path : source_paths
   driver_fixture = path.contains('/tests/driver_') and path.contains('/fixtures/')
   if path.endswith('.md')
     prose_files += files(path)
-  elif path.endswith('.rs')
-    check_inputs += files(path)
-  elif package and (fixture or driver_fixture)
+  elif package and (fixture or driver_fixture) and not path.endswith('.rs')
     excluded_paths += path
-  elif package
-    check_inputs += files(path)
-  elif path.endswith('.toml') or path.startswith('.linter/') or path.startswith('docs/shared/') or not path.contains('/')
-    check_inputs += files(path)
-  elif path.startswith('ci/') or path == 'tests/meson-paths.in'
-    check_inputs += files(path)
+  elif package or path.endswith('.rs') or path.endswith('.toml') or not path.contains('/')
+    linter_inputs += files(path)
+  elif path.startswith('.linter/') or path.startswith('docs/shared/') or path.startswith('ci/') or path == 'tests/meson-paths.in'
+    linter_inputs += files(path)
   endif
 endforeach
 
@@ -143,7 +138,7 @@ foreach document : docs_prose
 endforeach
 
 subdir('infra')
-install_inputs += infra_kits
+linter_inputs += infra_kits
 
 foreach path : source_paths
   parts = path.split('/')

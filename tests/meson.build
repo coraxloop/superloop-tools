@@ -18,9 +18,8 @@ harnesses = harness_runs + files(
   'steward-fake-ssh',
 )
 
-install_inputs += harnesses + version_smoke_checker
-install_inputs += files('../programs/installed.txt')
-linter_inputs = prose_files + check_inputs + install_inputs
+linter_inputs += harnesses + version_smoke_checker
+linter_inputs += files('../programs/installed.txt') + prose_files
 
 declared_paths = []
 foreach subject : linter_inputs
