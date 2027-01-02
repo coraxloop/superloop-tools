@@ -41,17 +41,7 @@ program_owners = {
   'superloop-mail': ['superloop'],
 }
 
-git = find_program('git')
 release_tag = get_option('release_tag')
-release_commit = ''
-if release_tag != ''
-  tag_lines = run_command(git, '-C', meson.project_source_root(), 'show-ref', '--verify', '-d', 'refs/tags/' + release_tag, check: true).stdout().strip().split('\n')
-  tagged = tag_lines[tag_lines.length() - 1].split(' ')[0]
-  release_commit = run_command(git, '-C', meson.project_source_root(), 'rev-parse', 'HEAD', check: true).stdout().strip()
-  dirty = run_command(git, '-C', meson.project_source_root(), 'status', '--porcelain', '--untracked-files=all', check: true).stdout().strip()
-  assert(tagged == release_commit and dirty == '', 'release_tag must name the clean checkout HEAD')
-endif
-
 cargo = find_program('cargo')
 cargo_fmt = find_program('cargo-fmt')
 bash = find_program('bash')
@@ -65,102 +55,46 @@ if not fs.is_file('Cargo.lock')
 endif
 workspace_lock = files('Cargo.lock')
 resolution = fs.hash('Cargo.lock', 'sha256')
-linter_selection = run_command(python, '-c', '''
-import pathlib, sys, tomllib
-with open(sys.argv[1], 'rb') as source:
-    dependencies = tomllib.load(source)['workspace']['dependencies']
-dependency = dependencies['superloop-publication-profile']
-revision = dependency['rev']
-assert len(revision) == 40 and all(c in '0123456789abcdef' for c in revision), 'select a full linter commit'
-assert all(item.get('rev') == revision for item in dependencies.values() if isinstance(item, dict) and item.get('git') == dependency['git']), 'all linter repository dependencies must select the same commit'
-with open(sys.argv[2], 'rb') as source:
-    packages = tomllib.load(source)['package']
-prefix = 'git+' + dependency['git'] + '?rev=' + revision + '#'
-matches = [package['source'] for package in packages if package['name'] == 'superloop-publication-profile' and package.get('source', '').startswith(prefix)]
-assert matches == [prefix + revision], 'the linter revision must resolve once to the reviewed commit'
-repository_sources = [package['source'] for package in packages if package.get('source', '').startswith('git+' + dependency['git'])]
-assert repository_sources and all(source == prefix + revision for source in repository_sources), 'linter repository lock sources must all name the selected commit'
-print(revision)
-''', meson.project_source_root() / 'Cargo.toml', meson.project_source_root() / 'Cargo.lock', check: true).stdout().strip()
-linter_binary = run_command(python, '-c', 'import os; print(os.environ.get("SUPERLOOP_LINTER_BINARY", ""))', check: true).stdout().strip()
-assert(linter_binary != '', 'set SUPERLOOP_LINTER_BINARY to the checker built from the pinned linter repository')
-pinned_linter = find_program(linter_binary)
-linter_identity = run_command(pinned_linter, '--version', check: true).stderr()
-run_command(python, '-c', '''
-import json, sys
-report = json.loads(sys.argv[1])
-identity = report['identity']
-assert identity['repository'] == 'superloop-lint'
-assert identity['source_state'] == 'release', 'build the checker from a signed release'
-assert identity['source_commit'] == sys.argv[2], 'checker source commit differs from the locked revision'
-''', linter_identity, linter_selection, check: true)
-
-# Classify the index once. Every downstream file list uses this same inventory;
-# missing tracked inputs still fail files(), including source-only inputs.
-publication = run_command(python, '-c', '''
-import os, pathlib, re, subprocess, sys, tomllib
-root = pathlib.Path(sys.argv[1])
-manifest = tomllib.loads((root / 'public-set.toml').read_text())
-def selector(pattern):
-    if pattern.endswith('/'):
-        return pattern, True
-    expression = b''.join(b'[^/]*' if c == 42 else b'[^/]' if c == 63 else re.escape(bytes([c])) for c in pattern.encode())
-    return re.compile(expression), False
-selectors = [(kind, *selector(row['pattern'])) for kind in ('include', 'exclude', 'reserved') for row in manifest.get(kind, {}).get('rows', [])]
-if (root / '.git').exists():
-    paths = subprocess.check_output(['git', '-C', str(root), 'ls-files', '-z']).decode().split('\0')
-else:
-    paths = []
-    for directory, children, files in os.walk(root):
-        base = pathlib.Path(directory)
-        children[:] = [name for name in children if name != '.git' and base / name != root / 'target' and not (base / name / 'meson-private').is_dir()]
-        paths.extend(str((base / name).relative_to(root)) for name in children if (base / name).is_symlink())
-        children[:] = [name for name in children if not (base / name).is_symlink()]
-        # An archive consumer supplies the lock after extraction. Git also omits it.
-        paths.extend(str((base / name).relative_to(root)) for name in files
-                     if base / name != root / 'Cargo.lock')
-for path in sorted(set(paths) - {''}):
-    encoded = path.encode()
-    classes = [kind for kind, pattern, prefix in selectors if (path.startswith(pattern) if prefix else pattern.fullmatch(encoded) is not None)]
-    if len(classes) != 1:
-        sys.exit('public-set classification must resolve once: ' + path)
-    print(classes[0] + ':' + path)
-''', meson.project_source_root(), check: true).stdout().strip().split('\n')
-source_paths = []
-public_paths = []
-foreach entry : publication
-  parts = entry.split(':')
-  source_paths += parts[1]
-  if parts[0] == 'include'
-    public_paths += parts[1]
+source_checker = files('packages/build-sync/source.py')
+source_root = meson.project_source_root()
+facts = {}
+foreach row : run_command(python, '-I', '-B', source_checker, 'facts', source_root,
+    release_tag, get_option('tools_source_commit'), cargo,
+  files('Cargo.toml', 'Cargo.lock', 'public-set.toml'), check: true).stdout().split('\n')
+  if row != ''
+    key = row.substring(0, 8).strip()
+    facts += {key: row.substring(9)}
+  endif
+endforeach
+pinned_linter = find_program(facts['linter'])
+# Meson sets up again when a program it ran is replaced.
+run_command(pinned_linter, '--version', check: true)
+tools_source_commit = facts['commit']
+test_target = facts['target']
+foreach watch : ['head', 'ref']
+  if watch in facts
+    configure_file(input: facts[watch], output: 'workspace-source-' + watch, copy: true)
   endif
 endforeach
 
-root_manifest = meson.project_source_root() / 'Cargo.toml'
-
-tools_source_commit = get_option('tools_source_commit')
-if tools_source_commit == ''
-  if not fs.exists(meson.project_source_root() / '.git')
-    error('set -Dtools_source_commit to the reviewed source commit when building without Git history')
+source_paths = []
+public_paths = []
+foreach row : run_command(python, '-I', '-B', source_checker, 'paths', source_root, check: true).stdout().split('\n')
+  if row != ''
+    key = row.substring(0, 8).strip()
+    path = row.substring(9)
+    source_paths += path
+    if key == 'include'
+      public_paths += path
+    endif
   endif
-  tools_source_commit = run_command(git, '-C', meson.project_source_root(), 'rev-parse', 'HEAD', check: true).stdout().strip()
-endif
+endforeach
+
+root_manifest = source_root / 'Cargo.toml'
 build_identity_args = ['--source-root', meson.project_source_root(), '--source-repository', meson.project_name(), '--source-commit', tools_source_commit]
 
 # One compile environment for every deployed binary; staging never invokes Cargo.
 workspace_builder = files('packages/build-sync/workspace.py')
-# A new checkout commit changes the embedded version even when Rust sources are identical.
-if fs.exists(meson.project_source_root() / '.git')
-  source_head = run_command(git, '-C', meson.project_source_root(), 'rev-parse', '--path-format=absolute', '--git-path', 'HEAD', check: true).stdout().strip()
-  configure_file(input: source_head, output: 'workspace-source-head', copy: true)
-  source_ref = run_command(git, '-C', meson.project_source_root(), 'symbolic-ref', '-q', 'HEAD', check: false)
-  if source_ref.returncode() == 0
-    source_ref_path = run_command(git, '-C', meson.project_source_root(), 'rev-parse', '--path-format=absolute', '--git-path', source_ref.stdout().strip(), check: true).stdout().strip()
-    if fs.exists(source_ref_path)
-      configure_file(input: source_ref_path, output: 'workspace-source-ref', copy: true)
-    endif
-  endif
-endif
 # Defines staged: installed name to program and build record.
 subdir('programs')
 
@@ -325,6 +259,9 @@ foreach script : harness_runs
 endforeach
 
 test('release-linter-check', pinned_linter, args: ['check', '--root', meson.project_source_root()], suite: 'release', timeout: 900)
+test('release-source-facts', python,
+  args: ['-I', '-B', files('packages/build-sync/tests/test_source.py')],
+  suite: 'release', timeout: 120)
 test('release-python-docstring-carrier', python,
   args: ['-I', '-B', '-m', 'unittest', 'discover', '-s', meson.project_source_root() / 'ci', '-p', 'test_*.py'],
   suite: 'release', timeout: 900)
@@ -371,7 +308,8 @@ foreach identity, script : scripts
   tag = script.get('tag', '')
   if script_version == ''
     manifest = files('packages' / package / 'Cargo.toml')
-    script_version = run_command(python, '-c', 'import sys,tomllib; v=tomllib.load(open(sys.argv[1], "rb"))["package"]["version"]; print(tomllib.load(open(sys.argv[2], "rb"))["workspace"]["package"]["version"] if v == {"workspace": True} else v)', manifest, root_manifest, check: true).stdout().strip()
+    script_version = run_command(python, '-I', '-B', source_checker, 'version', source_root, manifest,
+      check: true).stdout().strip().split(':')[1]
   endif
   config = configuration_data()
   config.set('VERSION', script_version)
@@ -436,10 +374,6 @@ alias_target('binary-syncs', staged.values())
 test('cargo-fmt', cargo_fmt, args: ['--all', '--check'], suite: 'cargo', workdir: meson.project_source_root(), timeout: 900, is_parallel: false)
 test('cargo-clippy', cargo, args: ['clippy', '--workspace', '--all-targets', '--locked', '--', '-D', 'warnings'], suite: 'cargo', workdir: meson.project_source_root(), timeout: 3600, is_parallel: false)
 # The test executables and their fixture programs must share the same Cargo profile.
-test_target = run_command(python, '-c', '''
-import json, subprocess, sys
-print(json.loads(subprocess.check_output([sys.argv[1], 'metadata', '--locked', '--no-deps', '--format-version', '1'], cwd=sys.argv[2]))['target_directory'])
-''', cargo, meson.project_source_root(), check: true).stdout().strip()
 test_bin = test_target / 'gate'
 test('cargo-fixtures', cargo,
   args: ['build', '--profile', 'gate', '--workspace', '--bins', '--locked', '--target-dir', test_target],

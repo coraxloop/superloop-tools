@@ -1,11 +1,8 @@
 # Generate and install the document index.
 page_dir = get_option('datadir') / 'superloop-tools' / 'docs'
 page_release = release_tag == '' ? 'unreleased' : release_tag
-page_state = 'unknown'
-if fs.exists(meson.project_source_root() / '.git')
-  page_status = run_command(git, '-C', meson.project_source_root(), 'status', '--porcelain', '--untracked-files=all', check: true)
-  page_state = page_status.stdout() == '' ? 'clean' : 'dirty'
-endif
+# The state describes the source at setup, even if it changes before installation.
+page_state = facts['state']
 installed_pages = custom_target(
   'installed-pages',
   output: 'INDEX.md',

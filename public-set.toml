@@ -307,6 +307,12 @@ pattern = "packages/build-sync/tests/support/temporary_root.rs"
 pattern = "packages/build-sync/gate.py"
 
 [[include.rows]]
+pattern = "packages/build-sync/source.py"
+
+[[include.rows]]
+pattern = "packages/build-sync/tests/test_source.py"
+
+[[include.rows]]
 pattern = "packages/build-sync/workspace.py"
 
 [[include.rows]]
